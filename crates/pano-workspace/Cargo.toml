@@ -12,6 +12,7 @@ pano-core.workspace = true
 blake3.workspace = true
 gix-discover.workspace = true
 ignore.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

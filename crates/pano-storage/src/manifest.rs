@@ -8,7 +8,10 @@ use fs4::fs_std::FileExt;
 use pano_core::{UpgradeClass, VersionEnvelope, classify_upgrade};
 use serde::{Deserialize, Serialize};
 
-use crate::cg_format::{CgSnapshot, CgSnapshotBuilder, SnapshotBuildInput, atomic_write_bytes};
+use crate::cg_format::{
+    CgSnapshot, CgSnapshotBuilder, SnapshotBuildInput, atomic_write_bytes,
+    atomic_write_manifest_bytes,
+};
 use crate::db::{PanoDb, open_db_rw};
 use crate::migrate::backup_file_timestamped;
 use crate::{Result, StorageError};
@@ -44,7 +47,7 @@ impl CurrentManifest {
     /// Serialize to canonical pretty JSON and atomically `rename` into `path` with `sync_all()`.
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
-        atomic_write_bytes(path, &bytes)
+        atomic_write_manifest_bytes(path, &bytes)
     }
 
     /// Relative snapshot file name for this manifest's active base graph (`graph.<epoch>.cg`).
@@ -85,7 +88,7 @@ impl WorktreeManifest {
     /// Atomically write `worktree.manifest`.
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
-        atomic_write_bytes(path, &bytes)
+        atomic_write_manifest_bytes(path, &bytes)
     }
 }
 

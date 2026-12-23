@@ -19,8 +19,10 @@ viz = ["dep:pano-viz"]
 
 [dependencies]
 pano-core.workspace = true
+pano-grammars.workspace = true
 pano-mcp = { workspace = true, optional = true }
 pano-query.workspace = true
+pano-resolve.workspace = true
 pano-storage.workspace = true
 pano-tui = { workspace = true, optional = true }
 pano-viz = { workspace = true, optional = true }

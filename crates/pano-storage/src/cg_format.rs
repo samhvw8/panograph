@@ -825,6 +825,125 @@ impl CgSnapshot {
         Self::from_mmap(Arc::new(mmap))
     }
 
+    /// O(1) hot-path read-only open enforcing all 5 UB Guardrails (read-only `Mmap::map`,
+    /// 64-byte alignment & section bounds, header magic/endian/version/length, O(1) `rkyv`
+    /// `bytecheck` & length validation, `yoke` lifetime binding) WITHOUT eager full-file
+    /// `xxh3_128`, full-table UTF-8 re-scan, or eager RoaringBitmap deserialization.
+    ///
+    /// Full `xxh3_128` verification runs on write via [`Self::open`], on bounds anomalies, and
+    /// under `pano check --health` (per Guardrail #3).
+    pub fn open_fast(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        // SAFETY: Guardrail #1 — strictly read-only mapping of an immutable, atomically-renamed
+        // snapshot file; writers never mutate or truncate published `.cg` files in place.
+        let mmap = unsafe { Mmap::map(&file)? };
+        Self::from_mmap_fast(Arc::new(mmap))
+    }
+
+    /// Validate and construct a [`CgSnapshot`] in O(1) from an already-opened read-only `Arc<Mmap>`.
+    pub fn from_mmap_fast(mmap: Arc<Mmap>) -> Result<Self> {
+        let bytes: &[u8] = mmap.as_ref();
+
+        // Guardrail #2a: mmap base alignment check.
+        if (bytes.as_ptr() as usize) % SECTION_ALIGN != 0 {
+            return Err(StorageError::CorruptGraph(
+                "mmap base pointer is not 64-byte aligned".to_string(),
+            ));
+        }
+
+        // Guardrail #3a: O(1) header magic, endian, version, file_len, and section bounds.
+        let header = GraphHeader::from_le_bytes(bytes)?;
+        validate_header(&header, bytes.len())?;
+        let section_ranges = parse_and_validate_sections(&header, bytes)?;
+
+        // Guardrail #5: Attach validated zero-copy view to `Arc<Mmap>` via `Yoke`.
+        let yoke = Yoke::try_attach_to_cart(mmap, |cart: &Mmap| -> Result<CgView<'_>> {
+            let slice: &[u8] = cart.as_ref();
+            let sec = |kind: SectionKind| -> Result<&[u8]> {
+                let (s, e) = section_ranges.get(&kind).copied().ok_or_else(|| {
+                    StorageError::CorruptGraph(format!("missing required section {kind:?}"))
+                })?;
+                slice.get(s..e).ok_or_else(|| {
+                    StorageError::CorruptGraph(format!("section {kind:?} out of bounds"))
+                })
+            };
+
+            let strtab = sec(SectionKind::Strtab)?;
+            let nodes_soa =
+                rkyv::access::<ArchivedNodesSoa, rancor::Error>(sec(SectionKind::NodesSoa)?)
+                    .map_err(|e| {
+                        StorageError::CorruptGraph(format!("rkyv bytecheck NodesSoa failed: {e}"))
+                    })?;
+            let fwd_csr = rkyv::access::<ArchivedCsrSection, rancor::Error>(sec(
+                SectionKind::FwdCsr,
+            )?)
+            .map_err(|e| {
+                StorageError::CorruptGraph(format!("rkyv bytecheck FwdCsr failed: {e}"))
+            })?;
+            let rev_csr = rkyv::access::<ArchivedCsrSection, rancor::Error>(sec(
+                SectionKind::RevCsr,
+            )?)
+            .map_err(|e| {
+                StorageError::CorruptGraph(format!("rkyv bytecheck RevCsr failed: {e}"))
+            })?;
+            let postings = rkyv::access::<ArchivedPostingsSection, rancor::Error>(sec(
+                SectionKind::PostingsU32,
+            )?)
+            .map_err(|e| {
+                StorageError::CorruptGraph(format!("rkyv bytecheck Postings failed: {e}"))
+            })?;
+
+            // O(1) structural column count checks (per-access UTF-8 and CSR bounds remain clamped).
+            let n = header.node_count as usize;
+            if nodes_soa.nid.len() != n
+                || nodes_soa.file_id.len() != n
+                || nodes_soa.pkg_id.len() != n
+                || nodes_soa.kind.len() != n
+                || nodes_soa.lang.len() != n
+                || nodes_soa.flags.len() != n
+                || nodes_soa.arity.len() != n
+                || nodes_soa.start_line.len() != n
+                || nodes_soa.end_line.len() != n
+                || nodes_soa.name_off.len() != n
+                || nodes_soa.name_len.len() != n
+                || nodes_soa.qname_off.len() != n
+                || nodes_soa.qname_len.len() != n
+            {
+                return Err(StorageError::CorruptGraph(
+                    "NodesSoa column lengths do not match header.node_count".to_string(),
+                ));
+            }
+            if fwd_csr.row_ptr.len() != n + 1 || rev_csr.row_ptr.len() != n + 1 {
+                return Err(StorageError::CorruptGraph(
+                    "CSR row_ptr length does not match header.node_count + 1".to_string(),
+                ));
+            }
+
+            let fst_exact_bytes = sec(SectionKind::FstExact)?;
+            let fst_segments_bytes = sec(SectionKind::FstSegments)?;
+            let fst_rev_paths_bytes = sec(SectionKind::FstRevPaths)?;
+            let fst_contracts_bytes = sec(SectionKind::FstContracts)?;
+
+            Ok(CgView {
+                header,
+                strtab,
+                nodes_soa,
+                fwd_csr,
+                rev_csr,
+                postings,
+                fst_exact_bytes,
+                fst_segments_bytes,
+                fst_rev_paths_bytes,
+                fst_contracts_bytes,
+            })
+        })?;
+
+        Ok(Self {
+            yoke: Arc::new(yoke),
+            bitmaps: Arc::new(HashMap::new()),
+        })
+    }
+
     /// Validate and construct a [`CgSnapshot`] from an already-opened read-only `Arc<Mmap>`.
     pub fn from_mmap(mmap: Arc<Mmap>) -> Result<Self> {
         let bytes: &[u8] = mmap.as_ref();
@@ -1030,6 +1149,37 @@ impl CgSnapshot {
             .collect()
     }
 
+    /// Zero-string-allocation scan returning every `NodeId` whose `file_id` matches `pred`.
+    #[must_use]
+    pub fn nids_matching_files<F: Fn(FileId) -> bool>(&self, pred: F) -> Vec<NodeId> {
+        let soa = self.yoke.get().nodes_soa;
+        let nids = soa.nid.as_slice();
+        let fids = soa.file_id.as_slice();
+        let mut out = Vec::new();
+        for (nid, fid) in nids.iter().zip(fids.iter()) {
+            if pred(FileId(fid.to_native())) {
+                out.push(NodeId(nid.to_native()));
+            }
+        }
+        out
+    }
+
+    /// Scan `file_id` column with zero string allocations and materialize [`NodeRecord`]s ONLY
+    /// for nodes whose `file_id` matches `pred`.
+    #[must_use]
+    pub fn node_records_matching_files<F: Fn(FileId) -> bool>(&self, pred: F) -> Vec<NodeRecord> {
+        let fids = self.yoke.get().nodes_soa.file_id.as_slice();
+        let mut out = Vec::new();
+        for (idx, fid) in fids.iter().enumerate() {
+            if pred(FileId(fid.to_native()))
+                && let Some(rec) = self.get_node_by_index(idx)
+            {
+                out.push(rec);
+            }
+        }
+        out
+    }
+
     /// Forward outgoing neighbors of `src` (clamped, bounds-checked CSR read).
     #[must_use]
     pub fn forward_neighbors(&self, src: NodeId) -> Vec<AdjacentEdge> {
@@ -1150,6 +1300,35 @@ pub(crate) fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
         writer.write_all(bytes)?;
         writer.flush()?;
         writer.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    }
+
+    fs::rename(&tmp_path, dest)?;
+    Ok(())
+}
+
+/// Atomic temp-file write + `sync_data()` + `rename()` for small JSON manifests written
+/// immediately after an already-`sync_all()`'d `.cg` artifact (avoids a double `F_FULLFSYNC`
+/// stall on macOS APFS while preserving atomic POSIX replacement).
+pub(crate) fn atomic_write_manifest_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("manifest");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+    {
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(bytes)?;
+        writer.flush()?;
+        writer
+            .into_inner()
+            .map_err(|e| e.into_error())?
+            .sync_data()?;
     }
 
     fs::rename(&tmp_path, dest)?;

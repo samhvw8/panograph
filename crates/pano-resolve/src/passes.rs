@@ -1,0 +1,3493 @@
+//! Deterministic 5-pass typed resolution pipeline (`pano-resolve::passes`).
+//!
+//! - **Pass 0 (Hard Negative Gates):** filters language keywords, primitive types, empty/noise
+//!   names, stdlib receiver noise, and self-loop noise.
+//! - **Pass 1 (Exact & Import-Directed Resolution):** resolves relative imports, workspace/package
+//!   imports (`DiscoveredPackage`), and transitive re-exports -> exact `NodeId` (`confidence = 100`).
+//! - **Pass 2 (Receiver / Type & Hierarchy Resolution):** resolves `Extends`/`Implements`,
+//!   `this`/`self`/`super`, receiver type hints from signatures/instantiations, and member
+//!   containment (`confidence = 90..=95`), tagging interface/trait dispatch with `EdgeFlags::DYNAMIC`.
+//! - **Pass 3 (Same-File & Same-Package Exact Match):** resolves unique symbols in the same file
+//!   (`confidence = 90`) or same `PackageId` (`confidence = 80`), preferring exported definitions
+//!   and matching `NodeKind`/arity while enforcing test-isolation.
+//! - **Pass 4 (Declarative Framework & Cross-Tier Contract Synthesis):** runs
+//!   [`pano_contracts::ContractEngine`] gated by discovered dependencies, `.panograph/frameworks/*.toml`,
+//!   and custom escape hatches -> emits `contracts` rows and `EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED`
+//!   edges linking HTTP/gRPC/SQL/migration/topic/env/DI producers & consumers.
+//! - **Pass 5 (Roaring Package-Scope Bitmap-Gated Global Fallback):** probes the global name table
+//!   strictly gated by `RoaringBitmap` visibility, language, kind, and test-isolation masks;
+//!   ambiguous matches (`>3` candidates or multi-package ties) stay in `unresolved_refs`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::Path;
+
+use pano_contracts::{
+    ContractEngine, ContractLink, ContractLinkKind, DependencySet, DriftWarning, EmittedContract,
+    FileFacts, analyze_contracts,
+};
+use pano_core::{ContractKind, EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, PackageId};
+use pano_extract::{ExtractedFile, ExtractedNode, ExtractedRef};
+use pano_storage::{ContractRecord, EdgeMetaRecord, NodeRecord, UnresolvedRefRecord};
+use pano_workspace::DiscoveredPackage;
+use serde::{Deserialize, Serialize};
+
+use crate::{Result, compute_node_flags, compute_sig_hash, language_to_u8};
+
+/// Maximum candidate count allowed before Pass 5 refuses to emit speculative edges.
+pub(crate) const PASS5_MAX_AMBIGUOUS_CANDIDATES: usize = 3;
+
+/// Maximum depth for transitive barrel re-export resolution.
+pub(crate) const MAX_REEXPORT_DEPTH: usize = 4;
+
+/// A symbol node that already has its deterministic [`NodeId`] allocated.
+#[derive(Debug, Clone)]
+pub struct AllocatedSymbol {
+    pub nid: NodeId,
+    pub semantic_hash: [u8; 16],
+    pub file_id: FileId,
+    pub pkg_id: PackageId,
+    pub lang_code: u8,
+    pub flags: u32,
+    pub arity: u8,
+    pub sig_hash: u64,
+    pub local_key: String,
+    pub kind: NodeKind,
+    pub name: String,
+    pub qualified_name: String,
+    pub signature: Option<String>,
+    pub docstring: Option<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub start_col: u16,
+    pub end_col: u16,
+    pub is_exported: bool,
+    pub is_test: bool,
+    pub parent_key: Option<String>,
+    pub decorators: Vec<String>,
+}
+
+impl AllocatedSymbol {
+    /// Convert into an immutable [`NodeRecord`] for `graph.cg` / `delta.cg`.
+    #[must_use]
+    pub fn to_node_record(&self) -> NodeRecord {
+        NodeRecord {
+            nid: self.nid,
+            file_id: self.file_id,
+            pkg_id: self.pkg_id,
+            kind: self.kind,
+            lang: self.lang_code,
+            flags: self.flags,
+            arity: self.arity,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            name: self.name.clone(),
+            qualified_name: self.qualified_name.clone(),
+        }
+    }
+
+    /// Construct from an [`ExtractedNode`] and its allocated `(nid, semantic_hash)`.
+    #[must_use]
+    pub fn from_extracted(
+        node: &ExtractedNode,
+        nid: NodeId,
+        semantic_hash: [u8; 16],
+        file_id: FileId,
+        pkg_id: PackageId,
+        lang_code: u8,
+    ) -> Self {
+        Self {
+            nid,
+            semantic_hash,
+            file_id,
+            pkg_id,
+            lang_code,
+            flags: compute_node_flags(node),
+            arity: u8::try_from(node.arity).unwrap_or(255),
+            sig_hash: compute_sig_hash(node),
+            local_key: node.local_key.clone(),
+            kind: node.kind,
+            name: node.name.clone(),
+            qualified_name: node.qualified_name.clone(),
+            signature: node.signature.clone(),
+            docstring: node.docstring.clone(),
+            start_line: node.span.start_line,
+            end_line: node.span.end_line,
+            start_col: node.span.start_col,
+            end_col: node.span.end_col,
+            is_exported: node.is_exported,
+            is_test: node.is_test,
+            parent_key: node.parent_key.clone(),
+            decorators: node.decorators.clone(),
+        }
+    }
+}
+
+/// Complete per-file input to [`resolve_workspace`].
+#[derive(Debug, Clone)]
+pub struct ResolvedFileInput {
+    pub file_id: FileId,
+    pub pkg_id: PackageId,
+    pub rel_path: String,
+    pub language: String,
+    pub lang_code: u8,
+    pub is_test_file: bool,
+    pub nodes: Vec<AllocatedSymbol>,
+    /// Mapping from every extracted `local_key` (including deduplicated keys) to `NodeId`.
+    pub local_key_map: HashMap<String, NodeId>,
+    pub refs: Vec<ExtractedRef>,
+    pub file_facts: FileFacts,
+}
+
+impl ResolvedFileInput {
+    /// Construct from an [`ExtractedFile`] plus its pre-allocated deduplicated nodes and key map.
+    #[must_use]
+    pub fn from_extracted(
+        file_id: FileId,
+        pkg_id: PackageId,
+        extracted: &ExtractedFile,
+        nodes: Vec<AllocatedSymbol>,
+        local_key_map: HashMap<String, NodeId>,
+    ) -> Self {
+        let lang_code = language_to_u8(&extracted.language);
+        let is_test_file = nodes.iter().any(|n| n.is_test) || is_test_rel_path(&extracted.rel_path);
+        let mut facts = extracted.file_facts.clone();
+        facts.file_id = file_id;
+        Self {
+            file_id,
+            pkg_id,
+            rel_path: extracted.rel_path.clone(),
+            language: extracted.language.clone(),
+            lang_code,
+            is_test_file,
+            nodes,
+            local_key_map,
+            refs: extracted.refs.clone(),
+            file_facts: facts,
+        }
+    }
+}
+
+/// A resolved directed edge emitted by Passes 1–5 (or structural `Contains`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEdge {
+    pub src: NodeId,
+    pub dst: NodeId,
+    pub kind: EdgeKind,
+    pub callsite_line: u32,
+    pub col: u16,
+    pub flags: EdgeFlags,
+    /// Resolution confidence on a `0..=100` scale.
+    pub confidence: u8,
+    /// Pass number that produced this edge (`0` = structural containment, `1..=5` = resolver pass).
+    pub pass: u8,
+    pub meta: Option<EdgeMetaRecord>,
+}
+
+/// An unresolved reference persisted to `unresolved_refs` (never speculative garbage).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedOutcome {
+    pub from_nid: NodeId,
+    pub file_id: FileId,
+    pub language: u8,
+    pub reference_kind: u8,
+    pub line: u32,
+    pub col: u16,
+    pub status: u8,
+    pub reference_name: String,
+    pub name_tail: String,
+    pub candidates: Option<String>,
+}
+
+impl UnresolvedOutcome {
+    /// Convert to [`UnresolvedRefRecord`] for SQLite persistence.
+    #[must_use]
+    pub fn to_record(&self) -> UnresolvedRefRecord {
+        UnresolvedRefRecord {
+            from_nid: self.from_nid,
+            file_id: self.file_id,
+            language: self.language,
+            reference_kind: self.reference_kind,
+            line: self.line,
+            col: self.col,
+            status: self.status,
+            reference_name: self.reference_name.clone(),
+            name_tail: self.name_tail.clone(),
+            candidates: self.candidates.clone(),
+        }
+    }
+}
+
+/// Per-pass counts returned by [`resolve_workspace`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolutionStats {
+    pub contains_edges: usize,
+    pub pass0_filtered: usize,
+    pub pass1_resolved: usize,
+    pub pass2_resolved: usize,
+    pub pass3_resolved: usize,
+    pub pass4_contract_edges: usize,
+    pub pass5_resolved: usize,
+    pub unresolved_count: usize,
+    pub ambiguous_dropped_count: usize,
+}
+
+/// Full deterministic output of running the 5-pass resolver over a workspace (or dirty subset).
+#[derive(Debug, Clone, Default)]
+pub struct ResolutionOutput {
+    pub edges: Vec<ResolvedEdge>,
+    pub unresolved_refs: Vec<UnresolvedOutcome>,
+    pub contracts: Vec<ContractRecord>,
+    pub contract_links: Vec<ContractLink>,
+    pub drift_warnings: Vec<DriftWarning>,
+    pub active_pack_ids: Vec<String>,
+    pub stats: ResolutionStats,
+}
+
+/// Check Pass 0 hard negative gates for a single extracted reference.
+///
+/// Returns `true` if the reference is deterministic noise (empty name, language keyword,
+/// primitive scalar type, or stdlib global singleton call) and should be dropped before Pass 1.
+#[must_use]
+pub fn is_hard_negative_ref(eref: &ExtractedRef) -> bool {
+    let target = eref.target_name.trim();
+    if target.is_empty() || target.len() > 256 {
+        return true;
+    }
+
+    // Import/export specifiers can contain path punctuation and relative dots.
+    if matches!(eref.edge_kind, EdgeKind::Imports | EdgeKind::Exports) {
+        return target.chars().all(|c| c.is_whitespace());
+    }
+
+    // Pure punctuation or numeric literal noise.
+    if target
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b';' | b':' | b'(' | b')'))
+    {
+        return true;
+    }
+
+    if is_language_keyword(target) {
+        return true;
+    }
+
+    if is_primitive_type(target) {
+        return true;
+    }
+
+    // Known builtin global singleton receivers (never user-defined cross-file symbols).
+    if let Some(recv) = eref.receiver.as_deref() {
+        let base_recv = recv.split(['.', ':']).next().unwrap_or(recv);
+        if matches!(
+            base_recv,
+            "console" | "Math" | "JSON" | "Object" | "Array" | "Reflect" | "Intl" | "Number" | "String"
+        ) {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Automatically discover framework/ecosystem dependencies from manifests, imports, and overrides
+/// to drive `O(active_packs)` gating in [`pano_contracts::ContractEngine`].
+#[must_use]
+pub fn discover_dependencies(
+    repo_root: &Path,
+    packages: &[DiscoveredPackage],
+    files: &[ResolvedFileInput],
+    extra_deps: &[String],
+) -> DependencySet {
+    let mut deps = DependencySet::new();
+
+    for extra in extra_deps {
+        deps.add_dep(extra);
+    }
+
+    let mut manifest_dirs: BTreeSet<String> = BTreeSet::new();
+    manifest_dirs.insert(String::new());
+    for pkg in packages {
+        manifest_dirs.insert(pkg.root_path.clone());
+    }
+
+    for rel_dir in manifest_dirs {
+        let dir = if rel_dir.is_empty() {
+            repo_root.to_path_buf()
+        } else {
+            repo_root.join(&rel_dir)
+        };
+        collect_package_json_deps(&dir.join("package.json"), &mut deps);
+        collect_cargo_toml_deps(&dir.join("Cargo.toml"), &mut deps);
+        collect_go_mod_deps(&dir.join("go.mod"), &mut deps);
+        collect_pyproject_deps(&dir.join("pyproject.toml"), &mut deps);
+        collect_requirements_deps(&dir.join("requirements.txt"), &mut deps);
+    }
+
+    // Also harvest imported top-level package names from extracted `FileFacts.imports`
+    // so repos without external manifests (or single-file microservices) still activate packs.
+    for file in files {
+        for imp in &file.file_facts.imports {
+            let raw = imp.module_path.trim().trim_matches('"').trim_matches('\'');
+            if raw.is_empty() || raw.starts_with('.') || raw.starts_with('/') {
+                continue;
+            }
+            deps.add_dep(raw);
+            // Add top-level package/module prefix too (e.g., `next/navigation` -> `next`,
+            // `fastapi.routing` -> `fastapi`, `axum::routing` -> `axum`).
+            if let Some(head) = raw.split(['/', '.', ':']).next()
+                && !head.is_empty()
+                && !head.starts_with('@')
+            {
+                deps.add_dep(head);
+            }
+            if raw.starts_with('@') {
+                let mut parts = raw.split('/');
+                if let (Some(scope), Some(name)) = (parts.next(), parts.next()) {
+                    deps.add_dep(format!("{scope}/{name}"));
+                }
+            }
+        }
+    }
+
+    deps
+}
+
+/// Run the full deterministic 5-pass typed resolution pipeline across `files`.
+///
+/// - When `target_files` is `None`, resolves all files in `files`.
+/// - When `target_files` is `Some(dirty_set)`, indexes every symbol across `files` for target
+///   visibility while re-resolving ONLY references originating from `dirty_set`.
+/// - `preserved_contracts` optionally supplies persisted [`EmittedContract`] rows from untouched
+///   files during incremental sync so Pass 4 cross-tier linking stays globally consistent without
+///   re-parsing untouched files.
+pub fn resolve_workspace(
+    repo_root: &Path,
+    packages: &[DiscoveredPackage],
+    files: &[ResolvedFileInput],
+    target_files: Option<&HashSet<FileId>>,
+    extra_deps: &[String],
+    preserved_contracts: Option<&[EmittedContract]>,
+) -> Result<ResolutionOutput> {
+    let idx = WorkspaceIndex::build(packages, files);
+    let mut out = ResolutionOutput::default();
+
+    // Dedup map keyed by (src, dst, kind, callsite_line) keeping highest confidence / merged flags.
+    let mut edge_map: BTreeMap<(NodeId, NodeId, EdgeKind, u32), ResolvedEdge> = BTreeMap::new();
+    let mut insert_edge = |edge: ResolvedEdge| {
+        if is_disallowed_self_loop(&edge, &idx) {
+            return false;
+        }
+        let key = (edge.src, edge.dst, edge.kind, edge.callsite_line);
+        match edge_map.get_mut(&key) {
+            Some(existing) => {
+                existing.flags |= edge.flags;
+                if edge.confidence > existing.confidence {
+                    existing.confidence = edge.confidence;
+                    existing.pass = edge.pass;
+                    if edge.meta.is_some() {
+                        existing.meta = edge.meta;
+                    }
+                }
+                false
+            }
+            None => {
+                edge_map.insert(key, edge);
+                true
+            }
+        }
+    };
+
+    // ------------------------------------------------------------------------
+    // Structural `Contains` edges for target files
+    // ------------------------------------------------------------------------
+    for file in files {
+        if !should_resolve_file(file.file_id, target_files) {
+            continue;
+        }
+        let file_node = idx.file_node_by_file.get(&file.file_id).copied();
+        for sym in &file.nodes {
+            if sym.kind == NodeKind::File {
+                continue;
+            }
+            let parent_nid = sym
+                .parent_key
+                .as_deref()
+                .and_then(|pk| file.local_key_map.get(pk).copied())
+                .or(file_node);
+            if let Some(parent) = parent_nid
+                && parent != sym.nid
+                && insert_edge(ResolvedEdge {
+                    src: parent,
+                    dst: sym.nid,
+                    kind: EdgeKind::Contains,
+                    callsite_line: sym.start_line,
+                    col: sym.start_col,
+                    flags: EdgeFlags::NONE,
+                    confidence: 100,
+                    pass: 0,
+                    meta: None,
+                })
+            {
+                out.stats.contains_edges += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 1: Resolve file imports, workspace/package imports & re-exports
+    // ------------------------------------------------------------------------
+    let import_table = build_import_table(&idx, files);
+
+    // Emit `EdgeKind::Imports` edges for target files from resolved `ImportFact`s.
+    for file in files {
+        if !should_resolve_file(file.file_id, target_files) {
+            continue;
+        }
+        let Some(&from_file_nid) = idx.file_node_by_file.get(&file.file_id) else {
+            continue;
+        };
+        if let Some(bindings) = import_table.get(&file.file_id) {
+            for &(target_file_id, line) in &bindings.file_import_edges {
+                if let Some(&target_file_nid) = idx.file_node_by_file.get(&target_file_id)
+                    && target_file_nid != from_file_nid
+                    && insert_edge(ResolvedEdge {
+                        src: from_file_nid,
+                        dst: target_file_nid,
+                        kind: EdgeKind::Imports,
+                        callsite_line: line,
+                        col: 0,
+                        flags: EdgeFlags::NONE,
+                        confidence: 100,
+                        pass: 1,
+                        meta: None,
+                    })
+                {
+                    out.stats.pass1_resolved += 1;
+                }
+            }
+            for &(target_nid, line) in &bindings.symbol_import_edges {
+                if target_nid != from_file_nid
+                    && insert_edge(ResolvedEdge {
+                        src: from_file_nid,
+                        dst: target_nid,
+                        kind: EdgeKind::Imports,
+                        callsite_line: line,
+                        col: 0,
+                        flags: EdgeFlags::NONE,
+                        confidence: 100,
+                        pass: 1,
+                        meta: None,
+                    })
+                {
+                    out.stats.pass1_resolved += 1;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pre-pass for Pass 2: Resolve `Extends` / `Implements` across ALL files
+    // to build the type hierarchy map (`supertypes`, `subtypes`, `overrides`)
+    // ------------------------------------------------------------------------
+    let mut supertypes: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    let mut subtypes: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for file in files {
+        let bindings = import_table.get(&file.file_id);
+        for eref in &file.refs {
+            if !matches!(eref.edge_kind, EdgeKind::Extends | EdgeKind::Implements) {
+                continue;
+            }
+            if is_hard_negative_ref(eref) {
+                continue;
+            }
+            let Some(from_nid) = resolve_from_nid(file, &idx, &eref.from_key) else {
+                continue;
+            };
+            if let Some(target_nid) = resolve_type_name(
+                &idx,
+                file,
+                bindings,
+                &eref.target_name,
+                eref.receiver.as_deref(),
+            ) && target_nid != from_nid
+            {
+                supertypes.entry(from_nid).or_default().push(target_nid);
+                subtypes.entry(target_nid).or_default().push(from_nid);
+            }
+        }
+    }
+    for v in supertypes.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+    for v in subtypes.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+
+    // Emit `Overrides` edges for methods in target files whose parent type extends/implements
+    // a supertype defining a method with the same name.
+    for file in files {
+        if !should_resolve_file(file.file_id, target_files) {
+            continue;
+        }
+        for sym in &file.nodes {
+            if sym.kind != NodeKind::Method {
+                continue;
+            }
+            let Some(owner_nid) = find_enclosing_type_for_sym(&idx, file, sym) else {
+                continue;
+            };
+            if let Some(super_method) =
+                find_member_in_supertypes(&idx, &supertypes, owner_nid, &sym.name)
+                && super_method != sym.nid
+                && insert_edge(ResolvedEdge {
+                    src: sym.nid,
+                    dst: super_method,
+                    kind: EdgeKind::Overrides,
+                    callsite_line: sym.start_line,
+                    col: sym.start_col,
+                    flags: EdgeFlags::NONE,
+                    confidence: 95,
+                    pass: 2,
+                    meta: None,
+                })
+            {
+                out.stats.pass2_resolved += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Passes 0 -> 1 -> 2 -> 3 -> 5 per reference in target files
+    // ------------------------------------------------------------------------
+    let mut unresolved_dedup: BTreeSet<(NodeId, u8, u32, String)> = BTreeSet::new();
+
+    for file in files {
+        if !should_resolve_file(file.file_id, target_files) {
+            continue;
+        }
+        let bindings = import_table.get(&file.file_id);
+        let type_hints = extract_file_receiver_type_hints(file);
+
+        for eref in &file.refs {
+            // --- Pass 0: Hard Negative Gate ---
+            if is_hard_negative_ref(eref) {
+                out.stats.pass0_filtered += 1;
+                continue;
+            }
+
+            let Some(from_nid) = resolve_from_nid(file, &idx, &eref.from_key) else {
+                continue;
+            };
+            let caller_is_test = file.is_test_file
+                || idx
+                    .node_by_id
+                    .get(&from_nid)
+                    .is_some_and(|n| n.is_test);
+
+            // --- Pass 1: Exact & Import-Directed Resolution (confidence = 100) ---
+            if let Some((dst_nid, flags)) =
+                resolve_pass1(&idx, file, bindings, eref, from_nid)
+            {
+                if dst_nid != from_nid || eref.edge_kind == EdgeKind::Calls {
+                    if insert_edge(ResolvedEdge {
+                        src: from_nid,
+                        dst: dst_nid,
+                        kind: eref.edge_kind,
+                        callsite_line: eref.line,
+                        col: eref.col,
+                        flags: eref.flags | flags,
+                        confidence: 100,
+                        pass: 1,
+                        meta: None,
+                    }) {
+                        out.stats.pass1_resolved += 1;
+                    }
+                    continue;
+                }
+            }
+
+            // --- Pass 2: Receiver / Type & Hierarchy Resolution (confidence = 90..=95) ---
+            if let Some((dst_nid, conf, extra_flags)) = resolve_pass2(
+                &idx,
+                file,
+                bindings,
+                &supertypes,
+                &type_hints,
+                eref,
+                from_nid,
+            ) {
+                if insert_edge(ResolvedEdge {
+                    src: from_nid,
+                    dst: dst_nid,
+                    kind: eref.edge_kind,
+                    callsite_line: eref.line,
+                    col: eref.col,
+                    flags: eref.flags | extra_flags,
+                    confidence: conf,
+                    pass: 2,
+                    meta: None,
+                }) {
+                    out.stats.pass2_resolved += 1;
+                }
+                continue;
+            }
+
+            // --- Pass 3: Same-File & Same-Package Exact Match (confidence = 80..=90) ---
+            if let Some((dst_nid, conf)) =
+                resolve_pass3(&idx, file, eref, from_nid, caller_is_test)
+            {
+                if insert_edge(ResolvedEdge {
+                    src: from_nid,
+                    dst: dst_nid,
+                    kind: eref.edge_kind,
+                    callsite_line: eref.line,
+                    col: eref.col,
+                    flags: eref.flags,
+                    confidence: conf,
+                    pass: 3,
+                    meta: None,
+                }) {
+                    out.stats.pass3_resolved += 1;
+                }
+                continue;
+            }
+
+            // --- Pass 5: Package-Scope Gated Global Fallback ---
+            // (Pass 4 cross-tier contracts run globally right below.)
+            match resolve_pass5(&idx, file, eref, from_nid, caller_is_test) {
+                Pass5Outcome::Resolved { dst, confidence } => {
+                    if insert_edge(ResolvedEdge {
+                        src: from_nid,
+                        dst,
+                        kind: eref.edge_kind,
+                        callsite_line: eref.line,
+                        col: eref.col,
+                        flags: eref.flags,
+                        confidence,
+                        pass: 5,
+                        meta: None,
+                    }) {
+                        out.stats.pass5_resolved += 1;
+                    }
+                }
+                Pass5Outcome::Ambiguous { candidate_qnames } => {
+                    out.stats.ambiguous_dropped_count += 1;
+                    out.stats.unresolved_count += 1;
+                    let ref_name = full_ref_name(eref);
+                    let dedup_key = (from_nid, eref.edge_kind as u8, eref.line, ref_name.clone());
+                    if unresolved_dedup.insert(dedup_key) {
+                        let cand_json = serde_json::to_string(&candidate_qnames).ok();
+                        out.unresolved_refs.push(UnresolvedOutcome {
+                            from_nid,
+                            file_id: file.file_id,
+                            language: file.lang_code,
+                            reference_kind: eref.edge_kind as u8,
+                            line: eref.line,
+                            col: eref.col,
+                            status: 1,
+                            reference_name: ref_name,
+                            name_tail: eref.target_name.clone(),
+                            candidates: cand_json,
+                        });
+                    }
+                }
+                Pass5Outcome::Unresolved => {
+                    // Do not record external third-party import specifiers as broken calls unless
+                    // it's a relative import; still record unresolved refs for incremental re-link.
+                    out.stats.unresolved_count += 1;
+                    let ref_name = full_ref_name(eref);
+                    let dedup_key = (from_nid, eref.edge_kind as u8, eref.line, ref_name.clone());
+                    if unresolved_dedup.insert(dedup_key) {
+                        let name_tail = if eref.edge_kind == EdgeKind::Imports {
+                            format!("module:{}", eref.target_name)
+                        } else {
+                            eref.target_name.clone()
+                        };
+                        out.unresolved_refs.push(UnresolvedOutcome {
+                            from_nid,
+                            file_id: file.file_id,
+                            language: file.lang_code,
+                            reference_kind: eref.edge_kind as u8,
+                            line: eref.line,
+                            col: eref.col,
+                            status: 1,
+                            reference_name: ref_name,
+                            name_tail,
+                            candidates: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pass 4: Declarative Framework & Cross-Tier Contract Synthesis
+    // ------------------------------------------------------------------------
+    let deps = discover_dependencies(repo_root, packages, files, extra_deps);
+    let mut engine = ContractEngine::with_defaults()?;
+    let _ = engine.load_project_packs(repo_root)?;
+
+    let (all_emitted, contract_links, drift_warnings, active_packs) =
+        if let (Some(dirty), Some(preserved)) = (target_files, preserved_contracts) {
+            let dirty_facts: Vec<FileFacts> = files
+                .iter()
+                .filter(|f| dirty.contains(&f.file_id))
+                .map(|f| f.file_facts.clone())
+                .collect();
+            let dirty_eval = engine.evaluate(&dirty_facts, &deps);
+            let mut combined: Vec<EmittedContract> = preserved
+                .iter()
+                .filter(|c| !dirty.contains(&c.file_id))
+                .cloned()
+                .collect();
+            combined.extend(dirty_eval.contracts);
+            // Deterministic sort before linking.
+            combined.sort_by(|a, b| {
+                (
+                    a.file_id,
+                    a.line,
+                    a.contract_type,
+                    a.role,
+                    &a.key,
+                    &a.framework_id,
+                )
+                    .cmp(&(
+                        b.file_id,
+                        b.line,
+                        b.contract_type,
+                        b.role,
+                        &b.key,
+                        &b.framework_id,
+                    ))
+            });
+            let report = analyze_contracts(&combined);
+            (
+                combined,
+                report.links,
+                report.drift_warnings,
+                dirty_eval.active_pack_ids,
+            )
+        } else {
+            let all_facts: Vec<FileFacts> = files.iter().map(|f| f.file_facts.clone()).collect();
+            let eval = engine.evaluate(&all_facts, &deps);
+            (
+                eval.contracts,
+                eval.links,
+                eval.drift_warnings,
+                eval.active_pack_ids,
+            )
+        };
+
+    out.active_pack_ids = active_packs;
+    out.drift_warnings = drift_warnings;
+
+    // Persist `ContractRecord` rows (for target files when incremental, or all files when full).
+    for c in &all_emitted {
+        if !should_resolve_file(c.file_id, target_files) {
+            continue;
+        }
+        let pkg_id = idx
+            .pkg_by_file
+            .get(&c.file_id)
+            .copied()
+            .unwrap_or(PackageId::ROOT);
+        let nid = resolve_contract_node(&idx, c);
+        let meta_json = c.symbol_name.as_ref().map(|sym| {
+            serde_json::json!({
+                "symbol_name": sym,
+                "framework_id": c.framework_id,
+            })
+            .to_string()
+        });
+        out.contracts.push(ContractRecord {
+            file_id: c.file_id,
+            contract_type: c.contract_type,
+            key: c.key.clone(),
+            role: c.role as u8,
+            seq_order: c.seq_order.map(i64::from),
+            line: c.line,
+            pkg_id,
+            nid,
+            confidence: 90,
+            flags: 0,
+            source_tag: Some(c.framework_id.clone()),
+            meta_json,
+        });
+    }
+
+    // Emit cross-tier `ContractLink` edges (`EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED`).
+    for link in &contract_links {
+        let Some(from_contract_nid) = resolve_contract_node(&idx, &link.from) else {
+            continue;
+        };
+        let Some(to_contract_nid) = resolve_contract_node(&idx, &link.to) else {
+            continue;
+        };
+        if from_contract_nid == to_contract_nid {
+            continue;
+        }
+
+        let (src, dst, src_file_id, line, edge_kind, extra_flags) = match link.link_kind {
+            ContractLinkKind::ProducerToConsumer => match link.contract_type {
+                ContractKind::Http
+                | ContractKind::Grpc
+                | ContractKind::GraphQl
+                | ContractKind::Ws => {
+                    // Consumer (client fetch / RPC call) -> Producer (server route / handler).
+                    let extra = if link.from.is_di_binding() {
+                        EdgeFlags::DYNAMIC
+                    } else {
+                        EdgeFlags::NONE
+                    };
+                    (
+                        to_contract_nid,
+                        from_contract_nid,
+                        link.to.file_id,
+                        link.to.line,
+                        EdgeKind::Calls,
+                        extra,
+                    )
+                }
+                ContractKind::Env => {
+                    // Consumer reading env var -> Producer (.env definition).
+                    (
+                        to_contract_nid,
+                        from_contract_nid,
+                        link.to.file_id,
+                        link.to.line,
+                        EdgeKind::References,
+                        EdgeFlags::NONE,
+                    )
+                }
+                ContractKind::Topic | ContractKind::Temporal => {
+                    // Publisher -> Subscriber / Worker.
+                    (
+                        from_contract_nid,
+                        to_contract_nid,
+                        link.from.file_id,
+                        link.from.line,
+                        EdgeKind::Calls,
+                        EdgeFlags::NONE,
+                    )
+                }
+                ContractKind::OpenApi | ContractKind::Table | ContractKind::Migration => {
+                    let extra = if link.from.is_di_binding() {
+                        EdgeFlags::DYNAMIC
+                    } else {
+                        EdgeFlags::NONE
+                    };
+                    (
+                        to_contract_nid,
+                        from_contract_nid,
+                        link.to.file_id,
+                        link.to.line,
+                        EdgeKind::References,
+                        extra,
+                    )
+                }
+            },
+            ContractLinkKind::SchemaToConsumer => {
+                // SQL query consumer -> Schema definition (`CREATE TABLE` / ORM model).
+                (
+                    to_contract_nid,
+                    from_contract_nid,
+                    link.to.file_id,
+                    link.to.line,
+                    EdgeKind::References,
+                    EdgeFlags::NONE,
+                )
+            }
+            ContractLinkKind::SchemaToMigration | ContractLinkKind::MigrationSequence => (
+                from_contract_nid,
+                to_contract_nid,
+                link.from.file_id,
+                link.from.line,
+                EdgeKind::References,
+                EdgeFlags::NONE,
+            ),
+        };
+
+        if !should_resolve_file(src_file_id, target_files) {
+            continue;
+        }
+
+        let meta = EdgeMetaRecord {
+            metadata_json: serde_json::json!({
+                "contract_type": link.contract_type.as_str(),
+                "contract_key": link.normalized_key,
+                "link_kind": link.link_kind,
+                "from_framework": link.from.framework_id,
+                "to_framework": link.to.framework_id,
+            })
+            .to_string(),
+            synth_by: Some(format!("pano-contracts:{}", link.from.framework_id)),
+            registered_at: Some(src_file_id),
+        };
+
+        if insert_edge(ResolvedEdge {
+            src,
+            dst,
+            kind: edge_kind,
+            callsite_line: line,
+            col: 0,
+            flags: EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED | extra_flags,
+            confidence: 90,
+            pass: 4,
+            meta: Some(meta),
+        }) {
+            out.stats.pass4_contract_edges += 1;
+        }
+    }
+
+    out.contract_links = contract_links;
+    out.edges = edge_map.into_values().collect();
+    out.unresolved_refs.sort_by(|a, b| {
+        (a.file_id, a.from_nid, a.line, a.reference_kind, &a.reference_name).cmp(&(
+            b.file_id,
+            b.from_nid,
+            b.line,
+            b.reference_kind,
+            &b.reference_name,
+        ))
+    });
+
+    Ok(out)
+}
+
+// ============================================================================
+// Workspace Symbol Index & Roaring Bitmaps
+// ============================================================================
+
+struct WorkspaceIndex<'a> {
+    packages: &'a [DiscoveredPackage],
+    pkg_by_name: HashMap<String, PackageId>,
+    file_by_path: HashMap<String, FileId>,
+    file_by_stem: HashMap<String, FileId>,
+    path_by_file: HashMap<FileId, &'a str>,
+    files_by_dir: HashMap<String, Vec<FileId>>,
+    test_files: HashSet<FileId>,
+    file_node_by_file: HashMap<FileId, NodeId>,
+    pkg_by_file: HashMap<FileId, PackageId>,
+    node_by_id: HashMap<NodeId, &'a AllocatedSymbol>,
+    nodes_by_file: HashMap<FileId, Vec<NodeId>>,
+    by_file_and_name: HashMap<(FileId, String), Vec<NodeId>>,
+    exported_by_file_and_name: HashMap<(FileId, String), Vec<NodeId>>,
+    by_pkg_and_name: HashMap<(PackageId, String), Vec<NodeId>>,
+    global_by_name: HashMap<String, Vec<NodeId>>,
+    global_by_qname: HashMap<String, Vec<NodeId>>,
+    members_by_owner: HashMap<NodeId, HashMap<String, Vec<NodeId>>>,
+    members_by_owner_name: HashMap<String, HashMap<String, Vec<NodeId>>>,
+}
+
+impl<'a> WorkspaceIndex<'a> {
+    fn build(packages: &'a [DiscoveredPackage], files: &'a [ResolvedFileInput]) -> Self {
+        let mut pkg_by_name = HashMap::new();
+        for pkg in packages {
+            pkg_by_name.insert(pkg.name.clone(), pkg.id);
+            pkg_by_name.insert(pkg.name.replace('-', "_"), pkg.id);
+        }
+
+        let mut file_by_path = HashMap::with_capacity(files.len());
+        let mut file_by_stem: HashMap<String, FileId> = HashMap::with_capacity(files.len() * 2);
+        let mut path_by_file: HashMap<FileId, &'a str> = HashMap::with_capacity(files.len());
+        let mut files_by_dir: HashMap<String, Vec<FileId>> = HashMap::new();
+        let mut test_files: HashSet<FileId> = HashSet::new();
+        let mut file_node_by_file = HashMap::with_capacity(files.len());
+        let mut pkg_by_file = HashMap::with_capacity(files.len());
+        let total_nodes: usize = files.iter().map(|f| f.nodes.len()).sum();
+        let mut node_by_id = HashMap::with_capacity(total_nodes);
+        let mut nodes_by_file: HashMap<FileId, Vec<NodeId>> = HashMap::with_capacity(files.len());
+        let mut by_file_and_name: HashMap<(FileId, String), Vec<NodeId>> =
+            HashMap::with_capacity(total_nodes);
+        let mut exported_by_file_and_name: HashMap<(FileId, String), Vec<NodeId>> = HashMap::new();
+        let mut by_pkg_and_name: HashMap<(PackageId, String), Vec<NodeId>> = HashMap::new();
+        let mut global_by_name: HashMap<String, Vec<NodeId>> = HashMap::new();
+        let mut global_by_qname: HashMap<String, Vec<NodeId>> = HashMap::new();
+        let mut members_by_owner: HashMap<NodeId, HashMap<String, Vec<NodeId>>> = HashMap::new();
+        let mut members_by_owner_name: HashMap<String, HashMap<String, Vec<NodeId>>> =
+            HashMap::new();
+
+        for file in files {
+            file_by_path.insert(file.rel_path.clone(), file.file_id);
+            path_by_file.insert(file.file_id, file.rel_path.as_str());
+            register_file_stems(&file.rel_path, file.file_id, &mut file_by_stem);
+            if file.is_test_file {
+                test_files.insert(file.file_id);
+            }
+            let parent_dir = parent_posix_dir(&file.rel_path).to_owned();
+            files_by_dir
+                .entry(parent_dir)
+                .or_default()
+                .push(file.file_id);
+            pkg_by_file.insert(file.file_id, file.pkg_id);
+
+            for sym in &file.nodes {
+                node_by_id.insert(sym.nid, sym);
+                nodes_by_file.entry(file.file_id).or_default().push(sym.nid);
+
+                if sym.kind == NodeKind::File {
+                    file_node_by_file.entry(file.file_id).or_insert(sym.nid);
+                }
+
+                if sym.kind != NodeKind::File {
+                    by_file_and_name
+                        .entry((file.file_id, sym.name.clone()))
+                        .or_default()
+                        .push(sym.nid);
+                    if sym.is_exported {
+                        exported_by_file_and_name
+                            .entry((file.file_id, sym.name.clone()))
+                            .or_default()
+                            .push(sym.nid);
+                    }
+                    by_pkg_and_name
+                        .entry((file.pkg_id, sym.name.clone()))
+                        .or_default()
+                        .push(sym.nid);
+                    global_by_name
+                        .entry(sym.name.clone())
+                        .or_default()
+                        .push(sym.nid);
+                }
+
+                if !sym.qualified_name.is_empty() {
+                    global_by_qname
+                        .entry(sym.qualified_name.clone())
+                        .or_default()
+                        .push(sym.nid);
+                }
+
+                // Owner-to-member containment map
+                if matches!(
+                    sym.kind,
+                    NodeKind::Method
+                        | NodeKind::Field
+                        | NodeKind::Property
+                        | NodeKind::Constant
+                        | NodeKind::EnumMember
+                        | NodeKind::Function
+                ) {
+                    if let Some(pk) = sym.parent_key.as_deref()
+                        && let Some(&parent_nid) = file.local_key_map.get(pk)
+                    {
+                        members_by_owner
+                            .entry(parent_nid)
+                            .or_default()
+                            .entry(sym.name.clone())
+                            .or_default()
+                            .push(sym.nid);
+                    }
+                    // Also index by qualified_name prefix (`Foo::bar` or `Foo.bar`) so Rust `impl`
+                    // methods or Go receiver methods attach to their struct/class name cleanly.
+                    if let Some(owner_name) = owner_name_from_qname(&sym.qualified_name, &sym.name)
+                    {
+                        members_by_owner_name
+                            .entry(owner_name.to_owned())
+                            .or_default()
+                            .entry(sym.name.clone())
+                            .or_default()
+                            .push(sym.nid);
+                    }
+                }
+            }
+        }
+
+        // Link `members_by_owner_name` into `members_by_owner` for matching types in the same package/file.
+        for file in files {
+            for sym in &file.nodes {
+                if is_type_node_kind(sym.kind)
+                    && let Some(by_member) = members_by_owner_name.get(&sym.name)
+                {
+                    let entry = members_by_owner.entry(sym.nid).or_default();
+                    for (mname, nids) in by_member {
+                        for &mnid in nids {
+                            if let Some(msym) = node_by_id.get(&mnid)
+                                && msym.pkg_id == sym.pkg_id
+                            {
+                                let list = entry.entry(mname.clone()).or_default();
+                                if !list.contains(&mnid) {
+                                    list.push(mnid);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            packages,
+            pkg_by_name,
+            file_by_path,
+            file_by_stem,
+            path_by_file,
+            files_by_dir,
+            test_files,
+            file_node_by_file,
+            pkg_by_file,
+            node_by_id,
+            nodes_by_file,
+            by_file_and_name,
+            exported_by_file_and_name,
+            by_pkg_and_name,
+            global_by_name,
+            global_by_qname,
+            members_by_owner,
+            members_by_owner_name,
+        }
+    }
+}
+
+pub(crate) fn register_file_stems(
+    rel_path: &str,
+    fid: FileId,
+    file_by_stem: &mut HashMap<String, FileId>,
+) {
+    const EXTS: &[&str] = &[
+        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".py", ".go",
+        ".java", ".cs", ".kt", ".rb", ".php", ".swift", ".h", ".hpp", ".c", ".cpp",
+    ];
+    for ext in EXTS {
+        if let Some(stem) = rel_path.strip_suffix(ext) {
+            file_by_stem.entry(stem.to_owned()).or_insert(fid);
+            break;
+        }
+    }
+    const INDEXES: &[&str] = &[
+        "/index.ts",
+        "/index.tsx",
+        "/index.js",
+        "/index.jsx",
+        "/mod.rs",
+        "/lib.rs",
+        "/__init__.py",
+    ];
+    for suffix in INDEXES {
+        if let Some(dir) = rel_path.strip_suffix(suffix) {
+            file_by_stem.entry(dir.to_owned()).or_insert(fid);
+            break;
+        }
+    }
+}
+
+// ============================================================================
+// Pass 1: Import Resolution & Re-Export Chasing
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct FileImportBindings {
+    /// Local symbol name -> exact resolved `NodeId`s (from named imports & re-exports).
+    named_bindings: HashMap<String, Vec<NodeId>>,
+    /// Local namespace/module alias -> target `FileId`s.
+    namespace_bindings: HashMap<String, Vec<FileId>>,
+    /// Ordered list of imported `FileId`s.
+    imported_files: Vec<FileId>,
+    /// File-level `Imports` edges `(target_file_id, line)`.
+    file_import_edges: Vec<(FileId, u32)>,
+    /// Symbol-level `Imports` edges `(target_nid, line)`.
+    symbol_import_edges: Vec<(NodeId, u32)>,
+}
+
+fn build_import_table(
+    idx: &WorkspaceIndex<'_>,
+    files: &[ResolvedFileInput],
+) -> HashMap<FileId, FileImportBindings> {
+    // First pass: resolve direct re-export chains ONLY for barrel files or files that have
+    // explicit `EdgeKind::Exports` refs (skips ~95% of normal files!).
+    let mut reexport_targets: HashMap<FileId, Vec<FileId>> = HashMap::new();
+    for file in files {
+        let barrel = is_barrel_file(&file.rel_path);
+        let has_exports = file.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports);
+        if !barrel && !has_exports {
+            continue;
+        }
+        for imp in &file.file_facts.imports {
+            if barrel
+                || file
+                    .refs
+                    .iter()
+                    .any(|r| r.edge_kind == EdgeKind::Exports && r.line == imp.line)
+            {
+                if let Some(target_files) = resolve_import_specifier(idx, file, &imp.module_path) {
+                    reexport_targets
+                        .entry(file.file_id)
+                        .or_default()
+                        .extend(target_files);
+                }
+            }
+        }
+        if has_exports {
+            for eref in &file.refs {
+                if eref.edge_kind == EdgeKind::Exports
+                    && let Some(targets) = resolve_import_specifier(idx, file, &eref.target_name)
+                {
+                    reexport_targets
+                        .entry(file.file_id)
+                        .or_default()
+                        .extend(targets);
+                }
+            }
+        }
+    }
+
+    let mut table: HashMap<FileId, FileImportBindings> = HashMap::with_capacity(files.len());
+
+    for file in files {
+        let mut bindings = FileImportBindings::default();
+        let mut seen_files: HashSet<FileId> = HashSet::new();
+
+        // 1. From single-pass `FileFacts.imports`
+        for imp in &file.file_facts.imports {
+            let Some(target_files) = resolve_import_specifier(idx, file, &imp.module_path) else {
+                continue;
+            };
+            record_file_import_targets(idx, file, &target_files, imp.line, &mut bindings, &mut seen_files);
+
+            // Namespace / module alias binding
+            if let Some(alias) = imp.alias.as_deref()
+                && !alias.is_empty()
+            {
+                bindings
+                    .namespace_bindings
+                    .entry(alias.to_owned())
+                    .or_default()
+                    .extend(target_files.iter().copied());
+                // Default import can also bind a symbol directly if the target exports a single
+                // matching symbol or default export.
+                if imp.is_default {
+                    let syms = lookup_exported_with_reexports(
+                        idx,
+                        &reexport_targets,
+                        &target_files,
+                        alias,
+                    );
+                    if !syms.is_empty() {
+                        for &snid in &syms {
+                            bindings.symbol_import_edges.push((snid, imp.line));
+                        }
+                        bindings
+                            .named_bindings
+                            .entry(alias.to_owned())
+                            .or_default()
+                            .extend(syms);
+                    }
+                }
+            } else if let Some(last_seg) = module_tail_segment(&imp.module_path) {
+                bindings
+                    .namespace_bindings
+                    .entry(last_seg.to_owned())
+                    .or_default()
+                    .extend(target_files.iter().copied());
+            }
+
+            // Named imports (`import { a, b } from './mod'`, `use crate::foo::{a, b}`)
+            for name in &imp.imported_names {
+                let (orig_name, local_name) = split_import_alias(name);
+                if orig_name == "*" {
+                    // Wildcard import: expose all exported symbols from target files.
+                    for &tfid in &target_files {
+                        if let Some(nids) = idx.nodes_by_file.get(&tfid) {
+                            for &nid in nids {
+                                if let Some(sym) = idx.node_by_id.get(&nid)
+                                    && sym.is_exported
+                                    && sym.kind != NodeKind::File
+                                {
+                                    bindings
+                                        .named_bindings
+                                        .entry(sym.name.clone())
+                                        .or_default()
+                                        .push(nid);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let syms = lookup_exported_with_reexports(
+                    idx,
+                    &reexport_targets,
+                    &target_files,
+                    orig_name,
+                );
+                for &snid in &syms {
+                    bindings.symbol_import_edges.push((snid, imp.line));
+                }
+                if !syms.is_empty() {
+                    bindings
+                        .named_bindings
+                        .entry(local_name.to_owned())
+                        .or_default()
+                        .extend(syms);
+                }
+            }
+        }
+
+        // 2. Also inspect `ExtractedRef` with `EdgeKind::Imports` (catches language walkers whose
+        //    imports may not be mirrored in `FileFacts.imports`).
+        for eref in &file.refs {
+            if eref.edge_kind != EdgeKind::Imports {
+                continue;
+            }
+            if let Some(target_files) = resolve_import_specifier(idx, file, &eref.target_name) {
+                record_file_import_targets(
+                    idx,
+                    file,
+                    &target_files,
+                    eref.line,
+                    &mut bindings,
+                    &mut seen_files,
+                );
+                if let Some(last_seg) = module_tail_segment(&eref.target_name) {
+                    bindings
+                        .namespace_bindings
+                        .entry(last_seg.to_owned())
+                        .or_default()
+                        .extend(target_files.iter().copied());
+                }
+                // Rust `use crate::foo::bar` where `bar` is a symbol inside `foo.rs`.
+                if let Some((mod_prefix, sym_name)) = split_last_path_symbol(&eref.target_name)
+                    && let Some(mod_files) = resolve_import_specifier(idx, file, mod_prefix)
+                {
+                    let syms = lookup_exported_with_reexports(
+                        idx,
+                        &reexport_targets,
+                        &mod_files,
+                        sym_name,
+                    );
+                    if !syms.is_empty() {
+                        for &snid in &syms {
+                            bindings.symbol_import_edges.push((snid, eref.line));
+                        }
+                        bindings
+                            .named_bindings
+                            .entry(sym_name.to_owned())
+                            .or_default()
+                            .extend(syms);
+                    }
+                }
+            } else if let Some((mod_prefix, sym_name)) = split_last_path_symbol(&eref.target_name)
+                && let Some(mod_files) = resolve_import_specifier(idx, file, mod_prefix)
+            {
+                for &tfid in &mod_files {
+                    if tfid != file.file_id && seen_files.insert(tfid) {
+                        bindings.imported_files.push(tfid);
+                    }
+                }
+                let syms = lookup_exported_with_reexports(
+                    idx,
+                    &reexport_targets,
+                    &mod_files,
+                    sym_name,
+                );
+                if !syms.is_empty() {
+                    for &snid in &syms {
+                        bindings.symbol_import_edges.push((snid, eref.line));
+                    }
+                    bindings
+                        .named_bindings
+                        .entry(sym_name.to_owned())
+                        .or_default()
+                        .extend(syms);
+                }
+            }
+        }
+
+        // Deduplicate binding lists deterministically.
+        for v in bindings.named_bindings.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        for v in bindings.namespace_bindings.values_mut() {
+            v.sort();
+            v.dedup();
+        }
+        bindings.imported_files.sort();
+        bindings.imported_files.dedup();
+        bindings.file_import_edges.sort();
+        bindings.file_import_edges.dedup();
+        bindings.symbol_import_edges.sort();
+        bindings.symbol_import_edges.dedup();
+
+        table.insert(file.file_id, bindings);
+    }
+
+    table
+}
+
+fn lookup_exported_with_reexports(
+    idx: &WorkspaceIndex<'_>,
+    reexport_targets: &HashMap<FileId, Vec<FileId>>,
+    start_files: &[FileId],
+    symbol_name: &str,
+) -> Vec<NodeId> {
+    let mut visited = HashSet::new();
+    let mut queue: VecDeque<(FileId, usize)> = VecDeque::new();
+    for &fid in start_files {
+        if visited.insert(fid) {
+            queue.push_back((fid, 0));
+        }
+    }
+
+    let mut found = Vec::new();
+    while let Some((fid, depth)) = queue.pop_front() {
+        if let Some(nids) = idx.exported_by_file_and_name.get(&(fid, symbol_name.to_owned())) {
+            found.extend(nids.iter().copied());
+        } else if let Some(nids) = idx.by_file_and_name.get(&(fid, symbol_name.to_owned())) {
+            found.extend(nids.iter().copied());
+        }
+        if !found.is_empty() {
+            break;
+        }
+        if depth < MAX_REEXPORT_DEPTH
+            && let Some(next_files) = reexport_targets.get(&fid)
+        {
+            for &nfid in next_files {
+                if visited.insert(nfid) {
+                    queue.push_back((nfid, depth + 1));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
+fn resolve_import_specifier(
+    idx: &WorkspaceIndex<'_>,
+    caller: &ResolvedFileInput,
+    raw_spec: &str,
+) -> Option<Vec<FileId>> {
+    let spec = raw_spec.trim().trim_matches('"').trim_matches('\'');
+    if spec.is_empty() {
+        return None;
+    }
+
+    let caller_dir = parent_posix_dir(&caller.rel_path);
+
+    // 1. Relative POSIX imports (`./foo`, `../bar`)
+    if spec.starts_with("./") || spec.starts_with("../") {
+        let joined = normalize_posix_join(caller_dir, spec)?;
+        if let Some(fids) = probe_file_candidates(idx, &joined) {
+            return Some(fids);
+        }
+    }
+
+    // 2. Python leading-dot relative imports (`.utils`, `..models.user`)
+    if caller.language == "python" && spec.starts_with('.') {
+        let dot_count = spec.bytes().take_while(|&b| b == b'.').count();
+        let rest = &spec[dot_count..];
+        let mut base = caller_dir.to_owned();
+        for _ in 1..dot_count {
+            base = parent_posix_dir(&base).to_owned();
+        }
+        let rel = rest.replace('.', "/");
+        let joined = if rel.is_empty() {
+            base
+        } else if base.is_empty() {
+            rel
+        } else {
+            format!("{base}/{rel}")
+        };
+        if let Some(fids) = probe_file_candidates(idx, &joined) {
+            return Some(fids);
+        }
+    }
+
+    // 3. Rust `crate::`, `self::`, `super::`, or workspace crate imports
+    if caller.language == "rust" || spec.contains("::") {
+        if let Some(rest) = spec.strip_prefix("crate::") {
+            let pkg_root = package_root_for(idx, caller.pkg_id);
+            let rel_path = rest.replace("::", "/");
+            for base in [join_prefix(pkg_root, "src"), pkg_root.to_owned()] {
+                let candidate = join_prefix(&base, &rel_path);
+                if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                    return Some(fids);
+                }
+            }
+        } else if let Some(rest) = spec.strip_prefix("self::") {
+            let candidate = join_prefix(caller_dir, &rest.replace("::", "/"));
+            if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                return Some(fids);
+            }
+        } else if let Some(rest) = spec.strip_prefix("super::") {
+            let up = parent_posix_dir(caller_dir);
+            let candidate = join_prefix(up, &rest.replace("::", "/"));
+            if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                return Some(fids);
+            }
+        } else if let Some((crate_name, rest)) = spec.split_once("::")
+            && let Some(&target_pkg) = idx.pkg_by_name.get(crate_name)
+        {
+            let pkg_root = package_root_for(idx, target_pkg);
+            let rel_path = rest.replace("::", "/");
+            for base in [join_prefix(pkg_root, "src"), pkg_root.to_owned()] {
+                let candidate = join_prefix(&base, &rel_path);
+                if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                    return Some(fids);
+                }
+            }
+        }
+    }
+
+    // 4. Workspace/monorepo package imports (`@scope/pkg`, `@scope/pkg/sub`, `pkg-name/sub`)
+    for pkg in idx.packages {
+        if pkg.name.is_empty() {
+            continue;
+        }
+        if spec == pkg.name {
+            for entry in [
+                join_prefix(&pkg.root_path, "src/index"),
+                join_prefix(&pkg.root_path, "src/lib"),
+                join_prefix(&pkg.root_path, "index"),
+                join_prefix(&pkg.root_path, "lib"),
+                pkg.root_path.clone(),
+            ] {
+                if let Some(fids) = probe_file_candidates(idx, &entry) {
+                    return Some(fids);
+                }
+            }
+        } else if let Some(sub) = spec.strip_prefix(&pkg.name).and_then(|s| s.strip_prefix('/')) {
+            for base in [join_prefix(&pkg.root_path, "src"), pkg.root_path.clone()] {
+                let candidate = join_prefix(&base, sub);
+                if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                    return Some(fids);
+                }
+            }
+        }
+    }
+
+    // 5. Go directory-based package imports (`module/path/pkg` -> matching directory suffix).
+    // Excludes `*_test.go` files because Go package imports never expose test files.
+    if caller.language == "go" && spec.contains('/') {
+        let mut matched = Vec::new();
+        for (dir, fids) in &idx.files_by_dir {
+            if !dir.is_empty()
+                && (spec == dir
+                    || (spec.len() > dir.len()
+                        && spec.ends_with(dir.as_str())
+                        && spec.as_bytes()[spec.len() - dir.len() - 1] == b'/'))
+            {
+                for &fid in fids {
+                    if !idx.test_files.contains(&fid) {
+                        matched.push(fid);
+                    }
+                }
+            }
+        }
+        if !matched.is_empty() {
+            matched.sort();
+            matched.dedup();
+            return Some(matched);
+        }
+    }
+
+    // 6. Python / Java / C# dotted module imports (`pkg.sub.mod` -> `pkg/sub/mod.py` / `.java` / `.cs`)
+    if spec.contains('.') && !spec.contains('/') && !spec.starts_with('.') {
+        let slashed = spec.replace('.', "/");
+        if let Some(fids) = probe_file_candidates(idx, &slashed) {
+            return Some(fids);
+        }
+        let pkg_root = package_root_for(idx, caller.pkg_id);
+        for base in [
+            join_prefix(pkg_root, "src"),
+            join_prefix(pkg_root, "src/main/java"),
+            pkg_root.to_owned(),
+        ] {
+            let candidate = join_prefix(&base, &slashed);
+            if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                return Some(fids);
+            }
+        }
+    }
+
+    // 7. Repo-root-relative path (`src/utils/auth` or exact file path)
+    if let Some(fids) = probe_file_candidates(idx, spec) {
+        return Some(fids);
+    }
+
+    None
+}
+
+fn record_file_import_targets(
+    idx: &WorkspaceIndex<'_>,
+    caller: &ResolvedFileInput,
+    target_files: &[FileId],
+    line: u32,
+    bindings: &mut FileImportBindings,
+    seen_files: &mut HashSet<FileId>,
+) {
+    for &tfid in target_files {
+        if tfid != caller.file_id && seen_files.insert(tfid) {
+            bindings.imported_files.push(tfid);
+        }
+    }
+    if caller.language == "go" && target_files.len() > 1 {
+        // Go imports packages (directories), not individual files. Keep all non-test package
+        // files in `imported_files` / `namespace_bindings` so symbol calls resolve accurately,
+        // but emit a single canonical package-anchor `Imports` edge instead of O(files_in_pkg)
+        // fan-out edges per import statement.
+        if let Some(anchor) = pick_go_package_anchor(target_files, caller.file_id, |fid| {
+            idx.path_by_file.get(&fid).copied()
+        }) {
+            bindings.file_import_edges.push((anchor, line));
+        }
+        return;
+    }
+    for &tfid in target_files {
+        if tfid != caller.file_id {
+            bindings.file_import_edges.push((tfid, line));
+        }
+    }
+}
+
+pub(crate) fn pick_go_package_anchor<'a, F>(
+    target_files: &[FileId],
+    caller_fid: FileId,
+    path_of: F,
+) -> Option<FileId>
+where
+    F: Fn(FileId) -> Option<&'a str>,
+{
+    let mut best: Option<(u8, &'a str, FileId)> = None;
+    for &fid in target_files {
+        if fid == caller_fid {
+            continue;
+        }
+        let path = path_of(fid).unwrap_or("");
+        let fname = path.rsplit('/').next().unwrap_or(path);
+        let dir_name = parent_posix_dir(path)
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let prio = if fname == "doc.go" {
+            0
+        } else if !dir_name.is_empty()
+            && fname.strip_suffix(".go").is_some_and(|stem| stem == dir_name)
+        {
+            1
+        } else {
+            2
+        };
+        let cand = (prio, path, fid);
+        if best.is_none_or(|b| cand < b) {
+            best = Some(cand);
+        }
+    }
+    best.map(|(_, _, fid)| fid)
+}
+
+fn probe_file_candidates(idx: &WorkspaceIndex<'_>, base: &str) -> Option<Vec<FileId>> {
+    let trimmed = base.trim_start_matches("./").trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Exact path match (O(1), zero alloc)
+    if let Some(&fid) = idx.file_by_path.get(trimmed) {
+        return Some(vec![fid]);
+    }
+
+    // 2. Precomputed extensionless stem & index/barrel match (O(1), zero alloc!)
+    if let Some(&fid) = idx.file_by_stem.get(trimmed) {
+        return Some(vec![fid]);
+    }
+
+    // 3. ESM TS `.js`/`.jsx` import pointing to `.ts`/`.tsx`
+    if let Some(stem) = trimmed.strip_suffix(".js") {
+        if let Some(&fid) = idx.file_by_stem.get(stem) {
+            return Some(vec![fid]);
+        }
+    } else if let Some(stem) = trimmed.strip_suffix(".jsx")
+        && let Some(&fid) = idx.file_by_stem.get(stem)
+    {
+        return Some(vec![fid]);
+    }
+
+    // 4. Directory match (e.g., Go package directory)
+    if let Some(dir_files) = idx.files_by_dir.get(trimmed)
+        && !dir_files.is_empty()
+    {
+        return Some(dir_files.clone());
+    }
+
+    None
+}
+
+fn resolve_pass1(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    bindings: Option<&FileImportBindings>,
+    eref: &ExtractedRef,
+    from_nid: NodeId,
+) -> Option<(NodeId, EdgeFlags)> {
+    // Direct `Imports` reference already handled via file/symbol import resolution.
+    if eref.edge_kind == EdgeKind::Imports {
+        if let Some(targets) = resolve_import_specifier(idx, file, &eref.target_name)
+            && let Some(&first_fid) = targets.first()
+            && let Some(&target_file_nid) = idx.file_node_by_file.get(&first_fid)
+            && target_file_nid != from_nid
+        {
+            return Some((target_file_nid, EdgeFlags::NONE));
+        }
+        return None;
+    }
+
+    if let Some(bindings) = bindings {
+        // 1a. Namespace-qualified call/reference (`auth.verify()` or `auth::verify()`)
+        if let Some(recv) = eref.receiver.as_deref() {
+            let recv_head = recv.split(['.', ':']).next().unwrap_or(recv);
+            if let Some(target_files) = bindings
+                .namespace_bindings
+                .get(recv)
+                .or_else(|| bindings.namespace_bindings.get(recv_head))
+            {
+                let mut cands = Vec::new();
+                for &tfid in target_files {
+                    if let Some(nids) = idx.exported_by_file_and_name.get(&(tfid, eref.target_name.clone())) {
+                        cands.extend(nids.iter().copied());
+                    } else if let Some(nids) = idx.by_file_and_name.get(&(tfid, eref.target_name.clone())) {
+                        cands.extend(nids.iter().copied());
+                    }
+                }
+                if let Some(best) = pick_best_candidate(idx, &cands, eref.edge_kind, file.lang_code, from_nid) {
+                    return Some((best, EdgeFlags::NONE));
+                }
+            }
+
+            // Receiver itself is an imported class/struct (`AuthService.verify()` or `AuthService::verify()`)
+            if let Some(bound_types) = bindings.named_bindings.get(recv) {
+                for &type_nid in bound_types {
+                    if let Some(member) = lookup_member_direct(idx, type_nid, &eref.target_name) {
+                        let extra = if is_abstract_interface_kind(idx, type_nid) {
+                            EdgeFlags::DYNAMIC
+                        } else {
+                            EdgeFlags::NONE
+                        };
+                        return Some((member, extra));
+                    }
+                }
+            }
+        }
+
+        // 1b. Direct named import binding (`import { verify } from './auth'; verify()`)
+        if eref.receiver.is_none()
+            && let Some(bound_nids) = bindings.named_bindings.get(&eref.target_name)
+            && let Some(best) =
+                pick_best_candidate(idx, bound_nids, eref.edge_kind, file.lang_code, from_nid)
+        {
+            return Some((best, EdgeFlags::NONE));
+        }
+
+        // 1c. Unqualified reference matching a unique exported symbol in an explicitly imported file
+        if eref.receiver.is_none() && !bindings.imported_files.is_empty() {
+            let mut imported_cands = Vec::new();
+            for &tfid in &bindings.imported_files {
+                if let Some(nids) = idx
+                    .exported_by_file_and_name
+                    .get(&(tfid, eref.target_name.clone()))
+                {
+                    imported_cands.extend(nids.iter().copied());
+                }
+            }
+            if imported_cands.len() == 1 {
+                return Some((imported_cands[0], EdgeFlags::NONE));
+            }
+            if imported_cands.len() > 1
+                && let Some(best) =
+                    pick_best_candidate(idx, &imported_cands, eref.edge_kind, file.lang_code, from_nid)
+            {
+                return Some((best, EdgeFlags::NONE));
+            }
+        }
+    }
+
+    // 1d. Exact qualified-name match (`ClassName.method` or `module::func`)
+    if let Some(recv) = eref.receiver.as_deref() {
+        for sep in ["::", "."] {
+            let qname = format!("{recv}{sep}{}", eref.target_name);
+            if let Some(cands) = idx.global_by_qname.get(&qname)
+                && cands.len() == 1
+                && cands[0] != from_nid
+            {
+                return Some((cands[0], EdgeFlags::NONE));
+            }
+        }
+    } else if (eref.target_name.contains("::") || eref.target_name.contains('.'))
+        && let Some(cands) = idx.global_by_qname.get(&eref.target_name)
+        && cands.len() == 1
+        && cands[0] != from_nid
+    {
+        return Some((cands[0], EdgeFlags::NONE));
+    }
+
+    None
+}
+
+// ============================================================================
+// Pass 2: Receiver / Type & Hierarchy Resolution
+// ============================================================================
+
+/// Per-file local receiver type hints (`variable_name -> TypeName`).
+#[derive(Debug, Default)]
+pub(crate) struct FileTypeHints {
+    /// Hints scoped to `(enclosing_symbol_name, var_name) -> TypeName`.
+    pub(crate) scoped: HashMap<(String, String), String>,
+    /// File-wide hints (`var_name -> TypeName`, e.g., fields or top-level bindings).
+    pub(crate) file_wide: HashMap<String, String>,
+}
+
+pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> FileTypeHints {
+    let mut hints = FileTypeHints::default();
+
+    // 1. Parse parameter type annotations from function/method signatures
+    //    e.g. `fn handle(svc: &UserService)`, `function run(repo: UserRepo)`, `func f(s *Store)`
+    for sym in &file.nodes {
+        if let Some(sig) = sym.signature.as_deref() {
+            if matches!(sym.kind, NodeKind::Function | NodeKind::Method) {
+                for (param, ty) in parse_param_types_from_signature(sig) {
+                    hints
+                        .scoped
+                        .insert((sym.name.clone(), param.clone()), ty.clone());
+                    hints.file_wide.entry(param).or_insert(ty);
+                }
+            } else if matches!(sym.kind, NodeKind::Field | NodeKind::Property | NodeKind::Variable)
+                && let Some(ty) = parse_type_annotation_from_decl(sig)
+            {
+                hints.file_wide.insert(sym.name.clone(), ty);
+            }
+        }
+    }
+
+    // 2. Parse constructor / factory assignments from `FileFacts.calls`
+    //    e.g. `const svc = new UserService()`, `let svc = UserService::new()`, `svc := NewUserService()`
+    for call in &file.file_facts.calls {
+        let Some(var_name) = call.assigned_to.as_deref() else {
+            continue;
+        };
+        let inferred_type = if let Some(recv) = call.receiver.as_deref()
+            && is_pascal_type_name(recv)
+            && matches!(call.callee.as_str(), "new" | "default" | "create" | "build" | "connect")
+        {
+            Some(recv.to_owned())
+        } else if is_pascal_type_name(&call.callee) {
+            Some(call.callee.clone())
+        } else if let Some(rest) = call.callee.strip_prefix("New")
+            && is_pascal_type_name(rest)
+        {
+            Some(rest.to_owned())
+        } else {
+            None
+        };
+
+        if let Some(ty) = inferred_type {
+            if let Some(enc) = call.enclosing_symbol.as_deref() {
+                hints
+                    .scoped
+                    .insert((enc.to_owned(), var_name.to_owned()), ty.clone());
+            }
+            hints.file_wide.insert(var_name.to_owned(), ty);
+        }
+    }
+
+    hints
+}
+
+fn resolve_pass2(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    bindings: Option<&FileImportBindings>,
+    supertypes: &HashMap<NodeId, Vec<NodeId>>,
+    type_hints: &FileTypeHints,
+    eref: &ExtractedRef,
+    from_nid: NodeId,
+) -> Option<(NodeId, u8, EdgeFlags)> {
+    // 2a. Explicit `Extends` / `Implements` / `Instantiates` / `TypeOf` / `Returns`
+    if matches!(
+        eref.edge_kind,
+        EdgeKind::Extends
+            | EdgeKind::Implements
+            | EdgeKind::Instantiates
+            | EdgeKind::TypeOf
+            | EdgeKind::Returns
+    ) && let Some(target_nid) = resolve_type_name(
+        idx,
+        file,
+        bindings,
+        &eref.target_name,
+        eref.receiver.as_deref(),
+    ) && target_nid != from_nid
+    {
+        let conf = if matches!(eref.edge_kind, EdgeKind::Extends | EdgeKind::Implements) {
+            95
+        } else {
+            92
+        };
+        return Some((target_nid, conf, EdgeFlags::NONE));
+    }
+
+    let recv = eref.receiver.as_deref()?;
+    let caller_sym = idx.node_by_id.get(&from_nid).copied();
+
+    // 2b. `this` / `self` / `Self` / `super` / `base` / `cls`
+    if matches!(recv, "this" | "self" | "Self" | "cls" | "super" | "base")
+        && let Some(sym) = caller_sym
+        && let Some(enclosing_type) = find_enclosing_type_for_sym(idx, file, sym)
+    {
+        if matches!(recv, "super" | "base") {
+            if let Some(member) =
+                find_member_in_supertypes(idx, supertypes, enclosing_type, &eref.target_name)
+            {
+                return Some((member, 95, EdgeFlags::NONE));
+            }
+        } else {
+            if let Some(member) = lookup_member_direct(idx, enclosing_type, &eref.target_name)
+                && member != from_nid
+            {
+                return Some((member, 95, EdgeFlags::NONE));
+            }
+            if let Some(member) =
+                find_member_in_supertypes(idx, supertypes, enclosing_type, &eref.target_name)
+            {
+                return Some((member, 92, EdgeFlags::NONE));
+            }
+        }
+    }
+
+    // 2c. Chained field receiver (`this.repo.save()` -> recv == "this.repo")
+    let clean_recv = recv
+        .strip_prefix("this.")
+        .or_else(|| recv.strip_prefix("self."))
+        .unwrap_or(recv);
+
+    // Resolve receiver variable -> declared TypeName via local/file hints, or directly as TypeName
+    let hint_type = caller_sym
+        .and_then(|s| {
+            type_hints
+                .scoped
+                .get(&(s.name.clone(), clean_recv.to_owned()))
+        })
+        .or_else(|| type_hints.file_wide.get(clean_recv))
+        .map(String::as_str);
+
+    let candidate_type_name = hint_type.unwrap_or(clean_recv);
+
+    if let Some(type_nid) = resolve_type_name(idx, file, bindings, candidate_type_name, None) {
+        let dyn_flag = if is_abstract_interface_kind(idx, type_nid) {
+            EdgeFlags::DYNAMIC
+        } else {
+            EdgeFlags::NONE
+        };
+        if let Some(member) = lookup_member_direct(idx, type_nid, &eref.target_name) {
+            return Some((member, 93, dyn_flag));
+        }
+        if let Some(member) =
+            find_member_in_supertypes(idx, supertypes, type_nid, &eref.target_name)
+        {
+            return Some((member, 90, dyn_flag));
+        }
+    }
+
+    // 2d. Direct member-by-owner-name lookup (e.g., `UserService::create` or `UserService.create`)
+    if let Some(members) = idx.members_by_owner_name.get(candidate_type_name)
+        && let Some(nids) = members.get(&eref.target_name)
+        && let Some(best) = pick_best_candidate(idx, nids, eref.edge_kind, file.lang_code, from_nid)
+    {
+        return Some((best, 91, EdgeFlags::NONE));
+    }
+
+    None
+}
+
+fn resolve_type_name(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    bindings: Option<&FileImportBindings>,
+    type_name: &str,
+    receiver: Option<&str>,
+) -> Option<NodeId> {
+    let clean = type_name
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches('*')
+        .split('<')
+        .next()
+        .unwrap_or(type_name)
+        .trim();
+    if clean.is_empty() {
+        return None;
+    }
+
+    // 1. Imported binding
+    if let Some(b) = bindings {
+        if let Some(recv) = receiver
+            && let Some(tfiles) = b.namespace_bindings.get(recv)
+        {
+            for &tfid in tfiles {
+                if let Some(nids) = idx.by_file_and_name.get(&(tfid, clean.to_owned()))
+                    && let Some(t) = pick_type_candidate(idx, nids, file.lang_code)
+                {
+                    return Some(t);
+                }
+            }
+        }
+        if let Some(nids) = b.named_bindings.get(clean)
+            && let Some(t) = pick_type_candidate(idx, nids, file.lang_code)
+        {
+            return Some(t);
+        }
+    }
+
+    // 2. Same file
+    if let Some(nids) = idx.by_file_and_name.get(&(file.file_id, clean.to_owned()))
+        && let Some(t) = pick_type_candidate(idx, nids, file.lang_code)
+    {
+        return Some(t);
+    }
+
+    // 3. Same package
+    if let Some(nids) = idx.by_pkg_and_name.get(&(file.pkg_id, clean.to_owned()))
+        && let Some(t) = pick_type_candidate(idx, nids, file.lang_code)
+    {
+        return Some(t);
+    }
+
+    // 4. Unique global type (respecting test isolation)
+    if let Some(nids) = idx.global_by_name.get(clean) {
+        let filtered: Vec<NodeId> = nids
+            .iter()
+            .copied()
+            .filter(|&nid| {
+                idx.node_by_id.get(&nid).is_some_and(|s| {
+                    is_type_node_kind(s.kind)
+                        && s.lang_code == file.lang_code
+                        && (file.is_test_file || !s.is_test)
+                })
+            })
+            .collect();
+        if filtered.len() == 1 {
+            return Some(filtered[0]);
+        }
+    }
+
+    None
+}
+
+fn find_enclosing_type_for_sym(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    sym: &AllocatedSymbol,
+) -> Option<NodeId> {
+    if is_type_node_kind(sym.kind) {
+        return Some(sym.nid);
+    }
+    let mut cur_parent = sym.parent_key.as_deref();
+    let mut hops = 0;
+    while let Some(pk) = cur_parent
+        && hops < 8
+    {
+        hops += 1;
+        let &parent_nid = file.local_key_map.get(pk)?;
+        let parent_sym = idx.node_by_id.get(&parent_nid)?;
+        if is_type_node_kind(parent_sym.kind) {
+            return Some(parent_nid);
+        }
+        cur_parent = parent_sym.parent_key.as_deref();
+    }
+
+    // Fallback: parse `qualified_name` prefix (`UserService::save` -> `UserService`)
+    if let Some(owner_name) = owner_name_from_qname(&sym.qualified_name, &sym.name)
+        && let Some(nids) = idx
+            .by_file_and_name
+            .get(&(file.file_id, owner_name.to_owned()))
+        && let Some(t) = pick_type_candidate(idx, nids, file.lang_code)
+    {
+        return Some(t);
+    }
+    None
+}
+
+fn lookup_member_direct(
+    idx: &WorkspaceIndex<'_>,
+    type_nid: NodeId,
+    member_name: &str,
+) -> Option<NodeId> {
+    idx.members_by_owner
+        .get(&type_nid)?
+        .get(member_name)?
+        .first()
+        .copied()
+}
+
+fn find_member_in_supertypes(
+    idx: &WorkspaceIndex<'_>,
+    supertypes: &HashMap<NodeId, Vec<NodeId>>,
+    start_type: NodeId,
+    member_name: &str,
+) -> Option<NodeId> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start_type);
+    if let Some(parents) = supertypes.get(&start_type) {
+        for &p in parents {
+            if visited.insert(p) {
+                queue.push_back((p, 1usize));
+            }
+        }
+    }
+
+    while let Some((curr, depth)) = queue.pop_front() {
+        if let Some(member) = lookup_member_direct(idx, curr, member_name) {
+            return Some(member);
+        }
+        if depth < 8
+            && let Some(parents) = supertypes.get(&curr)
+        {
+            for &p in parents {
+                if visited.insert(p) {
+                    queue.push_back((p, depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Pass 3: Same-File & Same-Package Exact Match
+// ============================================================================
+
+fn resolve_pass3(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    eref: &ExtractedRef,
+    from_nid: NodeId,
+    caller_is_test: bool,
+) -> Option<(NodeId, u8)> {
+    if matches!(eref.edge_kind, EdgeKind::Imports | EdgeKind::Exports) {
+        return None;
+    }
+
+    // 3a. Same-file exact match (confidence = 90)
+    if let Some(nids) = idx
+        .by_file_and_name
+        .get(&(file.file_id, eref.target_name.clone()))
+    {
+        let filtered = filter_candidates(idx, nids, eref, file.lang_code, from_nid, caller_is_test);
+        if let Some(best) = select_unambiguous_pass3(idx, &filtered, eref.receiver.as_deref()) {
+            return Some((best, 90));
+        }
+    }
+
+    // 3b. Same-package exact match (confidence = 80)
+    if let Some(nids) = idx
+        .by_pkg_and_name
+        .get(&(file.pkg_id, eref.target_name.clone()))
+    {
+        let filtered = filter_candidates(idx, nids, eref, file.lang_code, from_nid, caller_is_test);
+        if let Some(best) = select_unambiguous_pass3(idx, &filtered, eref.receiver.as_deref()) {
+            return Some((best, 80));
+        }
+    }
+
+    None
+}
+
+fn select_unambiguous_pass3(
+    idx: &WorkspaceIndex<'_>,
+    cands: &[NodeId],
+    receiver: Option<&str>,
+) -> Option<NodeId> {
+    if cands.is_empty() {
+        return None;
+    }
+    if cands.len() == 1 {
+        return Some(cands[0]);
+    }
+
+    // Prefer candidate whose owner/qualified_name matches receiver if present.
+    if let Some(recv) = receiver {
+        let recv_matches: Vec<NodeId> = cands
+            .iter()
+            .copied()
+            .filter(|&nid| {
+                idx.node_by_id.get(&nid).is_some_and(|s| {
+                    owner_name_from_qname(&s.qualified_name, &s.name)
+                        .is_some_and(|o| o.eq_ignore_ascii_case(recv))
+                })
+            })
+            .collect();
+        if recv_matches.len() == 1 {
+            return Some(recv_matches[0]);
+        }
+    }
+
+    // Prefer exported definitions.
+    let exported: Vec<NodeId> = cands
+        .iter()
+        .copied()
+        .filter(|&nid| idx.node_by_id.get(&nid).is_some_and(|s| s.is_exported))
+        .collect();
+    if exported.len() == 1 {
+        return Some(exported[0]);
+    }
+
+    None
+}
+
+// ============================================================================
+// Pass 5: Roaring Package-Scope Bitmap-Gated Global Fallback
+// ============================================================================
+
+enum Pass5Outcome {
+    Resolved { dst: NodeId, confidence: u8 },
+    Ambiguous { candidate_qnames: Vec<String> },
+    Unresolved,
+}
+
+fn resolve_pass5(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    eref: &ExtractedRef,
+    from_nid: NodeId,
+    caller_is_test: bool,
+) -> Pass5Outcome {
+    if matches!(eref.edge_kind, EdgeKind::Imports | EdgeKind::Exports) {
+        return Pass5Outcome::Unresolved;
+    }
+
+    let Some(raw_nids) = idx.global_by_name.get(&eref.target_name) else {
+        return Pass5Outcome::Unresolved;
+    };
+
+    // O(|raw_nids|) direct candidate filtering — zero RoaringBitmap container merges!
+    // Preserves 100% identical gate order and determinism as the bitmap pipeline.
+    let mut cands: Vec<&AllocatedSymbol> = Vec::with_capacity(raw_nids.len().min(16));
+    for &nid in raw_nids {
+        if nid == from_nid {
+            continue;
+        }
+        let Some(&sym) = idx.node_by_id.get(&nid) else {
+            continue;
+        };
+        // Gate 1: Strict test-isolation — prod callers NEVER see test definitions!
+        if !caller_is_test && (sym.is_test || idx.test_files.contains(&sym.file_id)) {
+            continue;
+        }
+        cands.push(sym);
+    }
+    if cands.is_empty() {
+        return Pass5Outcome::Unresolved;
+    }
+
+    // Gate 2: Language family — global fallback stays within the same language family.
+    let has_same_lang = cands.iter().any(|s| s.lang_code == file.lang_code);
+    if has_same_lang {
+        cands.retain(|s| s.lang_code == file.lang_code);
+    } else if !is_js_ts_family(file.lang_code) {
+        return Pass5Outcome::Unresolved;
+    } else {
+        cands.retain(|s| is_js_ts_family(s.lang_code));
+        if cands.is_empty() {
+            return Pass5Outcome::Unresolved;
+        }
+    }
+
+    // Gate 3: Kind-compatibility gate.
+    if pass5_has_kind_filter(eref.edge_kind)
+        && cands
+            .iter()
+            .any(|s| pass5_kind_matches(eref.edge_kind, s.kind))
+    {
+        cands.retain(|s| pass5_kind_matches(eref.edge_kind, s.kind));
+    }
+
+    // Gate 4: Visibility — prefer exported definitions globally.
+    if cands.iter().any(|s| s.is_exported) {
+        cands.retain(|s| s.is_exported);
+    }
+
+    // Gate 5: Package-scope narrowing if caller's own package matches uniquely.
+    if cands.len() > 1 {
+        let same_pkg_count = cands.iter().filter(|s| s.pkg_id == file.pkg_id).count();
+        if same_pkg_count == 1 {
+            cands.retain(|s| s.pkg_id == file.pkg_id);
+        }
+    }
+
+    // Receiver owner hint narrowing if `receiver` is present.
+    if cands.len() > 1
+        && let Some(recv) = eref.receiver.as_deref()
+    {
+        let matched_count = cands
+            .iter()
+            .filter(|sym| {
+                owner_name_from_qname(&sym.qualified_name, &sym.name)
+                    .is_some_and(|o| o.eq_ignore_ascii_case(recv))
+            })
+            .count();
+        if matched_count == 1 {
+            cands.retain(|sym| {
+                owner_name_from_qname(&sym.qualified_name, &sym.name)
+                    .is_some_and(|o| o.eq_ignore_ascii_case(recv))
+            });
+        }
+    }
+
+    let count = cands.len();
+    if count == 0 {
+        return Pass5Outcome::Unresolved;
+    }
+    if count == 1 {
+        return Pass5Outcome::Resolved {
+            dst: cands[0].nid,
+            confidence: 75,
+        };
+    }
+
+    // Deterministic ascending `NodeId` order for ambiguous candidate reporting.
+    cands.sort_unstable_by_key(|s| s.nid);
+    cands.dedup_by_key(|s| s.nid);
+    if cands.len() == 1 {
+        return Pass5Outcome::Resolved {
+            dst: cands[0].nid,
+            confidence: 75,
+        };
+    }
+
+    let mut distinct_pkgs: BTreeSet<PackageId> = BTreeSet::new();
+    let mut qnames: Vec<String> = Vec::with_capacity(cands.len().min(8));
+    for sym in cands.iter().take(8) {
+        distinct_pkgs.insert(sym.pkg_id);
+        qnames.push(sym.qualified_name.clone());
+    }
+
+    if cands.len() > PASS5_MAX_AMBIGUOUS_CANDIDATES || distinct_pkgs.len() > 1 {
+        return Pass5Outcome::Ambiguous {
+            candidate_qnames: qnames,
+        };
+    }
+
+    Pass5Outcome::Ambiguous {
+        candidate_qnames: qnames,
+    }
+}
+
+#[inline]
+pub(crate) const fn pass5_has_kind_filter(edge_kind: EdgeKind) -> bool {
+    matches!(
+        edge_kind,
+        EdgeKind::Calls
+            | EdgeKind::Extends
+            | EdgeKind::Implements
+            | EdgeKind::Instantiates
+            | EdgeKind::TypeOf
+            | EdgeKind::Returns
+            | EdgeKind::Decorates
+    )
+}
+
+#[inline]
+pub(crate) const fn pass5_kind_matches(edge_kind: EdgeKind, node_kind: NodeKind) -> bool {
+    match edge_kind {
+        EdgeKind::Calls => matches!(
+            node_kind,
+            NodeKind::Function
+                | NodeKind::Method
+                | NodeKind::Class
+                | NodeKind::Struct
+                | NodeKind::Component
+                | NodeKind::Route
+                | NodeKind::Variable
+                | NodeKind::Constant
+        ),
+        EdgeKind::Extends | EdgeKind::Implements | EdgeKind::Instantiates => matches!(
+            node_kind,
+            NodeKind::Class
+                | NodeKind::Struct
+                | NodeKind::Interface
+                | NodeKind::Trait
+                | NodeKind::Protocol
+                | NodeKind::Enum
+        ),
+        EdgeKind::TypeOf | EdgeKind::Returns => matches!(
+            node_kind,
+            NodeKind::Class
+                | NodeKind::Struct
+                | NodeKind::Interface
+                | NodeKind::Trait
+                | NodeKind::Protocol
+                | NodeKind::Enum
+                | NodeKind::TypeAlias
+                | NodeKind::Union
+        ),
+        EdgeKind::Decorates => matches!(
+            node_kind,
+            NodeKind::Function | NodeKind::Class | NodeKind::Method
+        ),
+        _ => true,
+    }
+}
+
+// ============================================================================
+// Pass 4 Helper: Contract -> NodeId Binding
+// ============================================================================
+
+fn resolve_contract_node(idx: &WorkspaceIndex<'_>, contract: &EmittedContract) -> Option<NodeId> {
+    // 1. Exact symbol name match in the contract's file.
+    if let Some(sym_name) = contract.symbol_name.as_deref()
+        && let Some(nids) = idx
+            .by_file_and_name
+            .get(&(contract.file_id, sym_name.to_owned()))
+        && let Some(&first) = nids.first()
+    {
+        return Some(first);
+    }
+
+    // 2. Closest enclosing non-file symbol spanning `contract.line`.
+    if let Some(nids) = idx.nodes_by_file.get(&contract.file_id) {
+        let mut best: Option<(u32, NodeId)> = None;
+        for &nid in nids {
+            let Some(sym) = idx.node_by_id.get(&nid) else {
+                continue;
+            };
+            if sym.kind == NodeKind::File {
+                continue;
+            }
+            if sym.start_line <= contract.line && contract.line <= sym.end_line {
+                let span_len = sym.end_line.saturating_sub(sym.start_line);
+                if best.is_none_or(|(best_len, _)| span_len < best_len) {
+                    best = Some((span_len, nid));
+                }
+            }
+        }
+        if let Some((_, nid)) = best {
+            return Some(nid);
+        }
+    }
+
+    // 3. Fallback to the file node itself (e.g., `.env`, `.sql` migration, top-level route registration).
+    idx.file_node_by_file.get(&contract.file_id).copied()
+}
+
+// ============================================================================
+// Utility & Filtering Helpers
+// ============================================================================
+
+fn should_resolve_file(file_id: FileId, target_files: Option<&HashSet<FileId>>) -> bool {
+    match target_files {
+        Some(set) => set.contains(&file_id),
+        None => true,
+    }
+}
+
+fn resolve_from_nid(
+    file: &ResolvedFileInput,
+    idx: &WorkspaceIndex<'_>,
+    from_key: &str,
+) -> Option<NodeId> {
+    file.local_key_map
+        .get(from_key)
+        .copied()
+        .or_else(|| idx.file_node_by_file.get(&file.file_id).copied())
+}
+
+fn is_disallowed_self_loop(edge: &ResolvedEdge, idx: &WorkspaceIndex<'_>) -> bool {
+    if edge.src != edge.dst {
+        return false;
+    }
+    // Always forbid self-loops on structural/hierarchy/import edges or on File/Type nodes.
+    if !matches!(edge.kind, EdgeKind::Calls) {
+        return true;
+    }
+    idx.node_by_id
+        .get(&edge.src)
+        .is_none_or(|s| !matches!(s.kind, NodeKind::Function | NodeKind::Method))
+}
+
+fn filter_candidates(
+    idx: &WorkspaceIndex<'_>,
+    nids: &[NodeId],
+    eref: &ExtractedRef,
+    caller_lang: u8,
+    from_nid: NodeId,
+    caller_is_test: bool,
+) -> Vec<NodeId> {
+    let mut out: Vec<NodeId> = nids
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            if nid == from_nid && eref.edge_kind != EdgeKind::Calls {
+                return false;
+            }
+            let Some(sym) = idx.node_by_id.get(&nid) else {
+                return false;
+            };
+            if !caller_is_test && sym.is_test {
+                return false;
+            }
+            if sym.lang_code != caller_lang
+                && !(is_js_ts_family(sym.lang_code) && is_js_ts_family(caller_lang))
+            {
+                return false;
+            }
+            kind_compatible(eref.edge_kind, sym.kind)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn pick_best_candidate(
+    idx: &WorkspaceIndex<'_>,
+    cands: &[NodeId],
+    edge_kind: EdgeKind,
+    caller_lang: u8,
+    from_nid: NodeId,
+) -> Option<NodeId> {
+    let filtered: Vec<NodeId> = cands
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            (nid != from_nid || edge_kind == EdgeKind::Calls)
+                && idx
+                    .node_by_id
+                    .get(&nid)
+                    .is_some_and(|s| kind_compatible(edge_kind, s.kind))
+        })
+        .collect();
+    let pool = if filtered.is_empty() { cands } else { &filtered };
+    if pool.is_empty() {
+        return None;
+    }
+    if pool.len() == 1 {
+        return Some(pool[0]);
+    }
+    // Prefer exported + same language deterministically.
+    let mut scored: Vec<(u8, NodeId)> = pool
+        .iter()
+        .copied()
+        .map(|nid| {
+            let mut score = 0u8;
+            if let Some(s) = idx.node_by_id.get(&nid) {
+                if s.is_exported {
+                    score += 4;
+                }
+                if s.lang_code == caller_lang {
+                    score += 2;
+                }
+                if kind_compatible(edge_kind, s.kind) {
+                    score += 1;
+                }
+            }
+            (score, nid)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored.first().map(|(_, nid)| *nid)
+}
+
+fn pick_type_candidate(
+    idx: &WorkspaceIndex<'_>,
+    cands: &[NodeId],
+    caller_lang: u8,
+) -> Option<NodeId> {
+    let mut types: Vec<NodeId> = cands
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            idx.node_by_id
+                .get(&nid)
+                .is_some_and(|s| is_type_node_kind(s.kind))
+        })
+        .collect();
+    if types.is_empty() {
+        return None;
+    }
+    types.sort_by_key(|&nid| {
+        let same_lang = idx
+            .node_by_id
+            .get(&nid)
+            .is_some_and(|s| s.lang_code == caller_lang);
+        let exported = idx.node_by_id.get(&nid).is_some_and(|s| s.is_exported);
+        (!same_lang, !exported, nid)
+    });
+    types.first().copied()
+}
+
+fn kind_compatible(edge_kind: EdgeKind, node_kind: NodeKind) -> bool {
+    match edge_kind {
+        EdgeKind::Calls => matches!(
+            node_kind,
+            NodeKind::Function
+                | NodeKind::Method
+                | NodeKind::Class
+                | NodeKind::Struct
+                | NodeKind::Component
+                | NodeKind::Route
+                | NodeKind::Variable
+                | NodeKind::Constant
+        ),
+        EdgeKind::Extends | EdgeKind::Implements | EdgeKind::Instantiates => {
+            is_type_node_kind(node_kind)
+        }
+        EdgeKind::TypeOf | EdgeKind::Returns => {
+            is_type_node_kind(node_kind)
+                || matches!(node_kind, NodeKind::TypeAlias | NodeKind::Union)
+        }
+        _ => node_kind != NodeKind::File,
+    }
+}
+
+pub(crate) const fn is_type_node_kind(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Class
+            | NodeKind::Struct
+            | NodeKind::Interface
+            | NodeKind::Trait
+            | NodeKind::Protocol
+            | NodeKind::Enum
+    )
+}
+
+fn is_abstract_interface_kind(idx: &WorkspaceIndex<'_>, nid: NodeId) -> bool {
+    idx.node_by_id.get(&nid).is_some_and(|s| {
+        matches!(
+            s.kind,
+            NodeKind::Interface | NodeKind::Trait | NodeKind::Protocol
+        )
+    })
+}
+
+fn is_js_ts_family(lang_code: u8) -> bool {
+    lang_code == language_to_u8("typescript")
+        || lang_code == language_to_u8("tsx")
+        || lang_code == language_to_u8("javascript")
+        || lang_code == language_to_u8("jsx")
+}
+
+fn full_ref_name(eref: &ExtractedRef) -> String {
+    match eref.receiver.as_deref() {
+        Some(recv) => format!("{recv}.{}", eref.target_name),
+        None => eref.target_name.clone(),
+    }
+}
+
+fn owner_name_from_qname<'a>(qname: &'a str, name: &str) -> Option<&'a str> {
+    for sep in ["::", "."] {
+        if let Some(prefix) = qname.strip_suffix(name).and_then(|p| p.strip_suffix(sep)) {
+            let owner = prefix.rsplit([sep.chars().next().unwrap(), '/']).next()?;
+            if !owner.is_empty() {
+                return Some(owner);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parent_posix_dir(rel_path: &str) -> &str {
+    match rel_path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+pub(crate) fn join_prefix(prefix: &str, suffix: &str) -> String {
+    let p = prefix.trim_matches('/');
+    let s = suffix.trim_matches('/');
+    if p.is_empty() {
+        s.to_owned()
+    } else if s.is_empty() {
+        p.to_owned()
+    } else {
+        format!("{p}/{s}")
+    }
+}
+
+pub(crate) fn normalize_posix_join(base_dir: &str, rel: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    if !base_dir.is_empty() {
+        for seg in base_dir.split('/') {
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+        }
+    }
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn package_root_for<'a>(idx: &'a WorkspaceIndex<'a>, pkg_id: PackageId) -> &'a str {
+    idx.packages
+        .iter()
+        .find(|p| p.id == pkg_id)
+        .map_or("", |p| p.root_path.as_str())
+}
+
+pub(crate) fn is_barrel_file(rel_path: &str) -> bool {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    matches!(
+        file_name,
+        "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "lib.rs"
+            | "mod.rs"
+            | "__init__.py"
+    )
+}
+
+pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    lower.contains("/__tests__/")
+        || lower.starts_with("__tests__/")
+        || lower.contains("/tests/")
+        || lower.starts_with("tests/")
+        || lower.contains("/test/")
+        || lower.starts_with("test/")
+        || lower.ends_with(".test.ts")
+        || lower.ends_with(".test.tsx")
+        || lower.ends_with(".test.js")
+        || lower.ends_with(".spec.ts")
+        || lower.ends_with(".spec.tsx")
+        || lower.ends_with(".spec.js")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_test.py")
+        || lower
+            .rsplit('/')
+            .next()
+            .is_some_and(|f| f.starts_with("test_") && f.ends_with(".py"))
+}
+
+fn module_tail_segment(spec: &str) -> Option<&str> {
+    let clean = spec.trim().trim_matches('"').trim_matches('\'');
+    let last = clean.rsplit(['/', ':', '.']).next()?;
+    let stem = last
+        .strip_suffix(".ts")
+        .or_else(|| last.strip_suffix(".js"))
+        .or_else(|| last.strip_suffix(".py"))
+        .or_else(|| last.strip_suffix(".rs"))
+        .unwrap_or(last);
+    if stem.is_empty() || stem == "index" {
+        None
+    } else {
+        Some(stem)
+    }
+}
+
+fn split_import_alias(raw: &str) -> (&str, &str) {
+    if let Some((orig, alias)) = raw.split_once(" as ") {
+        (orig.trim(), alias.trim())
+    } else {
+        let t = raw.trim();
+        (t, t)
+    }
+}
+
+pub(crate) fn split_last_path_symbol(spec: &str) -> Option<(&str, &str)> {
+    for sep in ["::", "."] {
+        if let Some((prefix, tail)) = spec.rsplit_once(sep)
+            && !prefix.is_empty()
+            && !tail.is_empty()
+            && !tail.contains('/')
+        {
+            return Some((prefix, tail));
+        }
+    }
+    None
+}
+
+fn is_pascal_type_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase()
+        && name.len() >= 2
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().any(|c| c.is_ascii_lowercase())
+}
+
+fn parse_param_types_from_signature(sig: &str) -> Vec<(String, String)> {
+    let Some(open) = sig.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = sig[open..].find(')').map(|i| open + i) else {
+        return Vec::new();
+    };
+    let inner = &sig[open + 1..close];
+    let mut out = Vec::new();
+    for raw_param in inner.split(',') {
+        let p = raw_param.trim();
+        if p.is_empty() || p == "self" || p == "&self" || p == "&mut self" || p == "this" {
+            continue;
+        }
+        // `name: Type` (TS, Rust, Python, Kotlin, Swift)
+        if let Some((lhs, rhs)) = p.split_once(':') {
+            let name = lhs.trim().trim_end_matches('?').split_whitespace().last();
+            let ty = extract_core_type_ident(rhs);
+            if let (Some(n), Some(t)) = (name, ty)
+                && is_pascal_type_name(t)
+            {
+                out.push((n.to_owned(), t.to_owned()));
+            }
+            continue;
+        }
+        // `name *Type` (Go) or `Type name` (Java, C#, C++)
+        let tokens: Vec<&str> = p.split_whitespace().collect();
+        if tokens.len() >= 2 {
+            let t0 = extract_core_type_ident(tokens[0]);
+            let t1 = extract_core_type_ident(tokens[1]);
+            if let (Some(ty), Some(name)) = (t0, t1)
+                && is_pascal_type_name(ty)
+                && !is_pascal_type_name(name)
+            {
+                out.push((name.to_owned(), ty.to_owned()));
+            } else if let (Some(name), Some(ty)) = (t0, t1)
+                && is_pascal_type_name(ty)
+                && !is_pascal_type_name(name)
+            {
+                out.push((name.to_owned(), ty.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+fn parse_type_annotation_from_decl(sig: &str) -> Option<String> {
+    let rhs = sig.split_once(':')?.1;
+    let ty = extract_core_type_ident(rhs)?;
+    if is_pascal_type_name(ty) {
+        Some(ty.to_owned())
+    } else {
+        None
+    }
+}
+
+fn extract_core_type_ident(raw: &str) -> Option<&str> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches("mut ")
+        .trim_start_matches('*')
+        .trim_start_matches("[]")
+        .split(['<', '[', '|', '=', ',', ')', ' '])
+        .next()?
+        .trim();
+    let tail = cleaned.rsplit([':', '.']).next().unwrap_or(cleaned);
+    if tail.is_empty() { None } else { Some(tail) }
+}
+
+// ============================================================================
+// Manifest Dependency Collectors (Pass 4)
+// ============================================================================
+
+fn collect_package_json_deps(path: &Path, deps: &mut DependencySet) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    for key in ["dependencies", "devDependencies", "peerDependencies"] {
+        if let Some(obj) = val.get(key).and_then(|v| v.as_object()) {
+            for dep_name in obj.keys() {
+                deps.add_dep(dep_name);
+            }
+        }
+    }
+}
+
+fn collect_cargo_toml_deps(path: &Path, deps: &mut DependencySet) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+        if let Some(tbl) = val.get(section).and_then(|v| v.as_table()) {
+            for dep_name in tbl.keys() {
+                deps.add_dep(dep_name);
+            }
+        }
+    }
+    if let Some(tbl) = val
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        for dep_name in tbl.keys() {
+            deps.add_dep(dep_name);
+        }
+    }
+}
+
+fn collect_go_mod_deps(path: &Path, deps: &mut DependencySet) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("//")
+            || trimmed.starts_with("module ")
+            || trimmed.starts_with("go ")
+            || trimmed == ")"
+        {
+            continue;
+        }
+        let body = trimmed.strip_prefix("require ").unwrap_or(trimmed).trim();
+        if body == "(" {
+            continue;
+        }
+        if let Some(module_path) = body.split_whitespace().next()
+            && module_path.contains('.')
+        {
+            deps.add_dep(module_path);
+        }
+    }
+}
+
+fn collect_pyproject_deps(path: &Path, deps: &mut DependencySet) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
+        return;
+    };
+    if let Some(arr) = val
+        .get("project")
+        .and_then(|p| p.get("dependencies"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                add_python_req_name(s, deps);
+            }
+        }
+    }
+    if let Some(tbl) = val
+        .get("tool")
+        .and_then(|t| t.get("poetry"))
+        .and_then(|p| p.get("dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        for dep_name in tbl.keys() {
+            deps.add_dep(dep_name);
+        }
+    }
+}
+
+fn collect_requirements_deps(path: &Path, deps: &mut DependencySet) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('-') {
+            continue;
+        }
+        add_python_req_name(trimmed, deps);
+    }
+}
+
+fn add_python_req_name(spec: &str, deps: &mut DependencySet) {
+    let name = spec
+        .split(['=', '>', '<', '~', '!', '[', ';', ' '])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if !name.is_empty() {
+        deps.add_dep(name);
+    }
+}
+
+// ============================================================================
+// Pass 0 Keyword & Primitive Tables
+// ============================================================================
+
+/// Lightweight path-only import resolver used by the O(dirty) snapshot slicer so incremental
+/// early-cutoff sync and worktree overlays discover exact imported `FileId`s without loading
+/// untouched files' symbols from SQLite.
+pub(crate) struct PathOnlyIndex<'a> {
+    pub(crate) packages: &'a [DiscoveredPackage],
+    pub(crate) pkg_by_name: HashMap<String, PackageId>,
+    pub(crate) file_by_path: HashMap<String, FileId>,
+    pub(crate) file_by_stem: HashMap<String, FileId>,
+    pub(crate) files_by_dir: HashMap<String, Vec<FileId>>,
+    pub(crate) test_files: HashSet<FileId>,
+}
+
+impl<'a> PathOnlyIndex<'a> {
+    pub(crate) fn build(
+        packages: &'a [DiscoveredPackage],
+        files: impl Iterator<Item = (FileId, &'a str)>,
+    ) -> Self {
+        let mut pkg_by_name = HashMap::new();
+        for pkg in packages {
+            pkg_by_name.insert(pkg.name.clone(), pkg.id);
+            pkg_by_name.insert(pkg.name.replace('-', "_"), pkg.id);
+        }
+        let mut file_by_path = HashMap::new();
+        let mut file_by_stem = HashMap::new();
+        let mut files_by_dir: HashMap<String, Vec<FileId>> = HashMap::new();
+        let mut test_files = HashSet::new();
+        for (fid, rel_path) in files {
+            file_by_path.insert(rel_path.to_owned(), fid);
+            register_file_stems(rel_path, fid, &mut file_by_stem);
+            if is_test_rel_path(rel_path) {
+                test_files.insert(fid);
+            }
+            files_by_dir
+                .entry(parent_posix_dir(rel_path).to_owned())
+                .or_default()
+                .push(fid);
+        }
+        Self {
+            packages,
+            pkg_by_name,
+            file_by_path,
+            file_by_stem,
+            files_by_dir,
+            test_files,
+        }
+    }
+
+    pub(crate) fn resolve_specifier(
+        &self,
+        caller_rel_path: &str,
+        caller_language: &str,
+        caller_pkg_id: PackageId,
+        raw_spec: &str,
+    ) -> Option<Vec<FileId>> {
+        let spec = raw_spec.trim().trim_matches('"').trim_matches('\'');
+        if spec.is_empty() {
+            return None;
+        }
+        let caller_dir = parent_posix_dir(caller_rel_path);
+        let pkg_root = self
+            .packages
+            .iter()
+            .find(|p| p.id == caller_pkg_id)
+            .map_or("", |p| p.root_path.as_str());
+
+        if spec.starts_with("./") || spec.starts_with("../") {
+            let joined = normalize_posix_join(caller_dir, spec)?;
+            if let Some(fids) = self.probe(&joined) {
+                return Some(fids);
+            }
+        }
+
+        if caller_language == "python" && spec.starts_with('.') {
+            let dot_count = spec.bytes().take_while(|&b| b == b'.').count();
+            let rest = &spec[dot_count..];
+            let mut base = caller_dir.to_owned();
+            for _ in 1..dot_count {
+                base = parent_posix_dir(&base).to_owned();
+            }
+            let rel = rest.replace('.', "/");
+            let joined = if rel.is_empty() {
+                base
+            } else if base.is_empty() {
+                rel
+            } else {
+                format!("{base}/{rel}")
+            };
+            if let Some(fids) = self.probe(&joined) {
+                return Some(fids);
+            }
+        }
+
+        if caller_language == "rust" || spec.contains("::") {
+            if let Some(rest) = spec.strip_prefix("crate::") {
+                let rel_path = rest.replace("::", "/");
+                for base in [join_prefix(pkg_root, "src"), pkg_root.to_owned()] {
+                    let candidate = join_prefix(&base, &rel_path);
+                    if let Some(fids) = self.probe(&candidate) {
+                        return Some(fids);
+                    }
+                }
+            } else if let Some(rest) = spec.strip_prefix("self::") {
+                let candidate = join_prefix(caller_dir, &rest.replace("::", "/"));
+                if let Some(fids) = self.probe(&candidate) {
+                    return Some(fids);
+                }
+            } else if let Some(rest) = spec.strip_prefix("super::") {
+                let up = parent_posix_dir(caller_dir);
+                let candidate = join_prefix(up, &rest.replace("::", "/"));
+                if let Some(fids) = self.probe(&candidate) {
+                    return Some(fids);
+                }
+            } else if let Some((crate_name, rest)) = spec.split_once("::")
+                && let Some(&target_pkg) = self.pkg_by_name.get(crate_name)
+            {
+                let troot = self
+                    .packages
+                    .iter()
+                    .find(|p| p.id == target_pkg)
+                    .map_or("", |p| p.root_path.as_str());
+                let rel_path = rest.replace("::", "/");
+                for base in [join_prefix(troot, "src"), troot.to_owned()] {
+                    let candidate = join_prefix(&base, &rel_path);
+                    if let Some(fids) = self.probe(&candidate) {
+                        return Some(fids);
+                    }
+                }
+            }
+        }
+
+        for pkg in self.packages {
+            if pkg.name.is_empty() {
+                continue;
+            }
+            if spec == pkg.name {
+                for entry in [
+                    join_prefix(&pkg.root_path, "src/index"),
+                    join_prefix(&pkg.root_path, "src/lib"),
+                    join_prefix(&pkg.root_path, "index"),
+                    join_prefix(&pkg.root_path, "lib"),
+                    pkg.root_path.clone(),
+                ] {
+                    if let Some(fids) = self.probe(&entry) {
+                        return Some(fids);
+                    }
+                }
+            } else if let Some(sub) = spec
+                .strip_prefix(&pkg.name)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                for base in [join_prefix(&pkg.root_path, "src"), pkg.root_path.clone()] {
+                    let candidate = join_prefix(&base, sub);
+                    if let Some(fids) = self.probe(&candidate) {
+                        return Some(fids);
+                    }
+                }
+            }
+        }
+
+        if caller_language == "go" && spec.contains('/') {
+            let mut matched = Vec::new();
+            for (dir, fids) in &self.files_by_dir {
+                if !dir.is_empty()
+                    && (spec == dir
+                        || (spec.len() > dir.len()
+                            && spec.ends_with(dir.as_str())
+                            && spec.as_bytes()[spec.len() - dir.len() - 1] == b'/'))
+                {
+                    for &fid in fids {
+                        if !self.test_files.contains(&fid) {
+                            matched.push(fid);
+                        }
+                    }
+                }
+            }
+            if !matched.is_empty() {
+                matched.sort();
+                matched.dedup();
+                return Some(matched);
+            }
+        }
+
+        if spec.contains('.') && !spec.contains('/') && !spec.starts_with('.') {
+            let slashed = spec.replace('.', "/");
+            if let Some(fids) = self.probe(&slashed) {
+                return Some(fids);
+            }
+            for base in [
+                join_prefix(pkg_root, "src"),
+                join_prefix(pkg_root, "src/main/java"),
+                pkg_root.to_owned(),
+            ] {
+                let candidate = join_prefix(&base, &slashed);
+                if let Some(fids) = self.probe(&candidate) {
+                    return Some(fids);
+                }
+            }
+        }
+
+        self.probe(spec)
+    }
+
+    fn probe(&self, base: &str) -> Option<Vec<FileId>> {
+        let trimmed = base.trim_start_matches("./").trim_end_matches('/');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(&fid) = self.file_by_path.get(trimmed) {
+            return Some(vec![fid]);
+        }
+        if let Some(&fid) = self.file_by_stem.get(trimmed) {
+            return Some(vec![fid]);
+        }
+        if let Some(stem) = trimmed.strip_suffix(".js") {
+            if let Some(&fid) = self.file_by_stem.get(stem) {
+                return Some(vec![fid]);
+            }
+        } else if let Some(stem) = trimmed.strip_suffix(".jsx")
+            && let Some(&fid) = self.file_by_stem.get(stem)
+        {
+            return Some(vec![fid]);
+        }
+        if let Some(dir_files) = self.files_by_dir.get(trimmed)
+            && !dir_files.is_empty()
+        {
+            return Some(dir_files.clone());
+        }
+        None
+    }
+}
+
+pub(crate) fn is_language_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "if" | "else"
+            | "elif"
+            | "for"
+            | "while"
+            | "do"
+            | "loop"
+            | "match"
+            | "switch"
+            | "case"
+            | "default"
+            | "return"
+            | "break"
+            | "continue"
+            | "goto"
+            | "try"
+            | "catch"
+            | "finally"
+            | "except"
+            | "throw"
+            | "raise"
+            | "await"
+            | "async"
+            | "yield"
+            | "new"
+            | "delete"
+            | "typeof"
+            | "instanceof"
+            | "sizeof"
+            | "in"
+            | "of"
+            | "as"
+            | "is"
+            | "not"
+            | "and"
+            | "or"
+            | "true"
+            | "false"
+            | "null"
+            | "nil"
+            | "None"
+            | "True"
+            | "False"
+            | "undefined"
+            | "NaN"
+            | "Infinity"
+            | "fn"
+            | "func"
+            | "function"
+            | "def"
+            | "class"
+            | "struct"
+            | "enum"
+            | "trait"
+            | "interface"
+            | "impl"
+            | "type"
+            | "let"
+            | "const"
+            | "var"
+            | "mut"
+            | "pub"
+            | "public"
+            | "private"
+            | "protected"
+            | "static"
+            | "extern"
+            | "use"
+            | "import"
+            | "export"
+            | "from"
+            | "package"
+            | "mod"
+            | "crate"
+            | "where"
+            | "unsafe"
+            | "move"
+            | "ref"
+            | "dyn"
+            | "go"
+            | "defer"
+            | "chan"
+            | "select"
+            | "range"
+            | "with"
+            | "pass"
+            | "lambda"
+            | "global"
+            | "nonlocal"
+            | "assert"
+            | "del"
+            | "this"
+            | "self"
+            | "super"
+            | "Self"
+    )
+}
+
+fn is_primitive_type(name: &str) -> bool {
+    matches!(
+        name,
+        "bool"
+            | "boolean"
+            | "byte"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "string"
+            | "str"
+            | "number"
+            | "any"
+            | "unknown"
+            | "never"
+            | "object"
+            | "symbol"
+            | "bigint"
+            | "void"
+            | "unit"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "f32"
+            | "f64"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "uint"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "uintptr"
+            | "float32"
+            | "float64"
+            | "rune"
+            | "complex64"
+            | "complex128"
+            | "bytes"
+            | "dict"
+            | "list"
+            | "tuple"
+            | "set"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ref(target: &str, receiver: Option<&str>, kind: EdgeKind) -> ExtractedRef {
+        ExtractedRef {
+            from_key: "f1".to_owned(),
+            target_name: target.to_owned(),
+            receiver: receiver.map(str::to_owned),
+            edge_kind: kind,
+            line: 1,
+            col: 0,
+            flags: EdgeFlags::NONE,
+        }
+    }
+
+    #[test]
+    fn pass0_filters_keywords_primitives_empty_and_stdlib_receivers() {
+        assert!(is_hard_negative_ref(&mk_ref("", None, EdgeKind::Calls)));
+        assert!(is_hard_negative_ref(&mk_ref("return", None, EdgeKind::Calls)));
+        assert!(is_hard_negative_ref(&mk_ref("i32", None, EdgeKind::TypeOf)));
+        assert!(is_hard_negative_ref(&mk_ref("string", None, EdgeKind::TypeOf)));
+        assert!(is_hard_negative_ref(&mk_ref(
+            "log",
+            Some("console"),
+            EdgeKind::Calls
+        )));
+        assert!(is_hard_negative_ref(&mk_ref(
+            "parse",
+            Some("JSON"),
+            EdgeKind::Calls
+        )));
+        assert!(!is_hard_negative_ref(&mk_ref(
+            "verifyToken",
+            Some("authService"),
+            EdgeKind::Calls
+        )));
+        assert!(!is_hard_negative_ref(&mk_ref(
+            "./routes/users",
+            None,
+            EdgeKind::Imports
+        )));
+    }
+
+    #[test]
+    fn param_type_parser_extracts_ts_rust_go_and_java_hints() {
+        assert_eq!(
+            parse_param_types_from_signature("function handle(svc: UserService, n: number)"),
+            vec![("svc".to_owned(), "UserService".to_owned())]
+        );
+        assert_eq!(
+            parse_param_types_from_signature("pub fn run(&self, repo: &mut OrderRepo)"),
+            vec![("repo".to_owned(), "OrderRepo".to_owned())]
+        );
+        assert_eq!(
+            parse_param_types_from_signature("func Process(store *BillingStore, id int)"),
+            vec![("store".to_owned(), "BillingStore".to_owned())]
+        );
+        assert_eq!(
+            parse_param_types_from_signature("void execute(PaymentClient client, int retries)"),
+            vec![("client".to_owned(), "PaymentClient".to_owned())]
+        );
+    }
+
+    #[test]
+    fn posix_join_normalizes_relative_imports() {
+        assert_eq!(
+            normalize_posix_join("packages/api/src/routes", "../services/user"),
+            Some("packages/api/src/services/user".to_owned())
+        );
+        assert_eq!(
+            normalize_posix_join("src", "./utils"),
+            Some("src/utils".to_owned())
+        );
+        assert_eq!(normalize_posix_join("", "../escape"), None);
+    }
+}

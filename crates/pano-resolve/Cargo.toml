@@ -5,14 +5,25 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "5-pass typed resolver, Roaring package gating, and incremental synthesis."
+description = "5-pass typed resolver, Roaring package gating, Salsa/DBSP incremental sync, and D1 indexing pipeline."
 
 [dependencies]
 pano-contracts.workspace = true
 pano-core.workspace = true
 pano-extract.workspace = true
+pano-grammars.workspace = true
 pano-storage.workspace = true
 pano-workspace.workspace = true
 blake3.workspace = true
+rayon.workspace = true
 roaring.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+xxhash-rust.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

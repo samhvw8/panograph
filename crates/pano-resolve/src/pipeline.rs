@@ -1,0 +1,3076 @@
+//! Full index, Salsa/DBSP incremental sync, Bit-31 worktree overlay, and portable
+//! `.tar.zst` snapshot orchestrator (`pano-resolve::pipeline`).
+//!
+//! Entry points:
+//! - [`index_project`]: full D1 index (`panograph.db` + `snapshots/graph.<epoch>.cg` +
+//!   `current.manifest` + optional portable `.tar.zst` bundle).
+//! - [`sync_project`]: live incremental sync (fast `<1 ms` no-op, Salsa/DBSP `delta.cg`
+//!   for `1..=32` dirty files & `<=512 KB`, or atomic compaction to `graph.<epoch+1>.cg` + GC).
+//! - [`sync_worktree_overlay`]: linked-worktree Bit-31 `overlay.cg` pinned via hardlink to
+//!   main's immutable `graph.<epoch>.cg` without mutating main.
+//! - [`open_stacked_graph`]: convenience reader opening the active `StackedGraph` for either a
+//!   main checkout or a linked worktree.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use pano_contracts::{ContractEngine, ContractRole, EmittedContract, FileFacts};
+use pano_core::{
+    BatchNodeInput, ContractKind, EdgeFlags, EdgeKind, EffectiveConfig, FileId, IdNamespace,
+    NodeId, NodeIdAllocator, NodeKind, PackageId, VersionEnvelope, candidate_node_id,
+    semantic_hash_128, validate_repo_rel_path,
+};
+use pano_extract::{
+    ExtractError, ExtractedFile, ExtractedRef, extract_batch_parallel, extract_file,
+    is_supported_path,
+};
+use pano_storage::cg_format::{NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
+use pano_storage::manifest::{CURRENT_MANIFEST_FILE, WORKTREE_MANIFEST_FILE};
+use pano_storage::{
+    CgSnapshot, CgSnapshotBuilder, CsrEdgeInput, CurrentManifest, DeltaGraph, DeltaGraphBuilder,
+    EdgeRow, FileRecord, NodeRecord, NodeRow, PackageRecord, PanoDb, PortablePackOptions,
+    RoOpenOptions, StackedGraph, WorktreeManifest, WriteLock, gc_old_snapshots, guard_write_access,
+    open_db_ro, open_db_rw, pack_portable_snapshot, pin_worktree_base,
+};
+use pano_workspace::{
+    DiscoveredPackage, IgnoreStack, IgnoreStackOptions, PackageEcosystem, discover_packages,
+    discover_repo,
+};
+use rayon::prelude::*;
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::incremental::{
+    FileInterfaceHash, build_cumulative_delta, compute_dirty_plan, compute_interface_hash,
+};
+use crate::passes::{
+    AllocatedSymbol, MAX_REEXPORT_DEPTH, PathOnlyIndex, ResolutionOutput, ResolutionStats,
+    ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
+    is_barrel_file, is_hard_negative_ref, is_test_rel_path, is_type_node_kind, resolve_workspace,
+    split_last_path_symbol,
+};
+use crate::{ResolveError, Result, hex_decode, hex_encode, language_to_u8};
+
+/// Maximum number of dirty files before `sync_project` compacts into `graph.<epoch+1>.cg`.
+pub const MAX_INCREMENTAL_DIRTY_FILES: usize = 32;
+
+/// Maximum serialized `delta.cg` payload size (`512 KiB`) before `sync_project` compacts.
+pub const MAX_DELTA_BYTES: usize = 512 * 1024;
+
+const META_INTERFACE_HASHES: &str = "interface_hashes";
+const META_DELTA_TOUCHED_FILES: &str = "delta_touched_files";
+
+/// Options controlling [`index_project`].
+#[derive(Debug, Clone)]
+pub struct IndexOptions {
+    /// If set, pack and validate a portable `.tar.zst` commit-keyed snapshot bundle here.
+    pub portable_out: Option<PathBuf>,
+    /// Zstd compression level (`1..=19`, default `3`) used when `portable_out` is set.
+    pub portable_compression_level: i32,
+    /// Optional explicit dependency names to activate framework packs.
+    pub extra_deps: Vec<String>,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        Self {
+            portable_out: None,
+            portable_compression_level: 3,
+            extra_deps: Vec::new(),
+        }
+    }
+}
+
+/// Summary of an exported portable `.tar.zst` snapshot bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortableBundleSummary {
+    pub path: PathBuf,
+    pub graph_filename: String,
+    pub compressed_bytes: u64,
+}
+
+/// Full report returned by [`index_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub repo_root: PathBuf,
+    pub panograph_dir: PathBuf,
+    pub epoch: u64,
+    pub nonce: u64,
+    pub files_indexed: usize,
+    pub files_skipped: usize,
+    pub files_excluded: u64,
+    pub packages_discovered: usize,
+    pub nodes_count: usize,
+    pub edges_count: usize,
+    pub contracts_count: usize,
+    pub contract_links_count: usize,
+    pub unresolved_refs_count: usize,
+    pub resolution_stats: ResolutionStats,
+    pub ignore_fingerprint: String,
+    pub repo_fingerprint: String,
+    pub base_commit_oid: String,
+    pub portable_bundle: Option<PortableBundleSummary>,
+    pub elapsed_ms: u64,
+}
+
+/// Options controlling [`sync_project`].
+#[derive(Debug, Clone, Default)]
+pub struct SyncOptions {
+    /// Force full compaction to `graph.<epoch+1>.cg` even when dirty files `<= 32`.
+    pub force_compact: bool,
+    /// Optional explicit dependency names to activate framework packs.
+    pub extra_deps: Vec<String>,
+}
+
+/// Execution mode chosen by [`sync_project`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    /// Zero dirty files and unchanged ignore fingerprint (`<1 ms` fast path).
+    NoOp,
+    /// Salsa/DBSP incremental update written to `delta.<epoch>.<seq>.cg` + SQLite WAL.
+    IncrementalDelta,
+    /// Atomic compaction into `graph.<epoch+1>.cg` + GC of snapshots `< epoch - 1`.
+    Compacted,
+    /// No existing index was present; performed a fresh [`index_project`].
+    FullIndexFallback,
+}
+
+/// Report returned by [`sync_project`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReport {
+    pub mode: SyncMode,
+    pub epoch: u64,
+    pub delta_seq: u32,
+    pub added_files: usize,
+    pub modified_files: usize,
+    pub deleted_files: usize,
+    pub early_cutoff_files: usize,
+    pub re_resolved_files: usize,
+    pub ignore_fingerprint_changed: bool,
+    pub delta_bytes: usize,
+    pub gc_removed_count: usize,
+    pub elapsed_ms: u64,
+}
+
+/// Report returned by [`sync_worktree_overlay`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayReport {
+    pub worktree_root: PathBuf,
+    pub main_root: PathBuf,
+    pub base_epoch: u64,
+    pub base_nonce: u64,
+    pub overlay_seq: u32,
+    pub changed_files: usize,
+    pub deleted_files: usize,
+    pub overlay_nodes: usize,
+    pub overlay_edges: usize,
+    pub tombstoned_nodes: usize,
+    pub pinned_base_path: PathBuf,
+    pub overlay_path: PathBuf,
+    pub elapsed_ms: u64,
+}
+
+/// Compute a deterministic, order-independent [`FileId`] in `[1 ..= 0x7FFF_FFFF]` from a
+/// canonical repo-relative POSIX path, probing linearly only if `occupied` already contains
+/// that raw ID for a different path.
+#[must_use]
+pub fn deterministic_file_id(rel_path: &str, occupied: &HashSet<u32>) -> FileId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"pano.file.v1\0");
+    hasher.update(rel_path.as_bytes());
+    let digest = hasher.finalize();
+    let b = digest.as_bytes();
+    let low31 = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) & NodeId::BASE_MAX;
+    let mut cand = if low31 == 0 { 1 } else { low31 };
+    while occupied.contains(&cand) {
+        cand = if cand >= NodeId::BASE_MAX { 1 } else { cand + 1 };
+    }
+    FileId(cand)
+}
+
+/// Run a complete deterministic D1 index of `repo_root`:
+/// acquires OS `flock`, discovers checkout/packages/5-layer ignore stack, extracts files in
+/// parallel (`rayon`), allocates deterministic `NodeId`s, runs the 5-pass typed resolver +
+/// `ContractEngine`, writes canonical `panograph.db` + 64-byte-aligned `graph.<epoch>.cg` +
+/// atomic `current.manifest`, GCs obsolete epochs, and optionally packs a portable `.tar.zst`.
+pub fn index_project(
+    repo_root: &Path,
+    config: &EffectiveConfig,
+    opts: &IndexOptions,
+) -> Result<IndexReport> {
+    let started = Instant::now();
+    let canonical_root = fs::canonicalize(repo_root)?;
+    let panograph_dir = canonical_root.join(".panograph");
+    fs::create_dir_all(&panograph_dir)?;
+
+    let _lock = WriteLock::acquire(&panograph_dir)?;
+
+    // Enforce Class 4 newer-index refusal before mutating any existing state.
+    let manifest_path = panograph_dir.join(CURRENT_MANIFEST_FILE);
+    let current_env = VersionEnvelope::current();
+    let prev_epoch = if manifest_path.exists() {
+        let disk = CurrentManifest::read_from(&manifest_path)?;
+        let _class = guard_write_access(&disk.version_envelope, &current_env)?;
+        disk.epoch
+    } else {
+        0
+    };
+    let new_epoch = prev_epoch.saturating_add(1);
+
+    // 1. Discover git checkout, monorepo packages, and single-pass 5-layer ignore walk.
+    let discovery = discover_repo(&canonical_root)?;
+    let packages = normalize_packages(&canonical_root, discover_packages(&canonical_root)?);
+    let ignore_opts = IgnoreStackOptions::from_effective_config(config);
+    let (ignore_stack, walk) =
+        IgnoreStack::build_and_walk(&canonical_root, discovery.common_dir(), ignore_opts)?;
+    let ignore_fp = ignore_stack.fingerprint_loaded_sources();
+    let ignore_fp_hex = hex_encode(&ignore_fp);
+
+    // 2 + 3. Pre-filter supported extensions BEFORE `fs::read`, then read + extract in parallel
+    // using `rayon` (zero `bytes.clone()`, zero I/O on unsupported assets!).
+    let mut supported_paths: Vec<&str> = Vec::with_capacity(walk.files.len());
+    let mut files_skipped: usize = 0;
+    for rel_path in &walk.files {
+        if is_supported_path(rel_path) {
+            supported_paths.push(rel_path.as_str());
+        } else {
+            files_skipped += 1;
+        }
+    }
+
+    enum ReadExtractOutcome {
+        Ok {
+            size: i64,
+            modified_at: i64,
+            source_bytes: Vec<u8>,
+            extracted: Box<ExtractedFile>,
+            interface_hash: FileInterfaceHash,
+        },
+        Skip,
+        IgnoreNonFile,
+    }
+
+    let parallel_outcomes: Vec<ReadExtractOutcome> = supported_paths
+        .par_iter()
+        .map(|&rel_path| {
+            let abs = canonical_root.join(rel_path);
+            let Ok(meta) = fs::metadata(&abs) else {
+                return ReadExtractOutcome::Skip;
+            };
+            if !meta.is_file() {
+                return ReadExtractOutcome::IgnoreNonFile;
+            }
+            let Ok(bytes) = fs::read(&abs) else {
+                return ReadExtractOutcome::Skip;
+            };
+            let modified_at = metadata_mtime_ns(&meta);
+            let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
+            match extract_file(rel_path, &bytes) {
+                Ok(extracted) => {
+                    let interface_hash = compute_interface_hash(&extracted);
+                    ReadExtractOutcome::Ok {
+                        size,
+                        modified_at,
+                        source_bytes: bytes,
+                        extracted: Box::new(extracted),
+                        interface_hash,
+                    }
+                }
+                Err(
+                    ExtractError::UnsupportedFile { .. }
+                    | ExtractError::InvalidUtf8 { .. }
+                    | _,
+                ) => ReadExtractOutcome::Skip,
+            }
+        })
+        .collect();
+
+    struct ExtractedIndexedFile {
+        file_id: FileId,
+        pkg_id: PackageId,
+        size: i64,
+        modified_at: i64,
+        source_bytes: Vec<u8>,
+        extracted: ExtractedFile,
+        interface_hash: FileInterfaceHash,
+    }
+
+    let mut occupied_fids: HashSet<u32> = HashSet::with_capacity(supported_paths.len());
+    let mut indexed_files: Vec<ExtractedIndexedFile> = Vec::with_capacity(supported_paths.len());
+    for outcome in parallel_outcomes {
+        match outcome {
+            ReadExtractOutcome::Ok {
+                size,
+                modified_at,
+                source_bytes,
+                extracted,
+                interface_hash,
+            } => {
+                let extracted = *extracted;
+                let fid = deterministic_file_id(&extracted.rel_path, &occupied_fids);
+                occupied_fids.insert(fid.raw());
+                let pkg_id = assign_package_id(&packages, &extracted.rel_path);
+                indexed_files.push(ExtractedIndexedFile {
+                    file_id: fid,
+                    pkg_id,
+                    size,
+                    modified_at,
+                    source_bytes,
+                    extracted,
+                    interface_hash,
+                });
+            }
+            ReadExtractOutcome::Skip => {
+                files_skipped += 1;
+            }
+            ReadExtractOutcome::IgnoreNonFile => {}
+        }
+    }
+
+    // 4. Deterministic semantic-hash `NodeId` allocation (`NodeIdAllocator::new_base()`).
+    let mut allocator = NodeIdAllocator::new_base();
+    let resolved_inputs: Vec<ResolvedFileInput> = allocate_files_symbols(
+        &mut allocator,
+        &indexed_files
+            .iter()
+            .map(|f| (f.file_id, f.pkg_id, &f.extracted))
+            .collect::<Vec<_>>(),
+    );
+
+    // 5. Run the 5-pass typed resolver + Pass 4 `ContractEngine`.
+    let resolution = resolve_workspace(
+        &canonical_root,
+        &packages,
+        &resolved_inputs,
+        None,
+        &opts.extra_deps,
+        None,
+    )?;
+
+    // 6. Write canonical `panograph.db` inside one transaction.
+    let db_path = panograph_dir.join("panograph.db");
+    if db_path.exists() {
+        let _ = fs::remove_file(&db_path);
+        let _ = fs::remove_file(panograph_dir.join("panograph.db-wal"));
+        let _ = fs::remove_file(panograph_dir.join("panograph.db-shm"));
+    }
+    let db = open_db_rw(&db_path)?;
+    let now_secs = unix_timestamp_secs();
+
+    let repo_fp_hex = discovery.repo_fingerprint_hex();
+    let commit_oid_str = discovery.head_oid.clone().unwrap_or_default();
+    let commit_oid_20 = parse_commit_oid_20(&commit_oid_str);
+    let nonce = derive_snapshot_nonce(new_epoch, &discovery.repo_fingerprint, &ignore_fp);
+
+    let mut iface_map: BTreeMap<u32, String> = BTreeMap::new();
+    for f in &indexed_files {
+        iface_map.insert(f.file_id.raw(), hex_encode(&f.interface_hash));
+    }
+
+    db.begin_bulk_load()?;
+    {
+        let tx = DbTxGuard::begin(&db)?;
+        db.conn().execute("DELETE FROM packages", [])?;
+        for pkg in &packages {
+            db.upsert_package(&PackageRecord {
+                pkg_id: pkg.id,
+                name: pkg.name.clone(),
+                root_path: pkg.root_path.clone(),
+                ecosystem: pkg.ecosystem.as_str().to_owned(),
+                manifest_rel: pkg.manifest_rel.clone(),
+                flags: 0,
+            })?;
+        }
+
+        for (file_meta, resolved) in indexed_files.iter().zip(resolved_inputs.iter()) {
+            db.upsert_file(&FileRecord {
+                file_id: file_meta.file_id,
+                path: file_meta.extracted.rel_path.clone(),
+                pkg_id: file_meta.pkg_id,
+                content_hash: file_meta.extracted.content_hash.to_vec(),
+                git_blob_oid: None,
+                language: resolved.lang_code,
+                size: file_meta.size,
+                modified_at: file_meta.modified_at,
+                indexed_at: now_secs,
+                node_count: u32::try_from(resolved.nodes.len()).unwrap_or(u32::MAX),
+                flags: 0,
+                errors: if file_meta.extracted.warnings.is_empty() {
+                    None
+                } else {
+                    Some(file_meta.extracted.warnings.join("\n"))
+                },
+                scip_doc_hash: None,
+            })?;
+
+            for sym in &resolved.nodes {
+                db.upsert_node(&symbol_to_node_row(sym))?;
+            }
+
+            insert_file_fts(&db, resolved, &file_meta.source_bytes)?;
+        }
+
+        // Persist `nid_collisions` for exact incremental allocator replay.
+        {
+            let mut cstmt = db.conn().prepare_cached(
+                "INSERT OR REPLACE INTO nid_collisions (raw_hash128, nid) VALUES (?1, ?2)",
+            )?;
+            for (&raw_hash, &nid) in allocator.collisions() {
+                cstmt.execute(params![raw_hash.as_slice(), i64::from(nid.raw())])?;
+            }
+        }
+
+        persist_resolution_outputs(&db, &resolution)?;
+
+        db.set_version_envelope(&current_env)?;
+        db.set_metadata("ignore_fingerprint", &ignore_fp_hex)?;
+        db.set_metadata("ignore_excluded_count", &walk.excluded_count.to_string())?;
+        db.set_metadata("repo_fingerprint", &repo_fp_hex)?;
+        db.set_metadata("base_commit_oid", &commit_oid_str)?;
+        db.set_metadata(META_INTERFACE_HASHES, &serde_json::to_string(&iface_map)?)?;
+        db.set_metadata(META_DELTA_TOUCHED_FILES, "[]")?;
+
+        tx.commit()?;
+    }
+    db.finish_bulk_load()?;
+
+    // 7. Compile `snapshots/graph.<epoch>.cg` atomically & verify it opens cleanly.
+    let snap_input = db.export_snapshot_input(
+        new_epoch,
+        nonce,
+        discovery.repo_fingerprint,
+        commit_oid_20,
+    )?;
+    let nodes_count = snap_input.nodes.len();
+    let edges_count = snap_input.edges.len();
+
+    let snapshots_dir = panograph_dir.join("snapshots");
+    fs::create_dir_all(&snapshots_dir)?;
+    let graph_path = snapshots_dir.join(format!("graph.{new_epoch}.cg"));
+    let _header = CgSnapshotBuilder::write_atomic(&snap_input, &graph_path)?;
+    let _verified = CgSnapshot::open(&graph_path)?;
+
+    // 8. Atomically flip `.panograph/current.manifest` and GC obsolete epochs.
+    let manifest = CurrentManifest {
+        version_envelope: current_env,
+        repo_fingerprint: repo_fp_hex.clone(),
+        base_commit_oid: commit_oid_str.clone(),
+        epoch: new_epoch,
+        nonce,
+        delta_seq: 0,
+        db_wal_gen: 1,
+    };
+    manifest.write_atomic(&manifest_path)?;
+    let _gc = gc_old_snapshots(&panograph_dir, new_epoch)?;
+
+    // Drop RW DB handle cleanly before portable packing opens RO handle.
+    drop(db);
+
+    // 9. Optional portable `.tar.zst` commit-keyed snapshot bundle.
+    let portable_bundle = if let Some(out_path) = opts.portable_out.as_deref() {
+        let pack_opts = PortablePackOptions {
+            compression_level: opts.portable_compression_level,
+        };
+        let meta = pack_portable_snapshot(&panograph_dir, out_path, &pack_opts)?;
+        Some(PortableBundleSummary {
+            path: out_path.to_path_buf(),
+            graph_filename: meta.graph_filename,
+            compressed_bytes: meta.compressed_bytes,
+        })
+    } else {
+        None
+    };
+
+    Ok(IndexReport {
+        repo_root: canonical_root,
+        panograph_dir,
+        epoch: new_epoch,
+        nonce,
+        files_indexed: indexed_files.len(),
+        files_skipped,
+        files_excluded: walk.excluded_count,
+        packages_discovered: packages.len(),
+        nodes_count,
+        edges_count,
+        contracts_count: resolution.contracts.len(),
+        contract_links_count: resolution.contract_links.len(),
+        unresolved_refs_count: resolution.unresolved_refs.len(),
+        resolution_stats: resolution.stats,
+        ignore_fingerprint: ignore_fp_hex,
+        repo_fingerprint: repo_fp_hex,
+        base_commit_oid: commit_oid_str,
+        portable_bundle,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// Synchronize an existing `.panograph/` index with the live working tree:
+/// - `0` changes -> fast `<1 ms` [`SyncMode::NoOp`].
+/// - `1..=32` dirty files and delta `<= 512 KiB` -> Salsa early-cutoff + DBSP Z-set
+///   [`SyncMode::IncrementalDelta`] updating `panograph.db` WAL + `delta.<epoch>.<seq>.cg` +
+///   atomic `current.manifest`.
+/// - `>32` dirty files or delta `> 512 KiB` (or `opts.force_compact`) -> atomic compaction into
+///   `graph.<epoch+1>.cg` + GC of `< epoch - 1` ([`SyncMode::Compacted`]).
+/// - Tracks live `ignore_fingerprint` changes, tombstoning newly ignored files and indexing
+///   newly un-ignored files automatically.
+pub fn sync_project(
+    repo_root: &Path,
+    config: &EffectiveConfig,
+    opts: &SyncOptions,
+) -> Result<SyncReport> {
+    let started = Instant::now();
+    let canonical_root = fs::canonicalize(repo_root)?;
+    let panograph_dir = canonical_root.join(".panograph");
+    let manifest_path = panograph_dir.join(CURRENT_MANIFEST_FILE);
+    let db_path = panograph_dir.join("panograph.db");
+
+    if !manifest_path.exists() || !db_path.exists() {
+        let idx_report = index_project(
+            &canonical_root,
+            config,
+            &IndexOptions {
+                portable_out: None,
+                portable_compression_level: 3,
+                extra_deps: opts.extra_deps.clone(),
+            },
+        )?;
+        return Ok(SyncReport {
+            mode: SyncMode::FullIndexFallback,
+            epoch: idx_report.epoch,
+            delta_seq: 0,
+            added_files: idx_report.files_indexed,
+            modified_files: 0,
+            deleted_files: 0,
+            early_cutoff_files: 0,
+            re_resolved_files: idx_report.files_indexed,
+            ignore_fingerprint_changed: true,
+            delta_bytes: 0,
+            gc_removed_count: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
+    let _lock = WriteLock::acquire(&panograph_dir)?;
+    let manifest = CurrentManifest::read_from(&manifest_path)?;
+    let current_env = VersionEnvelope::current();
+    let _class = guard_write_access(&manifest.version_envelope, &current_env)?;
+
+    let db = open_db_rw(&db_path)?;
+    let discovery = discover_repo(&canonical_root)?;
+    let ignore_opts = IgnoreStackOptions::from_effective_config(config);
+    let (ignore_stack, walk) = IgnoreStack::build_and_walk_filtered(
+        &canonical_root,
+        discovery.common_dir(),
+        ignore_opts,
+        is_supported_path,
+    )?;
+    let new_ignore_fp = ignore_stack.fingerprint_loaded_sources();
+    let new_ignore_fp_hex = hex_encode(&new_ignore_fp);
+    let old_ignore_fp_hex = db
+        .get_metadata("ignore_fingerprint")?
+        .unwrap_or_default();
+    let ignore_fp_changed = new_ignore_fp_hex != old_ignore_fp_hex;
+
+    // Load currently indexed files from `panograph.db`.
+    #[derive(Debug, Clone)]
+    struct TrackedFile {
+        file_id: FileId,
+        path: String,
+        pkg_id: PackageId,
+        language: u8,
+        content_hash: Vec<u8>,
+        size: i64,
+        modified_at: i64,
+    }
+    let mut tracked_by_path: HashMap<String, TrackedFile> = HashMap::new();
+    let mut occupied_fids: HashSet<u32> = HashSet::new();
+    {
+        let mut stmt = db.conn().prepare_cached(
+            "SELECT file_id, path, pkg_id, language, content_hash, size, modified_at FROM files",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(TrackedFile {
+                file_id: FileId(r.get::<_, u32>(0)?),
+                path: r.get::<_, String>(1)?,
+                pkg_id: PackageId(r.get::<_, u32>(2)?),
+                language: r.get::<_, u8>(3)?,
+                content_hash: r.get::<_, Vec<u8>>(4)?,
+                size: r.get::<_, i64>(5)?,
+                modified_at: r.get::<_, i64>(6)?,
+            })
+        })?;
+        for row in rows {
+            let tf = row?;
+            occupied_fids.insert(tf.file_id.raw());
+            tracked_by_path.insert(tf.path.clone(), tf);
+        }
+    }
+
+    let walked_set: HashSet<&str> = walk.files.iter().map(String::as_str).collect();
+
+    // Detect deleted or newly-ignored files.
+    let mut deleted_files: Vec<TrackedFile> = tracked_by_path
+        .values()
+        .filter(|tf| !walked_set.contains(tf.path.as_str()))
+        .cloned()
+        .collect();
+    deleted_files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    // Detect added (or newly un-ignored) and modified files:
+    // 1. Pre-filter by `is_supported_path` BEFORE `fs::metadata` / `fs::read` (ZERO I/O on `.png`, `.md`, `.lock`, `.json`, etc.).
+    // 2. Parallel `rayon` `(mtime_ns, size)` stat gate — ZERO `fs::read` on unchanged tracked files!
+    struct PendingRead {
+        rel_path: String,
+        existing: Option<TrackedFile>,
+        size: i64,
+        modified_at: i64,
+        bytes: Vec<u8>,
+    }
+    enum StatDiffOutcome {
+        Unchanged,
+        Added(PendingRead),
+        Modified(PendingRead),
+    }
+
+    let supported_walk_files: Vec<&str> = walk
+        .files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_supported_path(p))
+        .collect();
+
+    let stat_outcomes: Vec<StatDiffOutcome> = supported_walk_files
+        .par_iter()
+        .map(|&rel_path| {
+            let abs = canonical_root.join(rel_path);
+            let Ok(meta) = fs::metadata(&abs) else {
+                return StatDiffOutcome::Unchanged;
+            };
+            if !meta.is_file() {
+                return StatDiffOutcome::Unchanged;
+            }
+            let mtime_ns = metadata_mtime_ns(&meta);
+            let file_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+
+            match tracked_by_path.get(rel_path) {
+                None => {
+                    if let Ok(bytes) = fs::read(&abs) {
+                        StatDiffOutcome::Added(PendingRead {
+                            rel_path: rel_path.to_owned(),
+                            existing: None,
+                            size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+                            modified_at: mtime_ns,
+                            bytes,
+                        })
+                    } else {
+                        StatDiffOutcome::Unchanged
+                    }
+                }
+                Some(tf) => {
+                    if mtime_ns == tf.modified_at && file_size == tf.size {
+                        return StatDiffOutcome::Unchanged;
+                    }
+                    if let Ok(bytes) = fs::read(&abs) {
+                        let hash = blake3::hash(&bytes);
+                        if hash.as_bytes().as_slice() != tf.content_hash.as_slice() {
+                            return StatDiffOutcome::Modified(PendingRead {
+                                rel_path: rel_path.to_owned(),
+                                existing: Some(tf.clone()),
+                                size: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
+                                modified_at: mtime_ns,
+                                bytes,
+                            });
+                        }
+                    }
+                    StatDiffOutcome::Unchanged
+                }
+            }
+        })
+        .collect();
+
+    let mut pending_added: Vec<PendingRead> = Vec::new();
+    let mut pending_modified: Vec<PendingRead> = Vec::new();
+    for outcome in stat_outcomes {
+        match outcome {
+            StatDiffOutcome::Unchanged => {}
+            StatDiffOutcome::Added(p) => pending_added.push(p),
+            StatDiffOutcome::Modified(p) => pending_modified.push(p),
+        }
+    }
+
+    // Fast `<1 ms` no-op path!
+    if deleted_files.is_empty()
+        && pending_added.is_empty()
+        && pending_modified.is_empty()
+        && !opts.force_compact
+    {
+        if ignore_fp_changed {
+            db.set_metadata("ignore_fingerprint", &new_ignore_fp_hex)?;
+            db.set_metadata("ignore_excluded_count", &walk.excluded_count.to_string())?;
+        }
+        return Ok(SyncReport {
+            mode: SyncMode::NoOp,
+            epoch: manifest.epoch,
+            delta_seq: manifest.delta_seq,
+            added_files: 0,
+            modified_files: 0,
+            deleted_files: 0,
+            early_cutoff_files: 0,
+            re_resolved_files: 0,
+            ignore_fingerprint_changed: ignore_fp_changed,
+            delta_bytes: 0,
+            gc_removed_count: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
+    // Reuse persisted packages from `panograph.db` on modified-only syncs (avoids a full
+    // filesystem package scan); re-discover only when files are added/deleted or DB is empty.
+    let packages = if pending_added.is_empty() && deleted_files.is_empty() && !opts.force_compact {
+        let cached = load_packages_from_db(&db)?;
+        if cached.is_empty() {
+            normalize_packages(&canonical_root, discover_packages(&canonical_root)?)
+        } else {
+            cached
+        }
+    } else {
+        normalize_packages(&canonical_root, discover_packages(&canonical_root)?)
+    };
+
+    // Extract added + modified files (fast inline path for 1 file without cloning bytes;
+    // rayon parallel batch for >1 files).
+    let total_pending = pending_added.len() + pending_modified.len();
+    let split_idx = pending_added.len();
+    let batch_extracted: Vec<std::result::Result<ExtractedFile, ExtractError>> =
+        if total_pending == 1 {
+            let item = pending_added
+                .first()
+                .or_else(|| pending_modified.first())
+                .expect("total_pending == 1");
+            vec![extract_file(&item.rel_path, &item.bytes)]
+        } else {
+            let mut batch_items: Vec<(String, Vec<u8>)> = Vec::with_capacity(total_pending);
+            for item in &pending_added {
+                batch_items.push((item.rel_path.clone(), item.bytes.clone()));
+            }
+            for item in &pending_modified {
+                batch_items.push((item.rel_path.clone(), item.bytes.clone()));
+            }
+            extract_batch_parallel(&batch_items)
+        };
+
+    struct ChangedFileData {
+        file_id: FileId,
+        pkg_id: PackageId,
+        size: i64,
+        modified_at: i64,
+        source_bytes: Vec<u8>,
+        extracted: ExtractedFile,
+        interface_hash: FileInterfaceHash,
+    }
+
+    let mut added_extracted: Vec<ChangedFileData> = Vec::new();
+    let mut modified_extracted: Vec<ChangedFileData> = Vec::new();
+
+    for (idx, (item, res)) in pending_added
+        .into_iter()
+        .chain(pending_modified)
+        .zip(batch_extracted)
+        .enumerate()
+    {
+        let is_added = idx < split_idx;
+        match res {
+            Ok(extracted) => {
+                let fid = match &item.existing {
+                    Some(tf) => tf.file_id,
+                    None => {
+                        let f = deterministic_file_id(&extracted.rel_path, &occupied_fids);
+                        occupied_fids.insert(f.raw());
+                        f
+                    }
+                };
+                let pkg_id = assign_package_id(&packages, &extracted.rel_path);
+                let iface_hash = compute_interface_hash(&extracted);
+                let rec = ChangedFileData {
+                    file_id: fid,
+                    pkg_id,
+                    size: item.size,
+                    modified_at: item.modified_at,
+                    source_bytes: item.bytes,
+                    extracted,
+                    interface_hash: iface_hash,
+                };
+                if is_added {
+                    added_extracted.push(rec);
+                } else {
+                    modified_extracted.push(rec);
+                }
+            }
+            Err(_) => {
+                // If a previously tracked file became binary/unparseable, tombstone it cleanly.
+                if let Some(tf) = item.existing {
+                    deleted_files.push(tf);
+                }
+            }
+        }
+    }
+
+    // If all "added" files were unsupported non-code files (e.g. `.txt`/`.png`) and nothing else changed:
+    if deleted_files.is_empty()
+        && added_extracted.is_empty()
+        && modified_extracted.is_empty()
+        && !opts.force_compact
+    {
+        if ignore_fp_changed {
+            db.set_metadata("ignore_fingerprint", &new_ignore_fp_hex)?;
+            db.set_metadata("ignore_excluded_count", &walk.excluded_count.to_string())?;
+        }
+        return Ok(SyncReport {
+            mode: SyncMode::NoOp,
+            epoch: manifest.epoch,
+            delta_seq: manifest.delta_seq,
+            added_files: 0,
+            modified_files: 0,
+            deleted_files: 0,
+            early_cutoff_files: 0,
+            re_resolved_files: 0,
+            ignore_fingerprint_changed: ignore_fp_changed,
+            delta_bytes: 0,
+            gc_removed_count: 0,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
+    // Load persisted interface hashes and compute Salsa early-cutoff dirty plan!
+    // Fast path: when only existing files were modified, probe ONLY their keys inside
+    // `META_INTERFACE_HASHES` (zero 1,200-entry JSON parse/reserialize on Salsa early cutoff!).
+    let deleted_fids: Vec<FileId> = deleted_files.iter().map(|t| t.file_id).collect();
+    let mod_fids: Vec<FileId> = modified_extracted.iter().map(|f| f.file_id).collect();
+    let mut interface_hashes = if added_extracted.is_empty() && deleted_files.is_empty() {
+        load_interface_hashes_subset(&db, &mod_fids)?
+    } else {
+        load_interface_hashes(&db)?
+    };
+
+    let added_refs: Vec<(FileId, &ExtractedFile, FileInterfaceHash)> = added_extracted
+        .iter()
+        .map(|f| (f.file_id, &f.extracted, f.interface_hash))
+        .collect();
+    let mod_refs: Vec<(FileId, &ExtractedFile, FileInterfaceHash)> = modified_extracted
+        .iter()
+        .map(|f| (f.file_id, &f.extracted, f.interface_hash))
+        .collect();
+
+    let dirty_plan = compute_dirty_plan(
+        &db,
+        &added_refs,
+        &mod_refs,
+        &deleted_fids,
+        &interface_hashes,
+    )?;
+
+    // If any modified file's interface actually changed on the subset fast path, load the full
+    // interface hash map so we can persist the updated map cleanly.
+    if added_extracted.is_empty()
+        && deleted_files.is_empty()
+        && !dirty_plan.interface_changed_files.is_empty()
+    {
+        interface_hashes = load_interface_hashes(&db)?;
+    }
+
+    // Track cumulative touched files since base epoch for exact DBSP delta algebra.
+    let mut touched_since_base = load_delta_touched_files(&db)?;
+    for &fid in &dirty_plan.re_resolve_files {
+        touched_since_base.insert(fid);
+    }
+    for &fid in &dirty_plan.deleted_files {
+        touched_since_base.insert(fid);
+    }
+
+    let step_dirty_count = added_extracted.len() + modified_extracted.len() + deleted_files.len();
+    let should_compact_early = opts.force_compact
+        || step_dirty_count > MAX_INCREMENTAL_DIRTY_FILES
+        || touched_since_base.len() > MAX_INCREMENTAL_DIRTY_FILES;
+
+    let snapshots_dir = panograph_dir.join("snapshots");
+    let base_graph_path = snapshots_dir.join(manifest.base_graph_filename());
+    let can_use_fast_early_cutoff = !should_compact_early
+        && base_graph_path.exists()
+        && dirty_plan.interface_changed_files.is_empty()
+        && deleted_files.is_empty()
+        && added_extracted.is_empty();
+
+    let re_extracted_fids: HashSet<FileId> = added_extracted
+        .iter()
+        .chain(modified_extracted.iter())
+        .map(|f| f.file_id)
+        .collect();
+    let removed_or_reextracted: HashSet<FileId> = re_extracted_fids
+        .iter()
+        .chain(deleted_fids.iter())
+        .copied()
+        .collect();
+
+    let mut changed_meta_by_fid: HashMap<FileId, &ChangedFileData> = HashMap::new();
+    let mut alloc_inputs: Vec<(FileId, PackageId, &ExtractedFile)> = Vec::new();
+    for f in added_extracted.iter().chain(modified_extracted.iter()) {
+        changed_meta_by_fid.insert(f.file_id, f);
+        alloc_inputs.push((f.file_id, f.pkg_id, &f.extracted));
+    }
+
+    let re_resolve_set: HashSet<FileId> = dirty_plan.re_resolve_files.iter().copied().collect();
+
+    // Open `base_snap` up front when taking the true O(dirty) Salsa early-cutoff fast path so
+    // we resolve against mmap `graph.cg` (zero full-repo SQLite scan!) AND reuse it for `delta.cg`.
+    let mut opened_base_snap: Option<CgSnapshot> = None;
+
+    let (allocator, changed_resolved_by_fid, resolution) = if can_use_fast_early_cutoff {
+        let base_snap = CgSnapshot::open_fast(&base_graph_path)?;
+        let prior_delta = if manifest.delta_seq > 0 {
+            let prior_path =
+                snapshots_dir.join(format!("delta.{}.{}.cg", manifest.epoch, manifest.delta_seq));
+            if prior_path.exists() {
+                DeltaGraph::open(&prior_path).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // O(dirty) allocator seeding: probes mmap `base_snap` + `prior_delta` ONLY for candidate
+        // IDs of the edited file(s) + `nid_collisions` (zero full `nodes` scan!).
+        let (seed_occupied, existing_collisions) = load_allocator_state_fast(
+            &db,
+            &base_snap,
+            prior_delta.as_ref(),
+            &alloc_inputs,
+            &removed_or_reextracted,
+        )?;
+        let mut allocator =
+            NodeIdAllocator::with_state(IdNamespace::Base, seed_occupied, existing_collisions);
+        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs);
+        let changed_resolved_by_fid: HashMap<FileId, ResolvedFileInput> = changed_resolved
+            .into_iter()
+            .map(|r| (r.file_id, r))
+            .collect();
+
+        let tracked_meta: HashMap<FileId, (&str, PackageId, u8)> = tracked_by_path
+            .values()
+            .map(|tf| (tf.file_id, (tf.path.as_str(), tf.pkg_id, tf.language)))
+            .collect();
+        let dirty_slice: Vec<ResolvedFileInput> =
+            changed_resolved_by_fid.values().cloned().collect();
+
+        let (mut slice_inputs, targeted_contracts) = load_snapshot_slice_for_dirty_files(
+            &canonical_root,
+            &db,
+            &base_snap,
+            prior_delta.as_ref(),
+            &packages,
+            &tracked_meta,
+            &dirty_slice,
+            &removed_or_reextracted,
+            &opts.extra_deps,
+        )?;
+        slice_inputs.extend(dirty_slice);
+        slice_inputs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let resolution = resolve_workspace(
+            &canonical_root,
+            &packages,
+            &slice_inputs,
+            Some(&re_resolve_set),
+            &opts.extra_deps,
+            Some(&targeted_contracts),
+        )?;
+
+        opened_base_snap = Some(base_snap);
+        (allocator, changed_resolved_by_fid, resolution)
+    } else {
+        // Full 1-hop expansion path (interface changed, files added/deleted, or compaction).
+        let already_extracted: HashSet<FileId> = added_extracted
+            .iter()
+            .chain(modified_extracted.iter())
+            .map(|f| f.file_id)
+            .collect();
+        let dep_paths_to_extract: Vec<(FileId, PackageId, String)> = dirty_plan
+            .re_resolve_files
+            .iter()
+            .filter(|fid| !already_extracted.contains(fid))
+            .filter_map(|&fid| {
+                tracked_by_path
+                    .values()
+                    .find(|t| t.file_id == fid)
+                    .map(|t| (t.file_id, t.pkg_id, t.path.clone()))
+            })
+            .collect();
+
+        let mut dep_read_inputs: Vec<(String, Vec<u8>)> =
+            Vec::with_capacity(dep_paths_to_extract.len());
+        let mut dep_meta: Vec<(FileId, PackageId)> = Vec::with_capacity(dep_paths_to_extract.len());
+        for (fid, pkg_id, rel_path) in dep_paths_to_extract {
+            if let Ok(bytes) = fs::read(canonical_root.join(&rel_path)) {
+                dep_read_inputs.push((rel_path, bytes));
+                dep_meta.push((fid, pkg_id));
+            }
+        }
+        let dep_extracted_results = extract_batch_parallel(&dep_read_inputs);
+        let mut dep_extracted: HashMap<FileId, (PackageId, ExtractedFile)> = HashMap::new();
+        for ((fid, pkg_id), res) in dep_meta.into_iter().zip(dep_extracted_results) {
+            if let Ok(ext) = res {
+                dep_extracted.insert(fid, (pkg_id, ext));
+            }
+        }
+
+        let (untouched_occupied, existing_collisions) =
+            load_allocator_state_excluding(&db, &removed_or_reextracted)?;
+        let mut allocator =
+            NodeIdAllocator::with_state(IdNamespace::Base, untouched_occupied, existing_collisions);
+
+        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs);
+        let changed_resolved_by_fid: HashMap<FileId, ResolvedFileInput> = changed_resolved
+            .into_iter()
+            .map(|r| (r.file_id, r))
+            .collect();
+
+        let mut all_resolved_inputs: Vec<ResolvedFileInput> =
+            load_untouched_files_from_db(&db, &removed_or_reextracted, &dep_extracted)?;
+        for resolved in changed_resolved_by_fid.values() {
+            all_resolved_inputs.push(resolved.clone());
+        }
+        all_resolved_inputs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let exclude_contracts: HashSet<FileId> = re_resolve_set
+            .iter()
+            .chain(deleted_fids.iter())
+            .copied()
+            .collect();
+        let preserved_contracts = load_preserved_contracts_from_db(&db, &exclude_contracts)?;
+
+        let resolution = resolve_workspace(
+            &canonical_root,
+            &packages,
+            &all_resolved_inputs,
+            Some(&re_resolve_set),
+            &opts.extra_deps,
+            Some(&preserved_contracts),
+        )?;
+        (allocator, changed_resolved_by_fid, resolution)
+    };
+
+    // Update persisted interface hash map only when interfaces changed or files were added/deleted.
+    let iface_json_to_persist = if can_use_fast_early_cutoff {
+        None
+    } else {
+        for &fid in &deleted_fids {
+            interface_hashes.remove(&fid);
+        }
+        for f in added_extracted.iter().chain(modified_extracted.iter()) {
+            interface_hashes.insert(f.file_id, f.interface_hash);
+        }
+        let iface_json_map: BTreeMap<u32, String> = interface_hashes
+            .iter()
+            .map(|(fid, h)| (fid.raw(), hex_encode(h)))
+            .collect();
+        Some(serde_json::to_string(&iface_json_map)?)
+    };
+
+    let now_secs = unix_timestamp_secs();
+    let commit_oid_str = discovery
+        .head_oid
+        .clone()
+        .unwrap_or_else(|| manifest.base_commit_oid.clone());
+
+    // Commit ALL incremental updates transactionally to `panograph.db`!
+    {
+        let tx = DbTxGuard::begin(&db)?;
+
+        // Upsert current package table only when packages may have changed.
+        if !can_use_fast_early_cutoff {
+            for pkg in &packages {
+                db.upsert_package(&PackageRecord {
+                    pkg_id: pkg.id,
+                    name: pkg.name.clone(),
+                    root_path: pkg.root_path.clone(),
+                    ecosystem: pkg.ecosystem.as_str().to_owned(),
+                    manifest_rel: pkg.manifest_rel.clone(),
+                    flags: 0,
+                })?;
+            }
+        }
+
+        // 1. Delete removed / newly-ignored files (cascades nodes, edges, contracts, unresolved).
+        for tf in &deleted_files {
+            db.delete_file_content_fts_by_id(tf.file_id)?;
+            let mut dstmt = db
+                .conn()
+                .prepare_cached("DELETE FROM files WHERE file_id = ?1")?;
+            dstmt.execute(params![i64::from(tf.file_id.raw())])?;
+        }
+
+        // 2. Update added & modified files and upsert their nodes WITHOUT deleting surviving
+        //    `NodeId`s (preserves incoming edges from untouched callers on Salsa early cutoff!).
+        for (fid, resolved) in &changed_resolved_by_fid {
+            let meta = changed_meta_by_fid[fid];
+            db.upsert_file(&FileRecord {
+                file_id: meta.file_id,
+                path: meta.extracted.rel_path.clone(),
+                pkg_id: meta.pkg_id,
+                content_hash: meta.extracted.content_hash.to_vec(),
+                git_blob_oid: None,
+                language: resolved.lang_code,
+                size: meta.size,
+                modified_at: meta.modified_at,
+                indexed_at: now_secs,
+                node_count: u32::try_from(resolved.nodes.len()).unwrap_or(u32::MAX),
+                flags: 0,
+                errors: if meta.extracted.warnings.is_empty() {
+                    None
+                } else {
+                    Some(meta.extracted.warnings.join("\n"))
+                },
+                scip_doc_hash: None,
+            })?;
+
+            let new_nids: HashSet<u32> = resolved.nodes.iter().map(|n| n.nid.raw()).collect();
+            let mut old_nids = Vec::new();
+            {
+                let mut stmt = db
+                    .conn()
+                    .prepare_cached("SELECT nid FROM nodes WHERE file_id = ?1")?;
+                let rows = stmt.query_map(params![i64::from(fid.raw())], |r| r.get::<_, u32>(0))?;
+                for row in rows {
+                    old_nids.push(row?);
+                }
+            }
+            if old_nids.iter().any(|n| !new_nids.contains(n)) {
+                let mut dstmt = db
+                    .conn()
+                    .prepare_cached("DELETE FROM nodes WHERE nid = ?1")?;
+                for old_nid in old_nids {
+                    if !new_nids.contains(&old_nid) {
+                        dstmt.execute(params![i64::from(old_nid)])?;
+                    }
+                }
+            }
+
+            for sym in &resolved.nodes {
+                db.upsert_node(&symbol_to_node_row(sym))?;
+            }
+
+            db.delete_file_content_fts_by_id(*fid)?;
+            insert_file_fts(&db, resolved, &meta.source_bytes)?;
+        }
+
+        // Persist updated collisions.
+        if !allocator.collisions().is_empty() {
+            let mut cstmt = db.conn().prepare_cached(
+                "INSERT OR REPLACE INTO nid_collisions (raw_hash128, nid) VALUES (?1, ?2)",
+            )?;
+            for (&raw_hash, &nid) in allocator.collisions() {
+                cstmt.execute(params![raw_hash.as_slice(), i64::from(nid.raw())])?;
+            }
+        }
+
+        // 3. Replace outgoing edges, contracts, and unresolved_refs ONLY for `re_resolve_set`.
+        {
+            let mut del_edges = db.conn().prepare_cached(
+                "DELETE FROM edges WHERE src IN (SELECT nid FROM nodes WHERE file_id = ?1)",
+            )?;
+            let mut del_contracts = db
+                .conn()
+                .prepare_cached("DELETE FROM contracts WHERE file_id = ?1")?;
+            let mut del_unres = db
+                .conn()
+                .prepare_cached("DELETE FROM unresolved_refs WHERE file_id = ?1")?;
+            for &fid in &re_resolve_set {
+                let fid_i64 = i64::from(fid.raw());
+                del_edges.execute(params![fid_i64])?;
+                del_contracts.execute(params![fid_i64])?;
+                del_unres.execute(params![fid_i64])?;
+            }
+        }
+
+        persist_resolution_outputs(&db, &resolution)?;
+
+        if ignore_fp_changed {
+            db.set_metadata("ignore_fingerprint", &new_ignore_fp_hex)?;
+            db.set_metadata("ignore_excluded_count", &walk.excluded_count.to_string())?;
+        }
+        if commit_oid_str != manifest.base_commit_oid {
+            db.set_metadata("base_commit_oid", &commit_oid_str)?;
+        }
+        if let Some(iface_json) = iface_json_to_persist.as_deref() {
+            db.set_metadata(META_INTERFACE_HASHES, iface_json)?;
+        }
+        if !should_compact_early && base_graph_path.exists() {
+            let touched_vec: Vec<u32> = touched_since_base.iter().map(|f| f.raw()).collect();
+            db.set_metadata(
+                META_DELTA_TOUCHED_FILES,
+                &serde_json::to_string(&touched_vec)?,
+            )?;
+        }
+
+        tx.commit()?;
+    }
+
+    fs::create_dir_all(&snapshots_dir)?;
+
+    // Try incremental `delta.cg` unless compaction threshold was exceeded or base is missing.
+    if !should_compact_early && base_graph_path.exists() {
+        let base_snap = match opened_base_snap {
+            Some(snap) => snap,
+            None => CgSnapshot::open_fast(&base_graph_path)?,
+        };
+        let next_delta_seq = manifest.delta_seq.saturating_add(1);
+        let (delta, _plan) =
+            build_cumulative_delta(&base_snap, &db, &touched_since_base, next_delta_seq)?;
+        let delta_bytes = delta.to_bytes()?;
+
+        if delta_bytes.len() <= MAX_DELTA_BYTES {
+            let delta_filename = format!("delta.{}.{}.cg", manifest.epoch, next_delta_seq);
+            let delta_path = snapshots_dir.join(&delta_filename);
+            DeltaGraph::write_serialized_atomic(&delta_bytes, &delta_path)?;
+
+            let new_manifest = CurrentManifest {
+                version_envelope: current_env,
+                repo_fingerprint: manifest.repo_fingerprint.clone(),
+                base_commit_oid: commit_oid_str,
+                epoch: manifest.epoch,
+                nonce: manifest.nonce,
+                delta_seq: next_delta_seq,
+                db_wal_gen: manifest.db_wal_gen.saturating_add(1),
+            };
+            new_manifest.write_atomic(&manifest_path)?;
+
+            return Ok(SyncReport {
+                mode: SyncMode::IncrementalDelta,
+                epoch: new_manifest.epoch,
+                delta_seq: next_delta_seq,
+                added_files: added_extracted.len(),
+                modified_files: modified_extracted.len(),
+                deleted_files: deleted_files.len(),
+                early_cutoff_files: dirty_plan.early_cutoff_files.len(),
+                re_resolved_files: dirty_plan.re_resolve_files.len(),
+                ignore_fingerprint_changed: ignore_fp_changed,
+                delta_bytes: delta_bytes.len(),
+                gc_removed_count: 0,
+                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+        }
+    }
+
+    // Compaction path: compile immutable `graph.<epoch+1>.cg`, flip manifest, GC `< epoch - 1`.
+    let new_epoch = manifest.epoch.saturating_add(1);
+    let new_nonce = derive_snapshot_nonce(new_epoch, &discovery.repo_fingerprint, &new_ignore_fp);
+    let commit_oid_20 = parse_commit_oid_20(&commit_oid_str);
+    let snap_input = db.export_snapshot_input(
+        new_epoch,
+        new_nonce,
+        discovery.repo_fingerprint,
+        commit_oid_20,
+    )?;
+    let new_graph_path = snapshots_dir.join(format!("graph.{new_epoch}.cg"));
+    let _header = CgSnapshotBuilder::write_atomic(&snap_input, &new_graph_path)?;
+    let _verified = CgSnapshot::open(&new_graph_path)?;
+
+    db.set_metadata(META_DELTA_TOUCHED_FILES, "[]")?;
+
+    let new_manifest = CurrentManifest {
+        version_envelope: current_env,
+        repo_fingerprint: manifest.repo_fingerprint.clone(),
+        base_commit_oid: commit_oid_str,
+        epoch: new_epoch,
+        nonce: new_nonce,
+        delta_seq: 0,
+        db_wal_gen: manifest.db_wal_gen.saturating_add(1),
+    };
+    new_manifest.write_atomic(&manifest_path)?;
+
+    let gc_removed = gc_old_snapshots(&panograph_dir, new_epoch)?;
+
+    Ok(SyncReport {
+        mode: SyncMode::Compacted,
+        epoch: new_epoch,
+        delta_seq: 0,
+        added_files: added_extracted.len(),
+        modified_files: modified_extracted.len(),
+        deleted_files: deleted_files.len(),
+        early_cutoff_files: dirty_plan.early_cutoff_files.len(),
+        re_resolved_files: dirty_plan.re_resolve_files.len(),
+        ignore_fingerprint_changed: ignore_fp_changed,
+        delta_bytes: 0,
+        gc_removed_count: gc_removed.len(),
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// Synchronize a linked git worktree against the main checkout's immutable snapshot:
+/// - Hardlinks main's `graph.<epoch>.cg` into `<wt>/.panograph/base/graph.<epoch>.cg` (never
+///   mutates `main_root`).
+/// - Extracts and resolves ONLY files changed or added relative to main using
+///   [`NodeIdAllocator::new_overlay()`] (Bit-31 `NodeId` namespace!).
+/// - Tombstones base `NodeId`s of modified/deleted files and re-wires live base callers onto
+///   matching overlay symbols.
+/// - Atomically writes `<wt>/.panograph/overlay.cg` and `<wt>/.panograph/worktree.manifest`.
+pub fn sync_worktree_overlay(
+    wt_root: &Path,
+    main_root: &Path,
+    config: &EffectiveConfig,
+) -> Result<OverlayReport> {
+    let started = Instant::now();
+    let canonical_wt = fs::canonicalize(wt_root)?;
+    let canonical_main = fs::canonicalize(main_root)?;
+
+    let main_pano = canonical_main.join(".panograph");
+    let wt_pano = canonical_wt.join(".panograph");
+    fs::create_dir_all(&wt_pano)?;
+
+    // Acquire write lock strictly on the worktree directory (main stays 100% read-only!).
+    let _wt_lock = WriteLock::acquire(&wt_pano)?;
+
+    let main_manifest = CurrentManifest::read_from(&main_pano.join(CURRENT_MANIFEST_FILE))?;
+    let pinned_base_path = pin_worktree_base(&main_pano, &wt_pano, main_manifest.epoch)?;
+    let base_snap = CgSnapshot::open_fast(&pinned_base_path)?;
+
+    // Open main's `panograph.db` strictly read-only.
+    let main_db = open_db_ro(&main_pano.join("panograph.db"), &RoOpenOptions::default())?;
+
+    // Discover worktree checkout and single-pass filtered walk of supported worktree files.
+    let wt_discovery = discover_repo(&canonical_wt)?;
+    let ignore_opts = IgnoreStackOptions::from_effective_config(config);
+    let (_ignore_stack, walk) = IgnoreStack::build_and_walk_filtered(
+        &canonical_wt,
+        wt_discovery.common_dir(),
+        ignore_opts,
+        is_supported_path,
+    )?;
+
+    // Read main's tracked file metadata from read-only `main_db`.
+    struct MainTracked {
+        file_id: FileId,
+        pkg_id: PackageId,
+        language: u8,
+        content_hash: Vec<u8>,
+        size: i64,
+        modified_at: i64,
+    }
+    let mut main_files: HashMap<String, MainTracked> = HashMap::new();
+    let mut occupied_fids: HashSet<u32> = HashSet::new();
+    {
+        let mut stmt = main_db.conn().prepare_cached(
+            "SELECT file_id, path, pkg_id, language, content_hash, size, modified_at FROM files",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                MainTracked {
+                    file_id: FileId(r.get::<_, u32>(0)?),
+                    pkg_id: PackageId(r.get::<_, u32>(2)?),
+                    language: r.get::<_, u8>(3)?,
+                    content_hash: r.get::<_, Vec<u8>>(4)?,
+                    size: r.get::<_, i64>(5)?,
+                    modified_at: r.get::<_, i64>(6)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (path, info) = row?;
+            occupied_fids.insert(info.file_id.raw());
+            main_files.insert(path, info);
+        }
+    }
+
+    let walked_set: HashSet<&str> = walk.files.iter().map(String::as_str).collect();
+    let mut wt_deleted_fids: HashSet<FileId> = HashSet::new();
+    for (path, info) in &main_files {
+        if !walked_set.contains(path.as_str()) {
+            wt_deleted_fids.insert(info.file_id);
+        }
+    }
+
+    // Reuse main's persisted packages from `main_db` (zero extra disk walk!) unless DB is empty.
+    let packages = {
+        let cached = load_packages_from_db(&main_db)?;
+        if cached.is_empty() {
+            normalize_packages(&canonical_wt, discover_packages(&canonical_wt)?)
+        } else {
+            cached
+        }
+    };
+
+    // Pre-filter by `is_supported_path` BEFORE `fs::metadata` / `fs::read`, then stat + hash
+    // supported files in parallel via `rayon`!
+    enum WtScanOutcome {
+        Unchanged,
+        Modified(String, FileId, Vec<u8>),
+        Added(String, Vec<u8>),
+    }
+    let supported_wt_paths: Vec<&str> = walk
+        .files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_supported_path(p))
+        .collect();
+
+    let scan_outcomes: Vec<WtScanOutcome> = supported_wt_paths
+        .par_iter()
+        .map(|&rel_path| {
+            let abs = canonical_wt.join(rel_path);
+            let Ok(meta) = fs::metadata(&abs) else {
+                return WtScanOutcome::Unchanged;
+            };
+            if !meta.is_file() {
+                return WtScanOutcome::Unchanged;
+            }
+            let mtime_ns = metadata_mtime_ns(&meta);
+            let file_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            match main_files.get(rel_path) {
+                Some(info) => {
+                    if mtime_ns == info.modified_at && file_size == info.size {
+                        return WtScanOutcome::Unchanged;
+                    }
+                    let Ok(bytes) = fs::read(&abs) else {
+                        return WtScanOutcome::Unchanged;
+                    };
+                    if file_size != info.size
+                        || blake3::hash(&bytes).as_bytes().as_slice() != info.content_hash.as_slice()
+                    {
+                        WtScanOutcome::Modified(rel_path.to_owned(), info.file_id, bytes)
+                    } else {
+                        WtScanOutcome::Unchanged
+                    }
+                }
+                None => {
+                    let Ok(bytes) = fs::read(&abs) else {
+                        return WtScanOutcome::Unchanged;
+                    };
+                    WtScanOutcome::Added(rel_path.to_owned(), bytes)
+                }
+            }
+        })
+        .collect();
+
+    let mut wt_changed_raw: Vec<(String, FileId, Vec<u8>)> = Vec::new();
+    let mut wt_modified_fids: HashSet<FileId> = HashSet::new();
+    for outcome in scan_outcomes {
+        match outcome {
+            WtScanOutcome::Unchanged => {}
+            WtScanOutcome::Modified(rel_path, fid, bytes) => {
+                wt_modified_fids.insert(fid);
+                wt_changed_raw.push((rel_path, fid, bytes));
+            }
+            WtScanOutcome::Added(rel_path, bytes) => {
+                let fid = deterministic_file_id(&rel_path, &occupied_fids);
+                occupied_fids.insert(fid.raw());
+                wt_changed_raw.push((rel_path, fid, bytes));
+            }
+        }
+    }
+
+    // Extract ONLY changed/added worktree files in parallel!
+    let wt_extracted: Vec<(FileId, PackageId, ExtractedFile)> = wt_changed_raw
+        .into_par_iter()
+        .filter_map(|(rel_path, fid, bytes)| {
+            let ext = extract_file(&rel_path, &bytes).ok()?;
+            let pkg_id = assign_package_id(&packages, &ext.rel_path);
+            Some((fid, pkg_id, ext))
+        })
+        .collect();
+
+    // Allocate Bit-31 overlay `NodeId`s via `NodeIdAllocator::new_overlay()`.
+    let mut overlay_alloc = NodeIdAllocator::new_overlay();
+    let alloc_slices: Vec<(FileId, PackageId, &ExtractedFile)> = wt_extracted
+        .iter()
+        .map(|(fid, pkg, ext)| (*fid, *pkg, ext))
+        .collect();
+    let overlay_files = allocate_files_symbols(&mut overlay_alloc, &alloc_slices);
+
+    let overlay_fids: HashSet<FileId> = overlay_files.iter().map(|f| f.file_id).collect();
+    let tombstoned_file_ids: HashSet<FileId> = wt_deleted_fids
+        .union(&wt_modified_fids)
+        .copied()
+        .collect();
+
+    // O(dirty) resolution of worktree-changed files against mmap `base_snap` + targeted
+    // `main_db` lookups (zero full-repo SQLite scan!).
+    let tracked_meta: HashMap<FileId, (&str, PackageId, u8)> = main_files
+        .iter()
+        .map(|(path, info)| (info.file_id, (path.as_str(), info.pkg_id, info.language)))
+        .collect();
+    let (mut combined_files, preserved_contracts) = load_snapshot_slice_for_dirty_files(
+        &canonical_wt,
+        &main_db,
+        &base_snap,
+        None,
+        &packages,
+        &tracked_meta,
+        &overlay_files,
+        &tombstoned_file_ids,
+        &[],
+    )?;
+    combined_files.extend(overlay_files.iter().cloned());
+    combined_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let resolution = resolve_workspace(
+        &canonical_wt,
+        &packages,
+        &combined_files,
+        Some(&overlay_fids),
+        &[],
+        Some(&preserved_contracts),
+    )?;
+
+    // Determine next `overlay_seq`.
+    let wt_manifest_path = wt_pano.join(WORKTREE_MANIFEST_FILE);
+    let prev_seq = if wt_manifest_path.exists() {
+        WorktreeManifest::read_from(&wt_manifest_path)
+            .map(|m| m.overlay_seq)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let next_seq = prev_seq.saturating_add(1);
+
+    // Build Bit-31 `DeltaGraph` overlay!
+    let mut builder =
+        DeltaGraphBuilder::new_overlay(main_manifest.epoch, main_manifest.nonce, next_seq);
+
+    // Map `(file_id, kind, qualified_name, arity) -> overlay NodeId` to re-wire surviving base callers.
+    let mut overlay_sym_lookup: HashMap<(FileId, NodeKind, String, u8), NodeId> = HashMap::new();
+    let mut overlay_node_count = 0usize;
+    for file in &overlay_files {
+        for sym in &file.nodes {
+            debug_assert!(sym.nid.is_overlay(), "worktree overlay node must have Bit-31 set");
+            builder.add_node(sym.to_node_record());
+            overlay_node_count += 1;
+            overlay_sym_lookup.insert(
+                (sym.file_id, sym.kind, sym.qualified_name.clone(), sym.arity),
+                sym.nid,
+            );
+        }
+    }
+
+    // Zero-alloc scan of base `file_id` column: materialize ONLY tombstoned base nodes!
+    let mut tombstoned_nids: HashSet<NodeId> = HashSet::new();
+    let mut base_to_overlay_rewire: Vec<(NodeId, NodeId)> = Vec::new();
+    for base_node in base_snap.node_records_matching_files(|fid| tombstoned_file_ids.contains(&fid)) {
+        builder.tombstone(base_node.nid);
+        tombstoned_nids.insert(base_node.nid);
+        if let Some(&new_overlay_nid) = overlay_sym_lookup.get(&(
+            base_node.file_id,
+            base_node.kind,
+            base_node.qualified_name.clone(),
+            base_node.arity,
+        )) {
+            base_to_overlay_rewire.push((base_node.nid, new_overlay_nid));
+        }
+    }
+
+    let mut overlay_edge_count = 0usize;
+    for edge in &resolution.edges {
+        if tombstoned_nids.contains(&edge.src) || tombstoned_nids.contains(&edge.dst) {
+            continue;
+        }
+        builder.add_edge(CsrEdgeInput {
+            src: edge.src,
+            dst: edge.dst,
+            kind: edge.kind,
+            flags: edge.flags,
+            callsite_line: edge.callsite_line,
+        });
+        overlay_edge_count += 1;
+    }
+
+    // Re-wire surviving base callers (`a -> old_base_nid` becomes `a -> new_overlay_nid`).
+    for (old_base_nid, new_overlay_nid) in base_to_overlay_rewire {
+        for rev in base_snap.reverse_neighbors(old_base_nid) {
+            let caller = rev.peer;
+            if !tombstoned_nids.contains(&caller) {
+                builder.add_edge(CsrEdgeInput {
+                    src: caller,
+                    dst: new_overlay_nid,
+                    kind: rev.kind,
+                    flags: rev.flags,
+                    callsite_line: rev.callsite_line,
+                });
+                overlay_edge_count += 1;
+            }
+        }
+    }
+
+    let overlay_graph = builder.build();
+    let overlay_path = wt_pano.join("overlay.cg");
+    overlay_graph.write_atomic(&overlay_path)?;
+
+    let wt_manifest = WorktreeManifest {
+        base_epoch: main_manifest.epoch,
+        base_nonce: main_manifest.nonce,
+        overlay_seq: next_seq,
+        repo_fingerprint: main_manifest.repo_fingerprint.clone(),
+        base_commit_oid: wt_discovery
+            .head_oid
+            .unwrap_or_else(|| main_manifest.base_commit_oid.clone()),
+        pinned_base_rel: format!("base/graph.{}.cg", main_manifest.epoch),
+    };
+    wt_manifest.write_atomic(&wt_manifest_path)?;
+
+    Ok(OverlayReport {
+        worktree_root: canonical_wt,
+        main_root: canonical_main,
+        base_epoch: main_manifest.epoch,
+        base_nonce: main_manifest.nonce,
+        overlay_seq: next_seq,
+        changed_files: overlay_files.len(),
+        deleted_files: wt_deleted_fids.len(),
+        overlay_nodes: overlay_node_count,
+        overlay_edges: overlay_edge_count,
+        tombstoned_nodes: tombstoned_nids.len(),
+        pinned_base_path,
+        overlay_path,
+        elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+/// Open the active [`StackedGraph`] for a main checkout (`current.manifest` + optional `delta.cg`)
+/// or a linked worktree (`worktree.manifest` + pinned `base/graph.<epoch>.cg` + `overlay.cg`).
+pub fn open_stacked_graph(repo_or_wt_root: &Path) -> Result<StackedGraph> {
+    let pano_dir = repo_or_wt_root.join(".panograph");
+    let wt_manifest_path = pano_dir.join(WORKTREE_MANIFEST_FILE);
+    if wt_manifest_path.exists() {
+        let wt_manifest = WorktreeManifest::read_from(&wt_manifest_path)?;
+        let base_path = pano_dir.join(&wt_manifest.pinned_base_rel);
+        let base = CgSnapshot::open(&base_path)?;
+        let overlay_path = pano_dir.join("overlay.cg");
+        let overlay = if overlay_path.exists() {
+            Some(DeltaGraph::open(&overlay_path)?)
+        } else {
+            None
+        };
+        return Ok(StackedGraph::new(base, None, overlay)?);
+    }
+
+    let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);
+    if !manifest_path.exists() {
+        return Err(ResolveError::InvalidState(format!(
+            "no panograph manifest found in {}",
+            pano_dir.display()
+        )));
+    }
+    let manifest = CurrentManifest::read_from(&manifest_path)?;
+    let snapshots_dir = pano_dir.join("snapshots");
+    let base = CgSnapshot::open(&snapshots_dir.join(manifest.base_graph_filename()))?;
+    let delta = match manifest.delta_graph_filename() {
+        Some(name) => Some(DeltaGraph::open(&snapshots_dir.join(name))?),
+        None => None,
+    };
+    Ok(StackedGraph::new(base, delta, None)?)
+}
+
+// ============================================================================
+// Internal Helpers
+// ============================================================================
+
+struct DbTxGuard<'a> {
+    db: &'a PanoDb,
+    committed: bool,
+}
+
+impl<'a> DbTxGuard<'a> {
+    fn begin(db: &'a PanoDb) -> Result<Self> {
+        db.conn().execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self {
+            db,
+            committed: false,
+        })
+    }
+
+    fn commit(mut self) -> Result<()> {
+        self.db.conn().execute_batch("COMMIT")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for DbTxGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.db.conn().execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn normalize_packages(
+    repo_root: &Path,
+    mut discovered: Vec<DiscoveredPackage>,
+) -> Vec<DiscoveredPackage> {
+    discovered.sort_by(|a, b| a.root_path.cmp(&b.root_path));
+    let mut out = Vec::with_capacity(discovered.len() + 1);
+
+    let has_root = discovered.first().is_some_and(|p| p.root_path.is_empty());
+    if !has_root {
+        let root_name = repo_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("root")
+            .to_owned();
+        out.push(DiscoveredPackage {
+            id: PackageId::ROOT,
+            name: root_name,
+            root_path: String::new(),
+            ecosystem: PackageEcosystem::Generic,
+            manifest_rel: String::new(),
+        });
+    }
+
+    for mut pkg in discovered {
+        let id = PackageId(out.len() as u32);
+        pkg.id = id;
+        out.push(pkg);
+    }
+
+    out
+}
+
+fn assign_package_id(packages: &[DiscoveredPackage], rel_path: &str) -> PackageId {
+    let mut best_id = PackageId::ROOT;
+    let mut best_len = 0usize;
+    for pkg in packages {
+        if pkg.root_path.is_empty() {
+            continue;
+        }
+        if (rel_path == pkg.root_path
+            || rel_path
+                .strip_prefix(&pkg.root_path)
+                .is_some_and(|rest| rest.starts_with('/')))
+            && pkg.root_path.len() > best_len
+        {
+            best_len = pkg.root_path.len();
+            best_id = pkg.id;
+        }
+    }
+    best_id
+}
+
+fn allocate_files_symbols(
+    allocator: &mut NodeIdAllocator,
+    files: &[(FileId, PackageId, &ExtractedFile)],
+) -> Vec<ResolvedFileInput> {
+    // Prepare flattened `BatchNodeInput` so collision resolution order is 100% deterministic.
+    let mut flat_inputs: Vec<BatchNodeInput<'_>> = Vec::new();
+    let mut file_ranges: Vec<(usize, usize)> = Vec::with_capacity(files.len());
+
+    for &(fid, _, ext) in files {
+        let start = flat_inputs.len();
+        for node in &ext.nodes {
+            flat_inputs.push(BatchNodeInput {
+                file_path: &ext.rel_path,
+                file_id: fid,
+                kind: node.kind,
+                qualified_name: &node.qualified_name,
+                arity: u8::try_from(node.arity).unwrap_or(255),
+                start_line: node.span.start_line,
+            });
+        }
+        file_ranges.push((start, flat_inputs.len()));
+    }
+
+    let allocated = allocator.allocate_batch(&flat_inputs);
+    let mut out = Vec::with_capacity(files.len());
+
+    for (&(fid, pkg_id, ext), (start, end)) in files.iter().zip(file_ranges) {
+        let lang_code = language_to_u8(&ext.language);
+        let mut local_key_map: HashMap<String, NodeId> = HashMap::with_capacity(ext.nodes.len());
+        let mut dedup_by_nid: BTreeMap<NodeId, AllocatedSymbol> = BTreeMap::new();
+
+        for (node, alloc) in ext.nodes.iter().zip(&allocated[start..end]) {
+            local_key_map.insert(node.local_key.clone(), alloc.id);
+            let sym = AllocatedSymbol::from_extracted(
+                node,
+                alloc.id,
+                alloc.raw_hash128,
+                fid,
+                pkg_id,
+                lang_code,
+            );
+            dedup_by_nid
+                .entry(alloc.id)
+                .and_modify(|existing| {
+                    if sym.is_exported && !existing.is_exported {
+                        *existing = sym.clone();
+                    }
+                })
+                .or_insert(sym);
+        }
+
+        let nodes: Vec<AllocatedSymbol> = dedup_by_nid.into_values().collect();
+        out.push(ResolvedFileInput::from_extracted(
+            fid,
+            pkg_id,
+            ext,
+            nodes,
+            local_key_map,
+        ));
+    }
+
+    out
+}
+
+fn symbol_to_node_row(sym: &AllocatedSymbol) -> NodeRow {
+    let decorators = if sym.decorators.is_empty() {
+        None
+    } else {
+        Some(sym.decorators.join("\0"))
+    };
+    NodeRow {
+        nid: sym.nid,
+        semantic_hash: sym.semantic_hash,
+        file_id: sym.file_id,
+        pkg_id: sym.pkg_id,
+        kind: sym.kind,
+        language: sym.lang_code,
+        flags: sym.flags,
+        arity: sym.arity,
+        start_line: sym.start_line,
+        end_line: sym.end_line,
+        start_col: sym.start_col,
+        end_col: sym.end_col,
+        sig_hash: sym.sig_hash,
+        name: sym.name.clone(),
+        qualified_name: sym.qualified_name.clone(),
+        docstring: sym.docstring.clone(),
+        signature: sym.signature.clone(),
+        decorators,
+        type_params: None,
+        return_type: None,
+    }
+}
+
+fn persist_resolution_outputs(db: &PanoDb, res: &ResolutionOutput) -> Result<()> {
+    for edge in &res.edges {
+        persist_edge(db, edge)?;
+    }
+    for c in &res.contracts {
+        db.insert_contract(c)?;
+    }
+    for u in &res.unresolved_refs {
+        db.insert_unresolved_ref(&u.to_record())?;
+    }
+    Ok(())
+}
+
+fn persist_edge(db: &PanoDb, edge: &ResolvedEdge) -> Result<()> {
+    let meta_id = match edge.meta.as_ref() {
+        Some(meta) => Some(db.intern_edge_meta(meta)?),
+        None => None,
+    };
+    db.upsert_edge(&EdgeRow {
+        src: edge.src,
+        dst: edge.dst,
+        kind: edge.kind,
+        callsite_line: edge.callsite_line,
+        col: edge.col,
+        flags: edge.flags,
+        meta_id,
+    })?;
+    Ok(())
+}
+
+fn insert_file_fts(db: &PanoDb, resolved: &ResolvedFileInput, source_bytes: &[u8]) -> Result<()> {
+    validate_repo_rel_path(&resolved.rel_path)?;
+    let imports = resolved
+        .file_facts
+        .imports
+        .iter()
+        .map(|i| i.module_path.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let split_names = resolved
+        .nodes
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let literals = resolved
+        .file_facts
+        .literals
+        .iter()
+        .map(|l| l.value.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    // Cap raw body tokens indexed in FTS to 32 KiB per file to stay compact & fast.
+    let body_preview = std::str::from_utf8(source_bytes)
+        .unwrap_or("")
+        .chars()
+        .take(8_192)
+        .collect::<String>();
+    db.insert_file_content_fts_with_id(
+        resolved.file_id,
+        &resolved.rel_path,
+        &imports,
+        &split_names,
+        &body_preview,
+        &literals,
+    )?;
+    Ok(())
+}
+
+fn load_interface_hashes_subset(
+    db: &PanoDb,
+    fids: &[FileId],
+) -> Result<HashMap<FileId, FileInterfaceHash>> {
+    let mut out = HashMap::with_capacity(fids.len());
+    let Some(raw) = db.get_metadata(META_INTERFACE_HASHES)? else {
+        return Ok(out);
+    };
+    for &fid in fids {
+        let needle = format!("\"{}\":\"", fid.raw());
+        if let Some(pos) = raw.find(&needle) {
+            let start = pos + needle.len();
+            if let Some(hex_slice) = raw.get(start..start + 64)
+                && let Some(bytes) = hex_decode(hex_slice)
+                && bytes.len() == 32
+            {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                out.insert(fid, arr);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn load_interface_hashes(db: &PanoDb) -> Result<HashMap<FileId, FileInterfaceHash>> {
+    let mut out = HashMap::new();
+    let Some(raw) = db.get_metadata(META_INTERFACE_HASHES)? else {
+        return Ok(out);
+    };
+    let parsed: BTreeMap<u32, String> = serde_json::from_str(&raw)?;
+    for (fid, hex_str) in parsed {
+        if let Some(bytes) = hex_decode(&hex_str)
+            && bytes.len() == 32
+        {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            out.insert(FileId(fid), arr);
+        }
+    }
+    Ok(out)
+}
+
+fn load_delta_touched_files(db: &PanoDb) -> Result<BTreeSet<FileId>> {
+    let mut out = BTreeSet::new();
+    let Some(raw) = db.get_metadata(META_DELTA_TOUCHED_FILES)? else {
+        return Ok(out);
+    };
+    let parsed: Vec<u32> = serde_json::from_str(&raw)?;
+    for fid in parsed {
+        out.insert(FileId(fid));
+    }
+    Ok(out)
+}
+
+type AllocatorSeedState = (HashSet<u32>, HashMap<[u8; 16], NodeId>);
+
+fn load_packages_from_db(db: &PanoDb) -> Result<Vec<DiscoveredPackage>> {
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT pkg_id, name, root_path, ecosystem, manifest_rel FROM packages ORDER BY pkg_id ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let eco_str: String = r.get(3)?;
+        let ecosystem = match eco_str.as_str() {
+            "cargo" => PackageEcosystem::Cargo,
+            "pnpm" => PackageEcosystem::Pnpm,
+            "npm" => PackageEcosystem::Npm,
+            "go" => PackageEcosystem::Go,
+            "python" => PackageEcosystem::Python,
+            _ => PackageEcosystem::Generic,
+        };
+        Ok(DiscoveredPackage {
+            id: PackageId(r.get::<_, u32>(0)?),
+            name: r.get(1)?,
+            root_path: r.get(2)?,
+            ecosystem,
+            manifest_rel: r.get(4)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// O(dirty) allocator seeding for the Salsa early-cutoff path:
+/// loads `nid_collisions` (typically 0 rows) and probes mmap `base_snap` + `prior_delta` ONLY
+/// for candidate IDs of the edited file(s)'s symbols — zero full `nodes` table scan!
+fn load_allocator_state_fast(
+    db: &PanoDb,
+    base_snap: &CgSnapshot,
+    prior_delta: Option<&DeltaGraph>,
+    alloc_inputs: &[(FileId, PackageId, &ExtractedFile)],
+    excluded_fids: &HashSet<FileId>,
+) -> Result<AllocatorSeedState> {
+    let mut collisions = HashMap::new();
+    {
+        let mut stmt = db.conn().prepare_cached(
+            "SELECT c.raw_hash128, c.nid, n.file_id FROM nid_collisions c JOIN nodes n ON c.nid = n.nid",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                NodeId(r.get::<_, u32>(1)?),
+                FileId(r.get::<_, u32>(2)?),
+            ))
+        })?;
+        for row in rows {
+            let (raw, nid, fid) = row?;
+            if !excluded_fids.contains(&fid) && raw.len() == 16 {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&raw);
+                collisions.insert(arr, nid);
+            }
+        }
+    }
+
+    let delta_added_by_nid: HashMap<NodeId, FileId> = prior_delta
+        .map(|d| d.added_nodes.iter().map(|(&nid, n)| (nid, n.file_id)).collect())
+        .unwrap_or_default();
+
+    let is_occupied_by_untouched = |cand_raw: u32| -> bool {
+        let nid = NodeId(cand_raw);
+        if let Some(&fid) = delta_added_by_nid.get(&nid) {
+            return !excluded_fids.contains(&fid);
+        }
+        if let Some(d) = prior_delta
+            && d.tombstone_nids.contains(nid.raw())
+        {
+            return false;
+        }
+        base_snap
+            .get_node(nid)
+            .is_some_and(|n| !excluded_fids.contains(&n.file_id))
+    };
+
+    let mut occupied = HashSet::new();
+    for &(fid, _pkg_id, ext) in alloc_inputs {
+        for node in &ext.nodes {
+            let arity = u8::try_from(node.arity).unwrap_or(255);
+            let h = semantic_hash_128(fid, node.kind, &node.qualified_name, arity);
+            let mut cand = candidate_node_id(&h, IdNamespace::Base).raw();
+            // Only probe linearly while hitting an untouched node (typically 0 iterations!).
+            while is_occupied_by_untouched(cand) {
+                occupied.insert(cand);
+                cand = if cand >= NodeId::BASE_MAX { 1 } else { cand + 1 };
+            }
+        }
+    }
+
+    Ok((occupied, collisions))
+}
+
+fn node_record_to_allocated_symbol(
+    rec: &NodeRecord,
+    parent_nid: Option<NodeId>,
+) -> AllocatedSymbol {
+    AllocatedSymbol {
+        nid: rec.nid,
+        semantic_hash: [0u8; 16],
+        file_id: rec.file_id,
+        pkg_id: rec.pkg_id,
+        lang_code: rec.lang,
+        flags: rec.flags,
+        arity: rec.arity,
+        sig_hash: 0,
+        local_key: rec.nid.raw().to_string(),
+        kind: rec.kind,
+        name: rec.name.clone(),
+        qualified_name: rec.qualified_name.clone(),
+        signature: None,
+        docstring: None,
+        start_line: rec.start_line,
+        end_line: rec.end_line,
+        start_col: 0,
+        end_col: 0,
+        is_exported: (rec.flags & NODE_FLAG_EXPORTED) != 0,
+        is_test: (rec.flags & NODE_FLAG_TEST) != 0,
+        parent_key: parent_nid.map(|p| p.raw().to_string()),
+        decorators: Vec::new(),
+    }
+}
+
+/// True O(dirty) snapshot slicer: builds a minimal `Vec<ResolvedFileInput>` + targeted
+/// `Vec<EmittedContract>` containing ONLY the untouched files, symbols, supertypes, members,
+/// and peer contracts reachable from `dirty_files`, reading directly from mmap `base_snap`
+/// (`FST_EXACT` + CSR) and indexed SQLite seeks — zero full-repo SQLite table scans!
+#[allow(clippy::too_many_arguments)]
+fn load_snapshot_slice_for_dirty_files(
+    repo_root: &Path,
+    db: &PanoDb,
+    base_snap: &CgSnapshot,
+    prior_delta: Option<&DeltaGraph>,
+    packages: &[DiscoveredPackage],
+    tracked_meta: &HashMap<FileId, (&str, PackageId, u8)>,
+    dirty_files: &[ResolvedFileInput],
+    excluded_fids: &HashSet<FileId>,
+    extra_deps: &[String],
+) -> Result<(Vec<ResolvedFileInput>, Vec<EmittedContract>)> {
+    let path_index = PathOnlyIndex::build(
+        packages,
+        tracked_meta
+            .iter()
+            .filter(|(fid, _)| !excluded_fids.contains(fid))
+            .map(|(&fid, &(path, _, _))| (fid, path))
+            .chain(dirty_files.iter().map(|f| (f.file_id, f.rel_path.as_str()))),
+    );
+
+    let delta_added_by_nid: HashMap<NodeId, &NodeRecord> = prior_delta
+        .map(|d| d.added_nodes.iter().map(|(&nid, n)| (nid, n)).collect())
+        .unwrap_or_default();
+
+    let is_live_untouched = |nid: NodeId, fid: FileId| -> bool {
+        if excluded_fids.contains(&fid) {
+            return false;
+        }
+        if let Some(d) = prior_delta
+            && d.tombstone_nids.contains(nid.raw())
+        {
+            return false;
+        }
+        true
+    };
+
+    let get_live_node = |nid: NodeId| -> Option<NodeRecord> {
+        if let Some(&drec) = delta_added_by_nid.get(&nid) {
+            return is_live_untouched(nid, drec.file_id).then(|| drec.clone());
+        }
+        if let Some(d) = prior_delta
+            && d.tombstone_nids.contains(nid.raw())
+        {
+            return None;
+        }
+        let rec = base_snap.get_node(nid)?;
+        is_live_untouched(nid, rec.file_id).then_some(rec)
+    };
+
+    let forward_neighbors_live = |nid: NodeId| -> Vec<(NodeId, EdgeKind, u32)> {
+        let mut out = Vec::new();
+        let replaced = prior_delta.is_some_and(|d| {
+            d.tombstone_nids.contains(nid.raw()) || d.replaced_source_nids.contains(nid.raw())
+        });
+        if !replaced {
+            for e in base_snap.forward_neighbors(nid) {
+                if prior_delta.is_none_or(|d| !d.tombstone_nids.contains(e.peer.raw())) {
+                    out.push((e.peer, e.kind, e.callsite_line));
+                }
+            }
+        }
+        if let Some(d) = prior_delta
+            && let Some(edges) = d.fwd_edges.get(&nid)
+        {
+            for e in edges {
+                if !d.tombstone_nids.contains(e.peer.raw()) {
+                    out.push((e.peer, e.kind, e.callsite_line));
+                }
+            }
+        }
+        out
+    };
+
+    let reverse_contains_parent = |nid: NodeId| -> Option<NodeId> {
+        if let Some(d) = prior_delta
+            && let Some(edges) = d.rev_edges.get(&nid)
+        {
+            for e in edges {
+                if e.kind == EdgeKind::Contains && !d.tombstone_nids.contains(e.peer.raw()) {
+                    return Some(e.peer);
+                }
+            }
+        }
+        for e in base_snap.reverse_neighbors(nid) {
+            if e.kind == EdgeKind::Contains
+                && prior_delta.is_none_or(|d| {
+                    !d.tombstone_nids.contains(e.peer.raw())
+                        && !d.replaced_source_nids.contains(e.peer.raw())
+                })
+            {
+                return Some(e.peer);
+            }
+        }
+        None
+    };
+
+    // 1. Discover directly imported `FileId`s from `dirty_files` via O(1) `PathOnlyIndex`.
+    // For Go multi-file package directory imports (`targets.len() > 8`), load ONLY the single
+    // canonical package anchor file node here and let Step 3 (`lookup_exact`) materialize the
+    // specific called symbols (avoids loading 190 sibling `.go` files on a 1-file Go edit!).
+    let mut imported_fids: HashSet<FileId> = HashSet::new();
+    let mut barrel_queue: VecDeque<(FileId, usize)> = VecDeque::new();
+    let mut enqueue_import_targets = |caller_lang: &str, caller_fid: FileId, targets: Vec<FileId>| {
+        if caller_lang == "go" && targets.len() > 8 {
+            if let Some(anchor) = crate::passes::pick_go_package_anchor(
+                &targets,
+                caller_fid,
+                |fid| tracked_meta.get(&fid).map(|&(p, _, _)| p),
+            ) && !excluded_fids.contains(&anchor)
+                && imported_fids.insert(anchor)
+            {
+                barrel_queue.push_back((anchor, 0));
+            }
+            return;
+        }
+        for tfid in targets {
+            if !excluded_fids.contains(&tfid) && imported_fids.insert(tfid) {
+                barrel_queue.push_back((tfid, 0));
+            }
+        }
+    };
+    for file in dirty_files {
+        for imp in &file.file_facts.imports {
+            if let Some(targets) = path_index.resolve_specifier(
+                &file.rel_path,
+                &file.language,
+                file.pkg_id,
+                &imp.module_path,
+            ) {
+                enqueue_import_targets(&file.language, file.file_id, targets);
+            }
+        }
+        for eref in &file.refs {
+            if eref.edge_kind != EdgeKind::Imports {
+                continue;
+            }
+            if let Some(targets) = path_index.resolve_specifier(
+                &file.rel_path,
+                &file.language,
+                file.pkg_id,
+                &eref.target_name,
+            ) {
+                enqueue_import_targets(&file.language, file.file_id, targets);
+            } else if let Some((mod_prefix, _)) = split_last_path_symbol(&eref.target_name)
+                && let Some(targets) = path_index.resolve_specifier(
+                    &file.rel_path,
+                    &file.language,
+                    file.pkg_id,
+                    mod_prefix,
+                )
+            {
+                enqueue_import_targets(&file.language, file.file_id, targets);
+            }
+        }
+    }
+
+    // 2. Chase barrel re-export chains (<= MAX_REEXPORT_DEPTH) via `base_snap` CSR `Imports`
+    // edges and load all nodes of imported files via indexed `WHERE file_id = ?1`.
+    let mut materialized_nodes: HashMap<NodeId, (NodeRecord, Option<NodeId>)> = HashMap::new();
+    let mut extra_refs_by_file: HashMap<FileId, Vec<ExtractedRef>> = HashMap::new();
+
+    {
+        let mut file_nodes_stmt = db.conn().prepare_cached(
+            "SELECT nid, file_id, pkg_id, kind, language, flags, arity, start_line, end_line, name, qualified_name
+             FROM nodes WHERE file_id = ?1",
+        )?;
+        let mut loaded_full_files: HashSet<FileId> = HashSet::new();
+        while let Some((fid, depth)) = barrel_queue.pop_front() {
+            if !loaded_full_files.insert(fid) {
+                continue;
+            }
+            let mut file_node_nid: Option<NodeId> = None;
+            let rows = file_nodes_stmt.query_map(params![i64::from(fid.raw())], |r| {
+                Ok(NodeRecord {
+                    nid: NodeId(r.get::<_, u32>(0)?),
+                    file_id: FileId(r.get::<_, u32>(1)?),
+                    pkg_id: PackageId(r.get::<_, u32>(2)?),
+                    kind: NodeKind::from_u8(r.get::<_, u8>(3)?).unwrap_or(NodeKind::Function),
+                    lang: r.get::<_, u8>(4)?,
+                    flags: r.get::<_, u32>(5)?,
+                    arity: r.get::<_, u8>(6)?,
+                    start_line: r.get::<_, u32>(7)?,
+                    end_line: r.get::<_, u32>(8)?,
+                    name: r.get::<_, String>(9)?,
+                    qualified_name: r.get::<_, String>(10)?,
+                })
+            })?;
+            for row in rows {
+                let rec = row?;
+                if rec.kind == NodeKind::File {
+                    file_node_nid = Some(rec.nid);
+                }
+                let parent = if rec.kind == NodeKind::File {
+                    None
+                } else {
+                    reverse_contains_parent(rec.nid)
+                };
+                materialized_nodes.insert(rec.nid, (rec, parent));
+            }
+
+            // If this imported file is a barrel file (`index.ts`, `lib.rs`, `__init__.py`),
+            // follow its outgoing `Imports` edges in `base_snap` so re-export chains resolve!
+            if depth < MAX_REEXPORT_DEPTH
+                && let Some(&(rel_path, _, _)) = tracked_meta.get(&fid)
+                && is_barrel_file(rel_path)
+                && let Some(fnid) = file_node_nid
+            {
+                for (peer, kind, line) in forward_neighbors_live(fnid) {
+                    if kind == EdgeKind::Imports
+                        && let Some(peer_rec) = get_live_node(peer)
+                    {
+                        let target_fid = peer_rec.file_id;
+                        if target_fid != fid
+                            && !excluded_fids.contains(&target_fid)
+                            && let Some(&(target_path, _, _)) = tracked_meta.get(&target_fid)
+                        {
+                            extra_refs_by_file.entry(fid).or_default().push(ExtractedRef {
+                                from_key: fnid.raw().to_string(),
+                                target_name: target_path.to_owned(),
+                                receiver: None,
+                                edge_kind: EdgeKind::Exports,
+                                line,
+                                col: 0,
+                                flags: EdgeFlags::NONE,
+                            });
+                            if imported_fids.insert(target_fid) {
+                                barrel_queue.push_back((target_fid, depth + 1));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Collect identifier names referenced by `dirty_files` and query mmap `base_snap.lookup_exact`!
+    // Separate type/receiver names (which need Pass 2 hierarchy + member expansion) from plain
+    // call/ref names (so high-fanout common names like `main`, `get`, `run` don't pull 200 files
+    // into Pass 2 type traversal when they are guaranteed Pass 5 ambiguous).
+    let dirty_pkgs: HashSet<PackageId> = dirty_files.iter().map(|f| f.pkg_id).collect();
+    let mut type_query_names: HashSet<String> = HashSet::new();
+    let mut plain_query_names: HashSet<String> = HashSet::new();
+    for file in dirty_files {
+        let hints = extract_file_receiver_type_hints(file);
+        for ty in hints.scoped.values().chain(hints.file_wide.values()) {
+            type_query_names.insert(ty.clone());
+        }
+        for sym in &file.nodes {
+            if sym.kind == NodeKind::Method {
+                plain_query_names.insert(sym.name.clone());
+            }
+        }
+        for eref in &file.refs {
+            if eref.edge_kind == EdgeKind::Imports || is_hard_negative_ref(eref) {
+                continue;
+            }
+            let is_type_edge = matches!(
+                eref.edge_kind,
+                EdgeKind::Extends
+                    | EdgeKind::Implements
+                    | EdgeKind::Instantiates
+                    | EdgeKind::TypeOf
+                    | EdgeKind::Returns
+            );
+            if is_type_edge {
+                type_query_names.insert(eref.target_name.clone());
+            } else {
+                plain_query_names.insert(eref.target_name.clone());
+            }
+            if let Some((_, tail)) = split_last_path_symbol(&eref.target_name) {
+                plain_query_names.insert(tail.to_owned());
+            }
+            if let Some(recv) = eref.receiver.as_deref() {
+                type_query_names.insert(recv.to_owned());
+                let clean = recv
+                    .strip_prefix("this.")
+                    .or_else(|| recv.strip_prefix("self."))
+                    .unwrap_or(recv);
+                type_query_names.insert(clean.to_owned());
+                if let Some(head) = clean.split(['.', ':']).next() {
+                    type_query_names.insert(head.to_owned());
+                }
+            }
+        }
+    }
+
+    let mut type_seeds: Vec<NodeId> = Vec::new();
+    for name in &type_query_names {
+        let hits = base_snap.lookup_exact(name);
+        for nid in hits {
+            if materialized_nodes.contains_key(&nid) {
+                type_seeds.push(nid);
+                continue;
+            }
+            if let Some(rec) = get_live_node(nid) {
+                let parent = if rec.kind == NodeKind::File {
+                    None
+                } else {
+                    reverse_contains_parent(nid)
+                };
+                if is_type_node_kind(rec.kind) {
+                    type_seeds.push(nid);
+                } else if let Some(pnid) = parent {
+                    type_seeds.push(pnid);
+                }
+                materialized_nodes.insert(nid, (rec, parent));
+            }
+        }
+    }
+
+    for name in &plain_query_names {
+        if type_query_names.contains(name) {
+            continue;
+        }
+        let hits = base_snap.lookup_exact(name);
+        let high_fanout = hits.len() > 32;
+        let mut global_kept = 0usize;
+        for nid in hits {
+            if materialized_nodes.contains_key(&nid) {
+                continue;
+            }
+            let Some(rec) = get_live_node(nid) else {
+                continue;
+            };
+            if high_fanout {
+                // Keep all same-package hits (for exact Pass 3 resolution) plus up to 16 global
+                // hits (more than enough to preserve Pass 5 ambiguity & candidate_qnames).
+                let in_dirty_pkg = dirty_pkgs.contains(&rec.pkg_id);
+                if !in_dirty_pkg {
+                    if global_kept >= 16 {
+                        continue;
+                    }
+                    global_kept += 1;
+                }
+                materialized_nodes.insert(nid, (rec, None));
+            } else {
+                let parent = if rec.kind == NodeKind::File {
+                    None
+                } else {
+                    reverse_contains_parent(nid)
+                };
+                materialized_nodes.insert(nid, (rec, parent));
+            }
+        }
+    }
+
+    if let Some(d) = prior_delta {
+        let lower_queries: HashSet<String> = type_query_names
+            .iter()
+            .chain(plain_query_names.iter())
+            .map(|q| q.to_ascii_lowercase())
+            .collect();
+        for rec in d.added_nodes.values() {
+            if !excluded_fids.contains(&rec.file_id)
+                && !materialized_nodes.contains_key(&rec.nid)
+                && lower_queries.contains(&rec.name.to_ascii_lowercase())
+            {
+                let parent = if rec.kind == NodeKind::File {
+                    None
+                } else {
+                    reverse_contains_parent(rec.nid)
+                };
+                if is_type_node_kind(rec.kind) {
+                    type_seeds.push(rec.nid);
+                }
+                materialized_nodes.insert(rec.nid, (rec.clone(), parent));
+            }
+        }
+    }
+
+    // 4. Materialize supertypes (BFS <= 4 hops) and direct `Contains` members ONLY for imported
+    // types and type/receiver seeds (never fanning out across unrelated Pass 5 flood hits!).
+    let mut type_queue: VecDeque<(NodeId, usize)> = VecDeque::new();
+    let mut visited_types: HashSet<NodeId> = HashSet::new();
+    for (&nid, (rec, _)) in &materialized_nodes {
+        if imported_fids.contains(&rec.file_id) && is_type_node_kind(rec.kind) && visited_types.insert(nid) {
+            type_queue.push_back((nid, 0));
+        }
+    }
+    for seed in type_seeds {
+        if visited_types.insert(seed) {
+            type_queue.push_back((seed, 0));
+        }
+    }
+    // Also enqueue parent types referenced by `Extends`/`Implements` inside `dirty_files`!
+    while let Some((tnid, depth)) = type_queue.pop_front() {
+        let Some(trec) = materialized_nodes
+            .get(&tnid)
+            .map(|(r, _)| r.clone())
+            .or_else(|| get_live_node(tnid))
+        else {
+            continue;
+        };
+        materialized_nodes
+            .entry(tnid)
+            .or_insert_with(|| (trec.clone(), reverse_contains_parent(tnid)));
+        if !is_type_node_kind(trec.kind) {
+            continue;
+        }
+        for (peer, kind, line) in forward_neighbors_live(tnid) {
+            match kind {
+                EdgeKind::Contains => {
+                    if !materialized_nodes.contains_key(&peer)
+                        && let Some(mrec) = get_live_node(peer)
+                    {
+                        materialized_nodes.insert(peer, (mrec, Some(tnid)));
+                    }
+                }
+                EdgeKind::Extends | EdgeKind::Implements => {
+                    if let Some(srec) = get_live_node(peer) {
+                        extra_refs_by_file
+                            .entry(trec.file_id)
+                            .or_default()
+                            .push(ExtractedRef {
+                                from_key: tnid.raw().to_string(),
+                                target_name: srec.name.clone(),
+                                receiver: None,
+                                edge_kind: kind,
+                                line,
+                                col: 0,
+                                flags: EdgeFlags::NONE,
+                            });
+                        materialized_nodes
+                            .entry(peer)
+                            .or_insert_with(|| (srec, reverse_contains_parent(peer)));
+                        if depth < 4 && visited_types.insert(peer) {
+                            type_queue.push_back((peer, depth + 1));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 5. Targeted Pass 4 contracts: evaluate `ContractEngine` ONLY on `dirty_files` first;
+    // only query SQLite `contracts` for the contract_types actually emitted by `dirty_files`!
+    let mut targeted_contracts: Vec<EmittedContract> = Vec::new();
+    {
+        let deps = discover_dependencies(repo_root, packages, dirty_files, extra_deps);
+        let mut engine = ContractEngine::with_defaults()?;
+        let _ = engine.load_project_packs(repo_root)?;
+        let dirty_facts: Vec<FileFacts> =
+            dirty_files.iter().map(|f| f.file_facts.clone()).collect();
+        let dirty_eval = engine.evaluate(&dirty_facts, &deps);
+        if !dirty_eval.contracts.is_empty() {
+            // Query exact `(contract_type, key)` via `idx_contracts_type` for exact-key contract
+            // kinds (`Env`, `Topic`, `Ws`, `GraphQl`, `Temporal`, `OpenApi`, `Table`, `Migration`);
+            // scan by `contract_type` only for wildcard/parameterized kinds (`Http`, `Grpc`).
+            let mut wildcard_types: BTreeSet<u8> = BTreeSet::new();
+            let mut exact_pairs: BTreeSet<(u8, String)> = BTreeSet::new();
+            for c in &dirty_eval.contracts {
+                match c.contract_type {
+                    ContractKind::Http | ContractKind::Grpc => {
+                        wildcard_types.insert(c.contract_type as u8);
+                    }
+                    ContractKind::Table => {
+                        exact_pairs.insert((ContractKind::Table as u8, c.key.clone()));
+                        exact_pairs.insert((ContractKind::Migration as u8, c.key.clone()));
+                    }
+                    ContractKind::Migration => {
+                        exact_pairs.insert((ContractKind::Migration as u8, c.key.clone()));
+                        exact_pairs.insert((ContractKind::Table as u8, c.key.clone()));
+                    }
+                    other => {
+                        exact_pairs.insert((other as u8, c.key.clone()));
+                    }
+                }
+            }
+
+            let parse_contract_row =
+                |r: &rusqlite::Row<'_>| -> rusqlite::Result<(EmittedContract, Option<NodeId>)> {
+                    let fid = FileId(r.get::<_, u32>(0)?);
+                    let ctype =
+                        ContractKind::from_u8(r.get::<_, u8>(1)?).unwrap_or(ContractKind::Http);
+                    let key: String = r.get(2)?;
+                    let role =
+                        ContractRole::from_u8(r.get::<_, u8>(3)?).unwrap_or(ContractRole::Producer);
+                    let seq_order: Option<i64> = r.get(4)?;
+                    let line: u32 = r.get(5)?;
+                    let source_tag: Option<String> = r.get(6)?;
+                    let meta_json: Option<String> = r.get(7)?;
+                    let nid: Option<u32> = r.get(8)?;
+                    let symbol_name = meta_json
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                        .and_then(|v| {
+                            v.get("symbol_name")
+                                .and_then(|s| s.as_str())
+                                .map(str::to_owned)
+                        });
+                    Ok((
+                        EmittedContract {
+                            file_id: fid,
+                            contract_type: ctype,
+                            key,
+                            role,
+                            seq_order: seq_order.and_then(|s| u32::try_from(s).ok()),
+                            line,
+                            symbol_name,
+                            framework_id: source_tag.unwrap_or_else(|| "persisted".to_owned()),
+                        },
+                        nid.map(NodeId),
+                    ))
+                };
+
+            let mut peer_contract_fids: HashSet<FileId> = HashSet::new();
+            let mut raw_peers: Vec<(EmittedContract, Option<NodeId>)> = Vec::new();
+            if !exact_pairs.is_empty() {
+                let mut estmt = db.conn().prepare_cached(
+                    "SELECT file_id, contract_type, key, role, seq_order, line, source_tag, meta_json, nid
+                     FROM contracts WHERE contract_type = ?1 AND key = ?2",
+                )?;
+                for (ct, key) in &exact_pairs {
+                    let rows = estmt.query_map(params![i64::from(*ct), key], parse_contract_row)?;
+                    for row in rows {
+                        raw_peers.push(row?);
+                    }
+                }
+            }
+            if !wildcard_types.is_empty() {
+                let mut cstmt = db.conn().prepare_cached(
+                    "SELECT file_id, contract_type, key, role, seq_order, line, source_tag, meta_json, nid
+                     FROM contracts WHERE contract_type = ?1",
+                )?;
+                for ct in wildcard_types {
+                    let rows = cstmt.query_map(params![i64::from(ct)], parse_contract_row)?;
+                    for row in rows {
+                        raw_peers.push(row?);
+                    }
+                }
+            }
+            for (contract, opt_nid) in raw_peers {
+                if excluded_fids.contains(&contract.file_id) {
+                    continue;
+                }
+                peer_contract_fids.insert(contract.file_id);
+                if let Some(cnid) = opt_nid
+                    && !materialized_nodes.contains_key(&cnid)
+                    && let Some(rec) = get_live_node(cnid)
+                {
+                    let parent = if rec.kind == NodeKind::File {
+                        None
+                    } else {
+                        reverse_contains_parent(cnid)
+                    };
+                    materialized_nodes.insert(cnid, (rec, parent));
+                }
+                targeted_contracts.push(contract);
+            }
+            // Ensure each peer contract file has its `NodeKind::File` node materialized for
+            // `resolve_contract_node` fallback.
+            if !peer_contract_fids.is_empty() {
+                let mut fstmt = db.conn().prepare_cached(
+                    "SELECT nid, file_id, pkg_id, kind, language, flags, arity, start_line, end_line, name, qualified_name
+                     FROM nodes WHERE file_id = ?1 AND kind = 0 LIMIT 1",
+                )?;
+                for pfid in peer_contract_fids {
+                    let mut rows = fstmt.query_map(params![i64::from(pfid.raw())], |r| {
+                        Ok(NodeRecord {
+                            nid: NodeId(r.get::<_, u32>(0)?),
+                            file_id: FileId(r.get::<_, u32>(1)?),
+                            pkg_id: PackageId(r.get::<_, u32>(2)?),
+                            kind: NodeKind::File,
+                            lang: r.get::<_, u8>(4)?,
+                            flags: r.get::<_, u32>(5)?,
+                            arity: r.get::<_, u8>(6)?,
+                            start_line: r.get::<_, u32>(7)?,
+                            end_line: r.get::<_, u32>(8)?,
+                            name: r.get::<_, String>(9)?,
+                            qualified_name: r.get::<_, String>(10)?,
+                        })
+                    })?;
+                    if let Some(Ok(rec)) = rows.next() {
+                        materialized_nodes.entry(rec.nid).or_insert((rec, None));
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Group materialized untouched nodes by `FileId` into minimal `Vec<ResolvedFileInput>`.
+    let mut nodes_by_file: HashMap<FileId, Vec<AllocatedSymbol>> = HashMap::new();
+    for (_nid, (rec, parent)) in materialized_nodes {
+        let sym = node_record_to_allocated_symbol(&rec, parent);
+        nodes_by_file.entry(rec.file_id).or_default().push(sym);
+    }
+
+    let mut out = Vec::with_capacity(nodes_by_file.len());
+    for (fid, mut syms) in nodes_by_file {
+        let Some(&(rel_path, pkg_id, lang_code)) = tracked_meta.get(&fid) else {
+            continue;
+        };
+        syms.sort_by_key(|s| s.nid);
+        let local_key_map: HashMap<String, NodeId> = syms
+            .iter()
+            .map(|s| (s.local_key.clone(), s.nid))
+            .collect();
+        let is_test_file = is_test_rel_path(rel_path) || syms.iter().any(|s| s.is_test);
+        let refs = extra_refs_by_file.remove(&fid).unwrap_or_default();
+        let lang_str = language_from_u8(lang_code);
+        out.push(ResolvedFileInput {
+            file_id: fid,
+            pkg_id,
+            rel_path: rel_path.to_owned(),
+            language: lang_str.to_owned(),
+            lang_code,
+            is_test_file,
+            nodes: syms,
+            local_key_map,
+            refs,
+            file_facts: FileFacts::new(fid, rel_path.to_owned(), lang_str),
+        });
+    }
+
+    Ok((out, targeted_contracts))
+}
+
+fn load_allocator_state_excluding(
+    db: &PanoDb,
+    excluded_fids: &HashSet<FileId>,
+) -> Result<AllocatorSeedState> {
+    let mut occupied = HashSet::new();
+    {
+        let mut stmt = db.conn().prepare("SELECT nid, file_id FROM nodes")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, FileId(r.get::<_, u32>(1)?))))?;
+        for row in rows {
+            let (nid, fid) = row?;
+            if !excluded_fids.contains(&fid) {
+                occupied.insert(nid);
+            }
+        }
+    }
+
+    let mut collisions = HashMap::new();
+    {
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT c.raw_hash128, c.nid, n.file_id FROM nid_collisions c JOIN nodes n ON c.nid = n.nid")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Vec<u8>>(0)?,
+                NodeId(r.get::<_, u32>(1)?),
+                FileId(r.get::<_, u32>(2)?),
+            ))
+        })?;
+        for row in rows {
+            let (raw, nid, fid) = row?;
+            if !excluded_fids.contains(&fid) && raw.len() == 16 {
+                let mut arr = [0u8; 16];
+                arr.copy_from_slice(&raw);
+                collisions.insert(arr, nid);
+            }
+        }
+    }
+
+    Ok((occupied, collisions))
+}
+
+fn load_untouched_files_from_db(
+    db: &PanoDb,
+    excluded_fids: &HashSet<FileId>,
+    dep_reextracted: &HashMap<FileId, (PackageId, ExtractedFile)>,
+) -> Result<Vec<ResolvedFileInput>> {
+    let conn = db.conn();
+
+    // Load parent containment map (`child_nid -> parent_nid`) for untouched nodes.
+    let mut parent_by_child: HashMap<NodeId, NodeId> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT src, dst FROM edges WHERE kind = 0")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((NodeId(r.get::<_, u32>(0)?), NodeId(r.get::<_, u32>(1)?)))
+        })?;
+        for row in rows {
+            let (src, dst) = row?;
+            parent_by_child.entry(dst).or_insert(src);
+        }
+    }
+
+    // Load `Extends`/`Implements` edges (`kind IN (4, 5)`) so Pass 2 hierarchy across untouched
+    // base types stays intact during incremental & worktree overlay resolution!
+    let mut hierarchy_refs_by_file: HashMap<FileId, Vec<ExtractedRef>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT e.src, src_n.file_id, dst_n.name, e.kind, e.callsite_line
+             FROM edges e
+             JOIN nodes src_n ON e.src = src_n.nid
+             JOIN nodes dst_n ON e.dst = dst_n.nid
+             WHERE e.kind IN (4, 5)",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                NodeId(r.get::<_, u32>(0)?),
+                FileId(r.get::<_, u32>(1)?),
+                r.get::<_, String>(2)?,
+                r.get::<_, u8>(3)?,
+                r.get::<_, u32>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (src, fid, dst_name, kind_u8, line) = row?;
+            if excluded_fids.contains(&fid) {
+                continue;
+            }
+            if let Some(kind) = EdgeKind::from_u8(kind_u8) {
+                hierarchy_refs_by_file
+                    .entry(fid)
+                    .or_default()
+                    .push(ExtractedRef {
+                        from_key: src.raw().to_string(),
+                        target_name: dst_name,
+                        receiver: None,
+                        edge_kind: kind,
+                        line,
+                        col: 0,
+                        flags: EdgeFlags::NONE,
+                    });
+            }
+        }
+    }
+
+    // Load files metadata.
+    let mut file_meta: Vec<(FileId, String, PackageId, u8)> = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT file_id, path, pkg_id, language FROM files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                FileId(r.get::<_, u32>(0)?),
+                r.get::<_, String>(1)?,
+                PackageId(r.get::<_, u32>(2)?),
+                r.get::<_, u8>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let entry = row?;
+            if !excluded_fids.contains(&entry.0) {
+                file_meta.push(entry);
+            }
+        }
+    }
+
+    // Group nodes by `FileId`.
+    let mut nodes_by_file: HashMap<FileId, Vec<AllocatedSymbol>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT nid, semantic_hash, file_id, pkg_id, kind, language, flags, arity,
+                    start_line, end_line, start_col, end_col, sig_hash,
+                    name, qualified_name, docstring, signature, decorators
+             FROM nodes",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let fid = FileId(r.get::<_, u32>(2)?);
+            let nid = NodeId(r.get::<_, u32>(0)?);
+            let raw_hash: Vec<u8> = r.get(1)?;
+            let mut sem_hash = [0u8; 16];
+            if raw_hash.len() == 16 {
+                sem_hash.copy_from_slice(&raw_hash);
+            }
+            let flags = r.get::<_, u32>(6)?;
+            let decorators_raw: Option<String> = r.get(17)?;
+            let decorators = decorators_raw
+                .map(|s| s.split('\0').filter(|d| !d.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default();
+            Ok(AllocatedSymbol {
+                nid,
+                semantic_hash: sem_hash,
+                file_id: fid,
+                pkg_id: PackageId(r.get::<_, u32>(3)?),
+                lang_code: r.get::<_, u8>(5)?,
+                flags,
+                arity: r.get::<_, u8>(7)?,
+                sig_hash: r.get::<_, i64>(12)? as u64,
+                local_key: nid.raw().to_string(),
+                kind: NodeKind::from_u8(r.get::<_, u8>(4)?).unwrap_or(NodeKind::Function),
+                name: r.get::<_, String>(13)?,
+                qualified_name: r.get::<_, String>(14)?,
+                docstring: r.get(15)?,
+                signature: r.get(16)?,
+                start_line: r.get::<_, u32>(8)?,
+                end_line: r.get::<_, u32>(9)?,
+                start_col: r.get::<_, u16>(10)?,
+                end_col: r.get::<_, u16>(11)?,
+                is_exported: (flags & NODE_FLAG_EXPORTED) != 0,
+                is_test: (flags & NODE_FLAG_TEST) != 0,
+                parent_key: parent_by_child.get(&nid).map(|p| p.raw().to_string()),
+                decorators,
+            })
+        })?;
+        for row in rows {
+            let sym = row?;
+            if !excluded_fids.contains(&sym.file_id) {
+                nodes_by_file.entry(sym.file_id).or_default().push(sym);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(file_meta.len());
+    for (fid, rel_path, pkg_id, lang_code) in file_meta {
+        let mut syms = nodes_by_file.remove(&fid).unwrap_or_default();
+        syms.sort_by_key(|s| s.nid);
+
+        if let Some((_, ext)) = dep_reextracted.get(&fid) {
+            // Re-extracted 1-hop dependent file: match its fresh `ExtractedNode.local_key`s to
+            // its existing persisted `NodeId`s so outgoing refs map cleanly!
+            let mut by_identity: HashMap<(NodeKind, String, u8), NodeId> = HashMap::new();
+            let mut local_key_map: HashMap<String, NodeId> = HashMap::new();
+            for s in &syms {
+                by_identity.insert((s.kind, s.qualified_name.clone(), s.arity), s.nid);
+                local_key_map.insert(s.local_key.clone(), s.nid);
+            }
+            for enode in &ext.nodes {
+                let arity = u8::try_from(enode.arity).unwrap_or(255);
+                if let Some(&nid) =
+                    by_identity.get(&(enode.kind, enode.qualified_name.clone(), arity))
+                {
+                    local_key_map.insert(enode.local_key.clone(), nid);
+                }
+            }
+            // Refresh `parent_key` to match the freshly extracted `local_key`s too.
+            for enode in &ext.nodes {
+                let arity = u8::try_from(enode.arity).unwrap_or(255);
+                if let Some(&nid) =
+                    by_identity.get(&(enode.kind, enode.qualified_name.clone(), arity))
+                    && let Some(pk) = enode.parent_key.as_deref()
+                    && let Some(sym) = syms.iter_mut().find(|s| s.nid == nid)
+                {
+                    sym.parent_key = Some(pk.to_owned());
+                }
+            }
+            let mut facts = ext.file_facts.clone();
+            facts.file_id = fid;
+            let is_test_file = syms.iter().any(|s| s.is_test);
+            out.push(ResolvedFileInput {
+                file_id: fid,
+                pkg_id,
+                rel_path,
+                language: ext.language.clone(),
+                lang_code,
+                is_test_file,
+                nodes: syms,
+                local_key_map,
+                refs: ext.refs.clone(),
+                file_facts: facts,
+            });
+        } else {
+            let local_key_map: HashMap<String, NodeId> = syms
+                .iter()
+                .map(|s| (s.local_key.clone(), s.nid))
+                .collect();
+            let is_test_file = syms.iter().any(|s| s.is_test);
+            let refs = hierarchy_refs_by_file.remove(&fid).unwrap_or_default();
+            let lang_str = language_from_u8(lang_code);
+            out.push(ResolvedFileInput {
+                file_id: fid,
+                pkg_id,
+                rel_path: rel_path.clone(),
+                language: lang_str.to_owned(),
+                lang_code,
+                is_test_file,
+                nodes: syms,
+                local_key_map,
+                refs,
+                file_facts: FileFacts::new(fid, rel_path, lang_str),
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+fn load_preserved_contracts_from_db(
+    db: &PanoDb,
+    excluded_fids: &HashSet<FileId>,
+) -> Result<Vec<EmittedContract>> {
+    let mut stmt = db.conn().prepare(
+        "SELECT file_id, contract_type, key, role, seq_order, line, source_tag, meta_json
+         FROM contracts",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let fid = FileId(r.get::<_, u32>(0)?);
+        let ctype = ContractKind::from_u8(r.get::<_, u8>(1)?).unwrap_or(ContractKind::Http);
+        let key: String = r.get(2)?;
+        let role = ContractRole::from_u8(r.get::<_, u8>(3)?).unwrap_or(ContractRole::Producer);
+        let seq_order: Option<i64> = r.get(4)?;
+        let line: u32 = r.get(5)?;
+        let source_tag: Option<String> = r.get(6)?;
+        let meta_json: Option<String> = r.get(7)?;
+        let symbol_name = meta_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.get("symbol_name").and_then(|s| s.as_str()).map(str::to_owned));
+        Ok(EmittedContract {
+            file_id: fid,
+            contract_type: ctype,
+            key,
+            role,
+            seq_order: seq_order.and_then(|s| u32::try_from(s).ok()),
+            line,
+            symbol_name,
+            framework_id: source_tag.unwrap_or_else(|| "persisted".to_owned()),
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let c = row?;
+        if !excluded_fids.contains(&c.file_id) {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn language_from_u8(code: u8) -> &'static str {
+    if (1..=31).contains(&code)
+        && let Some(lang) = pano_grammars::ALL_LANGUAGES.get((code - 1) as usize)
+    {
+        return lang.as_str();
+    }
+    if (64..=72).contains(&code)
+        && let Some(doc) = pano_grammars::ALL_DOC_FORMATS.get((code - 64) as usize)
+    {
+        return doc.as_str();
+    }
+    match code {
+        128 => "sql",
+        129 => "dotenv",
+        130 => "proto",
+        131 => "graphql",
+        132 => "xml",
+        _ => "unknown",
+    }
+}
+
+fn metadata_mtime_ns(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn unix_timestamp_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn derive_snapshot_nonce(epoch: u64, repo_fp: &[u8; 32], ignore_fp: &[u8; 32]) -> u64 {
+    let mut buf = Vec::with_capacity(80);
+    buf.extend_from_slice(&epoch.to_le_bytes());
+    buf.extend_from_slice(repo_fp);
+    buf.extend_from_slice(ignore_fp);
+    buf.extend_from_slice(&unix_timestamp_secs().to_le_bytes());
+    xxh3_64(&buf)
+}
+
+fn parse_commit_oid_20(hex_oid: &str) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    if let Some(bytes) = hex_decode(hex_oid.trim()) {
+        let len = bytes.len().min(20);
+        out[..len].copy_from_slice(&bytes[..len]);
+    }
+    out
+}

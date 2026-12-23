@@ -253,6 +253,12 @@ impl DeltaGraph {
         atomic_write_bytes(dest, &bytes)
     }
 
+    /// Write already-serialized delta bytes atomically to `dest` (avoids serializing twice when
+    /// callers already checked `bytes.len() <= MAX_DELTA_BYTES`).
+    pub fn write_serialized_atomic(bytes: &[u8], dest: &Path) -> Result<()> {
+        atomic_write_bytes(dest, bytes)
+    }
+
     /// Load and validate a `delta.cg` or `overlay.cg` file strictly read-only via `Mmap::map`.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path)?;

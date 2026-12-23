@@ -1,17 +1,30 @@
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use pano_core::{
-    CliOverrides, DaemonMode, DaemonOptOutReason, Freshness, FreshnessMode, McpTransport,
-    MigrationAction, MigrationPlan, PanoEnvelope, RemoteMode, UpgradeClass, VersionEnvelope,
+    CliOverrides, DaemonMode, DaemonOptOutReason, EdgeFlags, EdgeKind, FileId, Freshness,
+    FreshnessMode, McpTransport, MigrationAction, MigrationPlan, NodeId, NodeKind, PackageId,
+    PanoEnvelope, RemoteMode, UpgradeClass, VersionEnvelope,
 };
+use pano_grammars::{parse_cfml_tags, self_test_all};
 use pano_query::{
     CliIgnoreOptions, IndexState, LoadedConfig, StatusReport, WhyIgnoredReport, WorktreeReport,
     load_effective_config, load_env_overrides, status_report, why_ignored_report, worktree_report,
 };
-use pano_storage::{MigrateOptions, MigrateOutcome, MigrationRunner};
+use pano_resolve::{
+    IndexOptions, IndexReport, OverlayReport, PortableBundleSummary, ResolutionStats, SyncMode,
+    SyncOptions, SyncReport, index_project, sync_project, sync_worktree_overlay,
+};
+use pano_storage::manifest::CURRENT_MANIFEST_FILE;
+use pano_storage::{
+    CgSnapshot, CgSnapshotBuilder, ContractPostingInput, CsrEdgeInput, MigrateOptions,
+    MigrateOutcome, MigrationRunner, NodeRecord, SnapshotBuildInput,
+};
 use pano_workspace::{GitCheckout, IgnoreLayer, discover_repo};
 use serde::Serialize;
 
@@ -21,7 +34,7 @@ use serde::Serialize;
     name = "pano",
     disable_version_flag = true,
     about = "Local-first single-binary Rust code intelligence CLI",
-    long_about = "Panograph (pano) — local-first code intelligence CLI, TUI, and MCP server.\n\nPhase 0 implements sync diagnostics, version-lock checks, ignore provenance, configuration resolution, and unified migrations with zero tokio in the sync CLI path."
+    long_about = "Panograph (pano) — local-first code intelligence CLI, TUI, and MCP server.\n\nSupports full and incremental D1 indexing (`index`, `sync`), 31-language grammar + snapshot self-tests (`check --self-test`), worktree overlays, ignore provenance, configuration resolution, and unified migrations with zero tokio in the sync CLI path."
 )]
 struct Cli {
     /// Print binary semver and structured VersionEnvelope.
@@ -88,8 +101,11 @@ enum Command {
     /// [Phase 1] Configure agent harnesses and starter ignore files.
     Setup(StubArgs),
 
-    /// [Phase 1] Parse source files and build or incrementally update `.panograph/`.
-    Index(StubArgs),
+    /// Parse source files and build `.panograph/` (or linked worktree overlay).
+    Index(IndexArgs),
+
+    /// Incrementally sync `.panograph/` with the live working tree (or worktree overlay).
+    Sync(SyncArgs),
 
     /// [Phase 2] Start the dual-transport stdio / Streamable HTTP+SSE MCP server.
     Mcp(StubArgs),
@@ -104,16 +120,49 @@ enum Command {
 #[derive(Debug, Args)]
 struct CheckArgs {
     /// Detect git checkout/worktree/submodule/bare layout, repo fingerprint, and packages.
-    #[arg(long, conflicts_with_all = ["why_ignored", "status"])]
+    #[arg(long, conflicts_with_all = ["why_ignored", "status", "self_test"])]
     worktree: bool,
 
     /// Explain exact 5-layer ignore provenance for a target path.
-    #[arg(long = "why-ignored", value_name = "PATH", conflicts_with_all = ["worktree", "status"])]
+    #[arg(
+        long = "why-ignored",
+        value_name = "PATH",
+        conflicts_with_all = ["worktree", "status", "self_test"]
+    )]
     why_ignored: Option<PathBuf>,
 
     /// Inspect `.panograph/` D1 status or legacy `.codegraph/` (`v18` RO) detection (default).
-    #[arg(long, conflicts_with_all = ["worktree", "why_ignored"])]
+    #[arg(long, conflicts_with_all = ["worktree", "why_ignored", "self_test"])]
     status: bool,
+
+    /// Verify all 31 tree-sitter grammars (plus CFML tags) and `graph.cg` round-trip.
+    #[arg(
+        long = "self-test",
+        conflicts_with_all = ["worktree", "why_ignored", "status"]
+    )]
+    self_test: bool,
+}
+
+#[derive(Debug, Args)]
+struct IndexArgs {
+    /// Export a portable commit-keyed `.tar.zst` snapshot bundle after indexing.
+    #[arg(long)]
+    portable: bool,
+
+    /// Output path for `--portable` `.tar.zst` bundle (defaults to `.panograph/portable.tar.zst`).
+    #[arg(long, value_name = "PATH", requires = "portable")]
+    out: Option<PathBuf>,
+
+    /// Force a full re-index from scratch (rebuilding `panograph.db` and `graph.cg`).
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args)]
+struct SyncArgs {
+    /// Force atomic compaction into a new `graph.<epoch+1>.cg` snapshot.
+    #[arg(long = "force-compact")]
+    force_compact: bool,
 }
 
 #[derive(Debug, Args)]
@@ -176,6 +225,117 @@ struct StubNotice {
     command: String,
     target_phase: String,
     message: String,
+}
+
+#[derive(Debug, Serialize)]
+struct SelfTestGrammarItem {
+    language: String,
+    root_kind: String,
+    node_count: usize,
+    has_error: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SelfTestCliReport {
+    passed: bool,
+    grammars_passed: usize,
+    grammars_total: usize,
+    cfml_tags_ok: bool,
+    graph_cg_roundtrip_ok: bool,
+    graph_cg_bytes: u64,
+    elapsed_ms: f64,
+    grammars: Vec<SelfTestGrammarItem>,
+}
+
+#[derive(Debug, Serialize)]
+struct IndexFullCliReport {
+    forced: bool,
+    repo_root: String,
+    panograph_dir: String,
+    epoch: u64,
+    nonce: u64,
+    files_indexed: usize,
+    files_skipped: usize,
+    files_excluded: u64,
+    packages_discovered: usize,
+    nodes_count: usize,
+    edges_count: usize,
+    contracts_count: usize,
+    contract_links_count: usize,
+    unresolved_refs_count: usize,
+    resolution_stats: ResolutionStats,
+    panograph_db_bytes: u64,
+    graph_cg_bytes: u64,
+    graph_cg_path: String,
+    ignore_fingerprint: String,
+    repo_fingerprint: String,
+    base_commit_oid: String,
+    portable_bundle: Option<PortableBundleSummary>,
+    elapsed_ms: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum IndexCliReport {
+    Full(Box<IndexFullCliReport>),
+    WorktreeOverlay {
+        worktree_root: String,
+        main_root: String,
+        base_epoch: u64,
+        base_nonce: u64,
+        overlay_seq: u32,
+        changed_files: usize,
+        deleted_files: usize,
+        overlay_nodes: usize,
+        overlay_edges: usize,
+        tombstoned_nodes: usize,
+        pinned_base_path: String,
+        overlay_path: String,
+        pinned_base_bytes: u64,
+        overlay_cg_bytes: u64,
+        elapsed_ms: u64,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum SyncCliReport {
+    Project {
+        mode: SyncMode,
+        worktree_overlay: bool,
+        epoch: u64,
+        delta_seq: u32,
+        dirty_files_synced: usize,
+        added_files: usize,
+        modified_files: usize,
+        deleted_files: usize,
+        early_cutoff_files: usize,
+        re_resolved_files: usize,
+        ignore_fingerprint_changed: bool,
+        delta_bytes: usize,
+        gc_removed_count: usize,
+        elapsed_ms: u64,
+    },
+    WorktreeOverlay {
+        mode: &'static str,
+        worktree_overlay: bool,
+        worktree_root: String,
+        main_root: String,
+        base_epoch: u64,
+        base_nonce: u64,
+        overlay_seq: u32,
+        dirty_files_synced: usize,
+        changed_files: usize,
+        deleted_files: usize,
+        overlay_nodes: usize,
+        overlay_edges: usize,
+        tombstoned_nodes: usize,
+        pinned_base_path: String,
+        overlay_path: String,
+        pinned_base_bytes: u64,
+        overlay_cg_bytes: u64,
+        elapsed_ms: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -243,12 +403,14 @@ fn main() -> ExitCode {
             "Phase 1",
             "agent harness installation & starter ignore setup",
         ),
-        Some(Command::Index(_)) => run_stub(
-            &cli,
-            "index",
-            "Phase 1",
-            "AST extraction, contract resolution & D1 index build",
-        ),
+        Some(Command::Index(args)) => match run_index(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "index", &err),
+        },
+        Some(Command::Sync(args)) => match run_sync(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "sync", &err),
+        },
         Some(Command::Mcp(_)) => run_stub(
             &cli,
             "mcp",
@@ -325,6 +487,10 @@ fn run_version(cli: &Cli) -> ExitCode {
 }
 
 fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
+    if args.self_test {
+        return run_self_test(cli);
+    }
+
     let cwd = resolve_cwd(cli)?;
 
     if args.worktree {
@@ -416,6 +582,463 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
     }
 
     print_status_report(&report);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_self_test(cli: &Cli) -> Result<ExitCode, String> {
+    let started = Instant::now();
+    let grammar_report = self_test_all().map_err(|e| e.to_string())?;
+
+    let cfml_snippet = b"<cfcomponent><cffunction name=\"ping\"><cfquery name=\"q\">SELECT 1</cfquery></cffunction></cfcomponent>";
+    let cfml_tree = parse_cfml_tags(cfml_snippet).map_err(|e| e.to_string())?;
+    let cfml_tags_ok = !cfml_tree.root_node().has_error();
+    if !cfml_tags_ok {
+        return Err("CFML tag grammar self-test produced syntax errors".to_string());
+    }
+
+    let graph_cg_bytes = verify_graph_cg_roundtrip()?;
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let grammars: Vec<SelfTestGrammarItem> = grammar_report
+        .entries
+        .into_iter()
+        .map(|e| SelfTestGrammarItem {
+            language: e.language.as_str().to_string(),
+            root_kind: e.root_kind.to_string(),
+            node_count: e.node_count,
+            has_error: e.has_error,
+        })
+        .collect();
+
+    let passed = grammar_report.passed == grammar_report.total && cfml_tags_ok;
+    let report = SelfTestCliReport {
+        passed,
+        grammars_passed: grammar_report.passed,
+        grammars_total: grammar_report.total,
+        cfml_tags_ok,
+        graph_cg_roundtrip_ok: true,
+        graph_cg_bytes,
+        elapsed_ms,
+        grammars,
+    };
+
+    if cli.json {
+        let freshness = Freshness {
+            mode: FreshnessMode::Fresh,
+            sync_ms: elapsed_ms,
+            dirty_files_synced: 0,
+            read_only: true,
+            legacy_compat: false,
+            worktree_overlay: false,
+        };
+        let repo_root = cli
+            .repo
+            .as_deref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let envelope = PanoEnvelope::new(
+            "check",
+            Some("self-test".to_string()),
+            repo_root,
+            0,
+            freshness,
+            report,
+        );
+        let code = emit_json(&envelope);
+        return Ok(if passed { code } else { ExitCode::from(1) });
+    }
+
+    print_self_test_report(&report);
+    Ok(if passed {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn verify_graph_cg_roundtrip() -> Result<u64, String> {
+    struct TempFileGuard(PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = env::temp_dir().join(format!(
+        "pano-selftest-{}-{seq}.cg",
+        std::process::id()
+    ));
+    let _guard = TempFileGuard(tmp_path.clone());
+
+    let n1 = NodeId(1);
+    let n2 = NodeId(2);
+    let f1 = FileId(1);
+    let f2 = FileId(2);
+
+    let input = SnapshotBuildInput {
+        epoch: 1,
+        nonce: 0x5041_4E4F_5345_4C46,
+        repo_fingerprint: [0x11; 32],
+        base_commit_oid: [0x22; 20],
+        pkg_count: 1,
+        files: vec![(f1, "src/alpha.ts".to_string()), (f2, "src/beta.ts".to_string())],
+        nodes: vec![
+            NodeRecord {
+                nid: n1,
+                file_id: f1,
+                pkg_id: PackageId(0),
+                kind: NodeKind::Function,
+                lang: 1,
+                flags: 0,
+                arity: 0,
+                start_line: 1,
+                end_line: 4,
+                name: "alpha".to_string(),
+                qualified_name: "src/alpha.ts::alpha".to_string(),
+            },
+            NodeRecord {
+                nid: n2,
+                file_id: f2,
+                pkg_id: PackageId(0),
+                kind: NodeKind::Function,
+                lang: 1,
+                flags: 0,
+                arity: 1,
+                start_line: 1,
+                end_line: 3,
+                name: "beta".to_string(),
+                qualified_name: "src/beta.ts::beta".to_string(),
+            },
+        ],
+        edges: vec![CsrEdgeInput {
+            src: n1,
+            dst: n2,
+            kind: EdgeKind::Calls,
+            flags: EdgeFlags::empty(),
+            callsite_line: 2,
+        }],
+        contracts: vec![ContractPostingInput {
+            contract_key: "http:GET:/health".to_string(),
+            nid: n1,
+        }],
+        is_portable: false,
+    };
+
+    let header = CgSnapshotBuilder::write_atomic(&input, &tmp_path)
+        .map_err(|e| format!("graph.cg write failed: {e}"))?;
+    let snap = CgSnapshot::open(&tmp_path).map_err(|e| format!("graph.cg mmap open failed: {e}"))?;
+
+    if snap.node_count() != 2 || snap.edge_count() != 1 {
+        return Err(format!(
+            "graph.cg round-trip count mismatch: nodes={} edges={}",
+            snap.node_count(),
+            snap.edge_count()
+        ));
+    }
+    let got_n1 = snap
+        .get_node(n1)
+        .ok_or_else(|| "graph.cg missing node 1".to_string())?;
+    if got_n1.name != "alpha" {
+        return Err(format!("graph.cg node 1 name mismatch: {}", got_n1.name));
+    }
+    let fwd = snap.forward_neighbors(n1);
+    if fwd.len() != 1 || fwd[0].peer != n2 || fwd[0].kind != EdgeKind::Calls {
+        return Err("graph.cg forward CSR lookup mismatch".to_string());
+    }
+    let rev = snap.reverse_neighbors(n2);
+    if rev.len() != 1 || rev[0].peer != n1 {
+        return Err("graph.cg reverse CSR lookup mismatch".to_string());
+    }
+    if !snap.lookup_exact("alpha").contains(&n1) {
+        return Err("graph.cg FST exact lookup mismatch".to_string());
+    }
+    if !snap.lookup_contract("http:GET:/health").contains(&n1) {
+        return Err("graph.cg FST contract lookup mismatch".to_string());
+    }
+
+    Ok(header.file_len)
+}
+
+fn file_bytes(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn run_index(cli: &Cli, args: &IndexArgs) -> Result<ExitCode, String> {
+    let cwd = resolve_cwd(cli)?;
+    let discovery = discover_repo(&cwd).map_err(|e| e.to_string())?;
+    let env_overrides = load_env_overrides().map_err(|e| e.to_string())?;
+    let cli_overrides = build_cli_overrides(cli);
+    let loaded = load_effective_config(Some(discovery.root()), &env_overrides, &cli_overrides)
+        .map_err(|e| e.to_string())?;
+
+    if !args.portable {
+        if let GitCheckout::LinkedWorktree { main_root, .. } = &discovery.checkout {
+            if main_root
+                .join(".panograph")
+                .join(CURRENT_MANIFEST_FILE)
+                .exists()
+            {
+                let overlay = sync_worktree_overlay(discovery.root(), main_root, &loaded.effective)
+                    .map_err(|e| e.to_string())?;
+                return emit_index_overlay(cli, overlay);
+            }
+        }
+    }
+
+    let portable_out = if args.portable {
+        Some(
+            args.out
+                .clone()
+                .unwrap_or_else(|| discovery.root().join(".panograph").join("portable.tar.zst")),
+        )
+    } else {
+        None
+    };
+
+    let opts = IndexOptions {
+        portable_out,
+        ..IndexOptions::default()
+    };
+    let report = index_project(discovery.root(), &loaded.effective, &opts)
+        .map_err(|e| e.to_string())?;
+    emit_index_full(cli, args.force, report)
+}
+
+fn emit_index_full(cli: &Cli, forced: bool, report: IndexReport) -> Result<ExitCode, String> {
+    let db_bytes = file_bytes(&report.panograph_dir.join("panograph.db"));
+    let graph_path = report
+        .panograph_dir
+        .join("snapshots")
+        .join(format!("graph.{}.cg", report.epoch));
+    let graph_bytes = file_bytes(&graph_path);
+
+    let out = IndexCliReport::Full(Box::new(IndexFullCliReport {
+        forced,
+        repo_root: report.repo_root.display().to_string(),
+        panograph_dir: report.panograph_dir.display().to_string(),
+        epoch: report.epoch,
+        nonce: report.nonce,
+        files_indexed: report.files_indexed,
+        files_skipped: report.files_skipped,
+        files_excluded: report.files_excluded,
+        packages_discovered: report.packages_discovered,
+        nodes_count: report.nodes_count,
+        edges_count: report.edges_count,
+        contracts_count: report.contracts_count,
+        contract_links_count: report.contract_links_count,
+        unresolved_refs_count: report.unresolved_refs_count,
+        resolution_stats: report.resolution_stats,
+        panograph_db_bytes: db_bytes,
+        graph_cg_bytes: graph_bytes,
+        graph_cg_path: graph_path.display().to_string(),
+        ignore_fingerprint: report.ignore_fingerprint,
+        repo_fingerprint: report.repo_fingerprint,
+        base_commit_oid: report.base_commit_oid,
+        portable_bundle: report.portable_bundle,
+        elapsed_ms: report.elapsed_ms,
+    }));
+
+    if cli.json {
+        let freshness = Freshness {
+            mode: FreshnessMode::Synced,
+            sync_ms: report.elapsed_ms as f64,
+            dirty_files_synced: u32::try_from(report.files_indexed).unwrap_or(u32::MAX),
+            read_only: false,
+            legacy_compat: false,
+            worktree_overlay: false,
+        };
+        let envelope = PanoEnvelope::new(
+            "index",
+            None,
+            report.repo_root.display().to_string(),
+            report.epoch,
+            freshness,
+            out,
+        );
+        return Ok(emit_json(&envelope));
+    }
+
+    print_index_report(&out);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn emit_index_overlay(cli: &Cli, overlay: OverlayReport) -> Result<ExitCode, String> {
+    let pinned_base_bytes = file_bytes(&overlay.pinned_base_path);
+    let overlay_cg_bytes = file_bytes(&overlay.overlay_path);
+    let dirty = overlay.changed_files.saturating_add(overlay.deleted_files);
+
+    let out = IndexCliReport::WorktreeOverlay {
+        worktree_root: overlay.worktree_root.display().to_string(),
+        main_root: overlay.main_root.display().to_string(),
+        base_epoch: overlay.base_epoch,
+        base_nonce: overlay.base_nonce,
+        overlay_seq: overlay.overlay_seq,
+        changed_files: overlay.changed_files,
+        deleted_files: overlay.deleted_files,
+        overlay_nodes: overlay.overlay_nodes,
+        overlay_edges: overlay.overlay_edges,
+        tombstoned_nodes: overlay.tombstoned_nodes,
+        pinned_base_path: overlay.pinned_base_path.display().to_string(),
+        overlay_path: overlay.overlay_path.display().to_string(),
+        pinned_base_bytes,
+        overlay_cg_bytes,
+        elapsed_ms: overlay.elapsed_ms,
+    };
+
+    if cli.json {
+        let freshness = Freshness {
+            mode: FreshnessMode::Synced,
+            sync_ms: overlay.elapsed_ms as f64,
+            dirty_files_synced: u32::try_from(dirty).unwrap_or(u32::MAX),
+            read_only: false,
+            legacy_compat: false,
+            worktree_overlay: true,
+        };
+        let envelope = PanoEnvelope::new(
+            "index",
+            Some("worktree_overlay".to_string()),
+            overlay.worktree_root.display().to_string(),
+            overlay.base_epoch,
+            freshness,
+            out,
+        );
+        return Ok(emit_json(&envelope));
+    }
+
+    print_index_report(&out);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<ExitCode, String> {
+    let cwd = resolve_cwd(cli)?;
+    let discovery = discover_repo(&cwd).map_err(|e| e.to_string())?;
+    let env_overrides = load_env_overrides().map_err(|e| e.to_string())?;
+    let cli_overrides = build_cli_overrides(cli);
+    let loaded = load_effective_config(Some(discovery.root()), &env_overrides, &cli_overrides)
+        .map_err(|e| e.to_string())?;
+
+    if let GitCheckout::LinkedWorktree { main_root, .. } = &discovery.checkout {
+        if main_root
+            .join(".panograph")
+            .join(CURRENT_MANIFEST_FILE)
+            .exists()
+        {
+            let overlay = sync_worktree_overlay(discovery.root(), main_root, &loaded.effective)
+                .map_err(|e| e.to_string())?;
+            return emit_sync_overlay(cli, overlay);
+        }
+    }
+
+    let opts = SyncOptions {
+        force_compact: args.force_compact,
+        extra_deps: Vec::new(),
+    };
+    let report = sync_project(discovery.root(), &loaded.effective, &opts)
+        .map_err(|e| e.to_string())?;
+    emit_sync_project(cli, discovery.root(), report)
+}
+
+fn emit_sync_project(cli: &Cli, repo_root: &Path, report: SyncReport) -> Result<ExitCode, String> {
+    let dirty = report
+        .added_files
+        .saturating_add(report.modified_files)
+        .saturating_add(report.deleted_files);
+
+    let out = SyncCliReport::Project {
+        mode: report.mode,
+        worktree_overlay: false,
+        epoch: report.epoch,
+        delta_seq: report.delta_seq,
+        dirty_files_synced: dirty,
+        added_files: report.added_files,
+        modified_files: report.modified_files,
+        deleted_files: report.deleted_files,
+        early_cutoff_files: report.early_cutoff_files,
+        re_resolved_files: report.re_resolved_files,
+        ignore_fingerprint_changed: report.ignore_fingerprint_changed,
+        delta_bytes: report.delta_bytes,
+        gc_removed_count: report.gc_removed_count,
+        elapsed_ms: report.elapsed_ms,
+    };
+
+    if cli.json {
+        let freshness = Freshness {
+            mode: if report.mode == SyncMode::NoOp {
+                FreshnessMode::Fresh
+            } else {
+                FreshnessMode::Synced
+            },
+            sync_ms: report.elapsed_ms as f64,
+            dirty_files_synced: u32::try_from(dirty).unwrap_or(u32::MAX),
+            read_only: false,
+            legacy_compat: false,
+            worktree_overlay: false,
+        };
+        let envelope = PanoEnvelope::new(
+            "sync",
+            None,
+            repo_root.display().to_string(),
+            report.epoch,
+            freshness,
+            out,
+        );
+        return Ok(emit_json(&envelope));
+    }
+
+    print_sync_report(repo_root, &out);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn emit_sync_overlay(cli: &Cli, overlay: OverlayReport) -> Result<ExitCode, String> {
+    let pinned_base_bytes = file_bytes(&overlay.pinned_base_path);
+    let overlay_cg_bytes = file_bytes(&overlay.overlay_path);
+    let dirty = overlay.changed_files.saturating_add(overlay.deleted_files);
+    let wt_root = overlay.worktree_root.clone();
+
+    let out = SyncCliReport::WorktreeOverlay {
+        mode: "worktree_overlay",
+        worktree_overlay: true,
+        worktree_root: wt_root.display().to_string(),
+        main_root: overlay.main_root.display().to_string(),
+        base_epoch: overlay.base_epoch,
+        base_nonce: overlay.base_nonce,
+        overlay_seq: overlay.overlay_seq,
+        dirty_files_synced: dirty,
+        changed_files: overlay.changed_files,
+        deleted_files: overlay.deleted_files,
+        overlay_nodes: overlay.overlay_nodes,
+        overlay_edges: overlay.overlay_edges,
+        tombstoned_nodes: overlay.tombstoned_nodes,
+        pinned_base_path: overlay.pinned_base_path.display().to_string(),
+        overlay_path: overlay.overlay_path.display().to_string(),
+        pinned_base_bytes,
+        overlay_cg_bytes,
+        elapsed_ms: overlay.elapsed_ms,
+    };
+
+    if cli.json {
+        let freshness = Freshness {
+            mode: FreshnessMode::Synced,
+            sync_ms: overlay.elapsed_ms as f64,
+            dirty_files_synced: u32::try_from(dirty).unwrap_or(u32::MAX),
+            read_only: false,
+            legacy_compat: false,
+            worktree_overlay: true,
+        };
+        let envelope = PanoEnvelope::new(
+            "sync",
+            Some("worktree_overlay".to_string()),
+            wt_root.display().to_string(),
+            overlay.base_epoch,
+            freshness,
+            out,
+        );
+        return Ok(emit_json(&envelope));
+    }
+
+    print_sync_report(&wt_root, &out);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1007,5 +1630,161 @@ fn format_remote_mode(mode: RemoteMode) -> &'static str {
     match mode {
         RemoteMode::Hybrid => "hybrid",
         RemoteMode::RemoteOnly => "remote-only",
+    }
+}
+
+fn format_sync_mode(mode: SyncMode) -> &'static str {
+    match mode {
+        SyncMode::NoOp => "no_op",
+        SyncMode::IncrementalDelta => "incremental_delta",
+        SyncMode::Compacted => "compacted",
+        SyncMode::FullIndexFallback => "full_index_fallback",
+    }
+}
+
+fn print_self_test_report(report: &SelfTestCliReport) {
+    println!(
+        "self_test: {} ({}/{} grammars, cfml_tags={}, graph_cg_roundtrip={} [{} bytes], elapsed={:.2} ms)",
+        if report.passed { "PASS" } else { "FAIL" },
+        report.grammars_passed,
+        report.grammars_total,
+        if report.cfml_tags_ok { "ok" } else { "fail" },
+        if report.graph_cg_roundtrip_ok { "ok" } else { "fail" },
+        report.graph_cg_bytes,
+        report.elapsed_ms,
+    );
+    for item in &report.grammars {
+        println!(
+            "  - {:<12} root={:<22} nodes={:<4} error={}",
+            item.language, item.root_kind, item.node_count, item.has_error
+        );
+    }
+}
+
+fn print_index_report(report: &IndexCliReport) {
+    match report {
+        IndexCliReport::Full(full) => {
+            let IndexFullCliReport {
+                forced,
+                repo_root,
+                epoch,
+                files_indexed,
+                files_skipped,
+                files_excluded,
+                packages_discovered,
+                nodes_count,
+                edges_count,
+                contracts_count,
+                contract_links_count,
+                unresolved_refs_count,
+                panograph_db_bytes,
+                graph_cg_bytes,
+                portable_bundle,
+                elapsed_ms,
+                ..
+            } = full.as_ref();
+            println!("repo_root: {repo_root}");
+            println!("mode: full (epoch={epoch}, forced={forced})");
+            println!(
+                "indexed: files={files_indexed} skipped={files_skipped} excluded={files_excluded} packages={packages_discovered}"
+            );
+            println!(
+                "graph: nodes={nodes_count} edges={edges_count} contracts={contracts_count} contract_links={contract_links_count} unresolved_refs={unresolved_refs_count}"
+            );
+            println!(
+                "storage: panograph.db={panograph_db_bytes} bytes, graph.{epoch}.cg={graph_cg_bytes} bytes"
+            );
+            if let Some(bundle) = portable_bundle {
+                println!(
+                    "portable_bundle: {} ({} bytes, graph={})",
+                    bundle.path.display(),
+                    bundle.compressed_bytes,
+                    bundle.graph_filename
+                );
+            }
+            println!("elapsed_ms: {elapsed_ms}");
+        }
+        IndexCliReport::WorktreeOverlay {
+            worktree_root,
+            main_root,
+            base_epoch,
+            overlay_seq,
+            changed_files,
+            deleted_files,
+            overlay_nodes,
+            overlay_edges,
+            tombstoned_nodes,
+            pinned_base_bytes,
+            overlay_cg_bytes,
+            elapsed_ms,
+            ..
+        } => {
+            println!("worktree_root: {worktree_root}");
+            println!("main_root: {main_root}");
+            println!("mode: worktree_overlay (base_epoch={base_epoch}, overlay_seq={overlay_seq})");
+            println!(
+                "overlay: changed_files={changed_files} deleted_files={deleted_files} nodes={overlay_nodes} edges={overlay_edges} tombstoned={tombstoned_nodes}"
+            );
+            println!(
+                "storage: overlay.cg={overlay_cg_bytes} bytes, pinned_base={pinned_base_bytes} bytes"
+            );
+            println!("elapsed_ms: {elapsed_ms}");
+        }
+    }
+}
+
+fn print_sync_report(repo_root: &Path, report: &SyncCliReport) {
+    println!("repo_root: {}", repo_root.display());
+    match report {
+        SyncCliReport::Project {
+            mode,
+            epoch,
+            delta_seq,
+            dirty_files_synced,
+            added_files,
+            modified_files,
+            deleted_files,
+            early_cutoff_files,
+            re_resolved_files,
+            ignore_fingerprint_changed,
+            delta_bytes,
+            gc_removed_count,
+            elapsed_ms,
+            ..
+        } => {
+            println!(
+                "mode: {} (epoch={epoch}, delta_seq={delta_seq})",
+                format_sync_mode(*mode)
+            );
+            println!(
+                "dirty: total={dirty_files_synced} added={added_files} modified={modified_files} deleted={deleted_files} early_cutoff={early_cutoff_files} re_resolved={re_resolved_files}"
+            );
+            println!(
+                "delta_cg: {delta_bytes} bytes (ignore_fingerprint_changed={ignore_fingerprint_changed}, gc_removed={gc_removed_count})"
+            );
+            println!("elapsed_ms: {elapsed_ms}");
+        }
+        SyncCliReport::WorktreeOverlay {
+            main_root,
+            base_epoch,
+            overlay_seq,
+            dirty_files_synced,
+            changed_files,
+            deleted_files,
+            overlay_nodes,
+            overlay_edges,
+            tombstoned_nodes,
+            overlay_cg_bytes,
+            elapsed_ms,
+            ..
+        } => {
+            println!("main_root: {main_root}");
+            println!("mode: worktree_overlay (base_epoch={base_epoch}, overlay_seq={overlay_seq})");
+            println!(
+                "dirty: total={dirty_files_synced} changed={changed_files} deleted={deleted_files} nodes={overlay_nodes} edges={overlay_edges} tombstoned={tombstoned_nodes}"
+            );
+            println!("overlay_cg: {overlay_cg_bytes} bytes");
+            println!("elapsed_ms: {elapsed_ms}");
+        }
     }
 }

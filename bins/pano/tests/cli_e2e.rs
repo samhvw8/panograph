@@ -644,7 +644,7 @@ fn cli_help_grammar_and_phase_stubs_return_exit_code_2() {
     let help_text = String::from_utf8_lossy(&help.stdout);
     for sub in [
         "version", "check", "migrate", "config", "find", "blast", "map", "viz", "tui", "setup",
-        "index", "mcp", "daemon", "publish",
+        "index", "sync", "mcp", "daemon", "publish",
     ] {
         assert!(
             help_text.contains(sub),
@@ -659,7 +659,6 @@ fn cli_help_grammar_and_phase_stubs_return_exit_code_2() {
         ("viz", "Phase 1"),
         ("tui", "Phase 1"),
         ("setup", "Phase 1"),
-        ("index", "Phase 1"),
         ("mcp", "Phase 2"),
         ("daemon", "Phase 2"),
         ("publish", "Phase 2"),
@@ -873,5 +872,357 @@ fn cli_status_prunes_gitignored_trees_from_active_sources_and_fingerprint() {
     assert_eq!(
         fp_before, fp_after,
         "editing data/a/b/c/.gitignore must not change ignore_fingerprint"
+    );
+}
+
+#[test]
+fn cli_check_self_test_verifies_all_31_grammars_and_graph_cg_roundtrip() {
+    let json_out = pano_bin()
+        .args(["check", "--self-test", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        json_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let env: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(env["schema_version"], "pano.v1");
+    assert_eq!(env["command"], "check");
+    assert_eq!(env["selector"], "self-test");
+    assert_eq!(env["data"]["passed"], true);
+    assert_eq!(env["data"]["grammars_passed"], 31);
+    assert_eq!(env["data"]["grammars_total"], 31);
+    assert_eq!(env["data"]["cfml_tags_ok"], true);
+    assert_eq!(env["data"]["graph_cg_roundtrip_ok"], true);
+    assert!(env["data"]["graph_cg_bytes"].as_u64().unwrap() > 0);
+
+    let grammars = env["data"]["grammars"].as_array().unwrap();
+    assert_eq!(grammars.len(), 31);
+    for required in [
+        "ruby",
+        "swift",
+        "php",
+        "cobol",
+        "cfscript",
+        "cfquery",
+        "typescript",
+        "rust",
+    ] {
+        assert!(
+            grammars.iter().any(|g| {
+                g["language"].as_str() == Some(required)
+                    && g["has_error"].as_bool() == Some(false)
+                    && g["node_count"].as_u64().unwrap_or(0) > 1
+            }),
+            "self-test missing clean entry for {required}"
+        );
+    }
+
+    let plain_out = pano_bin().args(["check", "--self-test"]).output().unwrap();
+    assert!(plain_out.status.success());
+    let stdout = String::from_utf8_lossy(&plain_out.stdout);
+    assert!(stdout.contains("self_test: PASS (31/31 grammars"));
+    assert!(stdout.contains("graph_cg_roundtrip=ok"));
+}
+
+#[test]
+fn cli_index_and_sync_noop_incremental_delta_and_panographignore_edit() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let repo = tmp.path().join("ts-app");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"ts-app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/util.ts"),
+        "export function compute(x: number): number {\n  return x + 1;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/service.ts"),
+        "import { compute } from './util';\nexport function run(n: number): number {\n  return compute(n) * 2;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/extra.ts"),
+        "export function helper(): number { return 7; }\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    // 1. Full `pano index --json`.
+    let idx_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "index", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        idx_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let idx_env: Value = serde_json::from_slice(&idx_out.stdout).unwrap();
+    assert_eq!(idx_env["schema_version"], "pano.v1");
+    assert_eq!(idx_env["command"], "index");
+    assert_eq!(idx_env["data"]["mode"], "full");
+    assert_eq!(idx_env["data"]["epoch"], 1);
+    assert_eq!(idx_env["data"]["files_indexed"], 3);
+    assert!(idx_env["data"]["nodes_count"].as_u64().unwrap() >= 3);
+    assert!(idx_env["data"]["edges_count"].as_u64().unwrap() >= 1);
+    assert!(idx_env["data"]["panograph_db_bytes"].as_u64().unwrap() > 0);
+    assert!(idx_env["data"]["graph_cg_bytes"].as_u64().unwrap() > 0);
+
+    // 2. No-op `pano sync --json`.
+    let noop_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        noop_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&noop_out.stderr)
+    );
+    let noop_env: Value = serde_json::from_slice(&noop_out.stdout).unwrap();
+    assert_eq!(noop_env["schema_version"], "pano.v1");
+    assert_eq!(noop_env["command"], "sync");
+    assert_eq!(noop_env["data"]["mode"], "no_op");
+    assert_eq!(noop_env["data"]["dirty_files_synced"], 0);
+    assert_eq!(noop_env["data"]["delta_seq"], 0);
+    assert_eq!(noop_env["freshness"]["mode"], "fresh");
+
+    // 3. 1-file body-only edit -> `incremental_delta` + Salsa early cutoff.
+    fs::write(
+        repo.join("src/util.ts"),
+        "export function compute(x: number): number {\n  return x + 42;\n}\n",
+    )
+    .unwrap();
+    let delta_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        delta_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&delta_out.stderr)
+    );
+    let delta_env: Value = serde_json::from_slice(&delta_out.stdout).unwrap();
+    assert_eq!(delta_env["data"]["mode"], "incremental_delta");
+    assert_eq!(delta_env["data"]["modified_files"], 1);
+    assert_eq!(delta_env["data"]["dirty_files_synced"], 1);
+    assert_eq!(delta_env["data"]["delta_seq"], 1);
+    assert!(delta_env["data"]["delta_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(delta_env["data"]["early_cutoff_files"], 1);
+    assert_eq!(delta_env["freshness"]["mode"], "synced");
+
+    // 4. `.panographignore` edit excludes `src/extra.ts` -> tombstoned on sync.
+    fs::write(repo.join(".panographignore"), "src/extra.ts\n").unwrap();
+    let ign_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ign_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ign_out.stderr)
+    );
+    let ign_env: Value = serde_json::from_slice(&ign_out.stdout).unwrap();
+    assert_eq!(ign_env["data"]["ignore_fingerprint_changed"], true);
+    assert_eq!(ign_env["data"]["deleted_files"], 1);
+    assert_eq!(ign_env["data"]["mode"], "incremental_delta");
+    assert_eq!(ign_env["data"]["delta_seq"], 2);
+
+    // 5. `pano index --force --json` rebuilds cleanly to epoch 2 with 2 files.
+    let force_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "index", "--force", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        force_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&force_out.stderr)
+    );
+    let force_env: Value = serde_json::from_slice(&force_out.stdout).unwrap();
+    assert_eq!(force_env["data"]["mode"], "full");
+    assert_eq!(force_env["data"]["forced"], true);
+    assert_eq!(force_env["data"]["epoch"], 2);
+    assert_eq!(force_env["data"]["files_indexed"], 2);
+}
+
+#[test]
+fn cli_index_portable_bundle_writes_valid_tar_zst() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let repo = tmp.path().join("portable-repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn greet(name: &str) -> String { format!(\"hi {name}\") }\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    let bundle_path = tmp.path().join("out/snapshot.tar.zst");
+    fs::create_dir_all(bundle_path.parent().unwrap()).unwrap();
+
+    let out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "index",
+            "--portable",
+            "--out",
+            bundle_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let env: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(env["schema_version"], "pano.v1");
+    assert_eq!(env["data"]["mode"], "full");
+    let compressed_bytes = env["data"]["portable_bundle"]["compressed_bytes"]
+        .as_u64()
+        .unwrap();
+    assert!(compressed_bytes > 0);
+    assert!(bundle_path.exists());
+    let bytes = fs::read(&bundle_path).unwrap();
+    assert_eq!(bytes.len() as u64, compressed_bytes);
+    // Zstd frame magic: 0x28 0xB5 0x2F 0xFD.
+    assert_eq!(&bytes[0..4], &[0x28, 0xB5, 0x2F, 0xFD]);
+}
+
+#[test]
+fn cli_index_and_sync_linked_git_worktree_uses_bit31_overlay_without_mutating_main() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let main_repo = tmp.path().join("main-repo");
+    fs::create_dir_all(main_repo.join("src")).unwrap();
+    run_git(&main_repo, &["init", "-b", "main"]);
+    fs::write(
+        main_repo.join("src/core.ts"),
+        "export function core(): number { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        main_repo.join("src/caller.ts"),
+        "import { core } from './core';\nexport function run(): number { return core(); }\n",
+    )
+    .unwrap();
+    run_git(&main_repo, &["add", "."]);
+    run_git(&main_repo, &["commit", "-m", "initial"]);
+
+    // Index main repo first.
+    let main_idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", main_repo.to_str().unwrap(), "index", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        main_idx.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&main_idx.stderr)
+    );
+
+    let main_manifest_path = main_repo.join(".panograph/current.manifest");
+    let main_db_path = main_repo.join(".panograph/panograph.db");
+    let manifest_sha_before = sha256_hex(&fs::read(&main_manifest_path).unwrap());
+    let db_sha_before = sha256_hex(&fs::read(&main_db_path).unwrap());
+
+    // Add a linked worktree and modify/add files inside it.
+    let wt_dir = tmp.path().join("wt-feature");
+    run_git(
+        &main_repo,
+        &["worktree", "add", "-b", "feat/wt", wt_dir.to_str().unwrap()],
+    );
+    fs::write(
+        wt_dir.join("src/core.ts"),
+        "export function core(): number { return 99; }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt_dir.join("src/feature.ts"),
+        "import { core } from './core';\nexport function feat(): number { return core() + 1; }\n",
+    )
+    .unwrap();
+
+    // `pano index` in linked worktree automatically runs `sync_worktree_overlay`.
+    let wt_idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", wt_dir.to_str().unwrap(), "index", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        wt_idx.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&wt_idx.stderr)
+    );
+    let wt_env: Value = serde_json::from_slice(&wt_idx.stdout).unwrap();
+    assert_eq!(wt_env["schema_version"], "pano.v1");
+    assert_eq!(wt_env["command"], "index");
+    assert_eq!(wt_env["selector"], "worktree_overlay");
+    assert_eq!(wt_env["freshness"]["worktree_overlay"], true);
+    assert_eq!(wt_env["data"]["mode"], "worktree_overlay");
+    assert_eq!(wt_env["data"]["changed_files"], 2);
+    assert!(wt_env["data"]["overlay_nodes"].as_u64().unwrap() >= 2);
+    assert!(wt_env["data"]["overlay_cg_bytes"].as_u64().unwrap() > 0);
+    assert!(wt_dir.join(".panograph/overlay.cg").exists());
+    assert!(wt_dir.join(".panograph/worktree.manifest").exists());
+
+    // `pano sync` in linked worktree also runs worktree overlay sync cleanly.
+    let wt_sync = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", wt_dir.to_str().unwrap(), "sync", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        wt_sync.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&wt_sync.stderr)
+    );
+    let sync_env: Value = serde_json::from_slice(&wt_sync.stdout).unwrap();
+    assert_eq!(sync_env["command"], "sync");
+    assert_eq!(sync_env["data"]["mode"], "worktree_overlay");
+    assert_eq!(sync_env["data"]["worktree_overlay"], true);
+
+    // Main repo's `.panograph/` files MUST remain byte-for-byte untouched!
+    assert_eq!(
+        sha256_hex(&fs::read(&main_manifest_path).unwrap()),
+        manifest_sha_before
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&main_db_path).unwrap()),
+        db_sha_before
     );
 }

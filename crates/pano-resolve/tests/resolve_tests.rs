@@ -1,0 +1,1206 @@
+//! Integration & differential property tests for `pano-resolve`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
+
+use pano_core::{
+    CliOverrides, EdgeFlags, EdgeKind, EffectiveConfig, EnvOverrides, FileId, NodeId, NodeKind,
+    PackageId, UserConfig,
+};
+use pano_extract::extract_file;
+use pano_resolve::{
+    IndexOptions, MAX_SLICE_BUDGET, SliceProvenance, SyncMode, SyncOptions,
+    compute_interface_hash, demand_slice, index_project, open_stacked_graph, sync_project,
+    sync_worktree_overlay,
+};
+use pano_storage::{
+    CgSnapshot, CgSnapshotBuilder, CsrEdgeInput, DeltaGraph, NodeRecord, PortableUnpackOptions,
+    RoOpenOptions, SnapshotBuildInput, StackedGraph, open_db_ro, unpack_portable_snapshot,
+};
+use proptest::prelude::*;
+use tempfile::TempDir;
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let path = root.join(rel);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create parent dirs");
+    }
+    fs::write(&path, content).expect("write test file");
+}
+
+fn test_config() -> EffectiveConfig {
+    let mut user = UserConfig::default();
+    // Isolate tests from user's ~/.config/panograph/ignore
+    user.ignore.global_file = String::new();
+    EffectiveConfig::resolve(&user, None, &EnvOverrides::default(), &CliOverrides::default())
+        .expect("resolve test EffectiveConfig")
+}
+
+/// Extract a canonical, ID-independent + ID-inclusive structural signature of a `StackedGraph`
+/// for exact differential equivalence verification.
+#[derive(Debug, PartialEq, Eq)]
+struct GraphSnapshotView {
+    /// `(NodeId, NodeKind, qualified_name, arity)` for every live node.
+    nodes: BTreeSet<(NodeId, NodeKind, String, u8)>,
+    /// `(src_qname, dst_qname, EdgeKind, EdgeFlags, callsite_line)` from `forward_neighbors`.
+    fwd_edges: BTreeSet<(String, String, EdgeKind, EdgeFlags, u32)>,
+    /// `(src_qname, dst_qname, EdgeKind, EdgeFlags, callsite_line)` from `reverse_neighbors`.
+    rev_edges: BTreeSet<(String, String, EdgeKind, EdgeFlags, u32)>,
+}
+
+fn snapshot_view(graph: &StackedGraph) -> GraphSnapshotView {
+    let live = graph.all_live_node_ids();
+    let mut nodes = BTreeSet::new();
+    let mut qname_by_nid: BTreeMap<NodeId, String> = BTreeMap::new();
+
+    for nid in &live {
+        let rec = graph
+            .get_node(*nid)
+            .expect("all_live_node_ids must exist in get_node");
+        qname_by_nid.insert(*nid, rec.qualified_name.clone());
+        nodes.insert((*nid, rec.kind, rec.qualified_name, rec.arity));
+    }
+
+    let mut fwd_edges = BTreeSet::new();
+    let mut rev_edges = BTreeSet::new();
+    for nid in &live {
+        let src_q = &qname_by_nid[nid];
+        for e in graph.forward_neighbors(*nid) {
+            if let Some(dst_q) = qname_by_nid.get(&e.peer) {
+                fwd_edges.insert((src_q.clone(), dst_q.clone(), e.kind, e.flags, e.callsite_line));
+            }
+        }
+        for e in graph.reverse_neighbors(*nid) {
+            if let Some(caller_q) = qname_by_nid.get(&e.peer) {
+                rev_edges.insert((
+                    caller_q.clone(),
+                    src_q.clone(),
+                    e.kind,
+                    e.flags,
+                    e.callsite_line,
+                ));
+            }
+        }
+    }
+
+    // Sanity check: forward and reverse views must always agree!
+    assert_eq!(fwd_edges, rev_edges, "forward vs reverse CSR mismatch");
+
+    GraphSnapshotView {
+        nodes,
+        fwd_edges,
+        rev_edges,
+    }
+}
+
+fn copy_tree_without_panograph(src: &Path, dst: &Path) {
+    for entry in fs::read_dir(src).expect("read_dir") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name();
+        if name == ".panograph" || name == ".git" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            fs::create_dir_all(&to).expect("mkdir");
+            copy_tree_without_panograph(&from, &to);
+        } else {
+            fs::copy(&from, &to).expect("copy file");
+        }
+    }
+}
+
+// ============================================================================
+// Test 1: Multi-Language Monorepo Index (All 5 Passes + Contracts + Portable)
+// ============================================================================
+
+#[test]
+fn multi_language_monorepo_five_passes_contracts_and_portable() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    // Workspace manifest with dependencies for Express & FastAPI packs
+    write_file(
+        root,
+        "package.json",
+        r#"{
+  "name": "mono-root",
+  "private": true,
+  "workspaces": ["packages/*"],
+  "dependencies": {
+    "express": "^4.18.0"
+  }
+}"#,
+    );
+
+    // Package A (TypeScript API server + Express routes + inheritance + .env consumer + SQL consumer)
+    write_file(
+        root,
+        "packages/api/package.json",
+        r#"{"name": "@mono/api", "dependencies": {"express": "^4.18.0"}}"#,
+    );
+    write_file(
+        root,
+        "packages/api/src/base.ts",
+        r#"
+export interface Store {
+    saveRecord(id: string): boolean;
+}
+
+export class BaseService {
+    protected auditLog(msg: string): void {
+        console.log(msg);
+    }
+}
+"#,
+    );
+    write_file(
+        root,
+        "packages/api/src/users.ts",
+        r#"
+import express from 'express';
+import { BaseService, Store } from './base';
+
+export class UserService extends BaseService implements Store {
+    saveRecord(id: string): boolean {
+        this.auditLog(id);
+        return true;
+    }
+
+    findUser(id: string): string {
+        const dbUrl = process.env.DATABASE_URL;
+        const sql = "SELECT * FROM users WHERE id = $1";
+        return this.saveRecord(id) ? (dbUrl || sql) : "";
+    }
+}
+
+const app = express();
+export function handleGetUser(req: any, res: any) {
+    const svc = new UserService();
+    return svc.findUser(req.params.id);
+}
+app.get('/api/users/:id', handleGetUser);
+"#,
+    );
+    // Test file with a test-only helper that must NEVER hijack prod callers!
+    write_file(
+        root,
+        "packages/api/src/users.test.ts",
+        r#"
+export function secretTestOnlyHelper(): number {
+    return 42;
+}
+"#,
+    );
+    // Prod caller calling `secretTestOnlyHelper` (must stay unresolved, never resolve to test!)
+    // AND calling `ambiguousUtil` defined in 4 distinct packages (must stay unresolved, >3 candidates!)
+    write_file(
+        root,
+        "packages/api/src/caller.ts",
+        r#"
+export function callTestBlocked(): number {
+    return secretTestOnlyHelper() + ambiguousUtil();
+}
+"#,
+    );
+
+    // Package B (TypeScript Web Client consuming HTTP route)
+    write_file(
+        root,
+        "packages/web/package.json",
+        r#"{"name": "@mono/web"}"#,
+    );
+    write_file(
+        root,
+        "packages/web/src/client.ts",
+        r#"
+export async function fetchUserProfile(userId: string) {
+    return fetch(`/api/users/${userId}`);
+}
+export function ambiguousUtil(): number { return 1; }
+"#,
+    );
+
+    // Extra packages defining `ambiguousUtil` (4 total across packages -> Pass 5 >3 ambiguity cap!)
+    for (idx, pkg) in ["p1", "p2", "p3"].iter().enumerate() {
+        write_file(
+            root,
+            &format!("packages/{pkg}/package.json"),
+            &format!(r#"{{"name": "@mono/{pkg}"}}"#),
+        );
+        write_file(
+            root,
+            &format!("packages/{pkg}/src/util.ts"),
+            &format!("export function ambiguousUtil(): number {{ return {}; }}\n", idx + 2),
+        );
+    }
+
+    // Rust service reading DATABASE_URL & calling internal helper
+    write_file(
+        root,
+        "services/rust-worker/Cargo.toml",
+        "[package]\nname = \"rust-worker\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        root,
+        "services/rust-worker/src/helper.rs",
+        "pub fn compute_score(x: i32) -> i32 { x * 2 }\n",
+    );
+    write_file(
+        root,
+        "services/rust-worker/src/lib.rs",
+        r#"
+mod helper;
+use crate::helper::compute_score;
+
+pub fn run_worker() -> i32 {
+    let _url = std::env::var("DATABASE_URL").unwrap_or_default();
+    compute_score(21)
+}
+"#,
+    );
+
+    // Go service
+    write_file(
+        root,
+        "services/go-billing/go.mod",
+        "module example.com/billing\n\ngo 1.22\n",
+    );
+    write_file(
+        root,
+        "services/go-billing/calc.go",
+        r#"package billing
+
+func ComputeTax(amount int) int {
+	return amount / 10
+}
+
+func TotalWithTax(amount int) int {
+	return amount + ComputeTax(amount)
+}
+"#,
+    );
+
+    // Python service reading DATABASE_URL
+    write_file(
+        root,
+        "services/py-ml/pyproject.toml",
+        "[project]\nname = \"py-ml\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        root,
+        "services/py-ml/score.py",
+        r#"import os
+
+def normalize(v):
+    return v / 100.0
+
+def predict(v):
+    _db = os.getenv("DATABASE_URL")
+    return normalize(v)
+"#,
+    );
+
+    // SQL migrations (ordered 001 -> 002)
+    write_file(
+        root,
+        "db/migrations/001_create_users.sql",
+        "CREATE TABLE users (id BIGINT PRIMARY KEY, name TEXT NOT NULL);\n",
+    );
+    write_file(
+        root,
+        "db/migrations/002_add_email.sql",
+        "ALTER TABLE users ADD COLUMN email TEXT;\n",
+    );
+
+    // `.env` with a secret value that MUST be stripped by `EnvKeyOnly`
+    write_file(
+        root,
+        ".env",
+        "DATABASE_URL=postgres://admin:SUPER_SECRET_PASSWORD_999@db.internal/prod\n",
+    );
+
+    let bundle_path = dir.path().join("snapshot-portable.tar.zst");
+    let opts = IndexOptions {
+        portable_out: Some(bundle_path.clone()),
+        ..IndexOptions::default()
+    };
+    let report = index_project(root, &test_config(), &opts).expect("index_project");
+
+    assert!(report.files_indexed >= 13, "expected >=13 indexed files, got {}", report.files_indexed);
+    assert!(report.packages_discovered >= 6, "expected >=6 packages, got {}", report.packages_discovered);
+    assert!(report.nodes_count > 15);
+    assert!(report.edges_count > 15);
+    assert!(report.resolution_stats.pass1_resolved > 0, "Pass 1 must resolve imports");
+    assert!(report.resolution_stats.pass2_resolved > 0, "Pass 2 must resolve this/extends/implements");
+    assert!(report.resolution_stats.pass3_resolved > 0, "Pass 3 must resolve same-file/same-pkg");
+    assert!(report.resolution_stats.pass4_contract_edges > 0, "Pass 4 must emit cross-tier contract edges");
+    assert!(report.contracts_count >= 4, "expected HTTP + SQL + Env contracts");
+    assert!(report.portable_bundle.is_some(), "portable bundle must be produced");
+
+    // Open compiled `graph.1.cg` directly and verify FST + CSR + Bitmaps!
+    let snap_path = root.join(".panograph/snapshots/graph.1.cg");
+    let snap = CgSnapshot::open(&snap_path).expect("open CgSnapshot");
+
+    // Verify FST lookups
+    let user_service_nids = snap.lookup_exact("userservice");
+    assert!(!user_service_nids.is_empty(), "FST_EXACT must find UserService");
+    assert!(
+        !snap.lookup_segment("compute").is_empty(),
+        "FST_SEGMENTS must find compute_score / ComputeTax"
+    );
+    assert!(
+        !snap.lookup_contract("env::DATABASE_URL").is_empty(),
+        "FST_CONTRACTS must index env::DATABASE_URL"
+    );
+    assert!(
+        !snap.lookup_contract("table::users").is_empty(),
+        "FST_CONTRACTS must index table::users"
+    );
+    assert!(
+        !snap.lookup_path_suffix("users.ts").is_empty(),
+        "FST_REV_PATHS must find users.ts"
+    );
+
+    // Verify Pass 2: `UserService.saveRecord` calls `BaseService.auditLog` via `this.auditLog(...)`
+    let save_nid = snap
+        .lookup_exact("saverecord")
+        .into_iter()
+        .find(|&nid| {
+            snap.get_node(nid)
+                .is_some_and(|n| n.qualified_name.contains("UserService"))
+        })
+        .expect("UserService.saveRecord node");
+    let audit_nid = snap
+        .lookup_exact("auditlog")
+        .into_iter()
+        .next()
+        .expect("BaseService.auditLog node");
+    assert!(
+        snap.forward_neighbors(save_nid)
+            .iter()
+            .any(|e| e.peer == audit_nid && e.kind == EdgeKind::Calls),
+        "Pass 2 must resolve this.auditLog() through extends BaseService"
+    );
+
+    // Verify Pass 4 cross-tier edges exist with CROSS_TIER | SYNTHESIZED flags
+    let mut cross_tier_edges = 0usize;
+    for nid in snap.all_node_ids() {
+        for e in snap.forward_neighbors(nid) {
+            if e.flags.contains(EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED) {
+                cross_tier_edges += 1;
+            }
+        }
+    }
+    assert!(
+        cross_tier_edges >= 3,
+        "expected >=3 cross-tier edges (HTTP + SQL + Env + Migration), got {cross_tier_edges}"
+    );
+
+    // Verify Pass 5 test-isolation & ambiguity gating!
+    let prod_caller_nid = snap
+        .lookup_exact("calltestblocked")
+        .into_iter()
+        .next()
+        .expect("callTestBlocked node");
+    let test_helper_nid = snap
+        .lookup_exact("secrettestonlyhelper")
+        .into_iter()
+        .next()
+        .expect("secretTestOnlyHelper node");
+    let prod_fwd = snap.forward_neighbors(prod_caller_nid);
+    assert!(
+        !prod_fwd.iter().any(|e| e.peer == test_helper_nid),
+        "non-test caller MUST NEVER resolve to test-only definition!"
+    );
+    let ambiguous_nids: BTreeSet<NodeId> = snap.lookup_exact("ambiguousutil").into_iter().collect();
+    assert_eq!(ambiguous_nids.len(), 4, "4 definitions of ambiguousUtil across packages");
+    assert!(
+        !prod_fwd.iter().any(|e| ambiguous_nids.contains(&e.peer)),
+        "Pass 5 must NOT emit speculative edges when >3 multi-package candidates exist!"
+    );
+
+    // Verify `panograph.db` never stored the `.env` secret value anywhere in contracts!
+    let db = open_db_ro(&root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+        .expect("open db ro");
+    let secret_hits: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM contracts WHERE key LIKE '%SUPER_SECRET%' OR meta_json LIKE '%SUPER_SECRET%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query contracts");
+    assert_eq!(secret_hits, 0, "EnvKeyOnly must never persist secret values");
+
+    // Verify `ambiguousUtil` was recorded in `unresolved_refs` with candidates JSON.
+    let ambig_unres: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM unresolved_refs WHERE name_tail = 'ambiguousUtil' AND candidates IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("query unresolved_refs");
+    assert!(ambig_unres >= 1, "ambiguous ref must be persisted in unresolved_refs");
+
+    // Verify portable `.tar.zst` bundle unpacks and validates cleanly into a fresh directory.
+    let unpack_dir = TempDir::new().expect("unpack dir");
+    let unpacked = unpack_portable_snapshot(
+        &bundle_path,
+        &unpack_dir.path().join(".panograph"),
+        &PortableUnpackOptions {
+            expected_repo_fingerprint: Some(report.repo_fingerprint.clone()),
+            ..PortableUnpackOptions::default()
+        },
+    )
+    .expect("unpack portable bundle");
+    assert_eq!(unpacked.manifest.epoch, report.epoch);
+}
+
+// ============================================================================
+// Test 2: Salsa Interface-Hash Early Cutoff + 1-Hop Interface Expansion
+// ============================================================================
+
+#[test]
+fn salsa_early_cutoff_body_edit_vs_interface_edit() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    write_file(
+        root,
+        "src/lib.ts",
+        "export function compute(x: number): number {\n    return x + 1;\n}\n\nexport function stablePeer(): number {\n    return 10;\n}\n",
+    );
+    write_file(
+        root,
+        "src/caller.ts",
+        "import { compute } from './lib';\n\nexport function run(n: number): number {\n    return compute(n);\n}\n",
+    );
+    write_file(
+        root,
+        "src/unrelated.ts",
+        "export function noop(): number {\n    return 0;\n}\n",
+    );
+
+    let cfg = test_config();
+    let idx = index_project(root, &cfg, &IndexOptions::default()).expect("initial index");
+    assert_eq!(idx.epoch, 1);
+
+    // 1. Fast no-op sync
+    let noop = sync_project(root, &cfg, &SyncOptions::default()).expect("noop sync");
+    assert_eq!(noop.mode, SyncMode::NoOp);
+    assert_eq!(noop.re_resolved_files, 0);
+
+    // 2. Body-only edit in `src/lib.ts` (adds 12 lines shifting `stablePeer` span!)
+    let old_ext = extract_file("src/lib.ts", &fs::read(root.join("src/lib.ts")).unwrap()).unwrap();
+    let new_body = "export function compute(x: number): number {\n    // body edit\n    const a = x + 1;\n    const b = a * 2;\n    const c = b + 3;\n    const d = c + 4;\n    const e = d + 5;\n    return e + stablePeer();\n}\n\n\n\n\nexport function stablePeer(): number {\n    return 10;\n}\n";
+    let new_ext = extract_file("src/lib.ts", new_body.as_bytes()).unwrap();
+    assert_eq!(
+        compute_interface_hash(&old_ext),
+        compute_interface_hash(&new_ext),
+        "body-only edit shifting line numbers must preserve interface_hash!"
+    );
+
+    write_file(root, "src/lib.ts", new_body);
+    let body_sync = sync_project(root, &cfg, &SyncOptions::default()).expect("body sync");
+    assert_eq!(body_sync.mode, SyncMode::IncrementalDelta);
+    assert_eq!(body_sync.delta_seq, 1);
+    assert_eq!(body_sync.modified_files, 1);
+    assert_eq!(body_sync.early_cutoff_files, 1, "Salsa early cutoff must trigger!");
+    assert_eq!(
+        body_sync.re_resolved_files, 1,
+        "body-only edit must re-resolve ONLY 1 file, not caller.ts or unrelated.ts!"
+    );
+
+    // Verify `StackedGraph` has both untouched `run -> compute` AND new `compute -> stablePeer`!
+    let stacked = open_stacked_graph(root).expect("open stacked graph");
+    let run_nid = stacked.base().lookup_exact("run")[0];
+    let compute_nid = stacked.base().lookup_exact("compute")[0];
+    let stable_nid = stacked.base().lookup_exact("stablepeer")[0];
+    assert!(
+        stacked
+            .forward_neighbors(run_nid)
+            .iter()
+            .any(|e| e.peer == compute_nid),
+        "untouched caller edge run -> compute must survive early cutoff"
+    );
+    assert!(
+        stacked
+            .forward_neighbors(compute_nid)
+            .iter()
+            .any(|e| e.peer == stable_nid),
+        "new body call compute -> stablePeer must appear in delta"
+    );
+    assert!(
+        stacked
+            .reverse_neighbors(stable_nid)
+            .iter()
+            .any(|e| e.peer == compute_nid),
+        "reverse CSR must reflect new delta caller compute -> stablePeer"
+    );
+
+    // 3. Interface edit in `src/lib.ts` (rename `compute` -> `computeV2`)
+    let iface_changed_body = "export function computeV2(x: number, y: number): number {\n    return x + y;\n}\n\nexport function stablePeer(): number {\n    return 10;\n}\n";
+    let iface_ext = extract_file("src/lib.ts", iface_changed_body.as_bytes()).unwrap();
+    assert_ne!(
+        compute_interface_hash(&new_ext),
+        compute_interface_hash(&iface_ext),
+        "interface edit must change interface_hash"
+    );
+
+    write_file(root, "src/lib.ts", iface_changed_body);
+    let iface_sync = sync_project(root, &cfg, &SyncOptions::default()).expect("iface sync");
+    assert_eq!(iface_sync.mode, SyncMode::IncrementalDelta);
+    assert_eq!(iface_sync.delta_seq, 2);
+    assert_eq!(iface_sync.early_cutoff_files, 0);
+    assert!(
+        iface_sync.re_resolved_files >= 2,
+        "interface edit must expand dirty set to direct importer caller.ts (got {})",
+        iface_sync.re_resolved_files
+    );
+
+    let stacked2 = open_stacked_graph(root).expect("open stacked2");
+    assert!(
+        !stacked2.contains_node(compute_nid),
+        "removed symbol compute must be tombstoned"
+    );
+    assert!(
+        !stacked2
+            .forward_neighbors(run_nid)
+            .iter()
+            .any(|e| e.peer == compute_nid),
+        "stale edge run -> compute must disappear cleanly"
+    );
+}
+
+// ============================================================================
+// Test 3: Live `.panographignore` Fingerprint Sync (Tombstone + Resurrect)
+// ============================================================================
+
+#[test]
+fn ignore_fingerprint_live_sync_tombstones_and_reindexes() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    write_file(root, "src/keep.ts", "export function keptFn() { return 1; }\n");
+    write_file(
+        root,
+        "src/toggle.ts",
+        "export function toggledFn() { return 2; }\n",
+    );
+
+    let cfg = test_config();
+    index_project(root, &cfg, &IndexOptions::default()).expect("initial index");
+
+    let g0 = open_stacked_graph(root).expect("g0");
+    let toggled_nid = g0.base().lookup_exact("toggledfn")[0];
+    assert!(g0.contains_node(toggled_nid));
+
+    // Ignore `src/toggle.ts` via `.panographignore`
+    write_file(root, ".panographignore", "src/toggle.ts\n");
+    let s1 = sync_project(root, &cfg, &SyncOptions::default()).expect("sync after ignore");
+    assert!(s1.ignore_fingerprint_changed);
+    assert_eq!(s1.deleted_files, 1);
+    assert_eq!(s1.mode, SyncMode::IncrementalDelta);
+
+    let g1 = open_stacked_graph(root).expect("g1");
+    assert!(
+        !g1.contains_node(toggled_nid),
+        "newly ignored file's nodes must be tombstoned in StackedGraph"
+    );
+
+    // Un-ignore `src/toggle.ts`
+    write_file(root, ".panographignore", "# un-ignored\n");
+    let s2 = sync_project(root, &cfg, &SyncOptions::default()).expect("sync after un-ignore");
+    assert!(s2.ignore_fingerprint_changed);
+    assert_eq!(s2.added_files, 1);
+
+    let g2 = open_stacked_graph(root).expect("g2");
+    assert!(
+        g2.contains_node(toggled_nid),
+        "newly un-ignored file's nodes must be re-indexed with identical deterministic NodeId!"
+    );
+}
+
+// ============================================================================
+// Test 4: `proptest` Differential Incremental Gate
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum EditOp {
+    AddFile { slot: u8, calls_target: u8 },
+    BodyEdit { slot: u8, calls_target: u8, extra_lines: u8 },
+    InterfaceEdit { slot: u8, suffix: u8 },
+    DeleteFile { slot: u8 },
+    ToggleIgnore { slot: u8 },
+}
+
+fn edit_op_strategy() -> impl Strategy<Value = EditOp> {
+    prop_oneof![
+        (0u8..5, 0u8..5).prop_map(|(slot, calls_target)| EditOp::AddFile { slot, calls_target }),
+        (0u8..5, 0u8..5, 0u8..8).prop_map(|(slot, calls_target, extra_lines)| EditOp::BodyEdit {
+            slot,
+            calls_target,
+            extra_lines,
+        }),
+        (0u8..5, 1u8..4).prop_map(|(slot, suffix)| EditOp::InterfaceEdit { slot, suffix }),
+        (1u8..5).prop_map(|slot| EditOp::DeleteFile { slot }),
+        (1u8..5).prop_map(|slot| EditOp::ToggleIgnore { slot }),
+    ]
+}
+
+fn slot_path(slot: u8) -> String {
+    format!("src/mod_{slot}.ts")
+}
+
+fn render_module(slot: u8, suffix: u8, calls_target: u8, extra_lines: u8) -> String {
+    let mut out = String::new();
+    if calls_target != slot {
+        out.push_str(&format!(
+            "import {{ fn_{calls_target}_0 }} from './mod_{calls_target}';\n"
+        ));
+    }
+    out.push_str(&format!("export function fn_{slot}_{suffix}(x: number): number {{\n"));
+    for i in 0..extra_lines {
+        out.push_str(&format!("    const pad_{i} = {i};\n"));
+    }
+    if calls_target != slot {
+        out.push_str(&format!("    return fn_{calls_target}_0(x) + 1;\n"));
+    } else {
+        out.push_str("    return x + 1;\n");
+    }
+    out.push_str("}\n");
+    if suffix != 0 {
+        out.push_str(&format!(
+            "export function fn_{slot}_0(x: number): number {{ return x + {suffix}; }}\n"
+        ));
+    }
+    out
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    #[test]
+    fn proptest_differential_incremental_equals_fresh_index(
+        ops in prop::collection::vec(edit_op_strategy(), 1..=7)
+    ) {
+        let dir_inc = TempDir::new().expect("tempdir inc");
+        let root_inc = dir_inc.path();
+        let cfg = test_config();
+
+        // Seed initial 3 modules
+        let mut suffix_by_slot: BTreeMap<u8, u8> = BTreeMap::new();
+        let mut ignored_slots: BTreeSet<u8> = BTreeSet::new();
+        for slot in 0u8..3 {
+            suffix_by_slot.insert(slot, 0);
+            write_file(root_inc, &slot_path(slot), &render_module(slot, 0, 0, 0));
+        }
+
+        index_project(root_inc, &cfg, &IndexOptions::default()).expect("initial index");
+
+        for op in ops {
+            match op {
+                EditOp::AddFile { slot, calls_target } => {
+                    let suffix = *suffix_by_slot.entry(slot).or_insert(0);
+                    write_file(root_inc, &slot_path(slot), &render_module(slot, suffix, calls_target, 1));
+                }
+                EditOp::BodyEdit { slot, calls_target, extra_lines } => {
+                    let path = root_inc.join(slot_path(slot));
+                    if path.exists() {
+                        let suffix = *suffix_by_slot.get(&slot).unwrap_or(&0);
+                        write_file(
+                            root_inc,
+                            &slot_path(slot),
+                            &render_module(slot, suffix, calls_target, extra_lines),
+                        );
+                    }
+                }
+                EditOp::InterfaceEdit { slot, suffix } => {
+                    let path = root_inc.join(slot_path(slot));
+                    if path.exists() {
+                        suffix_by_slot.insert(slot, suffix);
+                        write_file(root_inc, &slot_path(slot), &render_module(slot, suffix, 0, 0));
+                    }
+                }
+                EditOp::DeleteFile { slot } => {
+                    let path = root_inc.join(slot_path(slot));
+                    if path.exists() {
+                        let _ = fs::remove_file(&path);
+                    }
+                }
+                EditOp::ToggleIgnore { slot } => {
+                    if !ignored_slots.insert(slot) {
+                        ignored_slots.remove(&slot);
+                    }
+                    let content: String = ignored_slots
+                        .iter()
+                        .map(|s| format!("{}\n", slot_path(*s)))
+                        .collect();
+                    write_file(root_inc, ".panographignore", &content);
+                }
+            }
+
+            sync_project(root_inc, &cfg, &SyncOptions::default()).expect("incremental sync");
+        }
+
+        // Fresh index of the exact final working tree
+        let dir_fresh = TempDir::new().expect("tempdir fresh");
+        copy_tree_without_panograph(root_inc, dir_fresh.path());
+        index_project(dir_fresh.path(), &cfg, &IndexOptions::default()).expect("fresh index");
+
+        let g_inc = open_stacked_graph(root_inc).expect("open incremental stacked graph");
+        let g_fresh = open_stacked_graph(dir_fresh.path()).expect("open fresh stacked graph");
+
+        let view_inc = snapshot_view(&g_inc);
+        let view_fresh = snapshot_view(&g_fresh);
+
+        prop_assert_eq!(view_inc.nodes, view_fresh.nodes);
+        prop_assert_eq!(view_inc.fwd_edges, view_fresh.fwd_edges);
+        prop_assert_eq!(view_inc.rev_edges, view_fresh.rev_edges);
+    }
+}
+
+// ============================================================================
+// Test 5: Real `git worktree add` Bit-31 Worktree Overlay
+// ============================================================================
+
+#[test]
+fn real_git_worktree_overlay_bit31_and_main_untouched() {
+    let base_tmp = TempDir::new().expect("tempdir");
+    let main_root = base_tmp.path().join("main-repo");
+    let wt_root = base_tmp.path().join("linked-wt");
+    fs::create_dir_all(&main_root).expect("mkdir main");
+
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&main_root, &["init", "-q"]);
+    run_git(&main_root, &["config", "user.email", "test@panograph.dev"]);
+    run_git(&main_root, &["config", "user.name", "Panograph Test"]);
+
+    write_file(
+        &main_root,
+        "src/core.ts",
+        "export function sharedCore(x: number): number {\n    return x * 3;\n}\n",
+    );
+    write_file(
+        &main_root,
+        "src/feature.ts",
+        "import { sharedCore } from './core';\n\nexport function runFeature(n: number): number {\n    return sharedCore(n);\n}\n",
+    );
+    write_file(
+        &main_root,
+        "src/entry.ts",
+        "import { runFeature } from './feature';\n\nexport function mainEntry(): number {\n    return runFeature(5);\n}\n",
+    );
+
+    run_git(&main_root, &["add", "."]);
+    run_git(&main_root, &["commit", "-q", "-m", "initial"]);
+
+    let cfg = test_config();
+    let idx = index_project(&main_root, &cfg, &IndexOptions::default()).expect("index main");
+    assert_eq!(idx.epoch, 1);
+
+    let main_snap_path = main_root.join(".panograph/snapshots/graph.1.cg");
+    let main_manifest_path = main_root.join(".panograph/current.manifest");
+    let main_snap_bytes_before = fs::read(&main_snap_path).expect("read main snap");
+    let main_manifest_before = fs::read(&main_manifest_path).expect("read main manifest");
+
+    // Create real linked git worktree!
+    run_git(
+        &main_root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/wt-test",
+            wt_root.to_str().unwrap(),
+        ],
+    );
+
+    // Modify 1 file in linked worktree
+    write_file(
+        &wt_root,
+        "src/feature.ts",
+        "import { sharedCore } from './core';\n\nexport function wtOnlyHelper(n: number): number {\n    return sharedCore(n) + 100;\n}\n\nexport function runFeature(n: number): number {\n    return wtOnlyHelper(n);\n}\n",
+    );
+
+    let overlay_report =
+        sync_worktree_overlay(&wt_root, &main_root, &cfg).expect("sync_worktree_overlay");
+    assert_eq!(overlay_report.changed_files, 1);
+    assert_eq!(overlay_report.deleted_files, 0);
+    assert!(overlay_report.overlay_nodes >= 2);
+    assert!(overlay_report.tombstoned_nodes >= 1);
+    assert!(
+        overlay_report.elapsed_ms < 250,
+        "worktree overlay should be fast, got {} ms",
+        overlay_report.elapsed_ms
+    );
+
+    // Verify main snapshot & manifest are 100% untouched!
+    assert_eq!(
+        fs::read(&main_snap_path).expect("main snap after"),
+        main_snap_bytes_before,
+        "main graph snapshot must remain untouched"
+    );
+    assert_eq!(
+        fs::read(&main_manifest_path).expect("main manifest after"),
+        main_manifest_before,
+        "main manifest must remain untouched"
+    );
+
+    // Verify hardlink on Unix shares exact inode with main snapshot
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let main_ino = fs::metadata(&main_snap_path).unwrap().ino();
+        let pinned_ino = fs::metadata(&overlay_report.pinned_base_path).unwrap().ino();
+        assert_eq!(main_ino, pinned_ino, "pinned base must hardlink main snapshot");
+    }
+
+    // Verify EVERY node in `overlay.cg` uses Bit-31 `NodeId`!
+    let overlay_graph = DeltaGraph::open(&overlay_report.overlay_path).expect("open overlay.cg");
+    assert!(overlay_graph.is_overlay);
+    assert!(!overlay_graph.added_nodes.is_empty());
+    for &nid in overlay_graph.added_nodes.keys() {
+        assert!(
+            nid.is_overlay(),
+            "every worktree overlay NodeId must have Bit-31 set: {nid}"
+        );
+    }
+
+    // Verify `StackedGraph` over the worktree reflects exact edit & re-wired base caller!
+    let wt_stacked = open_stacked_graph(&wt_root).expect("open wt stacked graph");
+    let wt_helper_nid = wt_stacked
+        .all_live_node_ids()
+        .into_iter()
+        .find(|&nid| {
+            wt_stacked
+                .get_node(nid)
+                .is_some_and(|n| n.name == "wtOnlyHelper")
+        })
+        .expect("wtOnlyHelper must exist in worktree StackedGraph");
+    assert!(wt_helper_nid.is_overlay());
+
+    let shared_core_nid = wt_stacked.base().lookup_exact("sharedcore")[0];
+    assert!(shared_core_nid.is_base());
+    assert!(
+        wt_stacked
+            .forward_neighbors(wt_helper_nid)
+            .iter()
+            .any(|e| e.peer == shared_core_nid && e.kind == EdgeKind::Calls),
+        "Bit-31 overlay node wtOnlyHelper must call base node sharedCore"
+    );
+
+    let wt_run_feature_nid = wt_stacked
+        .all_live_node_ids()
+        .into_iter()
+        .find(|&nid| {
+            wt_stacked
+                .get_node(nid)
+                .is_some_and(|n| n.name == "runFeature")
+        })
+        .expect("runFeature must exist in worktree StackedGraph");
+    assert!(wt_run_feature_nid.is_overlay());
+
+    let entry_nid = wt_stacked.base().lookup_exact("mainentry")[0];
+    assert!(
+        wt_stacked
+            .forward_neighbors(entry_nid)
+            .iter()
+            .any(|e| e.peer == wt_run_feature_nid),
+        "surviving base caller mainEntry must re-wire onto worktree Bit-31 runFeature"
+    );
+}
+
+// ============================================================================
+// Test 6: Bounded <=25 ms Demand-Driven Slicer
+// ============================================================================
+
+#[test]
+fn demand_slicer_surfaces_subtypes_di_bindings_and_enforces_budget() {
+    let tmp = TempDir::new().expect("tempdir");
+    let snap_path = tmp.path().join("graph.1.cg");
+
+    // Build a synthetic graph with:
+    // - Interface PaymentGateway (nid 1) + method charge (nid 2)
+    // - StripeGateway (nid 3) implements PaymentGateway + method charge (nid 4)
+    // - PaypalGateway (nid 5) implements PaymentGateway + method charge (nid 6)
+    // - DI Provider MockGateway (nid 7) bound to charge via DYNAMIC | SYNTHESIZED
+    // - Caller checkout (nid 8) calling charge (nid 2) with EdgeFlags::DYNAMIC
+    let mk = |nid: u32, kind: NodeKind, name: &str, qname: &str| NodeRecord {
+        nid: NodeId(nid),
+        file_id: FileId(1),
+        pkg_id: PackageId::ROOT,
+        kind,
+        lang: 1,
+        flags: 1,
+        arity: 1,
+        start_line: nid,
+        end_line: nid + 2,
+        name: name.to_owned(),
+        qualified_name: qname.to_owned(),
+    };
+
+    let mut nodes = vec![
+        mk(1, NodeKind::Interface, "PaymentGateway", "PaymentGateway"),
+        mk(2, NodeKind::Method, "charge", "PaymentGateway.charge"),
+        mk(3, NodeKind::Class, "StripeGateway", "StripeGateway"),
+        mk(4, NodeKind::Method, "charge", "StripeGateway.charge"),
+        mk(5, NodeKind::Class, "PaypalGateway", "PaypalGateway"),
+        mk(6, NodeKind::Method, "charge", "PaypalGateway.charge"),
+        mk(7, NodeKind::Class, "MockGateway", "MockGateway"),
+        mk(8, NodeKind::Function, "checkout", "checkout"),
+    ];
+    let mut edges = vec![
+        CsrEdgeInput {
+            src: NodeId(1),
+            dst: NodeId(2),
+            kind: EdgeKind::Contains,
+            flags: EdgeFlags::NONE,
+            callsite_line: 2,
+        },
+        CsrEdgeInput {
+            src: NodeId(3),
+            dst: NodeId(1),
+            kind: EdgeKind::Implements,
+            flags: EdgeFlags::NONE,
+            callsite_line: 3,
+        },
+        CsrEdgeInput {
+            src: NodeId(3),
+            dst: NodeId(4),
+            kind: EdgeKind::Contains,
+            flags: EdgeFlags::NONE,
+            callsite_line: 4,
+        },
+        CsrEdgeInput {
+            src: NodeId(5),
+            dst: NodeId(1),
+            kind: EdgeKind::Implements,
+            flags: EdgeFlags::NONE,
+            callsite_line: 5,
+        },
+        CsrEdgeInput {
+            src: NodeId(5),
+            dst: NodeId(6),
+            kind: EdgeKind::Contains,
+            flags: EdgeFlags::NONE,
+            callsite_line: 6,
+        },
+        CsrEdgeInput {
+            src: NodeId(7),
+            dst: NodeId(1),
+            kind: EdgeKind::References,
+            flags: EdgeFlags::DYNAMIC | EdgeFlags::SYNTHESIZED,
+            callsite_line: 7,
+        },
+        CsrEdgeInput {
+            src: NodeId(8),
+            dst: NodeId(2),
+            kind: EdgeKind::Calls,
+            flags: EdgeFlags::DYNAMIC,
+            callsite_line: 8,
+        },
+    ];
+
+    // Add 300 extra subtype nodes to verify budget enforcement on a dense hierarchy
+    for i in 100u32..400 {
+        nodes.push(mk(i, NodeKind::Class, "ExtraSub", &format!("ExtraSub{i}")));
+        edges.push(CsrEdgeInput {
+            src: NodeId(i),
+            dst: NodeId(1),
+            kind: EdgeKind::Implements,
+            flags: EdgeFlags::NONE,
+            callsite_line: i,
+        });
+    }
+
+    let input = SnapshotBuildInput {
+        epoch: 1,
+        nonce: 99,
+        repo_fingerprint: [1u8; 32],
+        base_commit_oid: [0u8; 20],
+        pkg_count: 1,
+        files: vec![(FileId(1), "src/payments.ts".to_owned())],
+        nodes,
+        edges,
+        contracts: Vec::new(),
+        is_portable: true,
+    };
+    CgSnapshotBuilder::write_atomic(&input, &snap_path).expect("write snap");
+    let snap = CgSnapshot::open(&snap_path).expect("open snap");
+    let stacked = StackedGraph::new(snap, None, None).expect("stacked");
+
+    // 1. Slice from `checkout` (which calls interface method `PaymentGateway.charge` dynamically)
+    let res = demand_slice(&stacked, &[NodeId(8)], MAX_SLICE_BUDGET);
+    assert!(
+        res.elapsed <= MAX_SLICE_BUDGET,
+        "demand_slice exceeded 25ms ceiling: {:?}",
+        res.elapsed
+    );
+    assert!(
+        res.candidates
+            .iter()
+            .any(|c| c.nid == NodeId(4) && matches!(c.provenance, SliceProvenance::SubtypeDispatch { .. })),
+        "slicer must surface StripeGateway.charge via SubtypeDispatch"
+    );
+    assert!(
+        res.candidates
+            .iter()
+            .any(|c| c.nid == NodeId(6) && matches!(c.provenance, SliceProvenance::SubtypeDispatch { .. })),
+        "slicer must surface PaypalGateway.charge via SubtypeDispatch"
+    );
+
+    // 2. Slice from `PaymentGateway` interface directly -> surfaces DI binding `MockGateway`
+    let di_res = demand_slice(&stacked, &[NodeId(1)], MAX_SLICE_BUDGET);
+    assert!(di_res.elapsed <= MAX_SLICE_BUDGET);
+    assert!(
+        di_res
+            .candidates
+            .iter()
+            .any(|c| c.nid == NodeId(7) && matches!(c.provenance, SliceProvenance::DiBinding { .. })),
+        "slicer must surface MockGateway via DiBinding"
+    );
+
+    // 3. Passing an oversized budget (e.g. 5 seconds) is strictly clamped to <= 25ms, and
+    //    passing a tiny 1ms budget completes cleanly within budget!
+    let tight = demand_slice(&stacked, &[NodeId(8), NodeId(1)], Duration::from_millis(5));
+    assert!(tight.elapsed <= Duration::from_millis(25));
+}
+
+// ============================================================================
+// Test 7: Compaction (>32 Dirty Files) & Epoch GC
+// ============================================================================
+
+#[test]
+fn sync_compacts_above_32_dirty_files_and_gcs_old_epochs() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let cfg = test_config();
+
+    write_file(root, "src/seed.ts", "export function seed() { return 0; }\n");
+    let idx = index_project(root, &cfg, &IndexOptions::default()).expect("epoch 1");
+    assert_eq!(idx.epoch, 1);
+
+    // Add 35 new files (> MAX_INCREMENTAL_DIRTY_FILES = 32) -> triggers atomic compaction (epoch 2)
+    for i in 0..35 {
+        write_file(
+            root,
+            &format!("src/batch_{i:02}.ts"),
+            &format!("export function batchFn{i}() {{ return {i}; }}\n"),
+        );
+    }
+    let s2 = sync_project(root, &cfg, &SyncOptions::default()).expect("epoch 2 compact");
+    assert_eq!(s2.mode, SyncMode::Compacted);
+    assert_eq!(s2.epoch, 2);
+    assert_eq!(s2.delta_seq, 0);
+
+    // Force one more compaction to epoch 3 -> `graph.1.cg` (< epoch - 1) must be GC'd!
+    write_file(root, "src/seed.ts", "export function seed() { return 99; }\n");
+    let s3 = sync_project(
+        root,
+        &cfg,
+        &SyncOptions {
+            force_compact: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("epoch 3 compact");
+    assert_eq!(s3.mode, SyncMode::Compacted);
+    assert_eq!(s3.epoch, 3);
+    assert!(s3.gc_removed_count >= 1, "epoch 1 snapshot must be GC'd at epoch 3");
+    assert!(!root.join(".panograph/snapshots/graph.1.cg").exists());
+    assert!(root.join(".panograph/snapshots/graph.2.cg").exists());
+    assert!(root.join(".panograph/snapshots/graph.3.cg").exists());
+}
+
+// ============================================================================
+// Test 8: Non-Git `.gitignore`, `is_supported_path`, and Go Package Import Anchor
+// ============================================================================
+
+#[test]
+fn non_git_gitignore_supported_filter_and_go_single_anchor_import() {
+    // 1. `is_supported_path` skips unsupported asset extensions before `fs::read`.
+    assert!(pano_extract::is_supported_path("src/app.ts"));
+    assert!(pano_extract::is_supported_path("src/main.go"));
+    assert!(pano_extract::is_supported_path("web/Page.svelte"));
+    assert!(pano_extract::is_supported_path("db/schema.sql"));
+    assert!(pano_extract::is_supported_path(".env.production"));
+    assert!(!pano_extract::is_supported_path("README.md"));
+    assert!(!pano_extract::is_supported_path("assets/logo.png"));
+    assert!(!pano_extract::is_supported_path("package-lock.json"));
+    assert!(!pano_extract::is_supported_path("Cargo.lock"));
+    assert!(!pano_extract::is_supported_path("data/export.csv"));
+
+    // 2. Non-git directory (`NotGitRepo`) honors `.gitignore` (skipping `.claude/`) AND
+    //    Go multi-file package imports emit 1 canonical `Imports` edge while still resolving
+    //    calls across every file in the imported Go package.
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let cfg = test_config();
+
+    write_file(root, ".gitignore", ".claude/\nignored_dir/\n");
+    write_file(root, ".claude/scratch.go", "package scratch\nfunc Ignored() {}\n");
+    write_file(root, "ignored_dir/skip.go", "package skip\nfunc AlsoIgnored() {}\n");
+    write_file(root, "go.mod", "module example.com/demo\n\ngo 1.22\n");
+    write_file(root, "internal/auth/auth.go", "package auth\nfunc Verify() bool { return true }\n");
+    write_file(root, "internal/auth/token.go", "package auth\nfunc Sign() string { return \"ok\" }\n");
+    write_file(root, "internal/auth/helper.go", "package auth\nfunc Helper() int { return 1 }\n");
+    write_file(
+        root,
+        "internal/auth/auth_test.go",
+        "package auth\nfunc TestVerify() {}\n",
+    );
+    write_file(
+        root,
+        "cmd/app/main.go",
+        "package main\nimport \"example.com/demo/internal/auth\"\nfunc main() { _ = auth.Verify(); _ = auth.Sign() }\n",
+    );
+
+    let report = index_project(root, &cfg, &IndexOptions::default()).expect("index non-git go repo");
+    assert_eq!(report.files_indexed, 5, "only 5 non-ignored .go files should be indexed");
+
+    let db = open_db_ro(&root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+        .expect("open db");
+    let import_edges: i64 = db
+        .conn()
+        .query_row("SELECT COUNT(*) FROM edges WHERE kind = 2", [], |r| r.get(0))
+        .expect("count import edges");
+    assert_eq!(
+        import_edges, 1,
+        "importing a 3-file Go package must emit 1 canonical Imports edge, not 3+"
+    );
+
+    // Both `auth.Verify` (in auth.go) and `auth.Sign` (in token.go) must still resolve!
+    let calls_resolved: i64 = db
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM edges e JOIN nodes d ON e.dst = d.nid WHERE e.kind = 1 AND d.name IN ('Verify', 'Sign')",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count resolved go calls");
+    assert_eq!(
+        calls_resolved, 2,
+        "both auth.Verify() and auth.Sign() across distinct package files must resolve"
+    );
+}

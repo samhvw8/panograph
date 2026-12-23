@@ -1,0 +1,15 @@
+# Compile every C grammar and tree-sitter runtime file with a signed `char`,
+# matching WebAssembly semantics across targets whose ABI defaults `char` to
+# unsigned (AArch64/ARM Linux, PowerPC, s390x, RISC-V). MSVC already uses
+# signed `char` and rejects `-fsigned-char`, so no Windows target is listed.
+[env]
+CFLAGS_aarch64_unknown_linux_gnu = "-fsigned-char"
+CFLAGS_x86_64_unknown_linux_gnu = "-fsigned-char"
+CFLAGS_aarch64_apple_darwin = "-fsigned-char"
+CFLAGS_x86_64_apple_darwin = "-fsigned-char"
+CFLAGS_aarch64_unknown_linux_musl = "-fsigned-char"
+CFLAGS_armv7_unknown_linux_gnueabihf = "-fsigned-char"
+CFLAGS_arm_unknown_linux_gnueabihf = "-fsigned-char"
+CFLAGS_powerpc64le_unknown_linux_gnu = "-fsigned-char"
+CFLAGS_s390x_unknown_linux_gnu = "-fsigned-char"
+CFLAGS_riscv64gc_unknown_linux_gnu = "-fsigned-char"

@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use pano_core::{EffectiveConfig, validate_repo_rel_path};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceError;
@@ -148,6 +149,9 @@ struct CompiledSource {
     meta: IgnoreSource,
     /// Physical file path on disk (if file-backed, for live `ignore_fingerprint` hashing).
     disk_path: Option<PathBuf>,
+    /// Raw bytes read when compiling a file-backed source (eliminates redundant disk re-reads in
+    /// `fingerprint_loaded_sources()`).
+    raw_bytes: Option<Vec<u8>>,
     /// Absolute base directory passed to `GitignoreBuilder::new`.
     abs_base_dir: PathBuf,
     matcher: Gitignore,
@@ -155,6 +159,8 @@ struct CompiledSource {
     lines: Vec<RuleLine>,
     /// True if this source contains any `!` negation rules.
     has_whitelists: bool,
+    /// Stripped `!` whitelist patterns (for targeted directory-descent gating).
+    whitelist_patterns: Vec<String>,
     /// True for immutable metadata safety rules (`.git/`, `.panograph/`, `.codegraph/`).
     immutable_safety: bool,
 }
@@ -201,6 +207,51 @@ impl IgnoreStack {
         Ok(stack)
     }
 
+    /// Build the 5-layer [`IgnoreStack`] AND collect all included files in a single
+    /// directory walk (eliminates the redundant second walk in `build()` + `walk_files()`).
+    pub fn build_and_walk(
+        repo_root: &Path,
+        common_git_dir: Option<&Path>,
+        options: IgnoreStackOptions,
+    ) -> Result<(Self, WalkResult), WorkspaceError> {
+        Self::build_and_walk_filtered(repo_root, common_git_dir, options, |_| true)
+    }
+
+    /// Single-pass build + walk that evaluates ignore rules and collects paths ONLY for files
+    /// matching `file_filter(file_name)` (e.g. `pano_extract::is_supported_path`). Directories
+    /// and nested ignore files are still discovered identically so `fingerprint_loaded_sources()`
+    /// stays 100% exact.
+    pub fn build_and_walk_filtered<F>(
+        repo_root: &Path,
+        common_git_dir: Option<&Path>,
+        options: IgnoreStackOptions,
+        file_filter: F,
+    ) -> Result<(Self, WalkResult), WorkspaceError>
+    where
+        F: Fn(&str) -> bool + Sync,
+    {
+        let canonical_root = fs::canonicalize(repo_root)?;
+        let common_dir =
+            common_git_dir.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+
+        let mut stack = Self {
+            repo_root: canonical_root,
+            common_git_dir: common_dir,
+            options,
+            sources: Vec::new(),
+        };
+        let mut files = Vec::new();
+        let mut excluded_count = 0u64;
+        stack.reload_sources_inner(Some((&mut files, &mut excluded_count)), Some(&file_filter))?;
+        files.sort();
+        let walk = WalkResult {
+            files,
+            excluded_count,
+            active_sources: stack.active_sources(),
+        };
+        Ok((stack, walk))
+    }
+
     /// Convenience constructor taking [`EffectiveConfig`].
     pub fn from_effective_config(
         repo_root: &Path,
@@ -220,6 +271,14 @@ impl IgnoreStack {
     /// ignored directories top-down before descending (per gitignore semantics, once a parent
     /// directory like `data/` is ignored, git never descends into it).
     pub fn reload_sources(&mut self) -> Result<(), WorkspaceError> {
+        self.reload_sources_inner(None, None)
+    }
+
+    fn reload_sources_inner(
+        &mut self,
+        mut collect: Option<(&mut Vec<String>, &mut u64)>,
+        file_filter: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    ) -> Result<(), WorkspaceError> {
         // Layer 1a: Immutable safety metadata dirs (ALWAYS active, even under --no-ignore).
         let layer1_immutable = compile_synthetic_source(
             IgnoreLayer::SafetyDefaults,
@@ -261,6 +320,12 @@ impl IgnoreStack {
             sources.push(layer1_immutable);
             sources.extend(layer5_cli);
             self.sources = sources;
+            if let Some((files, excluded_count)) = collect {
+                self.walk_dir_recursive(&self.repo_root, "", files, excluded_count)?;
+                if let Some(filter) = file_filter {
+                    files.retain(|f| filter(f));
+                }
+            }
             return Ok(());
         }
 
@@ -359,7 +424,7 @@ impl IgnoreStack {
             discovered_l2: BTreeMap::new(),
             discovered_l4: BTreeMap::new(),
         };
-        discovery.walk(0, "", &self.repo_root)?;
+        discovery.walk(0, "", &self.repo_root, false, &mut collect, file_filter)?;
 
         let discovered_l2 = discovery.discovered_l2;
         let discovered_l4 = discovery.discovered_l4;
@@ -416,7 +481,14 @@ impl IgnoreStack {
     ) -> Result<(), WorkspaceError> {
         let mut entries: Vec<fs::DirEntry> = Vec::new();
         for entry in fs::read_dir(abs_dir)? {
-            entries.push(entry?);
+            let entry = entry?;
+            // A nested directory that owns its own `.git` (directory or worktree/submodule
+            // pointer file) is a separate repository boundary — prune the whole subtree.
+            if !rel_dir.is_empty() && entry.file_name() == ".git" {
+                *excluded_count += 1;
+                return Ok(());
+            }
+            entries.push(entry);
         }
         entries.sort_by_key(|e| e.file_name());
 
@@ -442,9 +514,9 @@ impl IgnoreStack {
                 }
                 let verdict = self.evaluate_path(&rel_path, true, false)?;
                 if verdict.ignored {
-                    // Only descend into an ignored directory if a higher layer contains a `!`
-                    // negation rule that could potentially re-include a descendant file.
-                    if self.higher_layer_has_whitelist(verdict.layer) {
+                    // Only descend into an ignored directory if an applicable layer contains
+                    // a `!` negation rule that can actually target a descendant of `rel_path`.
+                    if self.higher_layer_has_whitelist_for_dir(&rel_path, verdict.layer) {
                         self.walk_dir_recursive(
                             &entry.path(),
                             &rel_path,
@@ -509,7 +581,9 @@ impl IgnoreStack {
             update_len_prefixed(&mut hasher, src.meta.base_dir.as_bytes());
             update_len_prefixed(&mut hasher, src.meta.source_file.as_bytes());
 
-            if let Some(disk_path) = &src.disk_path {
+            if let Some(raw_bytes) = &src.raw_bytes {
+                update_len_prefixed(&mut hasher, raw_bytes);
+            } else if let Some(disk_path) = &src.disk_path {
                 let bytes = fs::read(disk_path).unwrap_or_default();
                 update_len_prefixed(&mut hasher, &bytes);
             } else {
@@ -541,11 +615,17 @@ impl IgnoreStack {
             .any(|s| matches!(s.matcher.matched(&abs, true), Match::Ignore(_)))
     }
 
-    fn higher_layer_has_whitelist(&self, matched_layer: Option<IgnoreLayer>) -> bool {
+    fn higher_layer_has_whitelist_for_dir(
+        &self,
+        rel_dir: &str,
+        matched_layer: Option<IgnoreLayer>,
+    ) -> bool {
         let min_layer = matched_layer.map_or(0, |l| l as u8);
-        self.sources
-            .iter()
-            .any(|s| !s.immutable_safety && (s.meta.layer as u8) >= min_layer && s.has_whitelists)
+        self.sources.iter().any(|s| {
+            !s.immutable_safety
+                && (s.meta.layer as u8) >= min_layer
+                && source_whitelist_may_match_dir(s, rel_dir)
+        })
     }
 
     fn evaluate_path(
@@ -567,6 +647,19 @@ impl IgnoreStack {
                     negated: hit.negated,
                 });
             }
+        }
+
+        // Prune nested separate git repositories / linked git worktrees (any ancestor
+        // directory below `repo_root` that owns its own `.git` file or directory).
+        if need_line_no && has_nested_git_boundary(&self.repo_root, rel_path, is_dir) {
+            return Ok(IgnoreProvenance {
+                ignored: true,
+                layer: Some(IgnoreLayer::SafetyDefaults),
+                source_file: Some("<builtin:nested-git-boundary>".to_string()),
+                line_no: None,
+                pattern: Some(".git".to_string()),
+                negated: false,
+            });
         }
 
         // Evaluate all non-immutable sources in ascending precedence order (Layers 1..=5);
@@ -710,53 +803,103 @@ fn match_source_on_path(
         return Ok(None);
     }
 
-    // Exact-provenance path (also used when `src.has_whitelists` so `walk_files()` and
-    // `why_ignored()` share 100% identical line-order semantics): quick GlobSet pre-filter first.
-    let any_match = prefixes
-        .iter()
-        .any(|(p, d)| !matches!(src.matcher.matched(p, *d), Match::None));
-    if !any_match {
-        return Ok(None);
-    }
-
-    // Walk rule lines in reverse order (last matching line in file wins — identical to gitignore(5)).
-    for rule in src.lines.iter().rev() {
-        let mut builder = GitignoreBuilder::new(&src.abs_base_dir);
-        if builder.add_line(src.disk_path.clone(), &rule.raw).is_err() {
-            continue;
-        }
-        let Ok(single) = builder.build() else {
-            continue;
+    // O(depth) compiled GlobSet evaluation: for each ancestor prefix, `src.matcher.matched`
+    // returns the last matching rule in `src`. Look up its exact position in `src.lines`
+    // (highest rule index wins across prefixes) with ZERO per-file regex recompilation!
+    let mut best: Option<(usize, bool, String)> = None;
+    for (candidate_path, cand_is_dir) in &prefixes {
+        let (ignored, orig) = match src.matcher.matched(candidate_path, *cand_is_dir) {
+            Match::Ignore(glob) => (true, glob.original()),
+            Match::Whitelist(glob) => (false, glob.original()),
+            Match::None => continue,
         };
-        for (candidate_path, cand_is_dir) in prefixes.iter().rev() {
-            match single.matched(candidate_path, *cand_is_dir) {
-                Match::Ignore(_) => {
-                    return Ok(Some(MatchHit {
-                        ignored: true,
-                        layer: src.meta.layer,
-                        source_file: src.meta.source_file.clone(),
-                        line_no: Some(rule.line_no),
-                        pattern: rule.raw.clone(),
-                        negated: false,
-                    }));
-                }
-                Match::Whitelist(_) => {
-                    return Ok(Some(MatchHit {
-                        ignored: false,
-                        layer: src.meta.layer,
-                        source_file: src.meta.source_file.clone(),
-                        line_no: Some(rule.line_no),
-                        pattern: rule.raw.clone(),
-                        negated: true,
-                    }));
-                }
-                Match::None => {}
-            }
+        let rule_idx = src
+            .lines
+            .iter()
+            .rposition(|r| r.raw == orig || r.raw.trim_start_matches('!') == orig)
+            .unwrap_or(0);
+        if best.as_ref().is_none_or(|(b_idx, _, _)| rule_idx >= *b_idx) {
+            best = Some((rule_idx, ignored, orig.to_string()));
         }
     }
 
     let _ = repo_root;
-    Ok(None)
+    Ok(best.map(|(rule_idx, ignored, orig)| {
+        let rule = src.lines.get(rule_idx);
+        MatchHit {
+            ignored,
+            layer: src.meta.layer,
+            source_file: src.meta.source_file.clone(),
+            line_no: if need_line_no {
+                rule.map(|r| r.line_no)
+            } else {
+                None
+            },
+            pattern: rule.map_or(orig, |r| r.raw.clone()),
+            negated: !ignored,
+        }
+    }))
+}
+
+fn source_whitelist_may_match_dir(src: &CompiledSource, rel_dir: &str) -> bool {
+    if !src.has_whitelists || !path_under_base_dir(rel_dir, &src.meta.base_dir) {
+        return false;
+    }
+    let sub_dir = if src.meta.base_dir.is_empty() {
+        rel_dir
+    } else if rel_dir == src.meta.base_dir {
+        ""
+    } else {
+        rel_dir
+            .strip_prefix(&src.meta.base_dir)
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(rel_dir)
+    };
+    let sub_first = sub_dir.split('/').next().unwrap_or(sub_dir);
+
+    for pat in &src.whitelist_patterns {
+        let p = pat.trim_start_matches('/').trim_end_matches('/');
+        if p.is_empty() {
+            continue;
+        }
+        // Global wildcard whitelist (e.g. `!*.rs` or `!**/*.ts` or `!*/foo`)
+        if p.starts_with('*') || p.contains("**") {
+            return true;
+        }
+        if let Some((first_seg, _rest)) = p.split_once('/') {
+            // Path-anchored whitelist like `!sub/d.rs` or `!dist/public.rs`:
+            // only relevant if the first path segment matches `sub_first` or has glob chars.
+            if first_seg == sub_first
+                || first_seg.contains('*')
+                || first_seg.contains('?')
+                || first_seg.contains('[')
+            {
+                return true;
+            }
+            if sub_dir.starts_with(p) || p.starts_with(sub_dir) {
+                return true;
+            }
+        } else if p == sub_first || p == sub_dir {
+            // Direct directory negation like `!dist/`
+            return true;
+        }
+    }
+    false
+}
+
+fn has_nested_git_boundary(repo_root: &Path, rel_path: &str, is_dir: bool) -> bool {
+    let mut parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    if !is_dir && !parts.is_empty() {
+        parts.pop();
+    }
+    let mut cur = repo_root.to_path_buf();
+    for part in parts {
+        cur.push(part);
+        if cur.join(".git").exists() {
+            return true;
+        }
+    }
+    false
 }
 
 fn compile_synthetic_source(
@@ -770,6 +913,7 @@ fn compile_synthetic_source(
     let mut builder = GitignoreBuilder::new(abs_base_dir);
     let mut lines = Vec::new();
     let mut has_whitelists = false;
+    let mut whitelist_patterns = Vec::new();
 
     for (idx, pat) in patterns.iter().enumerate() {
         let trimmed = pat.trim_end_matches(['\r', '\n']);
@@ -780,6 +924,7 @@ fn compile_synthetic_source(
         let is_whitelist = trimmed.starts_with('!') && !trimmed.starts_with("\\!");
         if is_whitelist {
             has_whitelists = true;
+            whitelist_patterns.push(trimmed[1..].to_string());
         }
         lines.push(RuleLine {
             line_no: (idx + 1) as u32,
@@ -796,10 +941,12 @@ fn compile_synthetic_source(
             legacy_fallback: false,
         },
         disk_path: None,
+        raw_bytes: None,
         abs_base_dir: abs_base_dir.to_path_buf(),
         matcher,
         lines,
         has_whitelists,
+        whitelist_patterns,
         immutable_safety,
     })
 }
@@ -812,10 +959,12 @@ fn compile_file_source(
     abs_base_dir: &Path,
     legacy_fallback: bool,
 ) -> Result<CompiledSource, WorkspaceError> {
-    let content = fs::read_to_string(disk_path)?;
+    let raw_bytes = fs::read(disk_path)?;
+    let content = String::from_utf8_lossy(&raw_bytes);
     let mut builder = GitignoreBuilder::new(abs_base_dir);
     let mut lines = Vec::new();
     let mut has_whitelists = false;
+    let mut whitelist_patterns = Vec::new();
 
     for (idx, raw_line) in content.lines().enumerate() {
         const UTF8_BOM: &str = "\u{feff}";
@@ -837,6 +986,7 @@ fn compile_file_source(
             let is_whitelist = trimmed_end.starts_with('!') && !trimmed_end.starts_with("\\!");
             if is_whitelist {
                 has_whitelists = true;
+                whitelist_patterns.push(trimmed_end[1..].to_string());
             }
             lines.push(RuleLine {
                 line_no: (idx + 1) as u32,
@@ -854,10 +1004,12 @@ fn compile_file_source(
             legacy_fallback,
         },
         disk_path: Some(disk_path.to_path_buf()),
+        raw_bytes: Some(raw_bytes),
         abs_base_dir: abs_base_dir.to_path_buf(),
         matcher,
         lines,
         has_whitelists,
+        whitelist_patterns,
         immutable_safety: false,
     })
 }
@@ -878,21 +1030,70 @@ struct ActiveDiscoveryLayers<'a> {
 }
 
 impl ActiveDiscoveryLayers<'_> {
-    fn is_dir_ignored(&self, abs_dir: &Path) -> bool {
-        evaluate_dir_ignored_across_layers(
-            abs_dir,
-            self.layer1_immutable,
-            self.layer1_defaults,
-            self.layer2_base,
-            &self.layer2_ancestors,
-            self.layer3_global,
-            self.layer4_root,
-            &self.layer4_ancestors,
-            self.layer5_cli,
-        )
+    fn eval_entry(&self, abs_path: &Path, rel_path: &str, is_dir: bool) -> (bool, Option<IgnoreLayer>) {
+        if matches!(
+            self.layer1_immutable.matcher.matched(abs_path, is_dir),
+            Match::Ignore(_)
+        ) {
+            return (true, Some(IgnoreLayer::SafetyDefaults));
+        }
+
+        let mut winning: Option<(bool, IgnoreLayer)> = None;
+        let ordered = std::iter::once(self.layer1_defaults)
+            .chain(self.layer2_base.iter())
+            .chain(self.layer2_ancestors.iter())
+            .chain(self.layer3_global.iter())
+            .chain(self.layer4_root.iter())
+            .chain(self.layer4_ancestors.iter())
+            .chain(self.layer5_cli.iter());
+
+        for src in ordered {
+            if src.matcher.is_empty() {
+                continue;
+            }
+            // Fast O(1) leaf check when walking non-ignored directories (zero `prefixes`
+            // `PathBuf` allocations — ancestor directories were already checked top-down!).
+            match src.matcher.matched(abs_path, is_dir) {
+                Match::Ignore(_) => winning = Some((true, src.meta.layer)),
+                Match::Whitelist(_) => winning = Some((false, src.meta.layer)),
+                Match::None => {}
+            }
+        }
+        let _ = rel_path;
+
+        match winning {
+            Some((ignored, layer)) => (ignored, Some(layer)),
+            None => (false, None),
+        }
     }
 
-    fn walk(&mut self, depth: usize, rel_dir: &str, abs_dir: &Path) -> Result<(), WorkspaceError> {
+    fn has_whitelist_for_dir(&self, rel_dir: &str, matched_layer: Option<IgnoreLayer>) -> bool {
+        let min_layer = matched_layer.map_or(0, |l| l as u8);
+        let ordered = std::iter::once(self.layer1_defaults)
+            .chain(self.layer2_base.iter())
+            .chain(self.layer2_ancestors.iter())
+            .chain(self.layer3_global.iter())
+            .chain(self.layer4_root.iter())
+            .chain(self.layer4_ancestors.iter())
+            .chain(self.layer5_cli.iter());
+
+        for src in ordered {
+            if (src.meta.layer as u8) >= min_layer && source_whitelist_may_match_dir(src, rel_dir) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn walk(
+        &mut self,
+        depth: usize,
+        rel_dir: &str,
+        abs_dir: &Path,
+        in_ignored_dir: bool,
+        collect: &mut Option<(&mut Vec<String>, &mut u64)>,
+        file_filter: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    ) -> Result<(), WorkspaceError> {
         let entries = match fs::read_dir(abs_dir) {
             Ok(rd) => rd,
             Err(_) => return Ok(()),
@@ -902,6 +1103,7 @@ impl ActiveDiscoveryLayers<'_> {
         let mut has_project_ignore = false;
         let mut has_legacy_ignore = false;
         let mut child_dirs: Vec<(String, PathBuf)> = Vec::new();
+        let mut child_files: Vec<(String, PathBuf)> = Vec::new();
 
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else {
@@ -914,24 +1116,36 @@ impl ActiveDiscoveryLayers<'_> {
                 continue;
             };
             // A nested directory at `depth > 0` that owns its own `.git` (directory or
-            // worktree/submodule pointer file) is a separate repository boundary — do not
-            // pull its nested ignore files into the enclosing repository's stack.
+            // worktree/submodule pointer file) is a separate repository boundary — prune it.
             if depth > 0 && name == ".git" {
+                if let Some((_, excluded)) = collect.as_mut() {
+                    **excluded += 1;
+                }
                 return Ok(());
             }
             if ft.is_dir() {
                 // Fast-path immutable metadata dirs (never negated).
                 if matches!(name.as_str(), ".git" | ".panograph" | ".codegraph") {
+                    if let Some((_, excluded)) = collect.as_mut() {
+                        **excluded += 1;
+                    }
                     continue;
                 }
                 child_dirs.push((name, entry.path()));
-            } else if depth > 0 && ft.is_file() {
-                if name == ".gitignore" {
-                    has_gitignore = true;
-                } else if name == self.project_file {
-                    has_project_ignore = true;
-                } else if name == LEGACY_CODEGRAPH_IGNORE {
-                    has_legacy_ignore = true;
+            } else if ft.is_file() {
+                if depth > 0 && !in_ignored_dir {
+                    if name == ".gitignore" {
+                        has_gitignore = true;
+                    } else if name == self.project_file {
+                        has_project_ignore = true;
+                    } else if name == LEGACY_CODEGRAPH_IGNORE {
+                        has_legacy_ignore = true;
+                    }
+                }
+                if collect.is_some()
+                    && file_filter.is_none_or(|flt| flt(&name))
+                {
+                    child_files.push((name, entry.path()));
                 }
             }
         }
@@ -939,7 +1153,7 @@ impl ActiveDiscoveryLayers<'_> {
         // Load nested ignore files discovered in `abs_dir` from this single `read_dir` pass
         // (zero extra `stat()` syscalls for directories without ignore files).
         let mut pushed_l2 = false;
-        if depth > 0 && self.respect_gitignore && has_gitignore {
+        if depth > 0 && !in_ignored_dir && self.respect_gitignore && has_gitignore {
             let gi = abs_dir.join(".gitignore");
             let src = compile_file_source(
                 IgnoreLayer::GitIgnore,
@@ -956,7 +1170,7 @@ impl ActiveDiscoveryLayers<'_> {
         }
 
         let mut pushed_l4 = false;
-        if depth > 0 && (has_project_ignore || has_legacy_ignore) {
+        if depth > 0 && !in_ignored_dir && (has_project_ignore || has_legacy_ignore) {
             let (file_path, display, legacy_fallback) = if has_project_ignore {
                 (
                     abs_dir.join(self.project_file),
@@ -984,19 +1198,147 @@ impl ActiveDiscoveryLayers<'_> {
             pushed_l4 = true;
         }
 
+        if let Some((files, excluded)) = collect.as_mut() {
+            for (name, file_abs) in child_files {
+                let rel_path = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                let ignored = if in_ignored_dir {
+                    // Inside an ignored ancestor directory: must check full ancestor prefixes
+                    // across all active layers so only explicitly whitelisted descendants pass.
+                    self.eval_entry_with_ancestors(&rel_path, false)
+                } else {
+                    self.eval_entry(&file_abs, &rel_path, false).0
+                };
+                if ignored {
+                    **excluded += 1;
+                } else {
+                    validate_repo_rel_path(&rel_path)?;
+                    files.push(rel_path);
+                }
+            }
+        }
+
         child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-        for (name, child_abs) in child_dirs {
-            // Prune ignored directories top-down BEFORE descending into them.
-            if self.is_dir_ignored(&child_abs) {
-                continue;
+        if depth <= 1 && child_dirs.len() >= 2 {
+            let want_files = collect.is_some();
+            // Pre-evaluate child dirs and fan out active subtrees across rayon threads
+            // (depth 0 and depth 1 so monorepos with 2-3 large top-level dirs like `web/`
+            // and `bot/` saturate all CPU cores!).
+            let mut work_items: Vec<(String, PathBuf, bool)> = Vec::with_capacity(child_dirs.len());
+            for (name, child_abs) in child_dirs {
+                let child_rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                let (ignored, layer) = self.eval_entry(&child_abs, &child_rel, true);
+                if ignored {
+                    if want_files && self.has_whitelist_for_dir(&child_rel, layer) {
+                        work_items.push((child_rel, child_abs, true));
+                    } else if let Some((_, excluded)) = collect.as_mut() {
+                        **excluded += 1;
+                    }
+                } else {
+                    work_items.push((child_rel, child_abs, in_ignored_dir));
+                }
             }
-            let child_rel = if rel_dir.is_empty() {
-                name
-            } else {
-                format!("{rel_dir}/{name}")
-            };
-            self.walk(depth + 1, &child_rel, &child_abs)?;
+
+            let layer1_immutable = self.layer1_immutable;
+            let layer1_defaults = self.layer1_defaults;
+            let layer2_base = self.layer2_base;
+            let layer2_ancestors_snapshot = self.layer2_ancestors.clone();
+            let layer3_global = self.layer3_global;
+            let layer4_root = self.layer4_root;
+            let layer4_ancestors_snapshot = self.layer4_ancestors.clone();
+            let layer5_cli = self.layer5_cli;
+            let respect_gitignore = self.respect_gitignore;
+            let project_file = self.project_file;
+            let next_depth = depth + 1;
+
+            type DiscoveredMap = BTreeMap<(usize, String), CompiledSource>;
+            type SubWalkOutput = (DiscoveredMap, DiscoveredMap, Vec<String>, u64);
+
+            let sub_results: Vec<Result<SubWalkOutput, WorkspaceError>> = work_items
+                .into_par_iter()
+                .map(|(child_rel, child_abs, child_ignored)| {
+                    let mut sub = ActiveDiscoveryLayers {
+                        respect_gitignore,
+                        project_file,
+                        layer1_immutable,
+                        layer1_defaults,
+                        layer2_base,
+                        layer2_ancestors: layer2_ancestors_snapshot.clone(),
+                        layer3_global,
+                        layer4_root,
+                        layer4_ancestors: layer4_ancestors_snapshot.clone(),
+                        layer5_cli,
+                        discovered_l2: BTreeMap::new(),
+                        discovered_l4: BTreeMap::new(),
+                    };
+                    let mut sub_files = Vec::new();
+                    let mut sub_excluded = 0u64;
+                    let mut sub_collect = if want_files {
+                        Some((&mut sub_files, &mut sub_excluded))
+                    } else {
+                        None
+                    };
+                    sub.walk(
+                        next_depth,
+                        &child_rel,
+                        &child_abs,
+                        child_ignored,
+                        &mut sub_collect,
+                        file_filter,
+                    )?;
+                    Ok((sub.discovered_l2, sub.discovered_l4, sub_files, sub_excluded))
+                })
+                .collect();
+
+            for res in sub_results {
+                let (l2, l4, sub_files, sub_excluded) = res?;
+                self.discovered_l2.extend(l2);
+                self.discovered_l4.extend(l4);
+                if let Some((files, excluded)) = collect.as_mut() {
+                    files.extend(sub_files);
+                    **excluded += sub_excluded;
+                }
+            }
+        } else {
+            for (name, child_abs) in child_dirs {
+                let child_rel = if rel_dir.is_empty() {
+                    name
+                } else {
+                    format!("{rel_dir}/{name}")
+                };
+                let (ignored, layer) = self.eval_entry(&child_abs, &child_rel, true);
+                if ignored {
+                    if collect.is_some() && self.has_whitelist_for_dir(&child_rel, layer) {
+                        self.walk(
+                            depth + 1,
+                            &child_rel,
+                            &child_abs,
+                            true,
+                            collect,
+                            file_filter,
+                        )?;
+                    } else if let Some((_, excluded)) = collect.as_mut() {
+                        **excluded += 1;
+                    }
+                    continue;
+                }
+                self.walk(
+                    depth + 1,
+                    &child_rel,
+                    &child_abs,
+                    in_ignored_dir,
+                    collect,
+                    file_filter,
+                )?;
+            }
         }
 
         if pushed_l2 {
@@ -1007,6 +1349,28 @@ impl ActiveDiscoveryLayers<'_> {
         }
 
         Ok(())
+    }
+
+    fn eval_entry_with_ancestors(&self, rel_path: &str, is_dir: bool) -> bool {
+        let mut ignored = false;
+        let ordered = std::iter::once(self.layer1_defaults)
+            .chain(self.layer2_base.iter())
+            .chain(self.layer2_ancestors.iter())
+            .chain(self.layer3_global.iter())
+            .chain(self.layer4_root.iter())
+            .chain(self.layer4_ancestors.iter())
+            .chain(self.layer5_cli.iter());
+        for src in ordered {
+            if !path_under_base_dir(rel_path, &src.meta.base_dir) {
+                continue;
+            }
+            if let Ok(Some(hit)) =
+                match_source_on_path(&src.abs_base_dir, src, rel_path, is_dir, false)
+            {
+                ignored = hit.ignored;
+            }
+        }
+        ignored
     }
 }
 
@@ -1627,6 +1991,69 @@ mod tests {
         assert_ne!(
             fp_before, fp_after_active_edit,
             "editing active packages/app/.gitignore must flip ignore_fingerprint"
+        );
+    }
+
+    #[test]
+    fn non_git_dir_honors_gitignore_and_prunes_nested_git_worktrees() {
+        let sandbox = TempDir::new().unwrap();
+        let dir = sandbox.path().join("non-git-project");
+        // Deliberately NO `.git/` at project root (`NotGitRepo`), only `.gitignore`.
+        write_file(&dir.join(".gitignore"), ".claude/\n*.generated.ts\n");
+        write_file(&dir.join("src/app.ts"), "export const x = 1;\n");
+        write_file(&dir.join("src/schema.generated.ts"), "export const y = 2;\n");
+        write_file(&dir.join(".claude/notes.ts"), "export const z = 3;\n");
+
+        // Also test a separate non-git project without `.claude/` in `.gitignore`,
+        // containing a nested linked git worktree with its own `.git` pointer file.
+        let dir2 = sandbox.path().join("non-git-with-nested-worktree");
+        write_file(&dir2.join(".gitignore"), "backups/\n");
+        write_file(&dir2.join("src/main.ts"), "export const a = 1;\n");
+        write_file(&dir2.join("backups/old.ts"), "export const old = 1;\n");
+        write_file(
+            &dir2.join(".claude/worktrees/agent-1/.git"),
+            "gitdir: /tmp/repo/.git/worktrees/agent-1\n",
+        );
+        write_file(
+            &dir2.join(".claude/worktrees/agent-1/src/main.ts"),
+            "export const dup = 1;\n",
+        );
+
+        let opts = IgnoreStackOptions {
+            respect_gitignore: true,
+            global_file: None,
+            project_file: ".panographignore".to_string(),
+            git_excludes_file: None,
+            discover_system_git_excludes: false,
+            cli_ignore_files: Vec::new(),
+            cli_excludes: Vec::new(),
+            no_ignore: false,
+        };
+
+        let (stack1, walk1) = IgnoreStack::build_and_walk(&dir, None, opts.clone()).unwrap();
+        let walk1_two_pass = stack1.walk_files().unwrap();
+        assert_eq!(walk1.files, walk1_two_pass.files);
+        assert!(walk1.files.contains(&"src/app.ts".to_string()));
+        assert!(!walk1.files.iter().any(|f| f.starts_with(".claude/")));
+        assert!(!walk1.files.iter().any(|f| f.ends_with(".generated.ts")));
+        assert!(stack1.why_ignored(".claude/notes.ts").unwrap().ignored);
+        assert!(stack1.why_ignored("src/schema.generated.ts").unwrap().ignored);
+
+        let (stack2, walk2) = IgnoreStack::build_and_walk(&dir2, None, opts).unwrap();
+        let walk2_two_pass = stack2.walk_files().unwrap();
+        assert_eq!(walk2.files, walk2_two_pass.files);
+        assert!(walk2.files.contains(&"src/main.ts".to_string()));
+        assert!(!walk2.files.iter().any(|f| f.starts_with("backups/")));
+        assert!(
+            !walk2.files.iter().any(|f| f.contains(".claude/worktrees/")),
+            "nested git worktree must be pruned: {:?}",
+            walk2.files
+        );
+        assert!(
+            stack2
+                .why_ignored(".claude/worktrees/agent-1/src/main.ts")
+                .unwrap()
+                .ignored
         );
     }
 

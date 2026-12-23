@@ -1,0 +1,640 @@
+//! Declarative `.panograph/frameworks/*.toml` pack loader, `schema_version = 1` validation,
+//! `DependencySet` gating (`O(active_packs)` evaluation), and built-in default packs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use pano_core::config::{ConfigError, validate_toml_schema_version};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::facts::EnvSanitizeError;
+use crate::primitives::RulePrimitive;
+
+/// Errors produced while loading, validating, or evaluating framework packs.
+#[derive(Debug, Error)]
+pub enum ContractError {
+    #[error("framework pack schema_version error{}: {source}", fmt_opt_path(.path))]
+    InvalidSchemaVersion {
+        path: Option<PathBuf>,
+        #[source]
+        source: ConfigError,
+    },
+
+    #[error("failed to parse framework pack TOML{}: {message}", fmt_opt_path(.path))]
+    TomlParse {
+        path: Option<PathBuf>,
+        message: String,
+    },
+
+    #[error("failed to read framework pack '{}': {source}", .path.display())]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("invalid framework pack '{pack_id}': {reason}")]
+    InvalidPack { pack_id: String, reason: String },
+
+    #[error(transparent)]
+    EnvSanitize(#[from] EnvSanitizeError),
+}
+
+fn fmt_opt_path(path: &Option<PathBuf>) -> String {
+    match path {
+        Some(p) => format!(" in '{}'", p.display()),
+        None => String::new(),
+    }
+}
+
+/// One declarative rule entry inside a [`FrameworkPack`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackRule {
+    /// Rule identifier unique within the pack.
+    pub id: String,
+    /// Optional human-readable description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional per-rule language filter overriding or narrowing the pack's `languages`.
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Declarative rule primitive payload (`primitive = "..."`).
+    #[serde(flatten)]
+    pub primitive: RulePrimitive,
+}
+
+/// Declarative framework pack parsed from `.panograph/frameworks/*.toml` or built-in defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameworkPack {
+    /// Required top-level schema version (must equal `1`).
+    pub schema_version: u32,
+    /// Unique lowercase pack identifier (e.g. `"express"`, `"fastapi"`, `"my-internal-rpc"`).
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Target languages (empty means any language).
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Dependencies that activate this pack (empty means always active for matching files).
+    #[serde(default)]
+    pub detect_deps: Vec<String>,
+    /// Ordered declarative rules evaluated when this pack is active.
+    #[serde(default)]
+    pub rules: Vec<PackRule>,
+}
+
+impl FrameworkPack {
+    /// True if this pack applies to a file's language (empty `languages` matches all).
+    #[must_use]
+    pub fn matches_language(&self, lang: &str) -> bool {
+        self.languages.is_empty()
+            || self
+                .languages
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(lang))
+    }
+}
+
+/// Set of declared repository/package dependencies and explicit pack overrides used for
+/// `O(active_packs)` dependency gating.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DependencySet {
+    deps: BTreeSet<String>,
+    explicit_packs: BTreeSet<String>,
+}
+
+impl DependencySet {
+    /// Create an empty dependency set.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct a [`DependencySet`] from an iterator of dependency names.
+    pub fn from_deps<I, S>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut set = Self::new();
+        for dep in iter {
+            set.add_dep(dep);
+        }
+        set
+    }
+
+    /// Add a declared dependency name (stored lowercase).
+    pub fn add_dep(&mut self, name: impl AsRef<str>) {
+        let norm = name.as_ref().trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            self.deps.insert(norm);
+        }
+    }
+
+    /// Explicitly force-enable a pack by its `id` regardless of `detect_deps`.
+    pub fn enable_pack(&mut self, pack_id: impl AsRef<str>) {
+        let norm = pack_id.as_ref().trim().to_ascii_lowercase();
+        if !norm.is_empty() {
+            self.explicit_packs.insert(norm);
+        }
+    }
+
+    /// Check whether a dependency needle matches any declared dependency (case-insensitive).
+    ///
+    /// Supports exact matches and scoped/module prefix matches (e.g. `org.springframework.boot`
+    /// matches `org.springframework.boot:spring-boot-starter-web`, and `github.com/gin-gonic/gin`
+    /// matches `github.com/gin-gonic/gin`).
+    #[must_use]
+    pub fn contains(&self, needle: &str) -> bool {
+        let target = needle.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        if self.deps.contains(&target) {
+            return true;
+        }
+        self.deps.iter().any(|declared| {
+            declared
+                .strip_prefix(&target)
+                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('/'))
+        })
+    }
+
+    /// True if the given pack should be activated for this dependency set.
+    ///
+    /// A pack activates ONLY when:
+    /// 1. Its `id` is explicitly enabled via [`Self::enable_pack`], OR
+    /// 2. Its `detect_deps` is empty (universal/language-only pack), OR
+    /// 3. At least one dependency in `detect_deps` is present in this set.
+    #[must_use]
+    pub fn is_pack_active(&self, pack: &FrameworkPack) -> bool {
+        if self
+            .explicit_packs
+            .contains(&pack.id.to_ascii_lowercase())
+        {
+            return true;
+        }
+        if pack.detect_deps.is_empty() {
+            return true;
+        }
+        pack.detect_deps.iter().any(|dep| self.contains(dep))
+    }
+
+    /// True if an escape-hatch pack with `id` and `detect_deps` should activate.
+    #[must_use]
+    pub fn is_escape_active(&self, pack_id: &str, detect_deps: &[&str]) -> bool {
+        if self
+            .explicit_packs
+            .contains(&pack_id.to_ascii_lowercase())
+        {
+            return true;
+        }
+        if detect_deps.is_empty() {
+            return true;
+        }
+        detect_deps.iter().any(|dep| self.contains(dep))
+    }
+
+    /// Number of declared dependencies.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.deps.len()
+    }
+
+    /// True if no dependencies are declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.deps.is_empty()
+    }
+}
+
+/// Parse and validate a [`FrameworkPack`] TOML document.
+///
+/// Enforces top-level `schema_version = 1` via [`pano_core::config::validate_toml_schema_version`]
+/// before deserializing rules.
+pub fn parse_framework_pack(
+    raw_toml: &str,
+    source_path: Option<&Path>,
+) -> Result<FrameworkPack, ContractError> {
+    validate_toml_schema_version(raw_toml).map_err(|source| ContractError::InvalidSchemaVersion {
+        path: source_path.map(Path::to_path_buf),
+        source,
+    })?;
+
+    let pack: FrameworkPack = toml::from_str(raw_toml).map_err(|err| ContractError::TomlParse {
+        path: source_path.map(Path::to_path_buf),
+        message: err.to_string(),
+    })?;
+
+    if pack.id.trim().is_empty() {
+        return Err(ContractError::InvalidPack {
+            pack_id: "<empty>".to_owned(),
+            reason: "pack `id` must be non-empty".to_owned(),
+        });
+    }
+    if pack.name.trim().is_empty() {
+        return Err(ContractError::InvalidPack {
+            pack_id: pack.id.clone(),
+            reason: "pack `name` must be non-empty".to_owned(),
+        });
+    }
+    for rule in &pack.rules {
+        if rule.id.trim().is_empty() {
+            return Err(ContractError::InvalidPack {
+                pack_id: pack.id.clone(),
+                reason: "every rule in `[[rules]]` must have a non-empty `id`".to_owned(),
+            });
+        }
+    }
+
+    Ok(pack)
+}
+
+/// Registry holding built-in and user-defined `.panograph/frameworks/*.toml` packs.
+#[derive(Debug, Clone, Default)]
+pub struct PackRegistry {
+    packs: BTreeMap<String, FrameworkPack>,
+}
+
+impl PackRegistry {
+    /// Create an empty registry with no packs loaded.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Create a registry pre-populated with all 9 embedded built-in framework packs.
+    pub fn with_builtins() -> Result<Self, ContractError> {
+        static BUILTINS: OnceLock<PackRegistry> = OnceLock::new();
+        if let Some(cached) = BUILTINS.get() {
+            return Ok(cached.clone());
+        }
+        let mut reg = Self::empty();
+        for (_name, raw) in builtin_pack_tomls() {
+            let pack = parse_framework_pack(raw, None)?;
+            reg.register(pack);
+        }
+        let _ = BUILTINS.set(reg.clone());
+        Ok(reg)
+    }
+
+    /// Register or replace a pack by its `id`.
+    pub fn register(&mut self, pack: FrameworkPack) {
+        self.packs.insert(pack.id.clone(), pack);
+    }
+
+    /// Load all custom `*.toml` packs from `<repo_root>/.panograph/frameworks/`.
+    ///
+    /// Returns the number of custom packs loaded. Missing directory returns `Ok(0)`.
+    pub fn load_from_repo(&mut self, repo_root: &Path) -> Result<usize, ContractError> {
+        let dir = repo_root.join(".panograph").join("frameworks");
+        if !dir.is_dir() {
+            return Ok(0);
+        }
+
+        let mut toml_paths = Vec::new();
+        let entries = fs::read_dir(&dir).map_err(|source| ContractError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| ContractError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|ext| ext == "toml") {
+                toml_paths.push(path);
+            }
+        }
+        toml_paths.sort();
+
+        let mut loaded = 0;
+        for path in toml_paths {
+            let raw = fs::read_to_string(&path).map_err(|source| ContractError::Io {
+                path: path.clone(),
+                source,
+            })?;
+            let pack = parse_framework_pack(&raw, Some(&path))?;
+            self.register(pack);
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Look up a registered pack by `id`.
+    #[must_use]
+    pub fn get(&self, id: &str) -> Option<&FrameworkPack> {
+        self.packs.get(id)
+    }
+
+    /// Return all registered packs in deterministic `id` order.
+    #[must_use]
+    pub fn all_packs(&self) -> Vec<&FrameworkPack> {
+        self.packs.values().collect()
+    }
+
+    /// Return ONLY the packs active for `deps`, keeping per-file evaluation `O(active_packs)`.
+    #[must_use]
+    pub fn active_packs(&self, deps: &DependencySet) -> Vec<&FrameworkPack> {
+        self.packs
+            .values()
+            .filter(|pack| deps.is_pack_active(pack))
+            .collect()
+    }
+
+    /// Total number of registered packs.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.packs.len()
+    }
+
+    /// True if no packs are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.packs.is_empty()
+    }
+}
+
+/// Embedded built-in Express.js pack (`express`).
+pub const BUILTIN_EXPRESS_TOML: &str = r#"
+schema_version = 1
+id = "express"
+name = "Express.js HTTP Router"
+languages = ["typescript", "javascript", "tsx", "jsx"]
+detect_deps = ["express", "express-promise-router"]
+
+[[rules]]
+id = "express-builder-routes"
+primitive = "builder_call_route"
+receivers = ["app", "router", "usersRouter", "apiRouter", "authRouter"]
+methods = ["get", "post", "put", "patch", "delete", "head", "options", "all"]
+path_arg_index = 0
+handler_arg_index = 1
+role = "producer"
+
+[[rules]]
+id = "express-http-clients"
+primitive = "builder_call_route"
+receivers = ["", "axios", "api", "http", "client"]
+methods = ["fetch", "get", "post", "put", "patch", "delete"]
+path_arg_index = 0
+role = "consumer"
+"#;
+
+/// Embedded built-in Next.js pack (`nextjs`).
+pub const BUILTIN_NEXTJS_TOML: &str = r#"
+schema_version = 1
+id = "nextjs"
+name = "Next.js App & Pages Router"
+languages = ["typescript", "javascript", "tsx", "jsx"]
+detect_deps = ["next"]
+
+[[rules]]
+id = "nextjs-app-api-routes"
+primitive = "filesystem_convention_router"
+root_dirs = ["app", "src/app"]
+file_names = ["route.ts", "route.js", "route.mts", "route.mjs"]
+strip_route_groups = true
+export_http_methods = true
+default_method = "GET"
+role = "producer"
+
+[[rules]]
+id = "nextjs-app-pages"
+primitive = "filesystem_convention_router"
+root_dirs = ["app", "src/app"]
+file_names = ["page.tsx", "page.jsx", "page.ts", "page.js"]
+strip_route_groups = true
+export_http_methods = false
+default_method = "GET"
+role = "producer"
+
+[[rules]]
+id = "nextjs-pages-router"
+primitive = "filesystem_convention_router"
+root_dirs = ["pages", "src/pages"]
+file_names = []
+strip_route_groups = false
+export_http_methods = false
+default_method = "GET"
+role = "producer"
+
+[[rules]]
+id = "nextjs-client-fetch-and-links"
+primitive = "builder_call_route"
+receivers = ["", "router", "axios", "api"]
+methods = ["fetch", "push", "replace", "prefetch", "get", "post", "put", "patch", "delete"]
+path_arg_index = 0
+role = "consumer"
+
+[[rules.tag_patterns]]
+tag_name = "Link"
+attr_name = "href"
+http_method = "GET"
+"#;
+
+/// Embedded built-in FastAPI pack (`fastapi`).
+pub const BUILTIN_FASTAPI_TOML: &str = r#"
+schema_version = 1
+id = "fastapi"
+name = "FastAPI / Starlette"
+languages = ["python"]
+detect_deps = ["fastapi", "starlette"]
+
+[[rules]]
+id = "fastapi-decorator-routes"
+primitive = "attribute_route"
+attributes = ["app.get", "app.post", "app.put", "app.patch", "app.delete", "router.get", "router.post", "router.put", "router.patch", "router.delete", "get", "post", "put", "patch", "delete"]
+path_arg_index = 0
+path_named_arg = "path"
+role = "producer"
+
+[[rules]]
+id = "fastapi-depends-di"
+primitive = "di_binding"
+consume_calls = ["Depends"]
+key_arg_index = 0
+"#;
+
+/// Embedded built-in Go Gin pack (`gin`).
+pub const BUILTIN_GIN_TOML: &str = r#"
+schema_version = 1
+id = "gin"
+name = "Go Gin HTTP Router"
+languages = ["go"]
+detect_deps = ["github.com/gin-gonic/gin", "gin"]
+
+[[rules]]
+id = "gin-builder-routes"
+primitive = "builder_call_route"
+receivers = ["r", "router", "engine", "group", "api", "v1", "v2", "g"]
+methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "Any"]
+case_insensitive_method = false
+path_arg_index = 0
+handler_arg_index = 1
+role = "producer"
+"#;
+
+/// Embedded built-in Rust Axum / Actix-Web pack (`axum`).
+pub const BUILTIN_AXUM_TOML: &str = r#"
+schema_version = 1
+id = "axum"
+name = "Rust Axum & Actix-Web"
+languages = ["rust"]
+detect_deps = ["axum", "actix-web"]
+
+[[rules]]
+id = "axum-actix-attr-routes"
+primitive = "attribute_route"
+attributes = ["get", "post", "put", "patch", "delete", "head", "options"]
+path_arg_index = 0
+role = "producer"
+
+[[rules]]
+id = "axum-builder-routes"
+primitive = "builder_call_route"
+receivers = ["Router", "router", "app"]
+methods = ["route", "nest"]
+path_arg_index = 0
+handler_arg_index = 1
+http_method_override = "ANY"
+role = "producer"
+
+[[rules]]
+id = "axum-state-di"
+primitive = "di_binding"
+provide_calls = ["with_state"]
+consume_calls = ["State"]
+key_arg_index = 0
+"#;
+
+/// Embedded built-in Java/Kotlin Spring pack (`spring`).
+pub const BUILTIN_SPRING_TOML: &str = r#"
+schema_version = 1
+id = "spring"
+name = "Spring Boot Web & DI"
+languages = ["java", "kotlin"]
+detect_deps = ["org.springframework.boot", "spring-web", "spring-webmvc", "spring-boot-starter-web"]
+
+[[rules]]
+id = "spring-mapping-routes"
+primitive = "attribute_route"
+attributes = ["GetMapping", "PostMapping", "PutMapping", "PatchMapping", "DeleteMapping", "RequestMapping"]
+class_prefix_attrs = ["RequestMapping", "RestController", "Controller"]
+path_arg_index = 0
+path_named_arg = "value"
+role = "producer"
+
+[[rules]]
+id = "spring-di-bindings"
+primitive = "di_binding"
+provide_attrs = ["Service", "Component", "Repository", "Bean"]
+consume_attrs = ["Autowired", "Inject"]
+"#;
+
+/// Embedded built-in SQL migrations & ORM pack (`sql-migrations`).
+pub const BUILTIN_SQL_MIGRATIONS_TOML: &str = r#"
+schema_version = 1
+id = "sql-migrations"
+name = "SQL Migrations & ORM Table Bindings"
+languages = ["sql", "prisma", "typescript", "javascript", "python", "go", "rust", "ruby", "java", "csharp"]
+detect_deps = []
+
+[[rules]]
+id = "sql-ddl-and-orm"
+primitive = "orm_and_sql_table"
+schema_kinds = ["sql_create_table", "sql_alter_table", "sql_drop_table", "orm_model"]
+model_attrs = ["Entity", "Table", "table"]
+define_calls = ["pgTable", "mysqlTable", "sqliteTable", "defineTable"]
+query_calls = ["Table", "from", "query", "findMany", "findUnique", "selectFrom", "insertInto"]
+table_arg_index = 0
+emit_migrations = true
+role = "schema"
+"#;
+
+/// Embedded built-in gRPC, GraphQL, WebSocket, and async topic pack (`grpc-async`).
+pub const BUILTIN_GRPC_ASYNC_TOML: &str = r#"
+schema_version = 1
+id = "grpc-async"
+name = "gRPC, GraphQL, WebSocket & Async Topics"
+languages = ["proto", "graphql", "typescript", "javascript", "tsx", "jsx", "go", "rust", "python", "java", "csharp"]
+detect_deps = []
+
+[[rules]]
+id = "grpc-proto-and-calls"
+primitive = "async_topic_and_rpc"
+channel = "grpc"
+produce_calls = ["registerService", "addService", "serveGrpc"]
+consume_calls = ["invokeGrpc", "grpcCall"]
+schema_kinds = ["proto_rpc"]
+match_literals = true
+
+[[rules]]
+id = "async-topics-queues"
+primitive = "async_topic_and_rpc"
+channel = "topic"
+produce_calls = ["publish", "produce", "enqueue", "sendMessage", "emitEvent"]
+consume_calls = ["subscribe", "consume", "processQueue", "onEvent"]
+key_arg_index = 0
+match_literals = true
+
+[[rules]]
+id = "graphql-operations"
+primitive = "async_topic_and_rpc"
+channel = "graph_ql"
+schema_kinds = ["graph_ql_query", "graph_ql_mutation", "graph_ql_subscription"]
+consume_calls = ["useQuery", "useMutation", "gqlQuery"]
+match_literals = true
+
+[[rules]]
+id = "websocket-events"
+primitive = "async_topic_and_rpc"
+channel = "web_socket"
+receivers = ["io", "socket", "ws", "wss"]
+produce_calls = ["emit", "broadcast"]
+consume_calls = ["on", "once"]
+key_arg_index = 0
+match_literals = true
+"#;
+
+/// Embedded built-in environment configuration pack (`env-config`).
+///
+/// SECURITY INVARIANT: every extracted key passes through `EnvKeyOnly::sanitize`, stripping
+/// secret values and retaining ONLY key names + file:line + role.
+pub const BUILTIN_ENV_CONFIG_TOML: &str = r#"
+schema_version = 1
+id = "env-config"
+name = "Sanitized Environment Keys (Key-Only)"
+languages = []
+detect_deps = []
+
+[[rules]]
+id = "env-keys-and-calls"
+primitive = "async_topic_and_rpc"
+channel = "env"
+receivers = ["env", "std::env", "os", "process.env", "ENV"]
+produce_calls = ["set_var", "setenv", "Setenv"]
+consume_calls = ["var", "var_os", "getenv", "Getenv", "LookupEnv", "fetch", "get"]
+key_arg_index = 0
+match_literals = true
+"#;
+
+/// All 9 embedded built-in framework packs as `(id, toml_source)` pairs.
+#[must_use]
+pub const fn builtin_pack_tomls() -> &'static [(&'static str, &'static str)] {
+    &[
+        ("express", BUILTIN_EXPRESS_TOML),
+        ("nextjs", BUILTIN_NEXTJS_TOML),
+        ("fastapi", BUILTIN_FASTAPI_TOML),
+        ("gin", BUILTIN_GIN_TOML),
+        ("axum", BUILTIN_AXUM_TOML),
+        ("spring", BUILTIN_SPRING_TOML),
+        ("sql-migrations", BUILTIN_SQL_MIGRATIONS_TOML),
+        ("grpc-async", BUILTIN_GRPC_ASYNC_TOML),
+        ("env-config", BUILTIN_ENV_CONFIG_TOML),
+    ]
+}

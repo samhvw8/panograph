@@ -6,7 +6,7 @@ tags: [architecture, workspace, d1-storage, zero-tokio, mcp]
 keywords: [crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst]
 covers: ["Cargo.toml", "deny.toml", "crates/**", "bins/**"]
 status: stable
-generated: { by: process:panograph-phase0, at: "2026-12-23T17:34:00Z" }
+generated: { by: process:panograph-phase1, at: "2026-12-23T19:04:00Z" }
 ---
 
 # Overview
@@ -52,6 +52,24 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 3. **Flat `ArchivedSoaRoot` + O(1) `bytecheck`:** Zero recursive pointers or nested `ArchivedVec`. Validate header magic, endian marker, format version, file length, and section counts in O(1); run full `xxh3_128` verification after writes, on bounds anomalies, and under `pano check --health`.
 4. **Clamped CSR Slices:** Guard every CSR slice with `start <= end && end <= col_dst.len()` via `.get()`. Corrupt `.cg` files return `Err(StorageError::CorruptSnapshot)` and fall back to `panograph.db` cleanly.
 5. **`yoke` Lifetime Binding:** Wrap `GraphView` in `Yoke<GraphView<'static>, Arc<Mmap>>` so all zero-copy slices and `fst::Map` views borrow safely from `Arc<Mmap>` with zero hand-rolled self-referential `unsafe`.
+
+# Phase 1 Verification & Real-World Benchmark Baseline
+
+Measured on macOS arm64 (`--release`, thin LTO, stripped, `pano-grammars` `opt-level = "s"`, `--offline`, `bins/pano` wired with `pano-resolve` + `pano-grammars` and `pano-mcp` gated behind optional `mcp` feature):
+
+- **Zero-`tokio` gate (`mise run check-zero-tokio`):** `0` `tokio`, `hyper`, or `axum` dependencies in both `pano-query` and `panograph`.
+- **Workspace verification:** `cargo clippy --workspace --offline --all-targets -- -D warnings` clean (`0` errors); `cargo test --workspace --offline` passing **`408`** tests (`18` `pano-contracts`, `21` `pano-core`, `309` `pano-extract`, `7` `pano-grammars`, `3` `pano-query`, `13` `pano-resolve`, `12` `pano-storage`, `13` `pano-workspace`, `12` `bins/pano` CLI E2E).
+- **Release binary size (`target/release/pano`):** `87,332,000` bytes (`83.29 MiB`) bundling all 31 tree-sitter code grammars, CFML tag grammar, bundled SQLite, zstd, rkyv, FST, and Roaring.
+- **Cold-boot & self-test latency:**
+  - `./target/release/pano version` (20 runs): median **`3.968 ms`** (min `3.604 ms`, p95 `4.472 ms`).
+  - `./target/release/pano check --self-test --json` (10 runs): median **`10.769 ms`** wall-clock verifying `31/31` grammars, CFML tags, and `1,408` B `graph.cg` mmap round-trip.
+- **Real-world corpora after optimization pass (staged clean copies vs read-only legacy `.codegraph/codegraph.db`):**
+  - `voxtract-git` (`645` files): **`0.61 s`** index (down from `3.89 s`, `6.4x`), `160.3 MiB` peak RSS (vs legacy `663.4 MiB`, `4.14x` less), `9,260` nodes / `27,917` edges / `1,226` contracts (`1,688` links); D1 `15.21 MiB` (**`0.41x`** legacy `36.83 MiB`); `6.15 MiB` portable `.tar.zst` in `672 ms`; linked git worktree overlay **`43.7 ms`** wall / **`36 ms`** internal (`4,840` B `overlay.cg`, main untouched).
+  - `voxtract` non-git (`652` files, `516` nested `.claude/worktrees/` files pruned): **`0.61 s`** index (down from `28.80 s`, `47.6x`), `165.4 MiB` RSS, `9,490` nodes / `29,191` edges; D1 `15.75 MiB` (**`0.42x`** legacy `37.91 MiB`).
+  - `backoffice` (`571` files): **`0.57 s`** index (down from `7.11 s`, `12.5x`), `136.3 MiB` RSS, `11,283` nodes / `31,297` edges / `361` contracts; D1 `16.58 MiB` (**`0.44x`** legacy `37.79 MiB`).
+  - `talotrace` (`566` files): **`0.51 s`** index (down from `5.51 s`, `10.7x`), `113.0 MiB` RSS, `8,996` nodes / **`21,085`** edges (vs `22,850` legacy = `92.3%` parity after Go single-anchor package import fix) / `38` contracts; D1 `12.28 MiB` (**`0.45x`** legacy `27.38 MiB`).
+  - `nexus-be` (`1,210` files): **`0.96 s`** index (down from `66.23 s`, **`68.7x`**), `219.6 MiB` RSS, `20,789` nodes / `49,660` edges / `1,279` contracts; D1 `29.32 MiB` (**`0.47x`** legacy `62.72 MiB`).
+  - Incremental `pano sync`: Salsa early-cutoff `1/1` on every repo (`delta.cg` `0.6–4.3 KiB`), **`3–8 ms`** internal no-op (down from `16–100 ms`) and **`16–47 ms`** internal 1-file delta (down from `94–338 ms`, with `1.6–2.8 ms` pure compute plus macOS APFS `sync_all()`/`sync_data()` floor).
 
 # Phase 0 Verification Baseline
 

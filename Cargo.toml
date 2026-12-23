@@ -59,6 +59,11 @@ zstd = "0.13"
 ignore = "0.4"
 gix-discover = "0.40"
 
+# Extraction parallelism, hashing & scanning
+rayon = "1"
+regex = "1"
+sha2 = "0.10"
+
 # Async runtime (STRICTLY isolated to pano-mcp — never add to sync crates!)
 tokio = { version = "1", features = ["rt", "macros", "net", "io-std", "signal", "sync", "time"] }
 

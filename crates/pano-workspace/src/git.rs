@@ -192,8 +192,12 @@ pub fn discover_repo_with_ceiling(
             return finish_git_discovery(checkout);
         }
 
-        // 3. Local `.panograph/` or `.codegraph/` without `.git` -> STOP climbing!
-        if dir.join(".panograph").is_dir() || dir.join(".codegraph").is_dir() {
+        // 3. Local `.panograph/` or legacy `.codegraph/codegraph.db` without `.git` -> STOP climbing!
+        //    Note: require `codegraph.db` inside `.codegraph/` so global user state directories like
+        //    `~/.codegraph/` (`daemon.key`, `daemons/`, `telemetry.json`) never hijack non-git dirs.
+        let has_panograph_root = dir.join(".panograph").is_dir();
+        let has_legacy_index = dir.join(".codegraph").join("codegraph.db").is_file();
+        if has_panograph_root || has_legacy_index {
             return Ok(not_git_discovery(dir.to_path_buf()));
         }
 
@@ -915,6 +919,22 @@ mod tests {
             res_pano_sub.checkout,
             GitCheckout::NotGitRepo {
                 root: pano_nested.clone()
+            }
+        );
+
+        // Regression: global `~/.codegraph/` state dir (daemon.key, daemons/, NO `codegraph.db`)
+        // must NEVER hijack a nested non-git project directory.
+        let fake_home = base.join("fake-home");
+        let nested_proj = fake_home.join(".cache/bench/voxtract");
+        fs::create_dir_all(fake_home.join(".codegraph/daemons")).unwrap();
+        fs::write(fake_home.join(".codegraph/daemon.key"), b"key").unwrap();
+        fs::create_dir_all(&nested_proj).unwrap();
+
+        let res_home = discover_repo(&nested_proj).unwrap();
+        assert_eq!(
+            res_home.checkout,
+            GitCheckout::NotGitRepo {
+                root: nested_proj
             }
         );
     }
