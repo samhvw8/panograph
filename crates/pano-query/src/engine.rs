@@ -582,6 +582,15 @@ impl QueryEngine {
             };
             let stacked = StackedGraph::new(base, None, overlay)?;
             let overlay_db = pano_dir.join("overlay.db");
+            let main_worktree_db = pano_workspace::discover_repo(&root)
+                .ok()
+                .and_then(|disc| match disc.checkout {
+                    pano_workspace::GitCheckout::LinkedWorktree { main_root, .. } => {
+                        let candidate = main_root.join(".panograph").join("panograph.db");
+                        candidate.exists().then_some(candidate)
+                    }
+                    _ => None,
+                });
             let base_db = base_path
                 .parent()
                 .and_then(Path::parent)
@@ -591,6 +600,8 @@ impl QueryEngine {
                 overlay_db
             } else if pano_dir.join("panograph.db").exists() {
                 pano_dir.join("panograph.db")
+            } else if let Some(main_db) = main_worktree_db {
+                main_db
             } else {
                 base_db
             };

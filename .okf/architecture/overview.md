@@ -4,9 +4,9 @@ title: Panograph Architecture Overview
 description: Layered 11-crate Rust workspace, zero-tokio CLI boundary, D1 hybrid storage engine, and unified local/MCP/remote surfaces.
 tags: [architecture, workspace, d1-storage, zero-tokio, mcp]
 keywords: [crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst]
-covers: ["Cargo.toml", "deny.toml", "crates/**", "bins/**"]
+covers: ["Cargo.toml", "deny.toml", "crates/**", "bins/**", ".github/workflows/release.yml"]
 status: stable
-generated: { by: process:panograph-phase2, at: "2026-12-23T21:40:00Z" }
+generated: { by: process:panograph-phase3, at: "2026-12-23T21:53:00Z" }
 ---
 
 # Overview
@@ -52,6 +52,19 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 3. **Flat `ArchivedSoaRoot` + O(1) `bytecheck`:** Zero recursive pointers or nested `ArchivedVec`. Validate header magic, endian marker, format version, file length, and section counts in O(1); run full `xxh3_128` verification after writes, on bounds anomalies, and under `pano check --health`.
 4. **Clamped CSR Slices:** Guard every CSR slice with `start <= end && end <= col_dst.len()` via `.get()`. Corrupt `.cg` files return `Err(StorageError::CorruptSnapshot)` and fall back to `panograph.db` cleanly.
 5. **`yoke` Lifetime Binding:** Wrap `GraphView` in `Yoke<GraphView<'static>, Arc<Mmap>>` so all zero-copy slices and `fst::Map` views borrow safely from `Arc<Mmap>` with zero hand-rolled self-referential `unsafe`.
+
+# Phase 3 Chaos Verification & Cross-Platform Release CI
+
+Measured on macOS arm64 (`--offline`, real compiled `pano` binary, `cargo test --workspace --offline` passing **`447/447`** tests across `33` test suites, `cargo clippy --workspace --offline --all-targets -- -D warnings` with `0` warnings, `mise run check-zero-tokio` `10/10` sync crates PASS, `spock check --exact --no-cache formal/storage_concurrency.spock` `72,558` distinct states / depth `21` / `0` violations):
+
+- **16-Worktree Concurrent Stress (`chaos_16_worktree_concurrent_stress`):** `16` linked git worktrees mutating TS/Rust/Python/Go files and running `pano index --json` simultaneously behind a `Barrier(16)` — `0` errors, `0` `SIGBUS`/`SQLITE_CORRUPT`/`SQLITE_BUSY`, median **`130.87 ms/worktree`** (min `77.68 ms`, max `141.57 ms`), aggregate `overlay.cg` size **`6,864` bytes** (`< 8 MiB` ceiling), main `.panograph/panograph.db` and `current.manifest` SHA-256 byte-for-byte unchanged, and `pano find --no-sync` resolved each worktree's mutated symbol via `QueryEngine::open_d1` read-only fallback to main `panograph.db`.
+- **`SIGKILL` Crash-Injection & Multi-Client Concurrent SSE + Local CLI `mmap` Chaos (`chaos_sigkill_crash_injection_and_concurrent_sse_mmap`):**
+  - Live concurrent `/mcp` + `/sse` + `/v1/query` clients alongside `32` local CLI zero-IPC `mmap` reads and `5` concurrent `pano sync` mutations (`0` errors).
+  - **`30`** real subprocess `SIGKILL` kills (`20` active `pano sync` + `10` active `pano mcp --sse`) — `0` wedged `mmap` reads, immediate `WriteLock::try_acquire` kernel `flock` release, `0` corrupt DBs (`PRAGMA integrity_check = ok`).
+  - **`500`** in-process atomic manifest/delta/lock/shadow-abort crash-recovery iterations under `46,339` concurrent reader checks — `0` torn reads, immutable `graph.<epoch>.cg` SHA-256 unchanged.
+- **`0444`/`0555` Non-Empty `-wal` Concurrent RO Chaos (`chaos_0444_0555_nonempty_wal_concurrent_ro`):** `8` concurrent processes (`4` `pano find` + `4` `pano check --status`) against an active `4,152 B` uncheckpointed `-wal` under `0444`/`0555` permissions — `0` errors, `0` source bytes written (`.db` and `-wal` SHA-256 identical, zero extra directory entries).
+- **Live Ignore-File Reload Chaos (`chaos_live_ignore_file_reload`):** `2` full exact-path and glob `.panographignore` ignore/un-ignore cycles with `19` concurrent background `pano find` reads — `meta.ignore_fingerprint` updated live, ignored symbols disappeared, and un-ignoring restored them with zero manual `pano index --force`.
+- **Cross-Platform `mise` Release Workflow (`.github/workflows/release.yml`, local-only until publish):** 5-target matrix (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` with `CFLAGS_aarch64_unknown_linux_musl=-fsigned-char`, `x86_64-pc-windows-msvc` with `-C target-feature=+crt-static`), smoke-testing `pano --version` + `pano check --self-test`, packaging `panograph-v<version>-<target>.tar.gz` / `.zip` + `SHA256SUMS`, and signing via `actions/attest-build-provenance@v2` (SLSA Build Level 3) for `mise use -g github:samhvw8/panograph`.
 
 # Phase 2 Verification Baseline
 

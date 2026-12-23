@@ -1,0 +1,237 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify workspace & zero-tokio boundary
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Check zero-tokio boundary across all 10 sync crates
+        run: |
+          for pkg in pano-core pano-grammars pano-storage pano-workspace pano-extract pano-contracts pano-resolve pano-query pano-viz pano-tui; do
+            tree=$(cargo tree -p "$pkg" --edges normal --locked)
+            if printf '%s\n' "$tree" | grep -Eq '\b(tokio|hyper|axum)\b'; then
+              echo "FAIL: async runtime leaked into $pkg" >&2
+              exit 1
+            fi
+            echo "OK: zero tokio/hyper/axum in $pkg"
+          done
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            archive: tar.gz
+            bin_name: pano
+            cflags_env_key: CFLAGS_aarch64_apple_darwin
+            cflags_env_val: "-fsigned-char"
+            rustflags: ""
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            archive: tar.gz
+            bin_name: pano
+            cflags_env_key: CFLAGS_x86_64_apple_darwin
+            cflags_env_val: "-fsigned-char"
+            rustflags: ""
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+            archive: tar.gz
+            bin_name: pano
+            cflags_env_key: CFLAGS_x86_64_unknown_linux_musl
+            cflags_env_val: "-fsigned-char"
+            cc_env_key: CC_x86_64_unknown_linux_musl
+            cc_env_val: musl-gcc
+            rustflags: "-C target-feature=+crt-static"
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin_name: pano
+            cflags_env_key: CFLAGS_aarch64_unknown_linux_musl
+            cflags_env_val: "-fsigned-char"
+            cc_env_key: CC_aarch64_unknown_linux_musl
+            cc_env_val: musl-gcc
+            rustflags: "-C target-feature=+crt-static"
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            archive: zip
+            bin_name: pano.exe
+            cflags_env_key: CFLAGS_x86_64_pc_windows_msvc
+            cflags_env_val: ""
+            rustflags: "-C target-feature=+crt-static"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          version="${tag#v}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain for target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl toolchain on Linux
+        if: contains(matrix.target, 'linux-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build release binary
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          CFLAGS_aarch64_unknown_linux_musl: -fsigned-char
+          CFLAGS_x86_64_unknown_linux_musl: -fsigned-char
+          CFLAGS_aarch64_apple_darwin: -fsigned-char
+          CFLAGS_x86_64_apple_darwin: -fsigned-char
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: |
+          cargo build --release --locked -p panograph --target "${{ matrix.target }}"
+
+      - name: Smoke test compiled binary
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          "$bin" --version
+          "$bin" check --self-test
+
+      - name: Package release archive (Unix tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          asset="panograph-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz"
+          stage="dist/panograph-v${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/pano"
+          chmod +x "$stage/pano"
+          tar -C dist -czf "dist/${asset}" "panograph-v${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          echo "asset=${asset}" >> "$GITHUB_ENV"
+
+      - name: Package release archive (Windows zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $target = "${{ matrix.target }}"
+          $asset = "panograph-v$version-$target.zip"
+          $stage = "dist/panograph-v$version-$target"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/$target/release/${{ matrix.bin_name }}" "$stage/pano.exe"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$asset" -Force
+          "asset=$asset" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: panograph-${{ matrix.target }}
+          path: dist/${{ env.asset }}
+          if-no-files-found: error
+
+  release:
+    name: Checksums, SLSA L3 Attestation & GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            tag="${{ inputs.tag }}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all target archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all 5 targets & generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          ls -la
+          count=$(ls -1 panograph-*.tar.gz panograph-*.zip | wc -l)
+          if [ "$count" -ne 5 ]; then
+            echo "Expected 5 release archives, found $count" >&2
+            exit 1
+          fi
+          sha256sum panograph-*.tar.gz panograph-*.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance (SLSA Build Level 3)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-assets/panograph-*.tar.gz
+            release-assets/panograph-*.zip
+            release-assets/SHA256SUMS
+
+      - name: Publish GitHub Release for mise github backend
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          gh release create "$tag" \
+            release-assets/panograph-*.tar.gz \
+            release-assets/panograph-*.zip \
+            release-assets/SHA256SUMS \
+            --title "Panograph ${tag}" \
+            --generate-notes \
+            --verify-tag
