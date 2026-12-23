@@ -1,0 +1,21 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Panograph and legacy CodeGraph local indexes
+.panograph/
+.codegraph/
+
+# Environment and migration backups
+.env
+.env.*
+*.bak.*
+
+# OS and editor artifacts
+.DS_Store
+*.swp
+*.swo
+
+# Local scratch and report artifacts
+scratch/
+artifacts/

@@ -1,0 +1,14 @@
+[package]
+name = "pano-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "6-view ratatui terminal UI and Context-Packet Basket for Panograph."
+
+[dependencies]
+pano-core.workspace = true
+pano-query.workspace = true
+pano-viz.workspace = true
+thiserror.workspace = true

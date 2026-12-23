@@ -1,0 +1,13 @@
+[package]
+name = "pano-extract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-pass AST walkers and document extractors emitting FileFacts."
+
+[dependencies]
+pano-core.workspace = true
+pano-grammars.workspace = true
+thiserror.workspace = true

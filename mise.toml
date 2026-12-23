@@ -1,0 +1,13 @@
+# Uses the host rustup toolchain (rustc 1.100.1+); no rust version override needed.
+
+[env]
+_.path = ["{{env.HOME}}/.cargo/bin"]
+
+[tasks]
+build = "cargo build --workspace"
+release = "cargo build --release -p panograph"
+test = "cargo test --workspace"
+check = "cargo check --workspace --all-targets"
+check-zero-tokio = "bash -c 'for pkg in pano-query panograph; do tree=$(cargo tree -p \"$pkg\" --edges normal --offline) || exit 1; if printf \"%s\\n\" \"$tree\" | grep -Eq \"\\b(tokio|hyper|axum)\\b\"; then echo \"FAIL: async runtime leaked into $pkg\" >&2; exit 1; fi; echo \"OK: zero tokio/hyper/axum in $pkg\"; done'"
+formal = "spock check formal/storage_concurrency.spock"
+okf = "okf validate .okf --strict"

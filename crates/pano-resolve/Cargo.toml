@@ -1,0 +1,18 @@
+[package]
+name = "pano-resolve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "5-pass typed resolver, Roaring package gating, and incremental synthesis."
+
+[dependencies]
+pano-contracts.workspace = true
+pano-core.workspace = true
+pano-extract.workspace = true
+pano-storage.workspace = true
+pano-workspace.workspace = true
+blake3.workspace = true
+roaring.workspace = true
+thiserror.workspace = true

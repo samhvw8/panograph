@@ -1,0 +1,14 @@
+[package]
+name = "pano-contracts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Declarative framework and cross-tier contract rule engine (.panograph/frameworks/*.toml)."
+
+[dependencies]
+pano-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

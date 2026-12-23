@@ -1,0 +1,18 @@
+[package]
+name = "pano-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Dual-transport MCP server (stdio + SSE/Streamable HTTP), /v1/* endpoints, and opt-in daemon."
+
+[dependencies]
+pano-core.workspace = true
+pano-query.workspace = true
+pano-storage.workspace = true
+pano-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

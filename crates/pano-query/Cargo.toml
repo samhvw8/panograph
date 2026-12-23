@@ -1,0 +1,25 @@
+[package]
+name = "pano-query"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Synchronous query engine, selector algebra, mmap CSR traversal, and output formatters."
+
+[features]
+default = []
+resolve = ["dep:pano-resolve"]
+
+[dependencies]
+pano-core.workspace = true
+pano-resolve = { workspace = true, optional = true }
+pano-storage.workspace = true
+pano-workspace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rusqlite.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,727 @@
+// Panograph D1 Storage Concurrency Specification
+//
+// Models the concurrent lifecycle of D1 storage across:
+//   - Lock-free mmap CLI readers (main repository & linked git worktrees)
+//   - On-demand CLI auto-sync writers & opt-in background daemon pre-warmers
+//   - Breaking schema shadow rebuilds (.panograph/rebuild.<ver>/) & legacy binary refusal
+//   - SIGKILL crashes of any active writer (clean kernel flock release)
+//   - 0444/0555 read-only mounts (direct immutable=1 when WAL empty, ro-cache checkpoint when non-empty)
+//   - Epoch snapshot garbage collection with worktree hardlink retention
+
+type MainReader;
+
+type Worktree;
+
+const MAX_EPOCH: Int;
+const MAX_DELTA_SEQ: Int;
+const MAX_VER: Int;
+const LEGACY_VER: Int = 1;
+
+type Epoch = 0..=MAX_EPOCH;
+
+type DeltaSeq = 0..=MAX_DELTA_SEQ;
+
+type SchemaVer = 1..=MAX_VER;
+
+type WriterId =
+    | CliAutoSync
+    | OptInDaemon
+    | SchemaRebuilder
+    | LegacyBinary
+
+type FsMode =
+    | ReadWrite
+    | ReadOnlyMount
+
+type SqliteOpenMode =
+    | SqlReadWrite
+    | SqlImmutableDirect
+    | SqlRoCacheImmutable
+
+struct Manifest {
+    epoch: Epoch,
+    delta_seq: DeltaSeq,
+    min_reader_ver: SchemaVer,
+    db_schema_ver: SchemaVer,
+}
+
+type ReaderState =
+    | RIdle
+    | ROpening(Manifest)
+    | RMapped {
+        epoch: Epoch,
+        delta_base_epoch: Epoch,
+        delta_seq: DeltaSeq,
+        sql_mode: SqliteOpenMode,
+    }
+
+type WtReaderState =
+    | WtIdle
+    | WtMapped { base_epoch: Epoch, overlay_base_epoch: Epoch, sql_mode: SqliteOpenMode, }
+
+type WriterPhase =
+    | WIdle
+    | WDeltaStaging(Epoch, DeltaSeq)
+    | WCompactStaging(Epoch)
+    | WShadowRebuilding(Epoch, SchemaVer)
+    | WRefusedVersion
+
+fn writer_binary_ver(w: WriterId) -> SchemaVer {
+    match w {
+        LegacyBinary => LEGACY_VER,
+        _ => MAX_VER,
+    }
+}
+
+fn is_active_writer(p: WriterPhase) -> Bool {
+    match p {
+        WDeltaStaging(_, _) => true,
+        WCompactStaging(_) => true,
+        WShadowRebuilding(_, _) => true,
+        _ => false,
+    }
+}
+
+fn reader_pins_epoch(rs: ReaderState, e: Epoch) -> Bool {
+    match rs {
+        RMapped { epoch, delta_base_epoch, delta_seq, sql_mode } => epoch == e,
+        _ => false,
+    }
+}
+
+fn reader_uses_rw_sql(rs: ReaderState) -> Bool {
+    match rs {
+        RMapped { epoch, delta_base_epoch, delta_seq, sql_mode } => sql_mode == SqlReadWrite,
+        _ => false,
+    }
+}
+
+fn reader_uses_ro_sql(rs: ReaderState) -> Bool {
+    match rs {
+        RMapped { epoch, delta_base_epoch, delta_seq, sql_mode } => sql_mode == SqlImmutableDirect
+        || sql_mode == SqlRoCacheImmutable,
+        _ => false,
+    }
+}
+
+fn wt_reader_uses_rw_sql(ws: WtReaderState) -> Bool {
+    match ws {
+        WtMapped { base_epoch, overlay_base_epoch, sql_mode } => sql_mode == SqlReadWrite,
+        _ => false,
+    }
+}
+
+fn wt_reader_uses_ro_sql(ws: WtReaderState) -> Bool {
+    match ws {
+        WtMapped { base_epoch, overlay_base_epoch, sql_mode } => sql_mode == SqlImmutableDirect
+        || sql_mode == SqlRoCacheImmutable,
+        _ => false,
+    }
+}
+
+struct State {
+    manifest: Manifest,
+    main_snapshots: Set<Epoch>,
+    live_inodes: Set<Epoch>,
+    published_deltas: Set<(Epoch, DeltaSeq)>,
+    flock_holders: Set<WriterId>,
+    writers: Map<WriterId, WriterPhase>,
+    readers: Map<MainReader, ReaderState>,
+    wt_hardlinks: Map<Worktree, Option<Epoch>>,
+    wt_readers: Map<Worktree, WtReaderState>,
+    fs_mode: FsMode,
+    wal_non_empty: Bool,
+    ro_cache_checkpointed: Bool,
+    shadow_epoch: Option<Epoch>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            manifest: Manifest { epoch: 0, delta_seq: 0, min_reader_ver: 1, db_schema_ver: 1, },
+            main_snapshots: {0},
+            live_inodes: {0},
+            published_deltas: {},
+            flock_holders: {},
+            writers: {w -> WIdle for w: WriterId},
+            readers: {r -> RIdle for r: MainReader},
+            wt_hardlinks: {w -> None for w: Worktree},
+            wt_readers: {w -> WtIdle for w: Worktree},
+            fs_mode: ReadWrite,
+            wal_non_empty: false,
+            ro_cache_checkpointed: false,
+            shadow_epoch: None,
+        }
+    }
+
+    // --- Lock-free main CLI readers (never connect to daemon IPC) ---
+
+    action reader_read_manifest(self, r: MainReader) -> State {
+        require self.readers[r] == RIdle;
+        Self {
+            ..self,
+            readers: self.readers.update(r, ROpening(self.manifest)),
+        }
+    }
+
+    action reader_attach_rw(self, r: MainReader) -> State {
+        require let ROpening(m) = self.readers[r];
+        require self.fs_mode == ReadWrite;
+        require m.epoch in self.main_snapshots;
+        Self {
+            ..self,
+            readers:
+                self.readers.update(
+                    r,
+                    RMapped {
+                        epoch: m.epoch,
+                        delta_base_epoch: m.epoch,
+                        delta_seq: m.delta_seq,
+                        sql_mode: SqlReadWrite,
+                    },
+                ),
+        }
+    }
+
+    action reader_attach_ro_direct(self, r: MainReader) -> State {
+        require let ROpening(m) = self.readers[r];
+        require self.fs_mode == ReadOnlyMount;
+        require !self.wal_non_empty;
+        require m.epoch in self.main_snapshots;
+        Self {
+            ..self,
+            readers:
+                self.readers.update(
+                    r,
+                    RMapped {
+                        epoch: m.epoch,
+                        delta_base_epoch: m.epoch,
+                        delta_seq: m.delta_seq,
+                        sql_mode: SqlImmutableDirect,
+                    },
+                ),
+        }
+    }
+
+    action stage_ro_cache(self) -> State {
+        require self.fs_mode == ReadOnlyMount;
+        require self.wal_non_empty;
+        require !self.ro_cache_checkpointed;
+        Self {
+            ..self,
+            ro_cache_checkpointed: true,
+        }
+    }
+
+    action reader_attach_ro_cache(self, r: MainReader) -> State {
+        require let ROpening(m) = self.readers[r];
+        require self.ro_cache_checkpointed;
+        require m.epoch in self.main_snapshots;
+        Self {
+            ..self,
+            readers:
+                self.readers.update(
+                    r,
+                    RMapped {
+                        epoch: m.epoch,
+                        delta_base_epoch: m.epoch,
+                        delta_seq: m.delta_seq,
+                        sql_mode: SqlRoCacheImmutable,
+                    },
+                ),
+        }
+    }
+
+    action reader_retry_unlinked(self, r: MainReader) -> State {
+        require let ROpening(m) = self.readers[r];
+        require !(m.epoch in self.main_snapshots);
+        Self {
+            ..self,
+            readers: self.readers.update(r, RIdle),
+        }
+    }
+
+    action reader_close(self, r: MainReader) -> State {
+        require let RMapped { epoch, delta_base_epoch, delta_seq, sql_mode } = self.readers[r];
+        Self {
+            ..self,
+            readers: self.readers.update(r, RIdle),
+        }
+    }
+
+    // --- Stacked worktree overlays (hardlinked base snapshot) ---
+
+    action wt_pin_base(self, w: Worktree) -> State {
+        require self.wt_hardlinks[w] == None;
+        Self {
+            ..self,
+            wt_hardlinks: self.wt_hardlinks.update(w, Some(self.manifest.epoch)),
+        }
+    }
+
+    action wt_rebase_base(self, w: Worktree) -> State {
+        require self.wt_readers[w] == WtIdle;
+        require let Some(old_e) = self.wt_hardlinks[w];
+        require old_e < self.manifest.epoch;
+        Self {
+            ..self,
+            wt_hardlinks: self.wt_hardlinks.update(w, Some(self.manifest.epoch)),
+        }
+    }
+
+    action wt_reader_open_rw(self, w: Worktree) -> State {
+        require self.wt_readers[w] == WtIdle;
+        require let Some(e) = self.wt_hardlinks[w];
+        require self.fs_mode == ReadWrite;
+        Self {
+            ..self,
+            wt_readers:
+                self.wt_readers.update(
+                    w,
+                    WtMapped { base_epoch: e, overlay_base_epoch: e, sql_mode: SqlReadWrite },
+                ),
+        }
+    }
+
+    action wt_reader_open_ro_direct(self, w: Worktree) -> State {
+        require self.wt_readers[w] == WtIdle;
+        require let Some(e) = self.wt_hardlinks[w];
+        require self.fs_mode == ReadOnlyMount;
+        require !self.wal_non_empty;
+        Self {
+            ..self,
+            wt_readers:
+                self.wt_readers.update(
+                    w,
+                    WtMapped { base_epoch: e, overlay_base_epoch: e, sql_mode: SqlImmutableDirect },
+                ),
+        }
+    }
+
+    action wt_reader_open_ro_cache(self, w: Worktree) -> State {
+        require self.wt_readers[w] == WtIdle;
+        require let Some(e) = self.wt_hardlinks[w];
+        require self.ro_cache_checkpointed;
+        Self {
+            ..self,
+            wt_readers:
+                self.wt_readers.update(
+                    w,
+                    WtMapped {
+                        base_epoch: e,
+                        overlay_base_epoch: e,
+                        sql_mode: SqlRoCacheImmutable,
+                    },
+                ),
+        }
+    }
+
+    action wt_reader_close(self, w: Worktree) -> State {
+        require self.wt_readers[w] != WtIdle;
+        Self {
+            ..self,
+            wt_readers: self.wt_readers.update(w, WtIdle),
+        }
+    }
+
+    // --- Single-writer OS flock: CLI auto-sync, opt-in daemon, legacy binary ---
+
+    action writer_begin_delta(self, w: WriterId) -> State {
+        require w != SchemaRebuilder;
+        require self.fs_mode == ReadWrite;
+        require self.manifest.min_reader_ver <= writer_binary_ver(w);
+        require self.flock_holders == {};
+        require self.manifest.delta_seq < MAX_DELTA_SEQ;
+        Self {
+            ..self,
+            flock_holders: self.flock_holders | {w},
+            writers:
+                self.writers.update(
+                    w,
+                    WDeltaStaging(self.manifest.epoch, self.manifest.delta_seq + 1),
+                ),
+            wal_non_empty: true,
+            ro_cache_checkpointed: false,
+        }
+    }
+
+    action writer_commit_delta(self, w: WriterId) -> State {
+        require let WDeltaStaging(e, seq) = self.writers[w];
+        require w in self.flock_holders;
+        Self {
+            ..self,
+            published_deltas: self.published_deltas | {(e, seq)},
+            manifest:
+                Manifest {
+                    ..self.manifest,
+                    delta_seq: seq,
+                },
+            flock_holders: self.flock_holders - {w},
+            writers: self.writers.update(w, WIdle),
+        }
+    }
+
+    action writer_begin_compact(self, w: WriterId) -> State {
+        require w != SchemaRebuilder;
+        require self.fs_mode == ReadWrite;
+        require self.manifest.min_reader_ver <= writer_binary_ver(w);
+        require self.flock_holders == {};
+        require self.manifest.epoch < MAX_EPOCH;
+        require self.manifest.delta_seq > 0;
+        Self {
+            ..self,
+            flock_holders: self.flock_holders | {w},
+            writers: self.writers.update(w, WCompactStaging(self.manifest.epoch + 1)),
+        }
+    }
+
+    action writer_commit_compact(self, w: WriterId) -> State {
+        require let WCompactStaging(next_e) = self.writers[w];
+        require w in self.flock_holders;
+        Self {
+            ..self,
+            main_snapshots: self.main_snapshots | {next_e},
+            live_inodes: self.live_inodes | {next_e},
+            manifest:
+                Manifest {
+                    ..self.manifest,
+                    epoch: next_e,
+                    delta_seq: 0,
+                },
+            wal_non_empty: false,
+            ro_cache_checkpointed: false,
+            flock_holders: self.flock_holders - {w},
+            writers: self.writers.update(w, WIdle),
+        }
+    }
+
+    // --- Class 3 breaking schema shadow rebuild & Class 4 legacy write refusal ---
+
+    action shadow_rebuild_begin(self) -> State {
+        require self.fs_mode == ReadWrite;
+        require self.flock_holders == {};
+        require self.manifest.epoch < MAX_EPOCH;
+        require self.manifest.db_schema_ver < MAX_VER;
+        let next_e = self.manifest.epoch + 1;
+        let next_ver = self.manifest.db_schema_ver + 1;
+        Self {
+            ..self,
+            flock_holders: self.flock_holders | {SchemaRebuilder},
+            writers: self.writers.update(SchemaRebuilder, WShadowRebuilding(next_e, next_ver)),
+            shadow_epoch: Some(next_e),
+        }
+    }
+
+    action shadow_rebuild_commit(self) -> State {
+        require let WShadowRebuilding(next_e, next_ver) = self.writers[SchemaRebuilder];
+        Self {
+            ..self,
+            main_snapshots: self.main_snapshots | {next_e},
+            live_inodes: self.live_inodes | {next_e},
+            manifest:
+                Manifest {
+                    epoch: next_e,
+                    delta_seq: 0,
+                    min_reader_ver: next_ver,
+                    db_schema_ver: next_ver,
+                },
+            wal_non_empty: false,
+            ro_cache_checkpointed: false,
+            shadow_epoch: None,
+            flock_holders: self.flock_holders - {SchemaRebuilder},
+            writers: self.writers.update(SchemaRebuilder, WIdle),
+        }
+    }
+
+    action legacy_refuse_write(self) -> State {
+        require self.writers[LegacyBinary] == WIdle;
+        require self.manifest.min_reader_ver > LEGACY_VER;
+        Self {
+            ..self,
+            writers: self.writers.update(LegacyBinary, WRefusedVersion),
+        }
+    }
+
+    action legacy_clear_refusal(self) -> State {
+        require self.writers[LegacyBinary] == WRefusedVersion;
+        Self {
+            ..self,
+            writers: self.writers.update(LegacyBinary, WIdle),
+        }
+    }
+
+    // --- SIGKILL crash of any active writer (kernel releases flock cleanly) ---
+
+    action sigkill_writer(self, w: WriterId) -> State {
+        require is_active_writer(self.writers[w]);
+        Self {
+            ..self,
+            flock_holders: self.flock_holders - {w},
+            writers: self.writers.update(w, WIdle),
+            shadow_epoch: if w == SchemaRebuilder { None } else { self.shadow_epoch },
+        }
+    }
+
+    // --- Snapshot GC: unlink main dentry (< epoch - 1), reclaim inode when unpinned ---
+
+    action gc_unlink_main_link(self, e: Epoch) -> State {
+        require self.fs_mode == ReadWrite;
+        require e in self.main_snapshots;
+        require e + 2 <= self.manifest.epoch;
+        Self {
+            ..self,
+            main_snapshots: self.main_snapshots - {e},
+        }
+    }
+
+    action gc_reclaim_inode(self, e: Epoch) -> State {
+        require self.fs_mode == ReadWrite;
+        require e in self.live_inodes;
+        require !(e in self.main_snapshots);
+        require !(
+            exists r: MainReader {
+                reader_pins_epoch(self.readers[r], e)
+            }
+        );
+        require !(
+            exists w: Worktree {
+                self.wt_hardlinks[w] == Some(e)
+            }
+        );
+        Self {
+            ..self,
+            live_inodes: self.live_inodes - {e},
+            published_deltas: {d for d in self.published_deltas if d.0 != e},
+        }
+    }
+
+    // --- 0444/0555 read-only mount transitions ---
+
+    action remount_read_only(self) -> State {
+        require self.fs_mode == ReadWrite;
+        require self.flock_holders == {};
+        require !(
+            exists r: MainReader {
+                reader_uses_rw_sql(self.readers[r])
+            }
+        );
+        require !(
+            exists w: Worktree {
+                wt_reader_uses_rw_sql(self.wt_readers[w])
+            }
+        );
+        Self {
+            ..self,
+            fs_mode: ReadOnlyMount,
+            ro_cache_checkpointed: false,
+        }
+    }
+
+    action remount_read_write(self) -> State {
+        require self.fs_mode == ReadOnlyMount;
+        require !(
+            exists r: MainReader {
+                reader_uses_ro_sql(self.readers[r])
+            }
+        );
+        require !(
+            exists w: Worktree {
+                wt_reader_uses_ro_sql(self.wt_readers[w])
+            }
+        );
+        Self {
+            ..self,
+            fs_mode: ReadWrite,
+            ro_cache_checkpointed: false,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any r: MainReader {
+                self.reader_read_manifest(r),
+                self.reader_attach_rw(r),
+                self.reader_attach_ro_direct(r),
+                self.reader_attach_ro_cache(r),
+                self.reader_retry_unlinked(r),
+                self.reader_close(r),
+            },
+            any w: Worktree {
+                self.wt_pin_base(w),
+                self.wt_rebase_base(w),
+                self.wt_reader_open_rw(w),
+                self.wt_reader_open_ro_direct(w),
+                self.wt_reader_open_ro_cache(w),
+                self.wt_reader_close(w),
+            },
+            any w: WriterId {
+                self.writer_begin_delta(w),
+                self.writer_commit_delta(w),
+                self.writer_begin_compact(w),
+                self.writer_commit_compact(w),
+                self.sigkill_writer(w),
+            },
+            self.stage_ro_cache(),
+            self.shadow_rebuild_begin(),
+            self.shadow_rebuild_commit(),
+            self.legacy_refuse_write(),
+            self.legacy_clear_refusal(),
+            any e: Epoch { self.gc_unlink_main_link(e), self.gc_reclaim_inode(e), },
+            self.remount_read_only(),
+            self.remount_read_write(),
+        }
+    }
+
+    // ==================== Safety Invariants ====================
+
+    // 1. No active mmap reader (main or worktree) ever holds an unlinked/reclaimed inode,
+    //    and every main link and worktree hardlink points to a live inode.
+    fn NoSigbusUnlinkedInode(self) -> Bool {
+        all r: MainReader {
+            match self.readers[r] {
+                RMapped {
+                    epoch,
+                    delta_base_epoch,
+                    delta_seq,
+                    sql_mode
+                } => epoch in self.live_inodes,
+                _ => true,
+            }
+        }
+        && all w: Worktree {
+            match self.wt_readers[w] {
+                WtMapped {
+                    base_epoch,
+                    overlay_base_epoch,
+                    sql_mode
+                } => base_epoch in self.live_inodes,
+                _ => true,
+            }
+        }
+        && all w: Worktree {
+            match self.wt_hardlinks[w] {
+                Some(e) => e in self.live_inodes,
+                None => true,
+            }
+        }
+        && (self.main_snapshots <= self.live_inodes)
+    }
+
+    // 2. At most one writer holds OS flock at any state; active writers hold flock;
+    //    SIGKILL releases flock cleanly leaving current.manifest and its snapshot intact.
+    fn SingleWriterMutex(self) -> Bool {
+        self.flock_holders.len() <= 1
+        && all w: WriterId {
+            (w in self.flock_holders) == is_active_writer(self.writers[w])
+        }
+        && (self.manifest.epoch in self.main_snapshots)
+        && (self.manifest.epoch in self.live_inodes)
+    }
+
+    // 3. No reader ever opens SQLite with immutable=1 while -wal is non-empty;
+    //    ro-cache readers require a checkpointed cache; RO mounts allow zero writers.
+    fn SafeRoFallback(self) -> Bool {
+        all r: MainReader {
+            match self.readers[r] {
+                RMapped { epoch, delta_base_epoch, delta_seq, sql_mode } => (
+                    (sql_mode == SqlImmutableDirect)
+                    ==> !self.wal_non_empty
+                )
+                && ((sql_mode == SqlRoCacheImmutable) ==> self.ro_cache_checkpointed),
+                _ => true,
+            }
+        }
+        && all w: Worktree {
+            match self.wt_readers[w] {
+                WtMapped { base_epoch, overlay_base_epoch, sql_mode } => (
+                    (sql_mode == SqlImmutableDirect)
+                    ==> !self.wal_non_empty
+                )
+                && ((sql_mode == SqlRoCacheImmutable) ==> self.ro_cache_checkpointed),
+                _ => true,
+            }
+        }
+        && ((self.fs_mode == ReadOnlyMount) ==> (self.flock_holders == {}))
+    }
+
+    // 4. Every reader sees a delta.cg (or overlay) whose base_epoch matches its pinned
+    //    graph.<epoch>.cg; atomic manifest swap never produces a torn base/delta pair.
+    fn ConsistentManifestEpoch(self) -> Bool {
+        all r: MainReader {
+            match self.readers[r] {
+                RMapped {
+                    epoch,
+                    delta_base_epoch,
+                    delta_seq,
+                    sql_mode
+                } => delta_base_epoch == epoch
+                && (delta_seq == 0 || (delta_base_epoch, delta_seq) in self.published_deltas),
+                _ => true,
+            }
+        }
+        && all w: Worktree {
+            match self.wt_readers[w] {
+                WtMapped {
+                    base_epoch,
+                    overlay_base_epoch,
+                    sql_mode
+                } => overlay_base_epoch == base_epoch,
+                _ => true,
+            }
+        }
+        && (
+            self.manifest.delta_seq == 0
+            || (self.manifest.epoch, self.manifest.delta_seq) in self.published_deltas
+        )
+    }
+
+    // 5. During a breaking schema shadow rebuild, readers continue reading the prior
+    //    immutable epoch cleanly until atomic manifest flip, and older binaries refuse
+    //    writes whenever min_reader_ver > binary_ver.
+    fn ZeroCorruptUpgrade(self) -> Bool {
+        let shadow_ok = match self.writers[SchemaRebuilder] {
+            WShadowRebuilding(target_e, target_ver) => self.manifest.epoch < target_e
+            && self.manifest.db_schema_ver < target_ver
+            && self.shadow_epoch == Some(target_e)
+            && !(target_e in self.main_snapshots)
+            && (self.manifest.epoch in self.live_inodes)
+            && all r: MainReader {
+                !reader_pins_epoch(self.readers[r], target_e)
+            },
+            _ => self.shadow_epoch == None,
+        };
+        let legacy_ok = (self.manifest.min_reader_ver > LEGACY_VER)
+        ==> (
+            !(LegacyBinary in self.flock_holders)
+            && !is_active_writer(self.writers[LegacyBinary])
+        );
+        shadow_ok && legacy_ok && (self.manifest.db_schema_ver >= self.manifest.min_reader_ver)
+    }
+
+    // --- Monotonicity step properties ---
+
+    fn EpochAndVersionMonotonic(self, next: State) -> Bool {
+        self.manifest.epoch <= next.manifest.epoch
+        && self.manifest.min_reader_ver <= next.manifest.min_reader_ver
+        && self.manifest.db_schema_ver <= next.manifest.db_schema_ver
+    }
+}
+
+model d1_storage_concurrency {
+    type MainReader = {r1, r2};
+    type Worktree = {wt1};
+    const MAX_EPOCH = 2;
+    const MAX_DELTA_SEQ = 1;
+    const MAX_VER = 2;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::NoSigbusUnlinkedInode,
+        State::SingleWriterMutex,
+        State::SafeRoFallback,
+        State::ConsistentManifestEpoch,
+        State::ZeroCorruptUpgrade,
+    ];
+    step_properties = [State::EpochAndVersionMonotonic];
+    symmetry = [MainReader];
+}
