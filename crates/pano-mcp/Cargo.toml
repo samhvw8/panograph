@@ -8,11 +8,19 @@ repository.workspace = true
 description = "Dual-transport MCP server (stdio + SSE/Streamable HTTP), /v1/* endpoints, and opt-in daemon."
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+blake3.workspace = true
+notify = "8"
 pano-core.workspace = true
 pano-query.workspace = true
+pano-resolve.workspace = true
 pano-storage.workspace = true
 pano-workspace.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+
+[dev-dependencies]
+tempfile.workspace = true

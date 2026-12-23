@@ -1,0 +1,1475 @@
+//! End-to-end integration tests for `pano-mcp`:
+//! 1. `stdio` JSON-RPC 2.0 round-trip (`initialize` `<1.1 KB`, exact 3 tools, `pano_query`
+//!    with 4-tier knapsack & `@seen` dedup, `pano_impact` `blast`/`simulate`/`tests`,
+//!    `pano_audit` `dead_code`/`unreachable_files`/`contracts`/`cycles`/`health`,
+//!    anti-abandonment `isError: false` vs `E302` `isError: true`).
+//! 2. Live loopback `127.0.0.1:0` HTTP/SSE E2E: `/healthz`, Streamable `POST`/`GET`/`DELETE /mcp`,
+//!    Legacy `GET /sse` + `POST /message?sessionId=<id>`, security invariants (`403` foreign
+//!    Origin/Host, `401` bad Bearer token, non-loopback refusal), `/v1/*` remote CLI & CI
+//!    snapshot `PUT`/`GET` + `/v1/events`, and `--port-file` atomic write + cleanup on shutdown.
+//! 3. Opt-in `pano daemon` watcher E2E: hard opt-out enforcement, live source edit -> `delta.cg`
+//!    auto-update (`delta_seq` increments), live `.panographignore` edit -> `ignore_fingerprint`
+//!    reconciliation, Unix socket MCP multiplexing, and `idle_ttl_secs` auto-exit in `auto` mode.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use pano_core::{
+    CliOverrides, DaemonMode, DaemonOptOutReason, EffectiveConfig, EnvOverrides, UserConfig,
+};
+use pano_mcp::{
+    DaemonOptions, HttpServerConfig, McpError, McpServerOptions, McpServerState,
+    SERVER_INSTRUCTIONS, bind_http_server, parse_and_validate_bind_addr, read_daemon_status,
+    run_stdio_with_io, start_daemon, stop_daemon,
+};
+use pano_query::{IndexState, status_report};
+use pano_resolve::{IndexOptions, index_project};
+use pano_storage::manifest::CurrentManifest;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+// =============================================================================
+// Fixture Builders
+// =============================================================================
+
+fn default_effective_config() -> EffectiveConfig {
+    EffectiveConfig::resolve(
+        &UserConfig::default(),
+        None,
+        &EnvOverrides::default(),
+        &CliOverrides::default(),
+    )
+    .expect("default config resolves")
+}
+
+/// Create a realistic indexed TypeScript + Express + test repository in a temporary directory.
+fn create_indexed_fixture_repo() -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().expect("create tempdir");
+    let root = fs::canonicalize(tmp.path()).expect("canonicalize tempdir");
+
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("tests")).unwrap();
+
+    fs::write(
+        root.join("package.json"),
+        r#"{
+  "name": "demo-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "express": "^4.19.0"
+  }
+}"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/tokens.ts"),
+        r#"export function issueToken(userId: string): string {
+  return "tok_" + userId;
+}
+
+function unusedPrivateHelper(): number {
+  return 42;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/auth.ts"),
+        r#"import { issueToken } from "./tokens";
+
+export function authenticateUser(userId: string): string {
+  return issueToken(userId);
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/server.ts"),
+        r#"import express from "express";
+import { authenticateUser } from "./auth";
+
+const app = express();
+
+export function handleLogin(req: any, res: any) {
+  const token = authenticateUser(req.body.userId);
+  res.json({ token });
+}
+
+app.post("/v1/login", handleLogin);
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/client.ts"),
+        r#"export async function submitLogin(userId: string) {
+  return fetch("/v1/login", { method: "POST", body: JSON.stringify({ userId }) });
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("src/ignored_candidate.ts"),
+        r#"export function candidateHelper(): string {
+  return "still-indexed";
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("tests/auth.test.ts"),
+        r#"import { authenticateUser } from "../src/auth";
+
+export function testAuthenticateUser() {
+  return authenticateUser("alice");
+}
+"#,
+    )
+    .unwrap();
+
+    let cfg = default_effective_config();
+    let report = index_project(&root, &cfg, &IndexOptions::default()).expect("index fixture repo");
+    assert!(report.files_indexed >= 6, "fixture should index >= 6 files");
+    assert!(report.nodes_count > 0, "fixture should extract symbols");
+
+    (tmp, root)
+}
+
+// =============================================================================
+// Minimal Raw HTTP/1.1 Test Client (Zero Extra Dependencies)
+// =============================================================================
+
+struct HttpResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|err| {
+            panic!(
+                "expected JSON body (status={}), got error {err}: {:?}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).to_string()
+    }
+}
+
+async fn raw_http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
+    let has_host = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+
+    let mut req = format!("{method} {path} HTTP/1.1\r\n");
+    if !has_host {
+        req.push_str(&format!("Host: 127.0.0.1:{}\r\n", addr.port()));
+    }
+    req.push_str("Connection: close\r\n");
+    if !body.is_empty() || matches!(method, "POST" | "PUT") {
+        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+        stream.write_all(body).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response must have header terminator");
+    let header_str = String::from_utf8_lossy(&raw[..header_end]);
+    let mut lines = header_str.split("\r\n");
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("parse status u16");
+
+    let mut headers = Vec::new();
+    let mut is_chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+            headers.push((key, val));
+        }
+    }
+
+    let raw_body = &raw[header_end + 4..];
+    let body = if is_chunked {
+        decode_chunked(raw_body)
+    } else {
+        raw_body.to_vec()
+    };
+
+    HttpResponse {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let size_str = String::from_utf8_lossy(&data[..pos]);
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        data = &data[pos + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if data.len() < chunk_len {
+            out.extend_from_slice(data);
+            break;
+        }
+        out.extend_from_slice(&data[..chunk_len]);
+        data = &data[chunk_len..];
+        if data.starts_with(b"\r\n") {
+            data = &data[2..];
+        }
+    }
+    out
+}
+
+/// Open a persistent streaming SSE connection (`GET <path>`), read status + headers, and
+/// return a buffered reader positioned at the SSE event stream.
+async fn open_sse_stream(
+    addr: SocketAddr,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> (u16, BufReader<TcpStream>) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect sse tcp");
+    let mut req = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept: text/event-stream\r\n",
+        addr.port()
+    );
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).await.unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("sse status code")
+        .parse()
+        .unwrap();
+
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line == "\n" || line.is_empty() {
+            break;
+        }
+    }
+    (status, reader)
+}
+
+/// Read the next SSE event `(event_name, data)` from a chunked/un-chunked SSE stream.
+async fn read_next_sse_event(reader: &mut BufReader<TcpStream>) -> (String, String) {
+    let mut event_name = String::new();
+    let mut data_lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .expect("timeout waiting for SSE line")
+            .expect("read SSE line");
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+
+        // Skip HTTP/1.1 chunk-size framing lines (pure hex digits).
+        if !trimmed.is_empty()
+            && trimmed.len() <= 8
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        if trimmed.is_empty() {
+            if !data_lines.is_empty() {
+                return (event_name, data_lines.join("\n"));
+            }
+            continue;
+        }
+        if trimmed.starts_with(':') {
+            // Heartbeat comment (`: ping`) — continue waiting for real event.
+            continue;
+        }
+        if let Some(ev) = trimmed.strip_prefix("event:") {
+            event_name = ev.trim().to_string();
+        } else if let Some(d) = trimmed.strip_prefix("data:") {
+            data_lines.push(d.trim().to_string());
+        }
+    }
+    panic!("did not receive SSE event within timeout (event={event_name:?}, data={data_lines:?})");
+}
+
+// =============================================================================
+// 1. `stdio` JSON-RPC Round-Trip & Orthogonal 3-Tool Core Tests
+// =============================================================================
+
+#[tokio::test]
+async fn stdio_jsonrpc_roundtrip_tools_and_error_invariants() {
+    let (_tmp, repo_root) = create_indexed_fixture_repo();
+    let unindexed_tmp = TempDir::new().unwrap();
+
+    // Assert `< 1.1 KB` initialize instructions invariant directly.
+    assert!(
+        SERVER_INSTRUCTIONS.len() < 1100,
+        "SERVER_INSTRUCTIONS must stay < 1.1 KB, got {} bytes",
+        SERVER_INSTRUCTIONS.len()
+    );
+
+    let state = Arc::new(McpServerState::new(McpServerOptions {
+        default_repo_root: Some(repo_root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: default_effective_config(),
+    }));
+
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+
+    let server_task = tokio::spawn(run_stdio_with_io(Arc::clone(&state), server_r, server_w));
+    let mut reader = BufReader::new(client_r);
+
+    async fn send_and_recv(
+        req: Value,
+        w: &mut tokio::io::DuplexStream,
+        r: &mut BufReader<tokio::io::DuplexStream>,
+    ) -> Value {
+        let mut payload = serde_json::to_string(&req).unwrap();
+        payload.push('\n');
+        w.write_all(payload.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+        let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        serde_json::from_str::<Value>(&line).expect("valid JSON-RPC response")
+    }
+
+    // 1. initialize
+    let init = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "clientInfo": { "name": "test-harness" } }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.len() < 1100);
+    assert!(instructions.contains("pano_query"));
+    assert!(instructions.contains("pano_impact"));
+    assert!(instructions.contains("pano_audit"));
+
+    // Notification (`notifications/initialized`) must produce NO response line.
+    client_w
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .unwrap();
+    client_w.flush().await.unwrap();
+
+    // 2. ping
+    let ping = send_and_recv(
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(ping["id"], 2);
+    assert!(ping["error"].is_null());
+
+    // 3. tools/list -> EXACTLY 3 orthogonal tools
+    let list = send_and_recv(
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["pano_query", "pano_impact", "pano_audit"]);
+
+    // 4. pano_query (auto + @seen epoch dedup across two calls)
+    let q1 = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": {
+                    "query": "authenticateUser",
+                    "mode": "auto",
+                    "epoch": "sess-1",
+                    "format": "tree"
+                }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(q1["result"]["isError"], false);
+    let q1_text = q1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(q1_text.contains("authenticateUser"), "q1={q1_text}");
+
+    let q2 = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": {
+                    "query": "authenticateUser",
+                    "mode": "auto",
+                    "epoch": "sess-1",
+                    "format": "tree"
+                }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(q2["result"]["isError"], false);
+    let q2_text = q2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        q2_text.contains("@seen") || q2_text.contains("deduped=1") || !q2_text.contains("deduped=0"),
+        "expected @seen session dedup on repeat query, got: {q2_text}"
+    );
+
+    // 4b. pano_query mode="flow", mode="read", mode="map", format="json"
+    let flow = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 51,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": { "query": "handleLogin ~> issueToken", "mode": "flow" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(flow["result"]["isError"], false);
+    assert!(flow["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("FLOW"));
+
+    let read_ok = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 52,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": { "query": "src/tokens.ts", "mode": "read", "offset": 1, "limit": 10 }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(read_ok["result"]["isError"], false);
+    assert!(read_ok["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("issueToken"));
+
+    let read_e302 = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 53,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": { "query": "../../etc/passwd", "mode": "read" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(read_e302["result"]["isError"], true);
+    assert!(read_e302["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("E302"));
+
+    let map_res = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 54,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": { "query": "*", "mode": "map" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(map_res["result"]["isError"], false);
+    assert!(map_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("MAP"));
+
+    let json_res = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 55,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": { "query": "issueToken", "format": "json" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(json_res["result"]["isError"], false);
+    let parsed_env: Value =
+        serde_json::from_str(json_res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_env["schema_version"], "pano.v1");
+
+    // 5. pano_impact: blast + simulate + tests (with passive LCOV coverage)
+    let blast = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_impact",
+                "arguments": {
+                    "action": "blast",
+                    "target": "issueToken",
+                    "depth": 3
+                }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(blast["result"]["isError"], false);
+    let blast_text = blast["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(blast_text.contains("BLAST"), "blast={blast_text}");
+    assert!(blast_text.contains("issueToken"), "blast={blast_text}");
+
+    let sim = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_impact",
+                "arguments": {
+                    "action": "simulate",
+                    "target": "issueToken",
+                    "edit": { "kind": "remove" }
+                }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(sim["result"]["isError"], false);
+    let sim_text = sim["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(sim_text.contains("SIMULATE"), "sim={sim_text}");
+
+    let lcov_path = repo_root.join("coverage.lcov");
+    fs::write(
+        &lcov_path,
+        "TN:testAuthenticateUser\nSF:src/tokens.ts\nDA:1,1\nDA:2,1\nend_of_record\n",
+    )
+    .unwrap();
+    let tests_tia = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_impact",
+                "arguments": {
+                    "action": "tests",
+                    "target": "issueToken",
+                    "coverage_path": "coverage.lcov"
+                }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(tests_tia["result"]["isError"], false);
+    let tia_text = tests_tia["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(tia_text.contains("TESTS"), "tia={tia_text}");
+    assert!(
+        tia_text.contains("[observed"),
+        "expected observed test evidence, got: {tia_text}"
+    );
+
+    // 6. pano_audit: dead_code + unreachable_files + contracts + cycles + health
+    let dead = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_audit",
+                "arguments": { "action": "dead_code" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(dead["result"]["isError"], false);
+    let dead_text = dead["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(dead_text.contains("DEAD_CODE"), "dead={dead_text}");
+    assert!(dead_text.contains("unusedPrivateHelper"), "dead={dead_text}");
+
+    let contracts = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_audit",
+                "arguments": { "action": "contracts" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(contracts["result"]["isError"], false);
+    let contracts_text = contracts["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(contracts_text.contains("CONTRACTS"), "contracts={contracts_text}");
+
+    let unreachable = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_audit",
+                "arguments": { "action": "unreachable_files" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(unreachable["result"]["isError"], false);
+    assert!(unreachable["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("UNREACHABLE_FILES"));
+
+    let cycles = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 92,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_audit",
+                "arguments": { "action": "cycles" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(cycles["result"]["isError"], false);
+    assert!(cycles["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("CYCLES"));
+
+    let health = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 93,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_audit",
+                "arguments": { "action": "health" }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(health["result"]["isError"], false);
+    assert!(health["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("HEALTH"));
+
+    // 7. Anti-abandonment invariant: unindexed repo returns `isError: false` with guidance!
+    let unindexed = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": {
+                    "query": "anything",
+                    "project_path": unindexed_tmp.path().display().to_string()
+                }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(
+        unindexed["result"]["isError"], false,
+        "recoverable NotIndexed must return isError: false, got: {unindexed}"
+    );
+    let unindexed_text = unindexed["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        unindexed_text.contains("not indexed") || unindexed_text.contains("pano index"),
+        "expected actionable not-indexed guidance, got: {unindexed_text}"
+    );
+
+    // 8. Security invariant: E302 path traversal returns `isError: true`!
+    let traversal = send_and_recv(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": {
+                    "query": "secret",
+                    "project_path": "../../etc/passwd"
+                }
+            }
+        }),
+        &mut client_w,
+        &mut reader,
+    )
+    .await;
+    assert_eq!(
+        traversal["result"]["isError"], true,
+        "E302 path traversal MUST return isError: true, got: {traversal}"
+    );
+    let trav_text = traversal["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(trav_text.contains("E302"), "expected E302 code, got: {trav_text}");
+
+    // Close stdin -> stdio server must exit cleanly with Ok(()).
+    drop(client_w);
+    server_task
+        .await
+        .expect("stdio task join")
+        .expect("stdio clean EOF exit");
+}
+
+// =============================================================================
+// 2. Live Loopback HTTP/SSE MCP, Security, `/v1/*` Remote & CI Snapshot, `--port-file`
+// =============================================================================
+
+#[tokio::test]
+async fn http_sse_streamable_legacy_v1_snapshots_and_port_file_e2e() {
+    let (_repo_tmp, repo_root) = create_indexed_fixture_repo();
+    let store_tmp = TempDir::new().unwrap();
+    let port_file = store_tmp.path().join("pano.port");
+
+    let state = Arc::new(McpServerState::new(McpServerOptions {
+        default_repo_root: Some(repo_root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: default_effective_config(),
+    }));
+
+    let handle = bind_http_server(
+        Arc::clone(&state),
+        HttpServerConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_remote: false,
+            token: None,
+            port_file: Some(port_file.clone()),
+            snapshot_store_dir: Some(store_tmp.path().join("store")),
+            heartbeat_interval: Duration::from_secs(25),
+            event_buffer_size: 64,
+            shutdown_grace: Duration::from_secs(2),
+        },
+    )
+    .await
+    .expect("bind loopback 127.0.0.1:0");
+
+    let addr = handle.local_addr();
+
+    // Verify atomic `--port-file` write matches bound ephemeral port.
+    assert!(port_file.is_file(), "port-file must exist after bind");
+    let written_port: u16 = fs::read_to_string(&port_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .expect("port-file contains numeric port");
+    assert_eq!(written_port, addr.port());
+
+    // 1. GET /healthz -> 200 OK
+    let health = raw_http_request(addr, "GET", "/healthz", &[], &[]).await;
+    assert_eq!(health.status, 200);
+    let hj = health.json();
+    assert_eq!(hj["status"], "ok");
+    assert_eq!(hj["mode"], "sse");
+
+    // 2. Streamable HTTP+SSE: POST /mcp (initialize + tools/call) + DELETE /mcp
+    let init_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26" }
+    }))
+    .unwrap();
+    let init_resp = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        &init_body,
+    )
+    .await;
+    assert_eq!(init_resp.status, 200);
+    let session_id = init_resp
+        .header("mcp-session-id")
+        .expect("POST /mcp must return Mcp-Session-Id header")
+        .to_string();
+    assert!(init_resp.json()["result"]["instructions"].as_str().unwrap().len() < 1100);
+
+    let call_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "pano_query",
+            "arguments": { "query": "issueToken", "mode": "auto" }
+        }
+    }))
+    .unwrap();
+    let call_resp = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Mcp-Session-Id", &session_id),
+        ],
+        &call_body,
+    )
+    .await;
+    assert_eq!(call_resp.status, 200);
+    let call_json = call_resp.json();
+    assert_eq!(call_json["result"]["isError"], false);
+    assert!(call_json["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("issueToken"));
+
+    // Also test Last-Event-ID resume replay on `GET /mcp` before closing session.
+    let (mcp_sse_status, mut mcp_sse_reader) = open_sse_stream(
+        addr,
+        "/mcp",
+        &[("Mcp-Session-Id", &session_id), ("Last-Event-ID", "0")],
+    )
+    .await;
+    assert_eq!(mcp_sse_status, 200);
+    let (replay_ev, replay_data) = read_next_sse_event(&mut mcp_sse_reader).await;
+    assert_eq!(replay_ev, "message");
+    assert!(replay_data.contains("\"jsonrpc\":\"2.0\""));
+    drop(mcp_sse_reader);
+
+    let del_resp = raw_http_request(
+        addr,
+        "DELETE",
+        "/mcp",
+        &[("Mcp-Session-Id", &session_id)],
+        &[],
+    )
+    .await;
+    assert_eq!(del_resp.status, 200);
+    assert_eq!(del_resp.json()["closed"], true);
+
+    // 3. Legacy MCP HTTP+SSE: GET /sse -> endpoint event -> POST /message?sessionId=<id> -> response on SSE
+    let (sse_status, mut sse_reader) = open_sse_stream(addr, "/sse", &[]).await;
+    assert_eq!(sse_status, 200);
+    let (ev_name, endpoint_path) = read_next_sse_event(&mut sse_reader).await;
+    assert_eq!(ev_name, "endpoint");
+    assert!(
+        endpoint_path.starts_with("/message?sessionId="),
+        "unexpected endpoint path: {endpoint_path}"
+    );
+
+    let legacy_req = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/list"
+    }))
+    .unwrap();
+    let post_msg = raw_http_request(
+        addr,
+        "POST",
+        &endpoint_path,
+        &[("Content-Type", "application/json")],
+        &legacy_req,
+    )
+    .await;
+    assert_eq!(post_msg.status, 202);
+
+    let (msg_ev, msg_data) = read_next_sse_event(&mut sse_reader).await;
+    assert_eq!(msg_ev, "message");
+    let rpc_resp: Value = serde_json::from_str(&msg_data).expect("valid JSON-RPC over SSE");
+    assert_eq!(rpc_resp["id"], 77);
+    assert_eq!(rpc_resp["result"]["tools"].as_array().unwrap().len(), 3);
+    drop(sse_reader);
+
+    // 4. `/v1/*` CI Portable Snapshot PUT + `/v1/events` SSE + byte-identical GET + POST `/v1/query`
+    let bundle_path = store_tmp.path().join("demo-abc1234.tar.zst");
+    let _pack_meta = pano_storage::portable::pack_portable_snapshot(
+        &repo_root.join(".panograph"),
+        &bundle_path,
+        &pano_storage::portable::PortablePackOptions::default(),
+    )
+    .expect("pack portable snapshot");
+    let bundle_bytes = fs::read(&bundle_path).unwrap();
+    assert!(!bundle_bytes.is_empty());
+
+    // Subscribe to `/v1/events` BEFORE uploading snapshot.
+    let (ev_status, mut ev_reader) = open_sse_stream(addr, "/v1/events", &[]).await;
+    assert_eq!(ev_status, 200);
+
+    let put_resp = raw_http_request(
+        addr,
+        "PUT",
+        "/v1/snapshots/demo/abc1234",
+        &[("Content-Type", "application/zstd")],
+        &bundle_bytes,
+    )
+    .await;
+    assert_eq!(
+        put_resp.status,
+        200,
+        "PUT snapshot failed: {}",
+        put_resp.text()
+    );
+    let put_json = put_resp.json();
+    assert_eq!(put_json["ok"], true);
+    assert_eq!(put_json["repo"], "demo");
+    assert_eq!(put_json["commit"], "abc1234");
+    assert_eq!(put_json["ref_updated"], "refs/heads/main");
+
+    // Verify `index_ready` notification arrived on `/v1/events`!
+    let (ready_ev, ready_data) = read_next_sse_event(&mut ev_reader).await;
+    assert_eq!(ready_ev, "index_ready");
+    let ready_json: Value = serde_json::from_str(&ready_data).unwrap();
+    assert_eq!(ready_json["repo"], "demo");
+    assert_eq!(ready_json["commit"], "abc1234");
+    drop(ev_reader);
+
+    // GET /v1/snapshots/demo/abc1234 returns byte-identical `.tar.zst`!
+    let get_resp = raw_http_request(addr, "GET", "/v1/snapshots/demo/abc1234", &[], &[]).await;
+    assert_eq!(get_resp.status, 200);
+    assert_eq!(
+        get_resp.body, bundle_bytes,
+        "GET snapshot must return byte-identical .tar.zst"
+    );
+
+    // GET /v1/snapshots/demo/main resolves atomically updated refs/heads/main!
+    let get_main = raw_http_request(addr, "GET", "/v1/snapshots/demo/main", &[], &[]).await;
+    assert_eq!(get_main.status, 200);
+    assert_eq!(get_main.body, bundle_bytes);
+
+    // Corrupt snapshot payload MUST be rejected with 400 Bad Request and not stored.
+    let bad_put = raw_http_request(
+        addr,
+        "PUT",
+        "/v1/snapshots/demo/corrupt999",
+        &[("Content-Type", "application/zstd")],
+        b"not-a-valid-tar-zst-bundle",
+    )
+    .await;
+    assert_eq!(bad_put.status, 400);
+
+    // POST /v1/query -> strict `pano.v1` JSON envelope + `@1=` compact tree!
+    let v1_req = serde_json::to_vec(&json!({
+        "tool": "query",
+        "format": "json",
+        "query": "authenticateUser"
+    }))
+    .unwrap();
+    let v1_resp = raw_http_request(
+        addr,
+        "POST",
+        "/v1/query",
+        &[("Content-Type", "application/json")],
+        &v1_req,
+    )
+    .await;
+    assert_eq!(v1_resp.status, 200);
+    let env = v1_resp.json();
+    assert_eq!(env["schema_version"], "pano.v1");
+    assert_eq!(env["freshness"]["mode"], "remote");
+    assert!(env["data"]["matches"].as_array().is_some());
+
+    let v1_tree_req = serde_json::to_vec(&json!({
+        "tool": "query",
+        "format": "tree",
+        "query": "authenticateUser"
+    }))
+    .unwrap();
+    let v1_tree_resp = raw_http_request(
+        addr,
+        "POST",
+        "/v1/query",
+        &[("Content-Type", "application/json")],
+        &v1_tree_req,
+    )
+    .await;
+    assert_eq!(v1_tree_resp.status, 200);
+    let tree_txt = v1_tree_resp.text();
+    assert!(tree_txt.contains("PATHS: @1="), "expected @1= compact tree, got: {tree_txt}");
+
+    // Graceful shutdown must drain cleanly and remove `--port-file`!
+    handle.shutdown().await;
+    assert!(
+        !port_file.exists(),
+        "--port-file must be removed on graceful shutdown"
+    );
+}
+
+#[tokio::test]
+async fn http_security_invariants_origin_host_bearer_and_non_loopback_refusal() {
+    let (_repo_tmp, repo_root) = create_indexed_fixture_repo();
+    let state = Arc::new(McpServerState::new(McpServerOptions {
+        default_repo_root: Some(repo_root),
+        max_repos: 8,
+        auto_sync: false,
+        effective_config: default_effective_config(),
+    }));
+
+    // 1. Non-loopback bind MUST be refused unless BOTH allow_remote AND token are set!
+    let err_neither = parse_and_validate_bind_addr("0.0.0.0:7521", false, None).unwrap_err();
+    assert!(matches!(err_neither, McpError::NonLoopbackRefused { .. }));
+
+    let err_no_token = parse_and_validate_bind_addr("0.0.0.0:7521", true, None).unwrap_err();
+    assert!(matches!(err_no_token, McpError::NonLoopbackRefused { .. }));
+
+    let err_no_flag =
+        parse_and_validate_bind_addr("0.0.0.0:7521", false, Some("secret")).unwrap_err();
+    assert!(matches!(err_no_flag, McpError::NonLoopbackRefused { .. }));
+
+    assert!(parse_and_validate_bind_addr("0.0.0.0:7521", true, Some("secret")).is_ok());
+
+    // Also verify bind_http_server itself refuses non-loopback without both flags.
+    let bind_refused = bind_http_server(
+        Arc::clone(&state),
+        HttpServerConfig {
+            listen_addr: "0.0.0.0:7521".to_string(),
+            allow_remote: false,
+            token: None,
+            ..HttpServerConfig::default()
+        },
+    )
+    .await;
+    assert!(matches!(
+        bind_refused,
+        Err(McpError::NonLoopbackRefused { .. })
+    ));
+
+    // 2. Start loopback server WITH Bearer token configured.
+    let handle = bind_http_server(
+        Arc::clone(&state),
+        HttpServerConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_remote: false,
+            token: Some("top-secret-token".to_string()),
+            ..HttpServerConfig::default()
+        },
+    )
+    .await
+    .expect("bind loopback with token");
+    let addr = handle.local_addr();
+
+    // Foreign Origin -> 403 Forbidden (even with valid Bearer token!).
+    let evil_origin = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Origin", "https://evil.example"),
+            ("Authorization", "Bearer top-secret-token"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(evil_origin.status, 403);
+
+    // Prefix-spoofed Origin -> 403 Forbidden!
+    let spoof_origin = raw_http_request(
+        addr,
+        "GET",
+        "/healthz",
+        &[("Origin", "http://127.0.0.1.evil.example")],
+        &[],
+    )
+    .await;
+    assert_eq!(spoof_origin.status, 403);
+
+    // DNS-rebinding Host header -> 403 Forbidden!
+    let evil_host = raw_http_request(
+        addr,
+        "GET",
+        "/healthz",
+        &[("Host", "rebind.evil.example:7521")],
+        &[],
+    )
+    .await;
+    assert_eq!(evil_host.status, 403);
+
+    // Missing Bearer token -> 401 Unauthorized!
+    let no_auth = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(no_auth.status, 401);
+
+    // Wrong Bearer token -> 401 Unauthorized!
+    let bad_auth = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Authorization", "Bearer wrong-token"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(bad_auth.status, 401);
+
+    // Valid Bearer token + valid loopback Origin -> 200 OK!
+    let good_auth = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Origin", "http://127.0.0.1:3000"),
+            ("Authorization", "Bearer top-secret-token"),
+            ("Content-Type", "application/json"),
+        ],
+        br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+    )
+    .await;
+    assert_eq!(good_auth.status, 200);
+
+    handle.shutdown().await;
+}
+
+// =============================================================================
+// 3. Opt-In `pano daemon` Watcher, Live Ignore Reload, Unix Socket & Idle TTL
+// =============================================================================
+
+#[tokio::test]
+async fn daemon_hard_opt_out_and_live_watcher_ignore_reconcile_e2e() {
+    let (_repo_tmp, repo_root) = create_indexed_fixture_repo();
+    let runtime_tmp = TempDir::new().unwrap();
+    let runtime_dir = runtime_tmp.path().to_path_buf();
+
+    // 1. Hard opt-out check: default `mode = "off"` refuses background auto-start.
+    let err_off = start_daemon(DaemonOptions {
+        effective_config: default_effective_config(),
+        repos: vec![repo_root.clone()],
+        runtime_dir: Some(runtime_dir.clone()),
+        explicit_start: false,
+        ..DaemonOptions::default()
+    })
+    .await;
+    assert!(matches!(err_off, Err(McpError::DaemonDisabled { .. })));
+
+    // `--no-daemon` hard opt-out refuses even with `explicit_start: true`!
+    let no_daemon_cfg = EffectiveConfig::resolve(
+        &UserConfig::default(),
+        None,
+        &EnvOverrides::default(),
+        &CliOverrides {
+            no_daemon: true,
+            ..CliOverrides::default()
+        },
+    )
+    .unwrap();
+    let err_cli = start_daemon(DaemonOptions {
+        effective_config: no_daemon_cfg,
+        repos: vec![repo_root.clone()],
+        runtime_dir: Some(runtime_dir.clone()),
+        explicit_start: true,
+        ..DaemonOptions::default()
+    })
+    .await;
+    assert!(matches!(
+        err_cli,
+        Err(McpError::DaemonDisabled {
+            opt_out: Some(DaemonOptOutReason::CliNoDaemon),
+            ..
+        })
+    ));
+
+    // 2. Start daemon in `DaemonMode::On` watching `repo_root`.
+    let mut active_cfg = default_effective_config();
+    active_cfg.daemon.mode = DaemonMode::On;
+
+    let manifest_path = repo_root.join(".panograph/current.manifest");
+    let initial_manifest = CurrentManifest::read_from(&manifest_path).unwrap();
+    let initial_delta_seq = initial_manifest.delta_seq;
+    let initial_status = status_report(&repo_root, &active_cfg).unwrap();
+    let initial_ignore_fp = initial_status.ignore_fingerprint.clone();
+
+    let handle = start_daemon(DaemonOptions {
+        effective_config: active_cfg.clone(),
+        repos: vec![repo_root.clone()],
+        runtime_dir: Some(runtime_dir.clone()),
+        debounce: Duration::from_millis(80),
+        enable_unix_socket: true,
+        explicit_start: true,
+        ..DaemonOptions::default()
+    })
+    .await
+    .expect("start daemon in On mode");
+
+    // Verify lightweight status/PID metadata was persisted.
+    let status = read_daemon_status(&runtime_dir)
+        .unwrap()
+        .expect("status.json written");
+    assert_eq!(status.pid, std::process::id());
+    assert_eq!(status.repos.len(), 1);
+
+    // Verify Unix socket multiplexer responds to JSON-RPC 2.0 on Unix platforms.
+    #[cfg(unix)]
+    {
+        use tokio::net::UnixStream;
+        let sock = handle.socket_path().expect("unix socket created");
+        let stream = UnixStream::connect(sock).await.expect("connect daemon.sock");
+        let (r, mut w) = stream.into_split();
+        w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}\n")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        let mut br = BufReader::new(r);
+        let mut line = String::new();
+        br.read_line(&mut line).await.unwrap();
+        let rpc: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(rpc["id"], 9);
+        assert_eq!(rpc["result"]["tools"].as_array().unwrap().len(), 3);
+    }
+
+    // Give FSEvents/inotify a brief moment to settle watch registration.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // 3. Edit a source file -> verify `delta.cg` automatically updates (`delta_seq` increments)!
+    fs::write(
+        repo_root.join("src/auth.ts"),
+        r#"import { issueToken } from "./tokens";
+
+export function authenticateUser(userId: string): string {
+  const normalized = userId.trim();
+  return issueToken(normalized);
+}
+
+export function revokeSession(userId: string): boolean {
+  return userId.length > 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let after_edit_seq = wait_for_delta_seq_gt(&manifest_path, initial_delta_seq, Duration::from_secs(6))
+        .await
+        .expect("daemon watcher must auto-update delta.cg after source edit");
+    assert!(after_edit_seq > initial_delta_seq);
+
+    // 4. Edit `.panographignore` -> verify live ignore reconciliation updates `ignore_fingerprint`!
+    fs::write(
+        repo_root.join(".panographignore"),
+        "src/ignored_candidate.ts\n",
+    )
+    .unwrap();
+
+    let reconciled_fp = wait_for_ignore_reconcile(
+        &repo_root,
+        &active_cfg,
+        &initial_ignore_fp,
+        Duration::from_secs(6),
+    )
+    .await
+    .expect("daemon watcher must reconcile ignore_fingerprint live after .panographignore edit");
+    assert_ne!(reconciled_fp, initial_ignore_fp);
+
+    // 5. Stop cleanly via `stop_daemon` and verify metadata files are removed.
+    let stopped = stop_daemon(&runtime_dir).await.unwrap();
+    assert!(stopped);
+    handle.stop().await;
+    assert!(!runtime_dir.join("daemon.pid").exists());
+    assert!(!runtime_dir.join("status.json").exists());
+}
+
+#[tokio::test]
+async fn daemon_auto_mode_exits_after_idle_ttl() {
+    let (_repo_tmp, repo_root) = create_indexed_fixture_repo();
+    let runtime_tmp = TempDir::new().unwrap();
+    let runtime_dir = runtime_tmp.path().to_path_buf();
+
+    let mut user_cfg = UserConfig::default();
+    user_cfg.daemon.mode = DaemonMode::Auto;
+    let auto_cfg = EffectiveConfig::resolve(
+        &user_cfg,
+        None,
+        &EnvOverrides::default(),
+        &CliOverrides::default(),
+    )
+    .unwrap();
+
+    let handle = start_daemon(DaemonOptions {
+        effective_config: auto_cfg,
+        repos: vec![repo_root],
+        runtime_dir: Some(runtime_dir.clone()),
+        debounce: Duration::from_millis(40),
+        idle_ttl_override: Some(Duration::from_millis(180)),
+        enable_unix_socket: false,
+        explicit_start: false,
+        ..DaemonOptions::default()
+    })
+    .await
+    .expect("start auto daemon");
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if handle.is_finished() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert!(
+        handle.is_finished(),
+        "auto-mode daemon must exit automatically after idle_ttl_secs"
+    );
+    handle.stop().await;
+    assert!(!runtime_dir.join("daemon.pid").exists());
+}
+
+async fn wait_for_delta_seq_gt(
+    manifest_path: &Path,
+    prev_seq: u32,
+    timeout: Duration,
+) -> Option<u32> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(m) = CurrentManifest::read_from(manifest_path) {
+            if m.delta_seq > prev_seq {
+                return Some(m.delta_seq);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+async fn wait_for_ignore_reconcile(
+    repo_root: &Path,
+    cfg: &EffectiveConfig,
+    prev_fp: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(rep) = status_report(repo_root, cfg) {
+            if rep.ignore_fingerprint != prev_fp {
+                if let IndexState::Panograph(ref pano) = rep.index {
+                    if pano.ignore_fingerprint_matches_db == Some(true) {
+                        return Some(rep.ignore_fingerprint);
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    None
+}

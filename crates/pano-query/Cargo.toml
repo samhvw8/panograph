@@ -9,17 +9,22 @@ description = "Synchronous query engine, selector algebra, mmap CSR traversal, a
 
 [features]
 default = []
-resolve = ["dep:pano-resolve"]
+resolve = []
 
 [dependencies]
+blake3.workspace = true
+pano-contracts.workspace = true
 pano-core.workspace = true
-pano-resolve = { workspace = true, optional = true }
+pano-grammars.workspace = true
+pano-resolve.workspace = true
 pano-storage.workspace = true
 pano-workspace.workspace = true
+roaring.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-rusqlite.workspace = true
+sha2.workspace = true
 tempfile.workspace = true

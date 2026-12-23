@@ -1,0 +1,609 @@
+use std::env;
+use std::io::IsTerminal;
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use pano_core::{CliOverrides, RemoteMode};
+use pano_query::WireFormat;
+
+/// Panograph (`pano`) — local-first, single-binary Rust code intelligence CLI.
+#[derive(Debug, Parser)]
+#[command(
+    name = "pano",
+    disable_version_flag = true,
+    about = "Local-first single-binary Rust code intelligence CLI",
+    long_about = "Panograph (pano) — local-first single-binary Rust code intelligence CLI, TUI, visual graph engine, and MCP server.\n\nBare `pano` opens the 6-view interactive TUI on a TTY and prints compact help when piped."
+)]
+pub struct Cli {
+    /// Print binary semver and structured VersionEnvelope.
+    #[arg(short = 'V', long = "version", global = true)]
+    pub version: bool,
+
+    /// Repository path (or repository name for `pano publish`). Defaults to current working directory.
+    #[arg(short = 'C', long = "repo", value_name = "PATH", global = true)]
+    pub repo: Option<PathBuf>,
+
+    /// Emit strict `pano.v1` JSON output envelope.
+    #[arg(long = "json", global = true)]
+    pub json: bool,
+
+    /// Output format (`auto`, `tree`, `raw`, `tty`, `json`).
+    #[arg(long = "format", value_enum, default_value_t = OutputFormat::Auto, global = true)]
+    pub format: OutputFormat,
+
+    /// Hard opt-out forcing daemon.mode = "off" (overrides project config and PANO_DAEMON).
+    #[arg(long = "no-daemon", global = true)]
+    pub no_daemon: bool,
+
+    /// Additional Layer-5 ignore file(s) applied for this invocation.
+    #[arg(long = "ignore-file", value_name = "PATH", global = true)]
+    pub ignore_file: Vec<String>,
+
+    /// Additional Layer-5 exclude glob pattern(s) applied for this invocation.
+    #[arg(long = "exclude", value_name = "GLOB", global = true)]
+    pub exclude: Vec<String>,
+
+    /// Bypass Layers 1b-4 ignore files (immutable metadata dirs .git/.panograph/.codegraph stay excluded).
+    #[arg(long = "no-ignore", global = true)]
+    pub no_ignore: bool,
+
+    /// Remote Panograph HTTP server URL (e.g. `http://127.0.0.1:7521`).
+    #[arg(long = "remote", value_name = "URL", global = true)]
+    pub remote: Option<String>,
+
+    /// Remote query mode (`hybrid` or `remote-only`).
+    #[arg(long = "remote-mode", value_enum, global = true)]
+    pub remote_mode: Option<CliRemoteMode>,
+
+    /// Bearer token for remote HTTP/SSE endpoints or `pano mcp --sse` / `pano daemon`.
+    #[arg(long = "token", value_name = "TOKEN", global = true)]
+    pub token: Option<String>,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Auto,
+    Tree,
+    Raw,
+    Tty,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliRemoteMode {
+    Hybrid,
+    #[value(name = "remote-only")]
+    RemoteOnly,
+}
+
+impl From<CliRemoteMode> for RemoteMode {
+    fn from(value: CliRemoteMode) -> Self {
+        match value {
+            CliRemoteMode::Hybrid => RemoteMode::Hybrid,
+            CliRemoteMode::RemoteOnly => RemoteMode::RemoteOnly,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Print binary semver and VersionEnvelope metadata.
+    Version,
+
+    /// Search symbols, references, and call flows via Selector Algebra.
+    Find(FindArgs),
+
+    /// Compute transitive blast radius, virtual pre-edit simulation, and affected tests.
+    Blast(BlastArgs),
+
+    /// Run hygiene, contracts, cycles, implementations, worktree, ignore, and index diagnostics.
+    Check(CheckArgs),
+
+    /// Inspect repository architecture, file/package topology, and Tarjan SCC cycles.
+    Map(MapArgs),
+
+    /// Render pure-Rust Sugiyama compound port-graph visualizations (SVG, HTML, inline, live sync).
+    Viz(VizArgs),
+
+    /// Launch the 6-view synchronous interactive terminal UI.
+    Tui(TuiArgs),
+
+    /// Configure agent harnesses (MCP + prompt hooks) and starter Panograph config/ignore files.
+    Setup(SetupArgs),
+
+    /// Parse source files and build `.panograph/` (or linked worktree overlay / portable bundle).
+    Index(IndexArgs),
+
+    /// Incrementally sync `.panograph/` with the live working tree (or worktree overlay).
+    Sync(SyncArgs),
+
+    /// Upgrade `.codegraph/` (`v18`) or older `.panograph/` schemas idempotently.
+    Migrate(MigrateArgs),
+
+    /// Inspect resolved Panograph configuration (`schema_version = 1`).
+    Config(ConfigArgs),
+
+    /// Publish a portable commit-keyed `.tar.zst` snapshot bundle to a remote Panograph server.
+    Publish(PublishArgs),
+
+    /// Start the dual-transport stdio / Streamable HTTP+SSE MCP server and `/v1/*` API.
+    Mcp(McpArgs),
+
+    /// Manage the opt-in standing background pre-warmer daemon.
+    Daemon(DaemonArgs),
+
+    /// Hidden `<5 ms` daemonless prompt hook for agent harnesses.
+    #[command(hide = true)]
+    Hook(HookArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum FindMode {
+    Auto,
+    Flow,
+    Read,
+    Map,
+}
+
+impl FindMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Flow => "flow",
+            Self::Read => "read",
+            Self::Map => "map",
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct FindArgs {
+    /// Selector Algebra expression or bare symbol bag.
+    #[arg(required = true, num_args = 1..)]
+    pub expr: Vec<String>,
+
+    /// Retrieval mode (`auto`, `flow`, `read`, `map`).
+    #[arg(long = "mode", value_enum, default_value_t = FindMode::Auto)]
+    pub mode: FindMode,
+
+    /// Maximum character budget for Body-First 4-tier knapsack output.
+    #[arg(long = "max-chars", default_value_t = pano_query::DEFAULT_MAX_CHARS)]
+    pub max_chars: usize,
+
+    /// Optional client session snapshot epoch for `@seen` continuity.
+    #[arg(long = "epoch")]
+    pub epoch: Option<u64>,
+
+    /// Skip implicit `<6 ms` incremental sync before querying.
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BlastArgs {
+    /// Target symbol, qualified name, route, or table expression.
+    #[arg(required = true, num_args = 1..)]
+    pub expr: Vec<String>,
+
+    /// Maximum reverse traversal depth (`1..=16`).
+    #[arg(long = "depth", default_value_t = 3)]
+    pub depth: u8,
+
+    /// Pre-edit virtual simulation (`remove`, `rename`, `change_sig`, `drop_column`, `change_route`, or `op:value`).
+    #[arg(long = "sim", value_name = "EDIT")]
+    pub sim: Option<String>,
+
+    /// Target value for `--sim` (`rename` new name, `change_sig` signature, `drop_column` column, `change_route` new route).
+    #[arg(
+        long = "to",
+        visible_aliases = ["new-name", "new-sig", "column", "new-route"],
+        value_name = "VALUE"
+    )]
+    pub sim_arg: Option<String>,
+
+    /// Compute Test-Impact Analysis (minimal affected test set combining `[OBS]` and static edges).
+    #[arg(long = "tests")]
+    pub tests: bool,
+
+    /// Passively import a coverage artifact (V8 JSON, Go coverprofile, coverage.py JSON, LCOV) before TIA.
+    #[arg(long = "coverage", value_name = "PATH")]
+    pub coverage: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    /// Detect git checkout/worktree/submodule/bare layout, repo fingerprint, and packages.
+    #[arg(
+        long,
+        conflicts_with_all = ["why_ignored", "status", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol"]
+    )]
+    pub worktree: bool,
+
+    /// Explain exact 5-layer ignore provenance for a target path.
+    #[arg(
+        long = "why-ignored",
+        value_name = "PATH",
+        conflicts_with_all = ["worktree", "status", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol"]
+    )]
+    pub why_ignored: Option<PathBuf>,
+
+    /// Inspect `.panograph/` D1 status or legacy `.codegraph/` (`v18` RO) detection (default).
+    #[arg(
+        long,
+        conflicts_with_all = ["worktree", "why_ignored", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol"]
+    )]
+    pub status: bool,
+
+    /// Verify all 31 tree-sitter grammars (plus CFML tags) and `graph.cg` round-trip.
+    #[arg(
+        long = "self-test",
+        conflicts_with_all = ["worktree", "why_ignored", "status", "dead", "orphans", "contracts", "cycles", "impl_symbol"]
+    )]
+    pub self_test: bool,
+
+    /// Run 18-bucket dead-code analysis.
+    #[arg(long = "dead")]
+    pub dead: bool,
+
+    /// Find unreachable / orphan source files.
+    #[arg(long = "orphans")]
+    pub orphans: bool,
+
+    /// Audit cross-tier contracts (optional filter: `http`, `sql`, `topic`, `matched`, `orphan`, `drift`, `undef`, or key substring).
+    #[arg(
+        long = "contracts",
+        value_name = "FILTER",
+        num_args = 0..=1,
+        default_missing_value = ""
+    )]
+    pub contracts: Option<String>,
+
+    /// Report file-level import cycles via Tarjan SCC.
+    #[arg(long = "cycles")]
+    pub cycles: bool,
+
+    /// List ancestors and subtypes implementing/extending `<SYMBOL>`.
+    #[arg(long = "impl", value_name = "SYMBOL")]
+    pub impl_symbol: Option<String>,
+}
+
+impl CheckArgs {
+    #[must_use]
+    pub fn has_query_checks(&self) -> bool {
+        self.dead
+            || self.orphans
+            || self.contracts.is_some()
+            || self.cycles
+            || self.impl_symbol.is_some()
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct MapArgs {
+    /// Optional Selector Algebra filter expression.
+    #[arg(num_args = 0..)]
+    pub expr: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliVizMode {
+    Explore,
+    Flow,
+    Diff,
+    Contracts,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliVizTheme {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Args)]
+pub struct VizArgs {
+    /// Optional focus query or Selector Algebra expression.
+    #[arg(num_args = 0..)]
+    pub expr: Vec<String>,
+
+    /// Visual graph mode (`explore`, `flow`, `diff`, `contracts`).
+    #[arg(long = "mode", value_enum, default_value_t = CliVizMode::Explore)]
+    pub mode: CliVizMode,
+
+    /// Write rendered `.svg` or standalone `.html` artifact to `<FILE>`.
+    #[arg(long = "out", value_name = "FILE")]
+    pub out: Option<PathBuf>,
+
+    /// Render inline terminal preview (Kitty/iTerm2 PNG, Sixel, or ANSI half-blocks).
+    #[arg(long = "inline")]
+    pub inline: bool,
+
+    /// Serve interactive loopback browser viewer on ephemeral `127.0.0.1:0` with live SSE sync.
+    #[arg(long = "serve")]
+    pub serve: bool,
+
+    /// Visual theme (`dark` or `light`).
+    #[arg(long = "theme", value_enum, default_value_t = CliVizTheme::Dark)]
+    pub theme: CliVizTheme,
+
+    /// Enable diff subtraction (hide unchanged files/cards).
+    #[arg(long = "diff-only")]
+    pub diff_only: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliTuiTheme {
+    Dark,
+    Light,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliKeymap {
+    Vim,
+    Cua,
+}
+
+#[derive(Debug, Args)]
+pub struct TuiArgs {
+    /// Optional initial search query or selector.
+    #[arg(num_args = 0..)]
+    pub query: Vec<String>,
+
+    /// Initial view (`1`..`6`: Explore, Flow, Diff, Contracts, Hygiene, Agent & Basket).
+    #[arg(long = "view", value_parser = clap::value_parser!(u8).range(1..=6), default_value_t = 1)]
+    pub view: u8,
+
+    /// Color theme (`dark`, `light`, `auto`).
+    #[arg(long = "theme", value_enum, default_value_t = CliTuiTheme::Auto)]
+    pub theme: CliTuiTheme,
+
+    /// Keyboard preset (`vim` or `cua`).
+    #[arg(long = "keymap", value_enum, default_value_t = CliKeymap::Vim)]
+    pub keymap: CliKeymap,
+
+    /// Open directly in Diff Subtraction mode.
+    #[arg(long = "diff")]
+    pub diff: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HarnessTarget {
+    Claude,
+    Agy,
+    Codex,
+    Omp,
+    Opencode,
+    Pi,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliMcpTransport {
+    Stdio,
+    Sse,
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Target agent harness (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`, `all`).
+    #[arg(long = "harness", value_enum, default_value_t = HarnessTarget::All)]
+    pub harness: HarnessTarget,
+
+    /// MCP transport to configure (`stdio` default or `sse`).
+    #[arg(long = "mcp-transport", value_enum, default_value_t = CliMcpTransport::Stdio)]
+    pub mcp_transport: CliMcpTransport,
+
+    /// SSE/Streamable HTTP MCP endpoint URL when `--mcp-transport sse` is selected.
+    #[arg(long = "sse-url", value_name = "URL")]
+    pub sse_url: Option<String>,
+
+    /// Opt out of installing `<5 ms` daemonless prompt hooks.
+    #[arg(long = "no-hooks")]
+    pub no_hooks: bool,
+
+    /// Override home directory (used for isolated testing; never touches real `$HOME`).
+    #[arg(long = "home", value_name = "DIR")]
+    pub home: Option<PathBuf>,
+
+    /// Print the exact setup plan without modifying any files on disk.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct IndexArgs {
+    /// Export a portable commit-keyed `.tar.zst` snapshot bundle after indexing.
+    #[arg(long)]
+    pub portable: bool,
+
+    /// Output path for `--portable` `.tar.zst` bundle (defaults to `.panograph/portable.tar.zst`).
+    #[arg(long, value_name = "PATH", requires = "portable")]
+    pub out: Option<PathBuf>,
+
+    /// Force a full re-index from scratch (rebuilding `panograph.db` and `graph.cg`).
+    #[arg(long)]
+    pub force: bool,
+
+    /// Explicit commit SHA recorded in `current.manifest` and `graph.cg` header (for CI portable builds).
+    #[arg(long = "commit", value_name = "SHA")]
+    pub commit: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SyncArgs {
+    /// Force atomic compaction into a new `graph.<epoch+1>.cg` snapshot.
+    #[arg(long = "force-compact")]
+    pub force_compact: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MigrateArgs {
+    /// Inspect only: report whether migrations are pending without writing to disk.
+    #[arg(long)]
+    pub check: bool,
+
+    /// Print the exact ordered migration plan with zero disk writes.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Remove legacy `.codegraph/` only after verifying migrated `.panograph/` integrity.
+    #[arg(long)]
+    pub prune_legacy: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Show resolved EffectiveConfig across user, project, env, and CLI layers.
+    Show,
+}
+
+#[derive(Debug, Args)]
+pub struct PublishArgs {
+    /// Path to portable `.tar.zst` snapshot bundle created by `pano index --portable`.
+    pub bundle: PathBuf,
+
+    /// Commit SHA key for `PUT /v1/snapshots/{repo}/{commit}`.
+    #[arg(long = "commit", value_name = "SHA")]
+    pub commit: Option<String>,
+
+    /// Optional explicit repository identifier (also accepted via global `--repo <NAME>`).
+    #[arg(long = "repo-name", value_name = "NAME")]
+    pub repo_name: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct McpArgs {
+    /// MCP transport (`stdio` default or `sse`).
+    #[arg(long = "transport", value_enum)]
+    pub transport: Option<CliMcpTransport>,
+
+    /// Shorthand for `--transport sse`.
+    #[arg(long = "sse")]
+    pub sse: bool,
+
+    /// HTTP/SSE bind address (defaults to `127.0.0.1:7521`).
+    #[arg(long = "listen", value_name = "ADDR")]
+    pub listen: Option<String>,
+
+    /// Permit binding a non-loopback address (REQUIRES `--token <TOKEN>`).
+    #[arg(long = "allow-remote")]
+    pub allow_remote: bool,
+
+    /// Atomically write the bound TCP port here and remove on graceful shutdown.
+    #[arg(long = "port-file", value_name = "FILE")]
+    pub port_file: Option<PathBuf>,
+
+    /// Directory storing uploaded portable `.tar.zst` snapshots for `/v1/snapshots/*`.
+    #[arg(long = "snapshot-dir", value_name = "DIR")]
+    pub snapshot_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub action: DaemonAction,
+
+    /// Idle auto-exit TTL in seconds (overrides config `daemon.idle_ttl_secs`).
+    #[arg(long = "idle-ttl", value_name = "SECS", global = true)]
+    pub idle_ttl: Option<u64>,
+
+    /// Also bind shared `--mcp-sse <ADDR>` HTTP server inside the daemon.
+    #[arg(long = "mcp-sse", value_name = "ADDR", global = true)]
+    pub mcp_sse: Option<String>,
+
+    /// Runtime directory for `daemon.pid`, `status.json`, and `daemon.sock`.
+    #[arg(long = "runtime-dir", value_name = "DIR", global = true)]
+    pub runtime_dir: Option<PathBuf>,
+
+    /// Optional output path when running `pano daemon install` (prints to stdout when omitted).
+    #[arg(long = "out", value_name = "FILE", global = true)]
+    pub out: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DaemonAction {
+    /// Start the opt-in background pre-warmer (refused under `--no-daemon` or `PANO_DAEMON=0`).
+    Start,
+    /// Stop a running daemon via its control socket and clean up runtime metadata.
+    Stop,
+    /// Read daemon status synchronously (`status.json`; zero IPC).
+    Status,
+    /// Restart the daemon cleanly.
+    Restart,
+    /// Print or generate an explicit user-managed `launchd` / `systemd --user` unit file.
+    Install,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HookHarness {
+    Claude,
+    Agy,
+    Codex,
+    Omp,
+    Opencode,
+    Pi,
+}
+
+#[derive(Debug, Args)]
+pub struct HookArgs {
+    /// Calling agent harness (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`).
+    #[arg(long = "harness", value_enum, default_value_t = HookHarness::Claude)]
+    pub harness: HookHarness,
+
+    /// Hard latency budget in milliseconds (default `50 ms`).
+    #[arg(long = "deadline-ms", default_value_t = 50)]
+    pub deadline_ms: u64,
+}
+
+pub fn resolve_cwd(cli: &Cli) -> Result<PathBuf, String> {
+    match &cli.repo {
+        Some(path) => Ok(path.clone()),
+        None => env::current_dir().map_err(|e| format!("failed to read current directory: {e}")),
+    }
+}
+
+pub fn build_cli_overrides(cli: &Cli) -> CliOverrides {
+    CliOverrides {
+        no_daemon: cli.no_daemon,
+        daemon_mode: None,
+        mcp_transport: None,
+        mcp_sse_listen: None,
+        remote_url: cli.remote.clone(),
+        remote_mode: cli.remote_mode.map(Into::into),
+        ignore_files: cli.ignore_file.clone(),
+        excludes: cli.exclude.clone(),
+        no_ignore: cli.no_ignore,
+    }
+}
+
+#[must_use]
+pub fn wants_json(cli: &Cli) -> bool {
+    cli.json || cli.format == OutputFormat::Json
+}
+
+#[must_use]
+pub fn resolve_wire_format(cli: &Cli) -> WireFormat {
+    match cli.format {
+        OutputFormat::Tree => WireFormat::Tree,
+        OutputFormat::Raw => WireFormat::Raw,
+        OutputFormat::Tty => WireFormat::Tty,
+        OutputFormat::Json => WireFormat::Tree,
+        OutputFormat::Auto => {
+            if std::io::stdout().is_terminal() {
+                WireFormat::Tty
+            } else {
+                WireFormat::Tree
+            }
+        }
+    }
+}

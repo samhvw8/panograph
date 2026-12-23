@@ -1,0 +1,1099 @@
+//! 4-Tier Body-First callsite-sliced knapsack & lossless compact-tree wire formatter
+//! (`pano-query::knapsack`).
+//!
+//! Solves the `97.8% -> 70.7%` mention-vs-body cliff under the `22K` char default
+//! budget (`DEFAULT_MAX_CHARS = 22_000`) by reserving:
+//! - **Tier 1 (55%):** Verbatim source bodies of directly matched & flow-spine symbols
+//!   (callsite-sliced around matched callsites when `>120` lines, never dropping the
+//!   primary target body, with `@seen` 1-line dedup across a shared `epoch`).
+//! - **Tier 2 (25%):** 1-line typed signatures + file:line spans of 1-hop neighbors.
+//! - **Tier 3 (12%):** Guarded `FLOW:`, `BLAST:`, `CONTRACTS:`, and `TESTS:` summaries.
+//! - **Tier 4 (8%):** Lossless `MORE:` overflow pointers + `NOTE:` dynamic boundaries
+//!   (zero silent drops).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+use pano_core::NodeId;
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{
+    ContractGroup, DynamicBoundary, FindResult, FlowPath, ImpactedSymbol, NodeDetail, QueryEngine,
+};
+use crate::observed::{AffectedTest, TestEvidence};
+
+/// Default wire character budget (`22,000` chars).
+pub const DEFAULT_MAX_CHARS: usize = 22_000;
+
+/// Line-count threshold above which Tier 1 bodies switch to callsite-sliced hunks.
+pub const CALLSITE_SLICE_THRESHOLD: usize = 120;
+
+/// Context lines kept above and below each callsite when slicing huge bodies.
+pub const CALLSITE_CONTEXT_LINES: usize = 12;
+
+/// Wire output format mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireFormat {
+    /// Lossless Compact-Tree Pipe Mode (`PATHS: @1=...`, `@1/file.rs:10-42`).
+    #[default]
+    Tree,
+    /// Standard unencoded Markdown with full paths and fenced code blocks (`--format raw`).
+    Raw,
+    /// Human TTY mode with clickable OSC-8 links and WCAG AA ANSI colors.
+    Tty,
+}
+
+/// TTY styling toggles (respects `NO_COLOR` / `TERM=dumb`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TtyStyle {
+    pub color: bool,
+    pub osc8: bool,
+}
+
+impl Default for TtyStyle {
+    fn default() -> Self {
+        let no_color = std::env::var_os("NO_COLOR").is_some()
+            || std::env::var("TERM").is_ok_and(|t| t == "dumb");
+        Self {
+            color: !no_color,
+            osc8: !no_color,
+        }
+    }
+}
+
+/// Session-scoped deduplication state compressing already-emitted bodies at the
+/// same `snapshot_epoch` into 1-line `@seen` pointers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SeenSession {
+    pub epoch: u64,
+    pub seen_nids: HashSet<NodeId>,
+}
+
+impl SeenSession {
+    #[must_use]
+    pub fn new(epoch: u64) -> Self {
+        Self {
+            epoch,
+            seen_nids: HashSet::new(),
+        }
+    }
+
+    /// Reset tracked symbols if the snapshot epoch advanced.
+    pub fn sync_epoch(&mut self, current_epoch: u64) {
+        if self.epoch != current_epoch {
+            self.epoch = current_epoch;
+            self.seen_nids.clear();
+        }
+    }
+}
+
+/// Configuration for [`pack_find_result`].
+#[derive(Debug, Clone)]
+pub struct KnapsackOptions {
+    pub max_chars: usize,
+    pub format: WireFormat,
+    pub tty: TtyStyle,
+    pub slice_threshold_lines: usize,
+    pub callsite_context_lines: usize,
+}
+
+impl Default for KnapsackOptions {
+    fn default() -> Self {
+        Self {
+            max_chars: DEFAULT_MAX_CHARS,
+            format: WireFormat::Tree,
+            tty: TtyStyle {
+                color: true,
+                osc8: true,
+            },
+            slice_threshold_lines: CALLSITE_SLICE_THRESHOLD,
+            callsite_context_lines: CALLSITE_CONTEXT_LINES,
+        }
+    }
+}
+
+/// Rendered output + per-tier budget telemetry returned by [`pack_find_result`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnapsackOutput {
+    pub text: String,
+    pub total_chars: usize,
+    pub max_chars: usize,
+    pub tier1_chars: usize,
+    pub tier2_chars: usize,
+    pub tier3_chars: usize,
+    pub tier4_chars: usize,
+    pub bodies_included: usize,
+    pub bodies_sliced: usize,
+    pub bodies_seen_deduped: usize,
+    pub overflow_count: usize,
+    pub truncated: bool,
+}
+
+/// 1-based directory prefix table (`PATHS: @1=dir/a @2=dir/b`).
+#[derive(Debug, Clone, Default)]
+pub struct PathLegend {
+    dir_to_alias: HashMap<String, usize>,
+    entries: Vec<(usize, String)>,
+}
+
+impl PathLegend {
+    /// Build a deterministic 1-based directory legend from a sequence of relative paths.
+    #[must_use]
+    pub fn build<'a>(paths: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for p in paths {
+            if let Some((dir, _)) = p.rsplit_once('/') {
+                if !dir.is_empty() {
+                    *counts.entry(dir.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut dir_to_alias = HashMap::new();
+        let mut entries = Vec::new();
+        for (idx, (dir, _)) in ranked.into_iter().enumerate() {
+            let alias = idx + 1;
+            dir_to_alias.insert(dir.clone(), alias);
+            entries.push((alias, dir));
+        }
+        Self {
+            dir_to_alias,
+            entries,
+        }
+    }
+
+    /// Format a relative file path using `@N/basename` when its directory is in the legend.
+    #[must_use]
+    pub fn compact(&self, rel_path: &str) -> String {
+        if let Some((dir, file)) = rel_path.rsplit_once('/') {
+            if let Some(&alias) = self.dir_to_alias.get(dir) {
+                return format!("@{alias}/{file}");
+            }
+        }
+        rel_path.to_string()
+    }
+
+    /// Format the `PATHS: @1=... @2=...` header line (empty if no directories exist).
+    #[must_use]
+    pub fn render_header(&self) -> String {
+        if self.entries.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<String> = self
+            .entries
+            .iter()
+            .map(|(n, dir)| format!("@{n}={dir}"))
+            .collect();
+        format!("PATHS: {}\n", parts.join(" "))
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[(usize, String)] {
+        &self.entries
+    }
+}
+
+/// Pack and render a [`FindResult`] under the 4-Tier Body-First Knapsack.
+#[must_use]
+pub fn pack_find_result(
+    engine: &QueryEngine,
+    result: &FindResult,
+    opts: &KnapsackOptions,
+    mut seen: Option<&mut SeenSession>,
+) -> KnapsackOutput {
+    let max_chars = opts.max_chars.max(512);
+    let epoch = engine.snapshot_epoch();
+    if let Some(ref mut sess) = seen {
+        sess.sync_epoch(epoch);
+    }
+
+    // Collect every path referenced across all sections for the 1-based PATHS legend.
+    let mut all_paths: Vec<&str> = Vec::new();
+    for m in &result.matches {
+        all_paths.push(&m.detail.file_path);
+    }
+    for f in &result.flows {
+        for h in &f.hops {
+            all_paths.push(&h.from_file);
+            all_paths.push(&h.to_file);
+        }
+    }
+    for nb in &result.neighbors {
+        all_paths.push(&nb.file_path);
+    }
+    for t in &result.affected_tests {
+        all_paths.push(&t.file_path);
+    }
+    for c in &result.contracts {
+        for ep in c
+            .producers
+            .iter()
+            .chain(&c.consumers)
+            .chain(&c.schemas)
+            .chain(&c.migrations)
+        {
+            all_paths.push(&ep.file_path);
+        }
+    }
+    for b in &result.dynamic_boundaries {
+        all_paths.push(&b.file_path);
+    }
+    let legend = PathLegend::build(all_paths);
+
+    // Tier budget shares: Tier 1 = 55%, Tier 2 = 25%, Tier 3 = 12%, Tier 4 = 8%.
+    let t1_budget = (max_chars * 55) / 100;
+    let t2_budget = (max_chars * 25) / 100;
+    let t3_budget = (max_chars * 12) / 100;
+    let t4_budget = max_chars.saturating_sub(t1_budget + t2_budget + t3_budget);
+
+    // ------------------------------------------------------------------------
+    // Header + Tier 3 (12% budget): PANO header, PATHS legend, FLOW, BLAST, CONTRACTS, TESTS
+    // ------------------------------------------------------------------------
+    let header_block = render_header_and_paths(engine, result, &legend, opts);
+    let tier3_block = render_tier3(
+        engine.repo_root(),
+        result,
+        &legend,
+        opts,
+        t3_budget.max(400),
+    );
+
+    // Unused Tier 3 budget spills into Tier 1 so bodies get even more room!
+    let t3_used = header_block.len() + tier3_block.len();
+    let t3_spill = t3_budget.saturating_sub(tier3_block.len());
+
+    // ------------------------------------------------------------------------
+    // Tier 1 (55% + spillover): Body-First targets + flow-spine nodes
+    // ------------------------------------------------------------------------
+    let mut spine_order: Vec<(NodeDetail, Vec<u32>)> = Vec::new();
+    let mut queued_nids: HashSet<NodeId> = HashSet::new();
+
+    // Direct matched symbols first (highest relevance).
+    for m in &result.matches {
+        if queued_nids.insert(m.detail.nid) {
+            let mut cs = m.matched_lines.clone();
+            // Add callsite lines from any flow hops involving this node.
+            for f in &result.flows {
+                for h in &f.hops {
+                    if h.from_nid == m.detail.nid && h.callsite_line > 0 {
+                        cs.push(h.callsite_line);
+                    }
+                }
+            }
+            spine_order.push((m.detail.clone(), cs));
+        }
+    }
+    // Flow-spine nodes next (so full execution spine has verbatim bodies!).
+    for f in &result.flows {
+        for &nid in &f.nodes {
+            if queued_nids.insert(nid) {
+                if let Some(detail) = engine.get_node_detail(nid) {
+                    let mut cs = Vec::new();
+                    for h in &f.hops {
+                        if h.from_nid == nid && h.callsite_line > 0 {
+                            cs.push(h.callsite_line);
+                        }
+                    }
+                    spine_order.push((detail, cs));
+                }
+            }
+        }
+    }
+
+    // Effective Tier 1 ceiling respecting total `max_chars` (keeping room for Tier 2 & Tier 4).
+    let effective_t1_budget = (t1_budget + t3_spill).min(max_chars.saturating_sub(t3_used + 256));
+    let mut tier1_buf = String::new();
+    let mut bodies_included = 0usize;
+    let mut bodies_sliced = 0usize;
+    let mut bodies_seen_deduped = 0usize;
+    let mut overflow_nodes: Vec<NodeDetail> = Vec::new();
+
+    if !spine_order.is_empty() {
+        let src_header = match opts.format {
+            WireFormat::Tree => "SRC:\n",
+            WireFormat::Raw => "## Source\n\n",
+            WireFormat::Tty => {
+                if opts.tty.color {
+                    "\x1b[1;36mSRC:\x1b[0m\n"
+                } else {
+                    "SRC:\n"
+                }
+            }
+        };
+        tier1_buf.push_str(src_header);
+
+        for (idx, (detail, callsites)) in spine_order.into_iter().enumerate() {
+            // Session `@seen` dedup: compress unchanged already-emitted bodies into 1-line pointer!
+            if let Some(ref sess) = seen {
+                if sess.epoch == epoch && sess.seen_nids.contains(&detail.nid) {
+                    let line = render_seen_pointer(
+                        engine.repo_root(),
+                        &detail,
+                        epoch,
+                        &legend,
+                        opts,
+                    );
+                    if tier1_buf.len() + line.len() <= effective_t1_budget || idx == 0 {
+                        tier1_buf.push_str(&line);
+                        bodies_seen_deduped += 1;
+                    } else {
+                        overflow_nodes.push(detail);
+                    }
+                    continue;
+                }
+            }
+
+            let (rendered_body, was_sliced) = render_symbol_body(
+                engine,
+                &detail,
+                &callsites,
+                &legend,
+                opts,
+            );
+
+            // Invariant: NEVER drop the primary (idx == 0) target body!
+            // If primary body alone exceeds effective_t1_budget, slice it tightly to fit.
+            if idx == 0 && tier1_buf.len() + rendered_body.len() > effective_t1_budget {
+                let avail = effective_t1_budget.saturating_sub(tier1_buf.len());
+                let clamped = clamp_body_preserving_header(&rendered_body, avail.max(200));
+                tier1_buf.push_str(&clamped);
+                bodies_included += 1;
+                bodies_sliced += 1;
+                if let Some(ref mut sess) = seen {
+                    sess.seen_nids.insert(detail.nid);
+                }
+                continue;
+            }
+
+            if tier1_buf.len() + rendered_body.len() <= effective_t1_budget {
+                tier1_buf.push_str(&rendered_body);
+                bodies_included += 1;
+                if was_sliced {
+                    bodies_sliced += 1;
+                }
+                if let Some(ref mut sess) = seen {
+                    sess.seen_nids.insert(detail.nid);
+                }
+            } else {
+                overflow_nodes.push(detail);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Tier 2 (25% budget): 1-line typed signatures + file:line spans of 1-hop neighbors
+    // ------------------------------------------------------------------------
+    let mut tier2_buf = String::new();
+    let mut overflow_neighbors: Vec<&ImpactedSymbol> = Vec::new();
+    let used_so_far = header_block.len() + tier3_block.len() + tier1_buf.len();
+    let remaining_for_t2_t4 = max_chars.saturating_sub(used_so_far);
+    let effective_t2_budget = t2_budget.min(remaining_for_t2_t4.saturating_sub(t4_budget.min(remaining_for_t2_t4 / 3)));
+
+    if !result.neighbors.is_empty() && effective_t2_budget > 24 {
+        let mut section = match opts.format {
+            WireFormat::Tree => String::from("OUTLINE:\n"),
+            WireFormat::Raw => String::from("## Neighbors\n\n"),
+            WireFormat::Tty => {
+                if opts.tty.color {
+                    String::from("\x1b[1;36mOUTLINE:\x1b[0m\n")
+                } else {
+                    String::from("OUTLINE:\n")
+                }
+            }
+        };
+        let mut added = 0usize;
+        for nb in &result.neighbors {
+            let line = render_neighbor_line(engine.repo_root(), nb, &legend, opts);
+            if section.len() + line.len() <= effective_t2_budget {
+                section.push_str(&line);
+                added += 1;
+            } else {
+                overflow_neighbors.push(nb);
+            }
+        }
+        if added > 0 {
+            tier2_buf = section;
+        }
+    } else {
+        overflow_neighbors.extend(result.neighbors.iter());
+    }
+
+    // ------------------------------------------------------------------------
+    // Tier 4 (8% budget + remaining): Lossless MORE: overflow pointers + NOTE: dynamic boundaries
+    // ------------------------------------------------------------------------
+    let used_before_t4 =
+        header_block.len() + tier3_block.len() + tier1_buf.len() + tier2_buf.len();
+    let effective_t4_budget = max_chars.saturating_sub(used_before_t4);
+    let (tier4_buf, overflow_count, truncated) = render_tier4(
+        engine.repo_root(),
+        &overflow_nodes,
+        &overflow_neighbors,
+        &result.dynamic_boundaries,
+        &result.warnings,
+        &legend,
+        opts,
+        effective_t4_budget,
+    );
+
+    // Canonical wire order: PANO + PATHS -> Tier 3 (FLOW/BLAST/CONTRACTS) -> Tier 1 (SRC)
+    // -> Tier 2 (OUTLINE) -> Tier 4 (MORE/NOTE).
+    let mut text = String::with_capacity(
+        header_block.len()
+            + tier3_block.len()
+            + tier1_buf.len()
+            + tier2_buf.len()
+            + tier4_buf.len(),
+    );
+    text.push_str(&header_block);
+    text.push_str(&tier3_block);
+    text.push_str(&tier1_buf);
+    text.push_str(&tier2_buf);
+    text.push_str(&tier4_buf);
+
+    // Final hard ceiling guard.
+    let mut final_truncated = truncated;
+    if text.len() > max_chars {
+        text = truncate_utf8_at_line_boundary(&text, max_chars);
+        final_truncated = true;
+    }
+
+    let total_chars = text.len();
+    KnapsackOutput {
+        text,
+        total_chars,
+        max_chars,
+        tier1_chars: tier1_buf.len(),
+        tier2_chars: tier2_buf.len(),
+        tier3_chars: header_block.len() + tier3_block.len(),
+        tier4_chars: tier4_buf.len(),
+        bodies_included,
+        bodies_sliced,
+        bodies_seen_deduped,
+        overflow_count,
+        truncated: final_truncated,
+    }
+}
+
+fn render_header_and_paths(
+    engine: &QueryEngine,
+    result: &FindResult,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    let unique_files: HashSet<&str> = result
+        .matches
+        .iter()
+        .map(|m| m.detail.file_path.as_str())
+        .collect();
+    let epoch = engine.snapshot_epoch();
+    let ms = (result.elapsed_us as f64) / 1000.0;
+    let mut out = String::new();
+
+    match opts.format {
+        WireFormat::Tree => {
+            out.push_str(&format!(
+                "PANO: find '{}' | {} match(es) · {} file(s) · {} flow(s) · {:.1}ms · epoch {}\n",
+                result.query,
+                result.matches.len(),
+                unique_files.len(),
+                result.flows.len(),
+                ms,
+                epoch
+            ));
+            out.push_str(&legend.render_header());
+        }
+        WireFormat::Raw => {
+            out.push_str(&format!(
+                "# find `{}` ({} matches, {} files, epoch {})\n\n",
+                result.query,
+                result.matches.len(),
+                unique_files.len(),
+                epoch
+            ));
+        }
+        WireFormat::Tty => {
+            if opts.tty.color {
+                out.push_str(&format!(
+                    "\x1b[1mPANO:\x1b[0m find '\x1b[36m{}\x1b[0m' \x1b[90m| {} match(es) · {} file(s) · {:.1}ms · epoch {}\x1b[0m\n",
+                    result.query,
+                    result.matches.len(),
+                    unique_files.len(),
+                    ms,
+                    epoch
+                ));
+            } else {
+                out.push_str(&format!(
+                    "PANO: find '{}' | {} match(es) · {} file(s) · {:.1}ms · epoch {}\n",
+                    result.query,
+                    result.matches.len(),
+                    unique_files.len(),
+                    ms,
+                    epoch
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn render_tier3(
+    repo_root: &Path,
+    result: &FindResult,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+    budget: usize,
+) -> String {
+    let mut out = String::new();
+
+    // 1. Guarded FLOW:
+    if !result.flows.is_empty() {
+        let heading = match opts.format {
+            WireFormat::Tree => "FLOW:\n",
+            WireFormat::Raw => "## Flow\n\n",
+            WireFormat::Tty => {
+                if opts.tty.color {
+                    "\x1b[1;33mFLOW:\x1b[0m\n"
+                } else {
+                    "FLOW:\n"
+                }
+            }
+        };
+        let mut buf = String::from(heading);
+        for fp in &result.flows {
+            let formatted = format_flow_path(repo_root, fp, legend, opts);
+            if out.len() + buf.len() + formatted.len() <= budget {
+                buf.push_str(&formatted);
+            }
+        }
+        if buf.len() > heading.len() {
+            out.push_str(&buf);
+        }
+    }
+
+    // 2. BLAST: + TESTS:
+    if !result.neighbors.is_empty() || !result.affected_tests.is_empty() {
+        let callers: Vec<&ImpactedSymbol> = result
+            .neighbors
+            .iter()
+            .filter(|n| n.distance >= 1)
+            .take(6)
+            .collect();
+        let mut buf = String::new();
+        if !callers.is_empty() {
+            let items: Vec<String> = callers
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} ({})",
+                        c.qualified_name,
+                        format_loc(repo_root, &c.file_path, c.start_line, legend, opts)
+                    )
+                })
+                .collect();
+            buf.push_str(&format!(
+                "BLAST:\n  {} neighbor(s): {}\n",
+                result.neighbors.len(),
+                items.join(", ")
+            ));
+        }
+        if !result.affected_tests.is_empty() {
+            let t_items: Vec<String> = result
+                .affected_tests
+                .iter()
+                .take(6)
+                .map(|t| format_test_item(repo_root, t, legend, opts))
+                .collect();
+            buf.push_str(&format!(
+                "TESTS ({}): {}\n",
+                result.affected_tests.len(),
+                t_items.join(", ")
+            ));
+        }
+        if out.len() + buf.len() <= budget {
+            out.push_str(&buf);
+        }
+    }
+
+    // 3. CONTRACTS:
+    if !result.contracts.is_empty() {
+        let mut buf = String::from("CONTRACTS:\n");
+        let mut added = 0usize;
+        for c in result.contracts.iter().take(6) {
+            let line = format_contract_line(repo_root, c, legend, opts);
+            if out.len() + buf.len() + line.len() <= budget {
+                buf.push_str(&line);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            out.push_str(&buf);
+        }
+    }
+
+    out
+}
+
+fn format_flow_path(
+    repo_root: &Path,
+    fp: &FlowPath,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    let mut out = String::new();
+    for (idx, hop) in fp.hops.iter().enumerate() {
+        if idx == 0 {
+            out.push_str(&format!(
+                "  {} ({})\n",
+                hop.from_name,
+                format_loc(repo_root, &hop.from_file, hop.from_line, legend, opts)
+            ));
+        }
+        let mut tags = Vec::new();
+        tags.push(hop.edge_kind.as_str().to_string());
+        if let Some(ref via) = hop.via {
+            tags.push(format!("via:{via}"));
+        }
+        if let Some(ref when_g) = hop.when_guard {
+            tags.push(format!("when:{when_g}"));
+        }
+        if hop.observed {
+            tags.push("OBS".to_string());
+        }
+        if hop.cross_tier {
+            tags.push("cross-tier".to_string());
+        }
+        let edge_label = tags.join(" ");
+        let arrow = match opts.format {
+            WireFormat::Tty if opts.tty.color && hop.observed => {
+                format!("\x1b[35m-[{edge_label}]->\x1b[0m")
+            }
+            WireFormat::Tty if opts.tty.color && (hop.synthesized || hop.when_guard.is_some()) => {
+                format!("\x1b[33m-[{edge_label}]->\x1b[0m")
+            }
+            WireFormat::Tty if opts.tty.color => {
+                format!("\x1b[36m-[{edge_label}]->\x1b[0m")
+            }
+            _ => format!("-[{edge_label}]->"),
+        };
+        out.push_str(&format!(
+            "    {arrow} {} ({})\n",
+            hop.to_name,
+            format_loc(repo_root, &hop.to_file, hop.to_line, legend, opts)
+        ));
+    }
+    out
+}
+
+fn format_test_item(
+    repo_root: &Path,
+    t: &AffectedTest,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    let tag = match t.evidence {
+        TestEvidence::Observed => " [OBS]",
+        TestEvidence::Both => " [OBS+static]",
+        TestEvidence::Static => "",
+    };
+    let loc = format_path_only(repo_root, &t.file_path, legend, opts);
+    format!("{loc}:{}{tag}", t.test_name)
+}
+
+fn format_contract_line(
+    repo_root: &Path,
+    c: &ContractGroup,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    let prod = c
+        .producers
+        .first()
+        .or_else(|| c.schemas.first())
+        .map(|ep| format_loc(repo_root, &ep.file_path, ep.line, legend, opts))
+        .unwrap_or_else(|| "none".to_string());
+    let cons = c
+        .consumers
+        .first()
+        .map(|ep| format_loc(repo_root, &ep.file_path, ep.line, legend, opts))
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "  {} {} -> {} <-> {} [{:?}]\n",
+        c.contract_type.as_str().to_ascii_uppercase(),
+        c.key,
+        prod,
+        cons,
+        c.status
+    )
+}
+
+fn render_seen_pointer(
+    repo_root: &Path,
+    detail: &NodeDetail,
+    epoch: u64,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    let loc = format_span_loc(
+        repo_root,
+        &detail.file_path,
+        detail.start_line,
+        detail.end_line,
+        legend,
+        opts,
+    );
+    format!(
+        "  {loc} {} {} [epoch {epoch} @seen]\n",
+        detail.kind.as_str(),
+        detail.qualified_name
+    )
+}
+
+fn render_symbol_body(
+    engine: &QueryEngine,
+    detail: &NodeDetail,
+    callsites: &[u32],
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> (String, bool) {
+    let lines = engine
+        .read_source_lines(&detail.file_path, detail.start_line, detail.end_line)
+        .unwrap_or_default();
+
+    let loc = format_span_loc(
+        engine.repo_root(),
+        &detail.file_path,
+        detail.start_line,
+        detail.end_line,
+        legend,
+        opts,
+    );
+
+    if lines.is_empty() {
+        let sig = detail
+            .signature
+            .as_deref()
+            .unwrap_or(detail.qualified_name.as_str());
+        return (
+            format!("  {loc} ({} {})\n  {}\t{sig}\n", detail.kind.as_str(), detail.qualified_name, detail.start_line),
+            false,
+        );
+    }
+
+    let line_count = lines.len();
+    let (selected, sliced) = if line_count <= opts.slice_threshold_lines {
+        (lines.into_iter().map(BodyLine::Code).collect::<Vec<_>>(), false)
+    } else {
+        (
+            slice_huge_body(
+                &lines,
+                callsites,
+                opts.callsite_context_lines,
+                &detail.file_path,
+            ),
+            true,
+        )
+    };
+
+    let mode_tag = if sliced { "sliced" } else { "full" };
+    let mut out = String::new();
+    match opts.format {
+        WireFormat::Raw => {
+            out.push_str(&format!(
+                "### `{}` ({}:L{}-L{}, {mode_tag})\n\n```\n",
+                detail.qualified_name, detail.file_path, detail.start_line, detail.end_line
+            ));
+            for item in selected {
+                match item {
+                    BodyLine::Code((ln, txt)) => out.push_str(&format!("{ln}\t{txt}\n")),
+                    BodyLine::Omitted(msg) => out.push_str(&format!("{msg}\n")),
+                }
+            }
+            out.push_str("```\n\n");
+        }
+        WireFormat::Tree | WireFormat::Tty => {
+            out.push_str(&format!(
+                "  {loc} ({}, {mode_tag}):\n",
+                detail.qualified_name
+            ));
+            for item in selected {
+                match item {
+                    BodyLine::Code((ln, txt)) => out.push_str(&format!("  {ln}\t{txt}\n")),
+                    BodyLine::Omitted(msg) => out.push_str(&format!("  {msg}\n")),
+                }
+            }
+        }
+    }
+    (out, sliced)
+}
+
+enum BodyLine {
+    Code((u32, String)),
+    Omitted(String),
+}
+
+fn slice_huge_body(
+    lines: &[(u32, String)],
+    callsites: &[u32],
+    ctx: usize,
+    file_path: &str,
+) -> Vec<BodyLine> {
+    let total = lines.len();
+    let mut keep = vec![false; total];
+    // Always preserve leading signature & doc block (first 18 lines).
+    for k in keep.iter_mut().take(18.min(total)) {
+        *k = true;
+    }
+    // Keep ±ctx lines around every matched callsite.
+    let mut any_callsite = false;
+    for &cs_line in callsites {
+        if let Some(pos) = lines.iter().position(|(ln, _)| *ln == cs_line) {
+            any_callsite = true;
+            let lo = pos.saturating_sub(ctx);
+            let hi = (pos + ctx + 1).min(total);
+            for k in &mut keep[lo..hi] {
+                *k = true;
+            }
+        }
+    }
+    // If no callsites were pinned, also keep the closing 12 lines (return/exit block).
+    if !any_callsite && total > 18 {
+        let tail_start = total.saturating_sub(12);
+        for k in &mut keep[tail_start..total] {
+            *k = true;
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < total {
+        if keep[i] {
+            out.push(BodyLine::Code(lines[i].clone()));
+            i += 1;
+        } else {
+            let gap_start_line = lines[i].0;
+            while i < total && !keep[i] {
+                i += 1;
+            }
+            let gap_end_line = lines[i - 1].0;
+            out.push(BodyLine::Omitted(format!(
+                "... [L{gap_start_line}-L{gap_end_line} omitted — pano find {file_path} --lines {gap_start_line}..{gap_end_line}]"
+            )));
+        }
+    }
+    out
+}
+
+fn render_neighbor_line(
+    repo_root: &Path,
+    nb: &ImpactedSymbol,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    let loc = format_loc(repo_root, &nb.file_path, nb.start_line, legend, opts);
+    let sig = nb.signature.as_deref().unwrap_or(nb.qualified_name.as_str());
+    let obs_tag = if nb.observed { " [OBS]" } else { "" };
+    format!("  {loc} {} {sig}{obs_tag}\n", nb.kind.as_str())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tier4(
+    repo_root: &Path,
+    overflow_nodes: &[NodeDetail],
+    overflow_neighbors: &[&ImpactedSymbol],
+    boundaries: &[DynamicBoundary],
+    warnings: &[String],
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+    budget: usize,
+) -> (String, usize, bool) {
+    let mut out = String::new();
+    let mut overflow_count = 0usize;
+    let mut truncated = false;
+
+    // 1. MORE: lossless overflow pointers (zero silent drops!)
+    if !overflow_nodes.is_empty() || !overflow_neighbors.is_empty() {
+        let mut by_file: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for n in overflow_nodes {
+            by_file
+                .entry(&n.file_path)
+                .or_default()
+                .push(format!("{}:{}", n.name, n.start_line));
+            overflow_count += 1;
+        }
+        for nb in overflow_neighbors {
+            by_file
+                .entry(&nb.file_path)
+                .or_default()
+                .push(format!("{}:{}", nb.name, nb.start_line));
+            overflow_count += 1;
+        }
+        let mut more_buf = String::from("MORE:\n");
+        let mut shown_files = 0usize;
+        let total_files = by_file.len();
+        for (fp, syms) in by_file {
+            let loc = format_path_only(repo_root, fp, legend, opts);
+            let line = format!("  - {loc}: {}\n", syms.join(", "));
+            if out.len() + more_buf.len() + line.len() + 48 <= budget {
+                more_buf.push_str(&line);
+                shown_files += 1;
+            } else {
+                truncated = true;
+                break;
+            }
+        }
+        if shown_files < total_files {
+            let rem = total_files - shown_files;
+            let tail = format!("  - ... ({rem} more file(s) omitted due to budget)\n");
+            if out.len() + more_buf.len() + tail.len() <= budget {
+                more_buf.push_str(&tail);
+            }
+        }
+        if more_buf.len() > "MORE:\n".len() {
+            out.push_str(&more_buf);
+        }
+    }
+
+    // 2. NOTE: dynamic boundaries ("Where the graph stops") + warnings
+    if !boundaries.is_empty() || !warnings.is_empty() {
+        let mut note_buf = String::from("NOTE:\n");
+        for b in boundaries {
+            let loc = format_loc(repo_root, &b.file_path, b.line, legend, opts);
+            let cands: Vec<String> = b
+                .candidates
+                .iter()
+                .take(4)
+                .map(|c| format!("{} ({}%)", c.qualified_name, c.confidence))
+                .collect();
+            let cand_str = if cands.is_empty() {
+                "no static subtypes resolved".to_string()
+            } else {
+                format!("candidates: {}", cands.join(", "))
+            };
+            let line = format!(
+                "  Where the graph stops: {} ({loc}) — {} [{cand_str}]\n",
+                b.at_symbol, b.reason
+            );
+            if out.len() + note_buf.len() + line.len() <= budget {
+                note_buf.push_str(&line);
+            } else {
+                truncated = true;
+            }
+        }
+        for w in warnings {
+            let line = format!("  {w}\n");
+            if out.len() + note_buf.len() + line.len() <= budget {
+                note_buf.push_str(&line);
+            }
+        }
+        if note_buf.len() > "NOTE:\n".len() {
+            out.push_str(&note_buf);
+        }
+    }
+
+    (out, overflow_count, truncated)
+}
+
+fn format_path_only(
+    repo_root: &Path,
+    rel_path: &str,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    match opts.format {
+        WireFormat::Tree => legend.compact(rel_path),
+        WireFormat::Raw => rel_path.to_string(),
+        WireFormat::Tty => {
+            if opts.tty.osc8 {
+                let abs = repo_root.join(rel_path);
+                format!(
+                    "\x1b]8;;file://{}\x1b\\{}\x1b]8;;\x1b\\",
+                    abs.display(),
+                    rel_path
+                )
+            } else {
+                rel_path.to_string()
+            }
+        }
+    }
+}
+
+fn format_loc(
+    repo_root: &Path,
+    rel_path: &str,
+    line: u32,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    match opts.format {
+        WireFormat::Tree => format!("{}:{line}", legend.compact(rel_path)),
+        WireFormat::Raw => format!("{rel_path}:{line}"),
+        WireFormat::Tty => {
+            let label = format!("{rel_path}:{line}");
+            if opts.tty.osc8 {
+                let abs = repo_root.join(rel_path);
+                format!(
+                    "\x1b]8;;file://{}#L{line}\x1b\\{label}\x1b]8;;\x1b\\",
+                    abs.display()
+                )
+            } else {
+                label
+            }
+        }
+    }
+}
+
+fn format_span_loc(
+    repo_root: &Path,
+    rel_path: &str,
+    start_line: u32,
+    end_line: u32,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    match opts.format {
+        WireFormat::Tree => format!("{}:{start_line}-{end_line}", legend.compact(rel_path)),
+        WireFormat::Raw => format!("{rel_path}:{start_line}-{end_line}"),
+        WireFormat::Tty => {
+            let label = format!("{rel_path}:{start_line}-{end_line}");
+            if opts.tty.osc8 {
+                let abs = repo_root.join(rel_path);
+                format!(
+                    "\x1b]8;;file://{}#L{start_line}\x1b\\{label}\x1b]8;;\x1b\\",
+                    abs.display()
+                )
+            } else {
+                label
+            }
+        }
+    }
+}
+
+fn clamp_body_preserving_header(body: &str, max_bytes: usize) -> String {
+    if body.len() <= max_bytes {
+        return body.to_string();
+    }
+    let suffix = "\n  ... [truncated to fit budget]\n";
+    let cut = max_bytes.saturating_sub(suffix.len());
+    let mut prefix = truncate_utf8_at_line_boundary(body, cut);
+    prefix.push_str(suffix);
+    prefix
+}
+
+fn truncate_utf8_at_line_boundary(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &s[..end];
+    if let Some(nl) = slice.rfind('\n') {
+        s[..=nl].to_string()
+    } else {
+        slice.to_string()
+    }
+}

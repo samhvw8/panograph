@@ -1,10 +1,19 @@
-//! Synchronous query engine, selector algebra, Phase 0 diagnostics facade, and output formatters
-//! (`pano-query`).
+//! Synchronous query engine, 14-predicate Selector Algebra, 4-tier Body-First knapsack,
+//! 18-bucket dead-code & orphan-file hygiene, `<10 ms` virtual pre-edit simulator,
+//! passive coverage/TIA importer, and Phase 0 diagnostics facade (`pano-query`).
 //!
 //! Strictly zero `tokio`, `hyper`, or `axum` dependencies.
 
+#![deny(clippy::all)]
+
 pub mod config_loader;
 pub mod diagnostics;
+pub mod engine;
+pub mod hygiene;
+pub mod knapsack;
+pub mod observed;
+pub mod selector;
+pub mod simulate;
 
 use thiserror::Error;
 
@@ -15,6 +24,38 @@ pub use diagnostics::{
     CliIgnoreOptions, GraphHeaderStats, IndexState, LegacyCodegraphStatus, PanographIndexStatus,
     StatusReport, WhyIgnoredReport, WorktreeReport, status_report, why_ignored_report,
     worktree_report,
+};
+pub use engine::{
+    BlastResult, ContractEndpoint, ContractGroup, ContractQuery, ContractStatus, ContractsReport,
+    DynamicBoundary, EdgeAnnotation, EngineOpenOptions, FileEntry, FindOptions, FindResult,
+    FlowHop, FlowOptions, FlowPath, FlowResult, ImpactedContractConsumer, ImpactedSymbol,
+    ImportCycle, LiteralHit, MapFileNode, MapPackageNode, MapResult, NodeDetail,
+    ObservedEdgeInfo, PackageEntry, PersistedContract, QueryEngine, RankedMatch,
+    SelectorEvalResult, TypeHierarchyResult, TypeRelation, UnresolvedRefInfo, glob_match,
+    normalize_contract_key,
+};
+pub use hygiene::{
+    DeadCodeReport, DeadSymbol, ExclusionBucket, OrphanFile, UnreachableFilesReport,
+    analyze_dead_code, find_unreachable_files,
+};
+pub use knapsack::{
+    CALLSITE_CONTEXT_LINES, CALLSITE_SLICE_THRESHOLD, DEFAULT_MAX_CHARS, KnapsackOptions,
+    KnapsackOutput, PathLegend, SeenSession, TtyStyle, WireFormat, pack_find_result,
+};
+pub use observed::{
+    AffectedTest, CoverageFormat, ImportCoverageReport, OBSERVED_SOURCE_COVERAGE_PY,
+    OBSERVED_SOURCE_GO_COVER, OBSERVED_SOURCE_LCOV, OBSERVED_SOURCE_V8, TestEvidence, TiaReport,
+    detect_coverage_format, import_coverage_into_db, parse_coverage_to_observed_edges,
+    tia_for_diff, tia_for_symbols,
+};
+pub use selector::{
+    ByteSpan, ContractFilterToken, ContractStatusFilter, DeadMode, MAX_TRAVERSAL_DEPTH,
+    ObservedSourceFilter, OrphanMode, Predicate, SelectorError, SelectorExpr, TraversalDir,
+    VALID_PREDICATES, classify_bare_token, parse_selector,
+};
+pub use simulate::{
+    BreakSeverity, BrokenCaller, DriftedContract, NameCollision, SimulationReport, VirtualEdit,
+    simulate_edit,
 };
 
 /// Output schema version for `--json` CLI responses.
@@ -34,6 +75,18 @@ pub enum QueryError {
 
     #[error(transparent)]
     Storage(#[from] pano_storage::StorageError),
+
+    #[error(transparent)]
+    Selector(#[from] SelectorError),
+
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+
+    #[error("repository `{repo_root}` is not indexed (no `.panograph/` or `.codegraph/codegraph.db` found)")]
+    NotIndexed { repo_root: String },
+
+    #[error("invalid coverage artifact: {0}")]
+    InvalidCoverage(String),
 
     #[error("invalid environment variable {name}='{value}' (expected {expected})")]
     InvalidEnvVar {

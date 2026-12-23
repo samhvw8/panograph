@@ -1,15 +1,22 @@
+mod cli;
+mod commands;
+mod hooks;
+mod remote;
+mod setup;
+
 use std::env;
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser};
 use pano_core::{
-    CliOverrides, DaemonMode, DaemonOptOutReason, EdgeFlags, EdgeKind, FileId, Freshness,
-    FreshnessMode, McpTransport, MigrationAction, MigrationPlan, NodeId, NodeKind, PackageId,
-    PanoEnvelope, RemoteMode, UpgradeClass, VersionEnvelope,
+    DaemonMode, DaemonOptOutReason, EdgeFlags, EdgeKind, FileId, Freshness, FreshnessMode,
+    McpTransport, MigrationAction, MigrationPlan, NodeId, NodeKind, PackageId, PanoEnvelope,
+    RemoteMode, UpgradeClass, VersionEnvelope,
 };
 use pano_grammars::{parse_cfml_tags, self_test_all};
 use pano_query::{
@@ -28,175 +35,10 @@ use pano_storage::{
 use pano_workspace::{GitCheckout, IgnoreLayer, discover_repo};
 use serde::Serialize;
 
-/// Panograph (`pano`) — local-first, single-binary Rust code intelligence CLI.
-#[derive(Debug, Parser)]
-#[command(
-    name = "pano",
-    disable_version_flag = true,
-    about = "Local-first single-binary Rust code intelligence CLI",
-    long_about = "Panograph (pano) — local-first code intelligence CLI, TUI, and MCP server.\n\nSupports full and incremental D1 indexing (`index`, `sync`), 31-language grammar + snapshot self-tests (`check --self-test`), worktree overlays, ignore provenance, configuration resolution, and unified migrations with zero tokio in the sync CLI path."
-)]
-struct Cli {
-    /// Print binary semver and structured VersionEnvelope.
-    #[arg(short = 'V', long = "version", global = true)]
-    version: bool,
-
-    /// Repository or working directory path (defaults to current working directory).
-    #[arg(short = 'C', long = "repo", value_name = "PATH", global = true)]
-    repo: Option<PathBuf>,
-
-    /// Emit strict `pano.v1` JSON output envelope.
-    #[arg(long = "json", global = true)]
-    json: bool,
-
-    /// Hard opt-out forcing daemon.mode = "off" (overrides project config and PANO_DAEMON).
-    #[arg(long = "no-daemon", global = true)]
-    no_daemon: bool,
-
-    /// Additional Layer-5 ignore file(s) applied for this invocation.
-    #[arg(long = "ignore-file", value_name = "PATH", global = true)]
-    ignore_file: Vec<String>,
-
-    /// Additional Layer-5 exclude glob pattern(s) applied for this invocation.
-    #[arg(long = "exclude", value_name = "GLOB", global = true)]
-    exclude: Vec<String>,
-
-    /// Bypass Layers 1b-4 ignore files (immutable metadata dirs .git/.panograph/.codegraph stay excluded).
-    #[arg(long = "no-ignore", global = true)]
-    no_ignore: bool,
-
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Print binary semver and VersionEnvelope metadata.
-    Version,
-
-    /// Run read-only repository, worktree, ignore-stack, and index diagnostics.
-    Check(CheckArgs),
-
-    /// Upgrade `.codegraph/` (`v18`) or older `.panograph/` schemas idempotently.
-    Migrate(MigrateArgs),
-
-    /// Inspect resolved Panograph configuration (`schema_version = 1`).
-    Config(ConfigArgs),
-
-    /// [Phase 1] Search symbols, references, and call flows via Selector Algebra.
-    Find(StubArgs),
-
-    /// [Phase 1] Compute transitive blast radius and caller/callee impact.
-    Blast(StubArgs),
-
-    /// [Phase 1] Inspect repository architecture and monorepo package graph.
-    Map(StubArgs),
-
-    /// [Phase 1] Render pure-Rust Sugiyama compound port-graph visualizations.
-    Viz(StubArgs),
-
-    /// [Phase 1] Launch the 6-view synchronous interactive terminal UI.
-    Tui(StubArgs),
-
-    /// [Phase 1] Configure agent harnesses and starter ignore files.
-    Setup(StubArgs),
-
-    /// Parse source files and build `.panograph/` (or linked worktree overlay).
-    Index(IndexArgs),
-
-    /// Incrementally sync `.panograph/` with the live working tree (or worktree overlay).
-    Sync(SyncArgs),
-
-    /// [Phase 2] Start the dual-transport stdio / Streamable HTTP+SSE MCP server.
-    Mcp(StubArgs),
-
-    /// [Phase 2] Manage the opt-in background pre-warmer daemon.
-    Daemon(StubArgs),
-
-    /// [Phase 2] Publish portable commit-keyed snapshots to remote storage or CI.
-    Publish(StubArgs),
-}
-
-#[derive(Debug, Args)]
-struct CheckArgs {
-    /// Detect git checkout/worktree/submodule/bare layout, repo fingerprint, and packages.
-    #[arg(long, conflicts_with_all = ["why_ignored", "status", "self_test"])]
-    worktree: bool,
-
-    /// Explain exact 5-layer ignore provenance for a target path.
-    #[arg(
-        long = "why-ignored",
-        value_name = "PATH",
-        conflicts_with_all = ["worktree", "status", "self_test"]
-    )]
-    why_ignored: Option<PathBuf>,
-
-    /// Inspect `.panograph/` D1 status or legacy `.codegraph/` (`v18` RO) detection (default).
-    #[arg(long, conflicts_with_all = ["worktree", "why_ignored", "self_test"])]
-    status: bool,
-
-    /// Verify all 31 tree-sitter grammars (plus CFML tags) and `graph.cg` round-trip.
-    #[arg(
-        long = "self-test",
-        conflicts_with_all = ["worktree", "why_ignored", "status"]
-    )]
-    self_test: bool,
-}
-
-#[derive(Debug, Args)]
-struct IndexArgs {
-    /// Export a portable commit-keyed `.tar.zst` snapshot bundle after indexing.
-    #[arg(long)]
-    portable: bool,
-
-    /// Output path for `--portable` `.tar.zst` bundle (defaults to `.panograph/portable.tar.zst`).
-    #[arg(long, value_name = "PATH", requires = "portable")]
-    out: Option<PathBuf>,
-
-    /// Force a full re-index from scratch (rebuilding `panograph.db` and `graph.cg`).
-    #[arg(long)]
-    force: bool,
-}
-
-#[derive(Debug, Args)]
-struct SyncArgs {
-    /// Force atomic compaction into a new `graph.<epoch+1>.cg` snapshot.
-    #[arg(long = "force-compact")]
-    force_compact: bool,
-}
-
-#[derive(Debug, Args)]
-struct MigrateArgs {
-    /// Inspect only: report whether migrations are pending without writing to disk.
-    #[arg(long)]
-    check: bool,
-
-    /// Print the exact ordered migration plan with zero disk writes.
-    #[arg(long)]
-    dry_run: bool,
-
-    /// Remove legacy `.codegraph/` only after verifying migrated `.panograph/` integrity.
-    #[arg(long)]
-    prune_legacy: bool,
-}
-
-#[derive(Debug, Args)]
-struct ConfigArgs {
-    #[command(subcommand)]
-    command: ConfigCommand,
-}
-
-#[derive(Debug, Subcommand)]
-enum ConfigCommand {
-    /// Show resolved EffectiveConfig across user, project, env, and CLI layers.
-    Show,
-}
-
-#[derive(Debug, Args)]
-struct StubArgs {
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
-    _args: Vec<String>,
-}
+use crate::cli::{
+    CheckArgs, Cli, Command, ConfigCommand, IndexArgs, MigrateArgs, SyncArgs, build_cli_overrides,
+    resolve_cwd, wants_json,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -218,13 +60,6 @@ enum MigrateReport {
         current_ver: String,
         upgrade_cmd: String,
     },
-}
-
-#[derive(Debug, Serialize)]
-struct StubNotice {
-    command: String,
-    target_phase: String,
-    message: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -338,7 +173,65 @@ enum SyncCliReport {
     },
 }
 
+fn print_version_plain(env_ver: &VersionEnvelope) {
+    println!(
+        "pano {} (min_reader={}, db_schema={}, cg_format={}, extractor_abi={}, framework_dsl={}, cli_json={}, mcp_schema={})",
+        env_ver.binary_semver,
+        env_ver.min_reader_ver,
+        env_ver.db_schema_ver,
+        env_ver.cg_format_ver,
+        env_ver.extractor_abi_ver,
+        env_ver.framework_dsl_ver,
+        env_ver.cli_json_ver,
+        env_ver.mcp_schema_ver,
+    );
+}
+
+fn try_fast_dispatch() -> Option<ExitCode> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.len() == 1 && matches!(args[0].as_str(), "version" | "-V" | "--version") {
+        let env_ver = VersionEnvelope::current();
+        print_version_plain(&env_ver);
+        return Some(ExitCode::SUCCESS);
+    }
+
+    if args.first().map(String::as_str) == Some("hook") {
+        let mut harness = crate::cli::HookHarness::Claude;
+        let mut deadline_ms = 50u64;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--harness" => {
+                    let val = args.get(i + 1)?;
+                    harness = match val.as_str() {
+                        "claude" => crate::cli::HookHarness::Claude,
+                        "agy" => crate::cli::HookHarness::Agy,
+                        "codex" => crate::cli::HookHarness::Codex,
+                        "omp" => crate::cli::HookHarness::Omp,
+                        "opencode" => crate::cli::HookHarness::Opencode,
+                        "pi" => crate::cli::HookHarness::Pi,
+                        _ => return None,
+                    };
+                    i += 2;
+                }
+                "--deadline-ms" => {
+                    deadline_ms = args.get(i + 1)?.parse().ok()?;
+                    i += 2;
+                }
+                _ => return None,
+            }
+        }
+        return Some(hooks::run_hook_direct(None, harness, deadline_ms));
+    }
+
+    None
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = try_fast_dispatch() {
+        return code;
+    }
+
     let cli = Cli::parse();
 
     if cli.version {
@@ -347,15 +240,54 @@ fn main() -> ExitCode {
 
     match &cli.command {
         None => {
-            let mut cmd = Cli::command();
-            let _ = cmd.print_help();
-            println!();
-            ExitCode::SUCCESS
+            if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+                match commands::run_bare_tui(&cli) {
+                    Ok(code) => code,
+                    Err(err) => fail(&cli, "tui", &err),
+                }
+            } else {
+                let mut cmd = Cli::command();
+                let _ = cmd.print_help();
+                println!();
+                ExitCode::SUCCESS
+            }
         }
         Some(Command::Version) => run_version(&cli),
+        Some(Command::Find(args)) => match commands::run_find(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "find", &err),
+        },
+        Some(Command::Blast(args)) => match commands::run_blast(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "blast", &err),
+        },
         Some(Command::Check(args)) => match run_check(&cli, args) {
             Ok(code) => code,
             Err(err) => fail(&cli, "check", &err),
+        },
+        Some(Command::Map(args)) => match commands::run_map(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "map", &err),
+        },
+        Some(Command::Viz(args)) => match commands::run_viz(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "viz", &err),
+        },
+        Some(Command::Tui(args)) => match commands::run_tui(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "tui", &err),
+        },
+        Some(Command::Setup(args)) => match setup::run_setup(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "setup", &err),
+        },
+        Some(Command::Index(args)) => match run_index(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "index", &err),
+        },
+        Some(Command::Sync(args)) => match run_sync(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "sync", &err),
         },
         Some(Command::Migrate(args)) => match run_migrate(&cli, args) {
             Ok(code) => code,
@@ -367,95 +299,46 @@ fn main() -> ExitCode {
                 Err(err) => fail(&cli, "config show", &err),
             },
         },
-        Some(Command::Find(_)) => run_stub(
-            &cli,
-            "find",
-            "Phase 1",
-            "symbol/selector search & graph query",
-        ),
-        Some(Command::Blast(_)) => run_stub(
-            &cli,
-            "blast",
-            "Phase 1",
-            "blast radius & caller/callee impact analysis",
-        ),
-        Some(Command::Map(_)) => run_stub(
-            &cli,
-            "map",
-            "Phase 1",
-            "repository & monorepo package graph map",
-        ),
-        Some(Command::Viz(_)) => run_stub(
-            &cli,
-            "viz",
-            "Phase 1",
-            "pure-Rust Sugiyama graph visualization",
-        ),
-        Some(Command::Tui(_)) => run_stub(
-            &cli,
-            "tui",
-            "Phase 1",
-            "6-view synchronous interactive terminal UI",
-        ),
-        Some(Command::Setup(_)) => run_stub(
-            &cli,
-            "setup",
-            "Phase 1",
-            "agent harness installation & starter ignore setup",
-        ),
-        Some(Command::Index(args)) => match run_index(&cli, args) {
+        Some(Command::Publish(args)) => match remote::run_publish(&cli, args) {
             Ok(code) => code,
-            Err(err) => fail(&cli, "index", &err),
+            Err(err) => fail(&cli, "publish", &err),
         },
-        Some(Command::Sync(args)) => match run_sync(&cli, args) {
+        Some(Command::Mcp(args)) => match commands::run_mcp(&cli, args) {
             Ok(code) => code,
-            Err(err) => fail(&cli, "sync", &err),
+            Err(err) => fail(&cli, "mcp", &err),
         },
-        Some(Command::Mcp(_)) => run_stub(
-            &cli,
-            "mcp",
-            "Phase 2",
-            "dual-transport stdio/SSE MCP server & /v1/* HTTP routes",
-        ),
-        Some(Command::Daemon(_)) => run_stub(
-            &cli,
-            "daemon",
-            "Phase 2",
-            "opt-in background pre-warmer daemon",
-        ),
-        Some(Command::Publish(_)) => run_stub(
-            &cli,
-            "publish",
-            "Phase 2",
-            "portable commit-keyed snapshot publishing",
-        ),
+        Some(Command::Daemon(args)) => match commands::run_daemon(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "daemon", &err),
+        },
+        Some(Command::Hook(args)) => hooks::run_hook(&cli, args),
     }
 }
 
-fn resolve_cwd(cli: &Cli) -> Result<PathBuf, String> {
-    match &cli.repo {
-        Some(path) => Ok(path.clone()),
-        None => env::current_dir().map_err(|e| format!("failed to read current directory: {e}")),
+pub(crate) fn resolve_remote_token(cli: &Cli, token_env: Option<&str>) -> Option<String> {
+    if let Some(tok) = &cli.token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
     }
-}
-
-fn build_cli_overrides(cli: &Cli) -> CliOverrides {
-    CliOverrides {
-        no_daemon: cli.no_daemon,
-        daemon_mode: None,
-        mcp_transport: None,
-        mcp_sse_listen: None,
-        remote_url: None,
-        remote_mode: None,
-        ignore_files: cli.ignore_file.clone(),
-        excludes: cli.exclude.clone(),
-        no_ignore: cli.no_ignore,
+    if let Some(env_name) = token_env {
+        if let Ok(val) = env::var(env_name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
     }
+    env::var("PANO_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn run_version(cli: &Cli) -> ExitCode {
     let env_ver = VersionEnvelope::current();
-    if cli.json {
+    if wants_json(cli) {
         let repo_root = cli
             .repo
             .as_deref()
@@ -471,17 +354,7 @@ fn run_version(cli: &Cli) -> ExitCode {
         );
         emit_json(&envelope)
     } else {
-        println!(
-            "pano {} (min_reader={}, db_schema={}, cg_format={}, extractor_abi={}, framework_dsl={}, cli_json={}, mcp_schema={})",
-            env_ver.binary_semver,
-            env_ver.min_reader_ver,
-            env_ver.db_schema_ver,
-            env_ver.cg_format_ver,
-            env_ver.extractor_abi_ver,
-            env_ver.framework_dsl_ver,
-            env_ver.cli_json_ver,
-            env_ver.mcp_schema_ver,
-        );
+        print_version_plain(&env_ver);
         ExitCode::SUCCESS
     }
 }
@@ -489,6 +362,10 @@ fn run_version(cli: &Cli) -> ExitCode {
 fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
     if args.self_test {
         return run_self_test(cli);
+    }
+
+    if args.has_query_checks() {
+        return commands::run_check_query(cli, args);
     }
 
     let cwd = resolve_cwd(cli)?;
@@ -799,6 +676,7 @@ fn run_index(cli: &Cli, args: &IndexArgs) -> Result<ExitCode, String> {
 
     let opts = IndexOptions {
         portable_out,
+        commit_oid_override: args.commit.clone(),
         ..IndexOptions::default()
     };
     let report = index_project(discovery.root(), &loaded.effective, &opts)
@@ -1146,36 +1024,8 @@ fn run_config_show(cli: &Cli) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_stub(cli: &Cli, name: &str, phase: &str, description: &str) -> ExitCode {
-    let message = format!(
-        "`pano {name}` is scheduled for {phase} ({description}) and is not implemented in Phase 0 yet. Run `pano --help` to see available Phase 0 commands."
-    );
-    if cli.json {
-        let notice = StubNotice {
-            command: name.to_string(),
-            target_phase: phase.to_string(),
-            message,
-        };
-        let envelope = PanoEnvelope::new(
-            name,
-            None,
-            cli.repo
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            0,
-            Freshness::default(),
-            notice,
-        );
-        let _ = emit_json(&envelope);
-    } else {
-        eprintln!("{message}");
-    }
-    ExitCode::from(2)
-}
-
 fn fail(cli: &Cli, command: &str, err: &str) -> ExitCode {
-    if cli.json {
+    if wants_json(cli) {
         let envelope = PanoEnvelope::new(
             command,
             None,
@@ -1194,7 +1044,7 @@ fn fail(cli: &Cli, command: &str, err: &str) -> ExitCode {
     ExitCode::from(1)
 }
 
-fn emit_json<T: Serialize>(envelope: &PanoEnvelope<T>) -> ExitCode {
+pub(crate) fn emit_json<T: Serialize>(envelope: &PanoEnvelope<T>) -> ExitCode {
     match envelope.to_json_pretty() {
         Ok(out) => {
             println!("{out}");

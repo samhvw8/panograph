@@ -8,7 +8,18 @@ repository.workspace = true
 description = "6-view ratatui terminal UI and Context-Packet Basket for Panograph."
 
 [dependencies]
+crossterm = "0.29"
 pano-core.workspace = true
 pano-query.workspace = true
 pano-viz.workspace = true
+pano-workspace.workspace = true
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+blake3.workspace = true
+pano-contracts.workspace = true
+pano-storage.workspace = true
+tempfile.workspace = true

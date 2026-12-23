@@ -1,0 +1,1358 @@
+//! Comprehensive verification suite for `pano-query` (Phase 2 Wave 2A).
+//!
+//! Covers:
+//! 1. All 14 selector predicates, operators, precedence, shell-safe modifiers, and rustc-style spans.
+//! 2. Hybrid FST + FTS5 ranking, PascalCase overload disambiguation, literal/error search, test penalty.
+//! 3. Guarded `flow` (`via`/`when`/`[OBS]`/cross-tier) + named-symbol flow + `<=25 ms` dynamic boundaries.
+//! 4. Transitive `blast` (prod callers, cross-tier contract consumers, static + `[OBS]` tests).
+//! 5. `map` topology, `R` direct-dependents, and Tarjan SCC circular import cycles (`cycles:`).
+//! 6. Zero-disk-scan persisted `contracts` (HTTP/SQL/migrations/queue/env + matched/orphan/drift/undef).
+//! 7. 4-tier Body-First knapsack (`<=22K`, 100% primary target body, >120-line callsite slicing,
+//!    `@1=` legend, raw markdown, TTY OSC-8/ANSI, and `@seen` epoch dedup).
+//! 8. 18-bucket honest `dead_code` + standalone `unreachable_files` (`orphans:`).
+//! 9. `<10 ms` `simulate_edit` across all 5 `VirtualEdit` variants without touching disk.
+//! 10. Passive V8 / Go coverprofile / coverage.py / LCOV ingestion + TIA (`[OBS]` + static).
+//! 11. Strict read-only `0444`/`0555` legacy `v18` `.codegraph/codegraph.db` fallback (SHA-256 unchanged).
+
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::Duration;
+
+use pano_contracts::ContractRole;
+use pano_core::{
+    ContractKind, EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, PackageId, VersionEnvelope,
+};
+use pano_query::{
+    BreakSeverity, ContractQuery, ContractStatus, CoverageFormat, DeadMode, ExclusionBucket,
+    FindOptions, FlowOptions, KnapsackOptions, OrphanMode, QueryEngine, SeenSession,
+    SelectorExpr, TestEvidence, TraversalDir, TtyStyle, VirtualEdit, WireFormat,
+    analyze_dead_code, detect_coverage_format, find_unreachable_files, import_coverage_into_db,
+    pack_find_result, parse_selector, simulate_edit, tia_for_symbols,
+};
+use pano_storage::cg_format::{
+    NODE_FLAG_ABSTRACT, NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED, NODE_FLAG_GENERATED,
+    NODE_FLAG_TEST,
+};
+use pano_storage::manifest::CURRENT_MANIFEST_FILE;
+use pano_storage::{
+    CgSnapshotBuilder, ContractPostingInput, ContractRecord, CsrEdgeInput, CurrentManifest,
+    EdgeMetaRecord, EdgeRow, FileRecord, NodeRecord, NodeRow, PackageRecord, SnapshotBuildInput,
+    open_db_rw,
+};
+use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+// ============================================================================
+// Rich Deterministic D1 Monorepo Fixture
+// ============================================================================
+
+struct TestFixture {
+    dir: TempDir,
+    nids: HashMap<&'static str, NodeId>,
+}
+
+impl TestFixture {
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn db_path(&self) -> std::path::PathBuf {
+        self.dir.path().join(".panograph").join("panograph.db")
+    }
+}
+
+fn build_rich_d1_fixture() -> TestFixture {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    // Write real source files on disk so Tier 1 Body-First knapsack reads verbatim bodies!
+    let mut huge_fn_lines = String::from("pub fn huge_pipeline(input: &str) -> bool {\n");
+    for i in 2..=150 {
+        if i == 80 {
+            huge_fn_lines.push_str("    let ok = issue_jwt(input); // CALLSITE_TARGET\n");
+        } else {
+            huge_fn_lines.push_str(&format!("    let step_{i} = {i};\n"));
+        }
+    }
+    huge_fn_lines.push_str("    true\n}\n");
+
+    write_file(
+        root,
+        "packages/auth/src/service.rs",
+        "pub fn main() { login(); }\n\
+         pub fn login() {\n\
+             let _ = verify_password();\n\
+             let _ = issue_jwt(\"u1\");\n\
+         }\n\
+         fn verify_password() -> bool {\n\
+             let err = \"RATE_LIMIT_EXCEEDED\";\n\
+             !err.is_empty()\n\
+         }\n\
+         fn dead_private_helper() -> i32 { 42 }\n\
+         pub fn unused_exported_api() -> i32 { 7 }\n\
+         pub extern \"C\" fn ffi_export_hook() {}\n\
+         impl AuthService { pub fn new() -> Self { Self } }\n",
+    );
+    write_file(
+        root,
+        "packages/auth/src/tokens.rs",
+        "pub fn issue_jwt(user: &str) -> String {\n\
+             let secret = std::env::var(\"STRIPE_WEBHOOK_SECRET\").unwrap_or_default();\n\
+             format!(\"{user}:{secret}\")\n\
+         }\n\
+         pub fn refresh_session() { let _ = issue_jwt(\"refresh\"); }\n",
+    );
+    write_file(
+        root,
+        "packages/auth/src/huge.rs",
+        &huge_fn_lines,
+    );
+    write_file(
+        root,
+        "packages/api/src/routes.rs",
+        "pub fn post_login_route() { login(); }\n\
+         pub fn call_login_client() { fetch(\"/v1/login\"); }\n\
+         pub fn query_users_token() { sql(\"SELECT legacy_token FROM users\"); }\n",
+    );
+    write_file(
+        root,
+        "packages/api/src/requests.rs",
+        "pub trait Request { fn task(&self); }\n\
+         pub struct DataRequest;\n\
+         impl Request for DataRequest { fn task(&self) {} }\n\
+         pub trait PaymentGateway { fn charge(&self); }\n\
+         pub struct StripeGateway;\n\
+         impl PaymentGateway for StripeGateway { fn charge(&self) {} }\n",
+    );
+    // 3-file import cycle: cycle_a -> cycle_b -> cycle_c -> cycle_a
+    write_file(root, "packages/core/src/cycle_a.rs", "use cycle_b;\npub fn ca() {}\n");
+    write_file(root, "packages/core/src/cycle_b.rs", "use cycle_c;\npub fn cb() {}\n");
+    write_file(root, "packages/core/src/cycle_c.rs", "use cycle_a;\npub fn cc() {}\n");
+    // Unreachable standalone orphan file
+    write_file(
+        root,
+        "packages/core/src/orphan_dead.rs",
+        "fn completely_isolated_fn() -> i32 { 0 }\n",
+    );
+    // Generated file
+    write_file(
+        root,
+        "packages/core/src/generated/proto.pb.rs",
+        "pub fn generated_stub() {}\n",
+    );
+    // Test file
+    write_file(
+        root,
+        "packages/auth/tests/auth_test.rs",
+        "#[test]\n\
+         fn test_login_flow() { login(); }\n\
+         #[test]\n\
+         fn test_verify_password() { verify_password(); }\n",
+    );
+    // SQL migration files
+    write_file(
+        root,
+        "migrations/001_create_users.sql",
+        "CREATE TABLE users (id INT, legacy_token TEXT);\n",
+    );
+    write_file(
+        root,
+        "migrations/002_drop_legacy_token.sql",
+        "ALTER TABLE users DROP COLUMN legacy_token;\n",
+    );
+
+    let pano_dir = root.join(".panograph");
+    let snap_dir = pano_dir.join("snapshots");
+    fs::create_dir_all(&snap_dir).unwrap();
+    let db_path = pano_dir.join("panograph.db");
+    let db = open_db_rw(&db_path).expect("open_db_rw");
+
+    let pkg_root = PackageId(0);
+    let pkg_auth = PackageId(1);
+    let pkg_api = PackageId(2);
+    let pkg_core = PackageId(3);
+
+    for pkg in [
+        PackageRecord {
+            pkg_id: pkg_root,
+            name: "workspace".to_string(),
+            root_path: String::new(),
+            ecosystem: "cargo".to_string(),
+            manifest_rel: "Cargo.toml".to_string(),
+            flags: 0,
+        },
+        PackageRecord {
+            pkg_id: pkg_auth,
+            name: "auth".to_string(),
+            root_path: "packages/auth".to_string(),
+            ecosystem: "cargo".to_string(),
+            manifest_rel: "packages/auth/Cargo.toml".to_string(),
+            flags: 0,
+        },
+        PackageRecord {
+            pkg_id: pkg_api,
+            name: "api".to_string(),
+            root_path: "packages/api".to_string(),
+            ecosystem: "cargo".to_string(),
+            manifest_rel: "packages/api/Cargo.toml".to_string(),
+            flags: 0,
+        },
+        PackageRecord {
+            pkg_id: pkg_core,
+            name: "core".to_string(),
+            root_path: "packages/core".to_string(),
+            ecosystem: "cargo".to_string(),
+            manifest_rel: "packages/core/Cargo.toml".to_string(),
+            flags: 0,
+        },
+    ] {
+        db.upsert_package(&pkg).unwrap();
+    }
+
+    let rust_lang = pano_resolve::language_to_u8("rust");
+    let sql_lang = pano_resolve::language_to_u8("sql");
+
+    let file_specs: &[(u32, &str, PackageId, u8, u32)] = &[
+        (1, "packages/auth/src/service.rs", pkg_auth, rust_lang, 0),
+        (2, "packages/auth/src/tokens.rs", pkg_auth, rust_lang, 0),
+        (3, "packages/auth/src/huge.rs", pkg_auth, rust_lang, 0),
+        (4, "packages/api/src/routes.rs", pkg_api, rust_lang, 0),
+        (5, "packages/api/src/requests.rs", pkg_api, rust_lang, 0),
+        (6, "packages/core/src/cycle_a.rs", pkg_core, rust_lang, 0),
+        (7, "packages/core/src/cycle_b.rs", pkg_core, rust_lang, 0),
+        (8, "packages/core/src/cycle_c.rs", pkg_core, rust_lang, 0),
+        (9, "packages/core/src/orphan_dead.rs", pkg_core, rust_lang, 0),
+        (10, "packages/core/src/generated/proto.pb.rs", pkg_core, rust_lang, 1), // generated
+        (11, "packages/auth/tests/auth_test.rs", pkg_auth, rust_lang, 2),       // test
+        (12, "migrations/001_create_users.sql", pkg_root, sql_lang, 0),
+        (13, "migrations/002_drop_legacy_token.sql", pkg_root, sql_lang, 0),
+    ];
+
+    let mut snap_files = Vec::new();
+    for &(fid_u, path, pkg_id, lang, flags) in file_specs {
+        let fid = FileId(fid_u);
+        let content = fs::read_to_string(root.join(path)).unwrap_or_default();
+        db.upsert_file(&FileRecord {
+            file_id: fid,
+            path: path.to_string(),
+            pkg_id,
+            content_hash: blake3::hash(content.as_bytes()).as_bytes().to_vec(),
+            git_blob_oid: None,
+            language: lang,
+            size: content.len() as i64,
+            modified_at: 1000,
+            indexed_at: 1000,
+            node_count: 1,
+            flags,
+            errors: None,
+            scip_doc_hash: None,
+        })
+        .unwrap();
+        snap_files.push((fid, path.to_string()));
+    }
+
+    // Index file_content_fts for error/config literal search!
+    db.insert_file_content_fts_with_id(
+        FileId(1),
+        "packages/auth/src/service.rs",
+        "",
+        "login verify password",
+        "verify_password RATE_LIMIT_EXCEEDED",
+        "RATE_LIMIT_EXCEEDED",
+    )
+    .unwrap();
+    db.insert_file_content_fts_with_id(
+        FileId(2),
+        "packages/auth/src/tokens.rs",
+        "",
+        "issue jwt refresh session",
+        "issue_jwt STRIPE_WEBHOOK_SECRET",
+        "STRIPE_WEBHOOK_SECRET",
+    )
+    .unwrap();
+
+    // Define nodes with deterministic NodeIds.
+    let mut nids: HashMap<&'static str, NodeId> = HashMap::new();
+    let mut snap_nodes: Vec<NodeRecord> = Vec::new();
+    let mut next_id = 1u32;
+
+    #[allow(clippy::too_many_arguments)]
+    let mut add_node = |key: &'static str,
+                        file_id: u32,
+                        pkg_id: PackageId,
+                        kind: NodeKind,
+                        flags: u32,
+                        arity: u8,
+                        start: u32,
+                        end: u32,
+                        name: &str,
+                        qname: &str,
+                        sig: Option<&str>,
+                        decorators: Option<&str>| {
+        let nid = NodeId(next_id);
+        next_id += 1;
+        nids.insert(key, nid);
+        let hash = *blake3::hash(qname.as_bytes()).as_bytes();
+        let mut sh = [0u8; 16];
+        sh.copy_from_slice(&hash[..16]);
+        db.upsert_node(&NodeRow {
+            nid,
+            semantic_hash: sh,
+            file_id: FileId(file_id),
+            pkg_id,
+            kind,
+            language: rust_lang,
+            flags,
+            arity,
+            start_line: start,
+            end_line: end,
+            start_col: 0,
+            end_col: 0,
+            sig_hash: 0,
+            name: name.to_string(),
+            qualified_name: qname.to_string(),
+            docstring: None,
+            signature: sig.map(str::to_string),
+            decorators: decorators.map(str::to_string),
+            type_params: None,
+            return_type: None,
+        })
+        .unwrap();
+        snap_nodes.push(NodeRecord {
+            nid,
+            file_id: FileId(file_id),
+            pkg_id,
+            kind,
+            lang: rust_lang,
+            flags,
+            arity,
+            start_line: start,
+            end_line: end,
+            name: name.to_string(),
+            qualified_name: qname.to_string(),
+        });
+        nid
+    };
+
+    let n_main = add_node("main", 1, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED | NODE_FLAG_ENTRYPOINT, 0, 1, 1, "main", "auth::main", Some("pub fn main()"), None);
+    let n_login = add_node("login", 1, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 2, 5, "login", "AuthService.login", Some("pub fn login()"), None);
+    let n_verify = add_node("verify_password", 1, pkg_auth, NodeKind::Function, 0, 0, 6, 9, "verify_password", "AuthService.verify_password", Some("fn verify_password() -> bool"), None);
+    let _n_dead_priv = add_node("dead_private_helper", 1, pkg_auth, NodeKind::Function, 0, 0, 10, 10, "dead_private_helper", "auth::dead_private_helper", Some("fn dead_private_helper() -> i32"), None);
+    let _n_dead_exp = add_node("unused_exported_api", 1, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 11, 11, "unused_exported_api", "auth::unused_exported_api", Some("pub fn unused_exported_api() -> i32"), None);
+    let _n_ffi = add_node("ffi_export_hook", 1, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 12, 12, "ffi_export_hook", "auth::ffi_export_hook", Some("pub extern \"C\" fn ffi_export_hook()"), Some("#[no_mangle]"));
+    let _n_ctor = add_node("new", 1, pkg_auth, NodeKind::Method, NODE_FLAG_EXPORTED, 0, 13, 13, "new", "AuthService::new", Some("pub fn new() -> Self"), None);
+
+    let n_jwt = add_node("issue_jwt", 2, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 1, 1, 4, "issue_jwt", "issueJwt", Some("pub fn issue_jwt(user: &str) -> String"), None);
+    let n_refresh = add_node("refresh_session", 2, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 5, 5, "refresh_session", "refreshSession", Some("pub fn refresh_session()"), None);
+    let n_huge = add_node("huge_pipeline", 3, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 1, 1, 152, "huge_pipeline", "huge_pipeline", Some("pub fn huge_pipeline(input: &str) -> bool"), None);
+
+    let n_route_login = add_node("post_login_route", 4, pkg_api, NodeKind::Route, NODE_FLAG_EXPORTED | NODE_FLAG_ENTRYPOINT, 0, 1, 1, "post_login_route", "POST /v1/login", Some("pub fn post_login_route()"), None);
+    let n_client_login = add_node("call_login_client", 4, pkg_api, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 2, 2, "call_login_client", "api::call_login_client", Some("pub fn call_login_client()"), None);
+    let n_sql_query = add_node("query_users_token", 4, pkg_api, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 3, 3, "query_users_token", "api::query_users_token", Some("pub fn query_users_token()"), None);
+
+    // Overload disambiguation fixture: `Request` (abstract) vs `DataRequest` (concrete) both have `task`!
+    let n_req_trait = add_node("Request", 5, pkg_api, NodeKind::Trait, NODE_FLAG_EXPORTED | NODE_FLAG_ABSTRACT, 255, 1, 1, "Request", "Request", None, None);
+    let _n_req_task = add_node("Request.task", 5, pkg_api, NodeKind::Method, NODE_FLAG_ABSTRACT, 0, 1, 1, "task", "Request.task", Some("fn task(&self)"), None);
+    let n_data_req = add_node("DataRequest", 5, pkg_api, NodeKind::Struct, NODE_FLAG_EXPORTED, 255, 2, 3, "DataRequest", "DataRequest", None, None);
+    let _n_data_task = add_node("DataRequest.task", 5, pkg_api, NodeKind::Method, NODE_FLAG_EXPORTED, 0, 3, 3, "task", "DataRequest.task", Some("fn task(&self)"), None);
+
+    // Dynamic boundary / type hierarchy fixture: PaymentGateway <- StripeGateway
+    let n_pay_gw = add_node("PaymentGateway", 5, pkg_api, NodeKind::Trait, NODE_FLAG_EXPORTED | NODE_FLAG_ABSTRACT, 255, 4, 4, "PaymentGateway", "PaymentGateway", None, None);
+    let n_stripe_gw = add_node("StripeGateway", 5, pkg_api, NodeKind::Struct, NODE_FLAG_EXPORTED, 255, 5, 6, "StripeGateway", "StripeGateway", None, None);
+
+    // 3-file cycle nodes
+    let n_ca = add_node("ca", 6, pkg_core, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 2, 2, "ca", "core::ca", None, None);
+    let n_cb = add_node("cb", 7, pkg_core, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 2, 2, "cb", "core::cb", None, None);
+    let n_cc = add_node("cc", 8, pkg_core, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 2, 2, "cc", "core::cc", None, None);
+
+    // Orphan file node
+    let _n_orphan_fn = add_node("completely_isolated_fn", 9, pkg_core, NodeKind::Function, 0, 0, 1, 1, "completely_isolated_fn", "core::completely_isolated_fn", None, None);
+
+    // Generated node
+    let _n_gen = add_node("generated_stub", 10, pkg_core, NodeKind::Function, NODE_FLAG_EXPORTED | NODE_FLAG_GENERATED, 0, 1, 1, "generated_stub", "proto::generated_stub", None, None);
+
+    // Test nodes
+    let n_test_login = add_node("test_login_flow", 11, pkg_auth, NodeKind::Function, NODE_FLAG_TEST, 0, 1, 2, "test_login_flow", "auth_test::test_login_flow", Some("fn test_login_flow()"), Some("#[test]"));
+    let n_test_verify = add_node("test_verify_password", 11, pkg_auth, NodeKind::Function, NODE_FLAG_TEST, 0, 3, 4, "test_verify_password", "auth_test::test_verify_password", Some("fn test_verify_password()"), Some("#[test]"));
+
+    // Guarded synthesized edge metadata
+    let meta_guard_id = db
+        .intern_edge_meta(&EdgeMetaRecord {
+            metadata_json: r#"{"when":"mfaEnabled","channel":"callback"}"#.to_string(),
+            synth_by: Some("callback".to_string()),
+            registered_at: Some(FileId(1)),
+        })
+        .unwrap();
+
+    let mut snap_edges: Vec<CsrEdgeInput> = Vec::new();
+    let mut add_edge = |src: NodeId,
+                        dst: NodeId,
+                        kind: EdgeKind,
+                        flags: EdgeFlags,
+                        line: u32,
+                        meta_id: Option<i64>| {
+        db.upsert_edge(&EdgeRow {
+            src,
+            dst,
+            kind,
+            callsite_line: line,
+            col: 0,
+            flags,
+            meta_id,
+        })
+        .unwrap();
+        snap_edges.push(CsrEdgeInput {
+            src,
+            dst,
+            kind,
+            flags,
+            callsite_line: line,
+        });
+    };
+
+    // Call flow: main -> login -> verify_password -[via:callback when:mfaEnabled]-> issue_jwt
+    add_edge(n_main, n_login, EdgeKind::Calls, EdgeFlags::NONE, 1, None);
+    add_edge(n_route_login, n_login, EdgeKind::Calls, EdgeFlags::NONE, 1, None);
+    add_edge(n_login, n_verify, EdgeKind::Calls, EdgeFlags::NONE, 3, None);
+    add_edge(
+        n_verify,
+        n_jwt,
+        EdgeKind::Calls,
+        EdgeFlags::SYNTHESIZED.union(EdgeFlags::GUARDED),
+        4,
+        Some(meta_guard_id),
+    );
+    add_edge(n_refresh, n_jwt, EdgeKind::Calls, EdgeFlags::NONE, 5, None);
+    add_edge(n_huge, n_jwt, EdgeKind::Calls, EdgeFlags::NONE, 80, None);
+    // Cross-tier HTTP call from client to route
+    add_edge(
+        n_client_login,
+        n_route_login,
+        EdgeKind::Calls,
+        EdgeFlags::CROSS_TIER,
+        2,
+        None,
+    );
+    // Dynamic dispatch edge from login -> PaymentGateway
+    add_edge(
+        n_login,
+        n_pay_gw,
+        EdgeKind::Calls,
+        EdgeFlags::DYNAMIC,
+        4,
+        None,
+    );
+    // Type hierarchy: DataRequest implements Request; StripeGateway implements PaymentGateway
+    add_edge(n_data_req, n_req_trait, EdgeKind::Implements, EdgeFlags::NONE, 3, None);
+    add_edge(n_stripe_gw, n_pay_gw, EdgeKind::Implements, EdgeFlags::NONE, 6, None);
+    // 3-file import cycle: cycle_a -> cycle_b -> cycle_c -> cycle_a
+    add_edge(n_ca, n_cb, EdgeKind::Imports, EdgeFlags::NONE, 1, None);
+    add_edge(n_cb, n_cc, EdgeKind::Imports, EdgeFlags::NONE, 1, None);
+    add_edge(n_cc, n_ca, EdgeKind::Imports, EdgeFlags::NONE, 1, None);
+    // Static test calls
+    add_edge(n_test_login, n_login, EdgeKind::Calls, EdgeFlags::NONE, 2, None);
+    add_edge(n_test_verify, n_verify, EdgeKind::Calls, EdgeFlags::NONE, 4, None);
+
+    // Persisted contracts (zero disk scans):
+    // 1. Matched HTTP contract (`POST /v1/login`)
+    db.insert_contract(&ContractRecord {
+        file_id: FileId(4),
+        contract_type: ContractKind::Http,
+        key: "POST /v1/login".to_string(),
+        role: ContractRole::Producer as u8,
+        seq_order: None,
+        line: 1,
+        pkg_id: pkg_api,
+        nid: Some(n_route_login),
+        confidence: 100,
+        flags: 0,
+        source_tag: Some("axum".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    db.insert_contract(&ContractRecord {
+        file_id: FileId(4),
+        contract_type: ContractKind::Http,
+        key: "POST /v1/login".to_string(),
+        role: ContractRole::Consumer as u8,
+        seq_order: None,
+        line: 2,
+        pkg_id: pkg_api,
+        nid: Some(n_client_login),
+        confidence: 95,
+        flags: 0,
+        source_tag: Some("fetch".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    // 2. Orphan HTTP route
+    db.insert_contract(&ContractRecord {
+        file_id: FileId(4),
+        contract_type: ContractKind::Http,
+        key: "GET /v1/unused-admin".to_string(),
+        role: ContractRole::Producer as u8,
+        seq_order: None,
+        line: 1,
+        pkg_id: pkg_api,
+        nid: None,
+        confidence: 100,
+        flags: 0,
+        source_tag: Some("axum".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    // 3. SQL table + ordered migrations causing Drift (DROP COLUMN while consumer exists)
+    db.insert_contract(&ContractRecord {
+        file_id: FileId(12),
+        contract_type: ContractKind::Table,
+        key: "users".to_string(),
+        role: ContractRole::Migration as u8,
+        seq_order: Some(1),
+        line: 1,
+        pkg_id: pkg_root,
+        nid: None,
+        confidence: 100,
+        flags: 0,
+        source_tag: Some("sql".to_string()),
+        meta_json: Some(r#"{"op":"create_table","columns":["id","legacy_token"]}"#.to_string()),
+    })
+    .unwrap();
+    db.insert_contract(&ContractRecord {
+        file_id: FileId(13),
+        contract_type: ContractKind::Table,
+        key: "users".to_string(),
+        role: ContractRole::Migration as u8,
+        seq_order: Some(2),
+        line: 1,
+        pkg_id: pkg_root,
+        nid: None,
+        confidence: 100,
+        flags: 0,
+        source_tag: Some("sql".to_string()),
+        meta_json: Some(r#"{"op":"drop_column","column":"legacy_token"}"#.to_string()),
+    })
+    .unwrap();
+    db.insert_contract(&ContractRecord {
+        file_id: FileId(4),
+        contract_type: ContractKind::Table,
+        key: "users".to_string(),
+        role: ContractRole::Consumer as u8,
+        seq_order: None,
+        line: 3,
+        pkg_id: pkg_api,
+        nid: Some(n_sql_query),
+        confidence: 95,
+        flags: 0,
+        source_tag: Some("sql-select".to_string()),
+        meta_json: Some(r#"{"columns":["legacy_token"]}"#.to_string()),
+    })
+    .unwrap();
+    // 4. Undefined env key consumer
+    db.insert_contract(&ContractRecord {
+        file_id: FileId(2),
+        contract_type: ContractKind::Env,
+        key: "STRIPE_WEBHOOK_SECRET".to_string(),
+        role: ContractRole::Consumer as u8,
+        seq_order: None,
+        line: 2,
+        pkg_id: pkg_auth,
+        nid: Some(n_jwt),
+        confidence: 95,
+        flags: 0,
+        source_tag: Some("env::var".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+
+    // Build immutable `graph.1.cg` + `current.manifest`
+    let snap_input = SnapshotBuildInput {
+        epoch: 7,
+        nonce: 99,
+        repo_fingerprint: [0xAB; 32],
+        base_commit_oid: [0x11; 20],
+        pkg_count: 4,
+        files: snap_files,
+        nodes: snap_nodes,
+        edges: snap_edges,
+        contracts: vec![ContractPostingInput {
+            contract_key: "POST /v1/login".to_string(),
+            nid: n_route_login,
+        }],
+        is_portable: false,
+    };
+    CgSnapshotBuilder::write_atomic(&snap_input, &snap_dir.join("graph.7.cg")).unwrap();
+    let manifest = CurrentManifest {
+        version_envelope: VersionEnvelope::current(),
+        repo_fingerprint: "ab".repeat(32),
+        base_commit_oid: "11".repeat(20),
+        epoch: 7,
+        nonce: 99,
+        delta_seq: 0,
+        db_wal_gen: 1,
+    };
+    manifest
+        .write_atomic(&pano_dir.join(CURRENT_MANIFEST_FILE))
+        .unwrap();
+
+    TestFixture { dir, nids }
+}
+
+fn write_file(root: &Path, rel: &str, content: &str) {
+    let full = root.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(full, content).unwrap();
+}
+
+// ============================================================================
+// 1. Selector Algebra Tests (All 14 Predicates + Operators + Span Diagnostics)
+// ============================================================================
+
+#[test]
+fn selector_parses_all_14_predicates_and_precedence() {
+    let cases = [
+        "sym:AuthService",
+        "pkg:auth",
+        "pkg:",
+        "file:packages/auth/**",
+        "kind:fn,method,route",
+        "diff:",
+        "diff:main..HEAD",
+        "dead:",
+        "dead:exported",
+        "orphans:",
+        "orphans:all",
+        "contract:http,sql,drift",
+        "test:",
+        "test:*_test.rs",
+        "observed:",
+        "observed:coverage",
+        "cycles:",
+        "impl:PaymentGateway",
+        "lit:\"RATE_LIMIT_EXCEEDED\"",
+        "gen:",
+        "billing-core",
+        "std::io::Error",
+        "(AuthService.login ~> issueJwt) & ~test:",
+        "diff:main..HEAD <-2 & test:",
+        "pkg:auth | pkg:api - test:",
+        "pkg:auth + pkg:api \\ test:",
+        "AuthService <->* and not gen:",
+    ];
+    for c in cases {
+        parse_selector(c).unwrap_or_else(|e| panic!("failed to parse `{c}`:\n{e}"));
+    }
+
+    // Precedence check: `a | b & c` => `a | (b & c)`
+    let ast = parse_selector("a | b & c").unwrap();
+    assert!(matches!(
+        ast,
+        SelectorExpr::Or { rhs, .. } if matches!(*rhs, SelectorExpr::And { .. })
+    ));
+
+    // Precedence check: `a <-2 ~> b` => `(a <-2) ~> b`
+    let flow_ast = parse_selector("a <-2 ~> b").unwrap();
+    assert!(matches!(
+        flow_ast,
+        SelectorExpr::Flow { from, .. }
+            if matches!(*from, SelectorExpr::Traverse { dir: TraversalDir::Callers, depth: 2, .. })
+    ));
+
+    // Shell-safe CLI modifiers match symbolic AST
+    let base = parse_selector("diff:main..HEAD").unwrap();
+    let cli_ast = base
+        .apply_cli_modifiers(Some(2), None, None, None, &["test:".to_string()])
+        .unwrap();
+    let sym_ast = parse_selector("diff:main..HEAD <-2 & test:").unwrap();
+    assert_eq!(cli_ast, sym_ast);
+}
+
+#[test]
+fn selector_reports_rustc_style_span_errors() {
+    // E101 unknown predicate with Levenshtein suggestion
+    let e101 = parse_selector("contrct:http & orphans:").unwrap_err();
+    assert_eq!(e101.code, "E101");
+    assert!(e101.message.contains("contract:"));
+    let formatted = e101.format_rustc();
+    assert!(formatted.contains("error[E101]"));
+    assert!(formatted.contains("^^^^^^^^"));
+
+    // E104 depth > 10
+    let e104 = parse_selector("AuthService <-99").unwrap_err();
+    assert_eq!(e104.code, "E104");
+    assert!(e104.span.0 < e104.span.1);
+
+    // E105 unclosed paren & unclosed quote
+    assert_eq!(parse_selector("(pkg:auth & test:").unwrap_err().code, "E105");
+    assert_eq!(parse_selector("lit:\"unterminated").unwrap_err().code, "E105");
+
+    // E102 missing required arg
+    assert_eq!(parse_selector("sym:").unwrap_err().code, "E102");
+
+    // E107 shell-consumed redirection hint
+    assert_eq!(parse_selector("<-2").unwrap_err().code, "E107");
+    assert_eq!(parse_selector("AuthService > 2").unwrap_err().code, "E107");
+}
+
+// ============================================================================
+// 2. Hybrid Ranking, PascalCase Overload Disambiguation, Literals & Test Penalty
+// ============================================================================
+
+#[test]
+fn hybrid_find_disambiguates_pascal_case_overloads_literals_and_test_penalty() {
+    let fx = build_rich_d1_fixture();
+    let engine = QueryEngine::open(fx.root()).unwrap();
+
+    // PascalCase overload bias: `DataRequest task` -> `DataRequest.task` #1 above `Request.task`!
+    let res = engine.find("DataRequest task", &FindOptions::default()).unwrap();
+    assert!(!res.matches.is_empty());
+    assert_eq!(
+        res.matches[0].detail.qualified_name, "DataRequest.task",
+        "expected DataRequest.task #1, got: {:?}",
+        res.matches.iter().map(|m| (&m.detail.qualified_name, m.score)).collect::<Vec<_>>()
+    );
+
+    // Error literal & env key lookup via `lit:` (`file_content_fts` + `contracts`)
+    let err_lit = engine
+        .find("lit:\"RATE_LIMIT_EXCEEDED\"", &FindOptions::default())
+        .unwrap();
+    assert!(!err_lit.literal_hits.is_empty());
+    assert!(err_lit
+        .literal_hits
+        .iter()
+        .any(|h| h.file_path.ends_with("service.rs")));
+
+    let env_lit = engine
+        .find("lit:\"STRIPE_WEBHOOK_SECRET\"", &FindOptions::default())
+        .unwrap();
+    assert!(!env_lit.literal_hits.is_empty());
+
+    // Test-isolation penalty: prod `verify_password` ranks strictly above `test_verify_password`
+    let prod_q = engine.find("verify_password", &FindOptions::default()).unwrap();
+    assert!(!prod_q.matches.is_empty());
+    assert!(!prod_q.matches[0].detail.is_test);
+    assert_eq!(prod_q.matches[0].detail.name, "verify_password");
+
+    // Explicit `test:` selector returns test symbols
+    let test_eval = engine
+        .eval_selector(&parse_selector("test: & pkg:auth").unwrap())
+        .unwrap();
+    assert!(test_eval.node_ids.contains(&fx.nids["test_login_flow"]));
+    assert!(!test_eval.node_ids.contains(&fx.nids["login"]));
+}
+
+// ============================================================================
+// 3. Guarded Flow, Dynamic Boundaries (`<=25 ms`), Blast, Map Cycles, Contracts
+// ============================================================================
+
+#[test]
+fn guarded_flow_dynamic_boundaries_blast_map_cycles_and_contracts() {
+    let fx = build_rich_d1_fixture();
+    let engine = QueryEngine::open(fx.root()).unwrap();
+
+    // Guarded flow: AuthService.login ~> issueJwt
+    let flow = engine
+        .flow("AuthService.login", "issueJwt", &FlowOptions::default())
+        .unwrap();
+    assert!(!flow.paths.is_empty(), "expected flow path from login to issueJwt");
+    let first = &flow.paths[0];
+    assert_eq!(first.nodes.len(), 3); // login -> verify_password -> issue_jwt
+    assert!(first.hops.iter().any(|h| {
+        h.via.as_deref() == Some("callback") && h.when_guard.as_deref() == Some("mfaEnabled")
+    }));
+
+    // Dynamic boundary slicing (`<=25 ms`): PaymentGateway -> StripeGateway
+    let boundaries = engine.demand_slice_boundaries(&[fx.nids["login"]], Duration::from_millis(25));
+    assert!(!boundaries.is_empty());
+    assert!(boundaries[0].elapsed_us <= 25_000);
+    let gw_bounds = engine.demand_slice_boundaries(&[fx.nids["PaymentGateway"]], Duration::from_millis(25));
+    assert!(!gw_bounds.is_empty());
+    assert!(gw_bounds[0]
+        .candidates
+        .iter()
+        .any(|c| c.name == "StripeGateway"));
+
+    // Type hierarchy (`implementations`)
+    let impls = engine.implementations("PaymentGateway").unwrap();
+    assert_eq!(impls.implementation_count, 1);
+    assert_eq!(impls.subtypes[0].name, "StripeGateway");
+
+    // Blast radius on `login`: direct callers (`main`, `post_login_route`), transitive (`call_login_client`), tests (`test_login_flow`)
+    let blast = engine.blast("AuthService.login", 2).unwrap();
+    assert!(blast.direct_callers.iter().any(|c| c.name == "main"));
+    assert!(blast.direct_callers.iter().any(|c| c.name == "post_login_route"));
+    assert!(blast.transitive_callers.iter().any(|c| c.name == "call_login_client"));
+    assert!(blast
+        .affected_tests
+        .iter()
+        .any(|t| t.test_name.contains("test_login_flow")));
+
+    // Blast on `post_login_route` surfaces cross-tier HTTP contract consumer!
+    let route_blast = engine.blast("post_login_route", 2).unwrap();
+    assert!(route_blast
+        .contract_consumers
+        .iter()
+        .any(|c| c.key == "POST /v1/login" && c.consumer_name.as_deref() == Some("api::call_login_client")));
+
+    // Map & Tarjan SCC circular import detector (`cycles:`)
+    let map = engine.map(None).unwrap();
+    assert_eq!(map.cycles.len(), 1, "expected exactly 1 3-file import cycle");
+    assert_eq!(
+        map.cycles[0].files,
+        vec![
+            "packages/core/src/cycle_a.rs",
+            "packages/core/src/cycle_b.rs",
+            "packages/core/src/cycle_c.rs",
+        ]
+    );
+    let cyc_eval = engine.eval_selector(&parse_selector("cycles:").unwrap()).unwrap();
+    assert_eq!(cyc_eval.file_ids.len(), 3);
+
+    // Persisted contracts (zero disk scans): matched HTTP, orphan HTTP, drifted SQL migration, undef Env
+    let all_c = engine.contracts(&ContractQuery::default()).unwrap();
+    assert_eq!(all_c.matched_count, 1);
+    assert_eq!(all_c.orphan_count, 1);
+    assert_eq!(all_c.drift_count, 1);
+    assert_eq!(all_c.undef_count, 1);
+
+    let drift_c = engine
+        .contracts(&ContractQuery {
+            statuses: vec![ContractStatus::Drift],
+            ..ContractQuery::default()
+        })
+        .unwrap();
+    assert_eq!(drift_c.groups.len(), 1);
+    assert_eq!(drift_c.groups[0].key, "users");
+    assert!(drift_c.groups[0].drift_reason.is_some());
+}
+
+// ============================================================================
+// 4. 4-Tier Body-First Knapsack, Callsite Slicing, Formats & `@seen` Dedup
+// ============================================================================
+
+#[test]
+fn knapsack_enforces_budget_body_first_slicing_formats_and_seen_dedup() {
+    let fx = build_rich_d1_fixture();
+    let engine = QueryEngine::open(fx.root()).unwrap();
+
+    // Query huge >120-line function + flow spine
+    let find_huge = engine
+        .find("huge_pipeline issueJwt", &FindOptions::default())
+        .unwrap();
+    let mut sess = SeenSession::new(engine.snapshot_epoch());
+
+    // Tree format (default 22K budget)
+    let out1 = pack_find_result(&engine, &find_huge, &KnapsackOptions::default(), Some(&mut sess));
+    assert!(out1.total_chars <= 22_000);
+    assert!(out1.bodies_included >= 1, "primary target body must always be included");
+    assert!(out1.bodies_sliced >= 1, "huge >120-line function must be callsite-sliced");
+    assert!(out1.text.contains("PATHS: @1="));
+    assert!(out1.text.contains("FLOW:"));
+    assert!(out1.text.contains("SRC:"));
+    assert!(out1.text.contains("CALLSITE_TARGET"), "callsite hunk must preserve matched callsite");
+    assert!(out1.text.contains("omitted — pano find"));
+
+    // Second call with same epoch compresses already-transmitted bodies into `@seen`!
+    let out2 = pack_find_result(&engine, &find_huge, &KnapsackOptions::default(), Some(&mut sess));
+    assert!(out2.bodies_seen_deduped >= 1);
+    assert!(out2.text.contains("@seen"));
+    assert!(out2.total_chars < out1.total_chars);
+
+    // Tight budget (2,000 chars) STILL obeys `<= max_chars` and preserves primary target body!
+    let tight_opts = KnapsackOptions {
+        max_chars: 2_000,
+        ..KnapsackOptions::default()
+    };
+    let out_tight = pack_find_result(&engine, &find_huge, &tight_opts, None);
+    assert!(out_tight.total_chars <= 2_000);
+    assert!(out_tight.bodies_included >= 1);
+
+    // Raw Markdown format (no `@1=` legend, fenced code blocks)
+    let raw_opts = KnapsackOptions {
+        format: WireFormat::Raw,
+        ..KnapsackOptions::default()
+    };
+    let out_raw = pack_find_result(&engine, &find_huge, &raw_opts, None);
+    assert!(!out_raw.text.contains("PATHS: @1="));
+    assert!(out_raw.text.contains("```"));
+
+    // TTY format emits OSC-8 hyperlinks and ANSI color escapes
+    let tty_opts = KnapsackOptions {
+        format: WireFormat::Tty,
+        tty: TtyStyle {
+            color: true,
+            osc8: true,
+        },
+        ..KnapsackOptions::default()
+    };
+    let out_tty = pack_find_result(&engine, &find_huge, &tty_opts, None);
+    assert!(out_tty.text.contains("\x1b]8;;file://"));
+    assert!(out_tty.text.contains("\x1b["));
+}
+
+// ============================================================================
+// 5. 18-Bucket Honest `dead_code` + Standalone `unreachable_files` (`orphans:`)
+// ============================================================================
+
+#[test]
+fn hygiene_18_bucket_dead_code_and_unreachable_orphan_files() {
+    let fx = build_rich_d1_fixture();
+    let engine = QueryEngine::open(fx.root()).unwrap();
+
+    // 18-bucket dead_code in default Private mode
+    let dead_priv = analyze_dead_code(&engine, DeadMode::Private);
+    assert_eq!(ExclusionBucket::COUNT, 18);
+    assert_eq!(dead_priv.exclusions.len(), 18);
+
+    let dead_names: Vec<&str> = dead_priv
+        .dead_symbols
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert!(dead_names.contains(&"dead_private_helper"));
+    assert!(dead_names.contains(&"completely_isolated_fn"));
+    // Honest exclusions: exported, main, route, tests, FFI, constructors, generated are NOT claimed dead!
+    assert!(!dead_names.contains(&"unused_exported_api"));
+    assert!(!dead_names.contains(&"main"));
+    assert!(!dead_names.contains(&"post_login_route"));
+    assert!(!dead_names.contains(&"test_login_flow"));
+    assert!(!dead_names.contains(&"ffi_export_hook"));
+    assert!(!dead_names.contains(&"new"));
+    assert!(!dead_names.contains(&"generated_stub"));
+
+    assert!(dead_priv.exclusions[&ExclusionBucket::ExportedPublicApi] >= 1);
+    assert!(dead_priv.exclusions[&ExclusionBucket::Tests] >= 2);
+    assert!(dead_priv.exclusions[&ExclusionBucket::FfiAndExternBindings] >= 1);
+    assert!(dead_priv.exclusions[&ExclusionBucket::ConstructorsAndDestructors] >= 1);
+    assert!(dead_priv.exclusions[&ExclusionBucket::GeneratedAndVendored] >= 1);
+
+    // `dead:exported` surfaces unused exported APIs
+    let dead_exp = analyze_dead_code(&engine, DeadMode::Exported);
+    assert!(dead_exp
+        .dead_symbols
+        .iter()
+        .any(|s| s.name == "unused_exported_api"));
+
+    // Standalone unreachable files (`orphans:`)
+    let orphans = find_unreachable_files(&engine, OrphanMode::Src);
+    let orphan_paths: Vec<&str> = orphans.orphans.iter().map(|o| o.path.as_str()).collect();
+    assert!(orphan_paths.contains(&"packages/core/src/orphan_dead.rs"));
+    assert!(!orphan_paths.contains(&"packages/auth/src/service.rs"));
+    assert!(!orphan_paths.contains(&"packages/auth/src/tokens.rs"));
+    assert!(!orphan_paths.contains(&"packages/auth/tests/auth_test.rs"));
+    assert!(!orphan_paths.contains(&"packages/core/src/generated/proto.pb.rs"));
+}
+
+// ============================================================================
+// 6. `<10 ms` Pre-Edit Virtual Blast Simulator (All 5 VirtualEdit Variants)
+// ============================================================================
+
+#[test]
+fn simulate_all_five_virtual_edits_under_10ms_without_disk_writes() {
+    let fx = build_rich_d1_fixture();
+    let engine = QueryEngine::open(fx.root()).unwrap();
+
+    // 1. Rename with collision + broken callers
+    let r_rename = simulate_edit(
+        &engine,
+        VirtualEdit::Rename {
+            symbol: "AuthService.login".to_string(),
+            new_name: "verify_password".to_string(),
+        },
+    )
+    .unwrap();
+    assert!(r_rename.is_breaking);
+    assert!(r_rename.elapsed_us < 10_000, "took {}us", r_rename.elapsed_us);
+    assert!(!r_rename.broken_callers.is_empty());
+    assert_eq!(r_rename.name_collisions.len(), 1);
+
+    // 2. Remove breaks callers + tests
+    let r_remove = simulate_edit(
+        &engine,
+        VirtualEdit::Remove {
+            symbol: "issueJwt".to_string(),
+        },
+    )
+    .unwrap();
+    assert!(r_remove.is_breaking);
+    assert!(r_remove.elapsed_us < 10_000);
+    assert!(r_remove
+        .broken_callers
+        .iter()
+        .any(|c| c.name == "refresh_session"));
+
+    // 3. ChangeSig arity mismatch breaks callers
+    let r_sig = simulate_edit(
+        &engine,
+        VirtualEdit::ChangeSig {
+            symbol: "issueJwt".to_string(),
+            new_sig: "pub fn issue_jwt(user: &str, ttl_secs: u64) -> String".to_string(),
+        },
+    )
+    .unwrap();
+    assert!(r_sig.is_breaking);
+    assert!(r_sig.elapsed_us < 10_000);
+    assert!(r_sig
+        .broken_callers
+        .iter()
+        .any(|c| c.severity == BreakSeverity::Breaking && c.reason.contains("arity change")));
+
+    // 4. DropColumn detects SQL consumer drift
+    let r_col = simulate_edit(
+        &engine,
+        VirtualEdit::DropColumn {
+            table: "users".to_string(),
+            column: "legacy_token".to_string(),
+        },
+    )
+    .unwrap();
+    assert!(r_col.is_breaking);
+    assert!(r_col.elapsed_us < 10_000);
+    assert!(r_col
+        .drifted_contracts
+        .iter()
+        .any(|d| d.consumer_file == "packages/api/src/routes.rs"));
+
+    // 5. ChangeRoute detects HTTP client consumer drift
+    let r_route = simulate_edit(
+        &engine,
+        VirtualEdit::ChangeRoute {
+            old_route: "POST /v1/login".to_string(),
+            new_route: "POST /v2/auth/login".to_string(),
+        },
+    )
+    .unwrap();
+    assert!(r_route.is_breaking);
+    assert!(r_route.elapsed_us < 10_000);
+    assert!(r_route
+        .drifted_contracts
+        .iter()
+        .any(|d| d.consumer_symbol.as_deref() == Some("api::call_login_client")));
+}
+
+// ============================================================================
+// 7. Passive Runtime/Test Coverage Importer (V8, Go, coverage.py, LCOV) + TIA
+// ============================================================================
+
+#[test]
+fn passive_coverage_ingestion_all_formats_and_tia() {
+    let fx = build_rich_d1_fixture();
+    let engine = QueryEngine::open(fx.root()).unwrap();
+    let rw_db = open_db_rw(&fx.db_path()).unwrap();
+
+    // 1. NODE_V8_COVERAGE JSON
+    let v8_json = r#"{
+        "result": [{
+            "scriptId": "1",
+            "url": "file:///packages/auth/src/tokens.rs",
+            "functions": [{
+                "functionName": "issue_jwt",
+                "ranges": [{ "startOffset": 0, "endOffset": 80, "count": 5 }]
+            }]
+        }]
+    }"#;
+    assert_eq!(detect_coverage_format(v8_json).unwrap(), CoverageFormat::NodeV8);
+    let rep_v8 = import_coverage_into_db(
+        &rw_db,
+        &engine,
+        v8_json,
+        CoverageFormat::Auto,
+        Some("test_login_flow"),
+    )
+    .unwrap();
+    assert_eq!(rep_v8.edges_written, 1);
+
+    // 2. Go -coverprofile
+    let go_cov = "mode: count\n\
+                  github.com/org/repo/packages/auth/src/tokens.rs:5.1,5.60 1 3\n";
+    assert_eq!(
+        detect_coverage_format(go_cov).unwrap(),
+        CoverageFormat::GoCoverProfile
+    );
+    let rep_go = import_coverage_into_db(
+        &rw_db,
+        &engine,
+        go_cov,
+        CoverageFormat::Auto,
+        Some("test_verify_password"),
+    )
+    .unwrap();
+    assert_eq!(rep_go.edges_written, 1);
+
+    // 3. coverage.py JSON
+    let py_cov = r#"{
+        "files": {
+            "packages/auth/src/service.rs": {
+                "executed_lines": [6, 7, 8]
+            }
+        }
+    }"#;
+    assert_eq!(
+        detect_coverage_format(py_cov).unwrap(),
+        CoverageFormat::CoveragePyJson
+    );
+    let rep_py = import_coverage_into_db(
+        &rw_db,
+        &engine,
+        py_cov,
+        CoverageFormat::Auto,
+        Some("test_verify_password"),
+    )
+    .unwrap();
+    assert_eq!(rep_py.edges_written, 1);
+
+    // 4. LCOV
+    let lcov = "TN:test_login_flow\n\
+                SF:packages/auth/src/huge.rs\n\
+                FN:1,huge_pipeline\n\
+                FNDA:2,huge_pipeline\n\
+                DA:80,2\n\
+                end_of_record\n";
+    assert_eq!(detect_coverage_format(lcov).unwrap(), CoverageFormat::Lcov);
+    let rep_lcov =
+        import_coverage_into_db(&rw_db, &engine, lcov, CoverageFormat::Auto, None).unwrap();
+    assert_eq!(rep_lcov.edges_written, 1);
+
+    drop(rw_db);
+
+    // Reopen QueryEngine and verify TIA + `observed:` selector + dead_code Bucket 11!
+    let engine2 = QueryEngine::open(fx.root()).unwrap();
+    let tia = tia_for_symbols(&engine2, &[fx.nids["issue_jwt"]], 1);
+    assert!(tia.observed_test_count >= 1);
+    assert!(tia.affected_tests.iter().any(|t| {
+        t.test_name.contains("test_login_flow")
+            && matches!(t.evidence, TestEvidence::Observed | TestEvidence::Both)
+    }));
+
+    let obs_eval = engine2
+        .eval_selector(&parse_selector("observed:coverage").unwrap())
+        .unwrap();
+    assert!(obs_eval.node_ids.contains(&fx.nids["issue_jwt"]));
+    assert!(obs_eval.node_ids.contains(&fx.nids["huge_pipeline"]));
+}
+
+// ============================================================================
+// 8. Strict Read-Only `0444`/`0555` Legacy `v18` `.codegraph/codegraph.db` Fallback
+// ============================================================================
+
+#[test]
+fn legacy_v18_read_only_0444_db_queries_with_zero_writes_and_identical_sha256() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let cg_dir = root.join(".codegraph");
+    fs::create_dir_all(&cg_dir).unwrap();
+    write_file(
+        root,
+        "src/app.ts",
+        "export function startApp() { return runWorker(); }\n\
+         export function runWorker() { return 42; }\n",
+    );
+    write_file(
+        root,
+        "src/app.test.ts",
+        "test('runs', () => { startApp(); });\n",
+    );
+
+    let db_path = cg_dir.join("codegraph.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
+             INSERT INTO schema_versions VALUES (18, 1000, 'v18 legacy');
+             CREATE TABLE files (
+                path TEXT PRIMARY KEY,
+                content_hash TEXT,
+                language TEXT,
+                size INTEGER,
+                modified_at INTEGER,
+                indexed_at INTEGER
+             );
+             CREATE TABLE nodes (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                qualified_name TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                language TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                start_column INTEGER DEFAULT 0,
+                end_column INTEGER DEFAULT 0,
+                docstring TEXT,
+                signature TEXT,
+                is_exported INTEGER DEFAULT 0,
+                is_async INTEGER DEFAULT 0,
+                is_static INTEGER DEFAULT 0
+             );
+             CREATE TABLE edges (
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                line INTEGER DEFAULT 0,
+                metadata TEXT
+             );
+             INSERT INTO files VALUES ('src/app.ts', 'h1', 'typescript', 90, 1000, 1000);
+             INSERT INTO files VALUES ('src/app.test.ts', 'h2', 'typescript', 40, 1000, 1000);
+             INSERT INTO nodes VALUES ('n1', 'function', 'startApp', 'startApp', 'src/app.ts', 'typescript', 1, 1, 0, 0, NULL, 'function startApp()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n2', 'function', 'runWorker', 'runWorker', 'src/app.ts', 'typescript', 2, 2, 0, 0, NULL, 'function runWorker()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n3', 'function', 'test_runs', 'test_runs', 'src/app.test.ts', 'typescript', 1, 1, 0, 0, NULL, 'function test_runs()', 0, 0, 0);
+             INSERT INTO edges VALUES ('n1', 'n2', 'calls', 1, NULL);
+             INSERT INTO edges VALUES ('n3', 'n1', 'calls', 1, NULL);",
+        )
+        .unwrap();
+    }
+
+    let sha_before = sha256_file(&db_path);
+
+    // Lock DB file to 0444 and `.codegraph/` directory to 0555!
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&cg_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let engine = QueryEngine::open(root).expect("must open 0444 legacy v18 RO");
+    assert!(engine.is_legacy_v18());
+    assert!(engine.is_read_only());
+    assert_eq!(engine.legacy_schema_version(), Some(18));
+
+    // Verify find, flow, blast, map, hygiene, knapsack, and simulate all work over RO legacy v18!
+    let found = engine.find("startApp", &FindOptions::default()).unwrap();
+    assert_eq!(found.matches.len(), 1);
+    assert_eq!(found.matches[0].detail.name, "startApp");
+
+    let flow = engine
+        .flow("startApp", "runWorker", &FlowOptions::default())
+        .unwrap();
+    assert_eq!(flow.paths.len(), 1);
+
+    let blast = engine.blast("runWorker", 2).unwrap();
+    assert!(blast.direct_callers.iter().any(|c| c.name == "startApp"));
+    assert!(blast
+        .affected_tests
+        .iter()
+        .any(|t| t.test_name == "test_runs"));
+
+    let map = engine.map(None).unwrap();
+    assert_eq!(map.files.len(), 2);
+
+    let packed = pack_find_result(&engine, &found, &KnapsackOptions::default(), None);
+    assert!(packed.text.contains("startApp"));
+    assert!(packed.bodies_included >= 1);
+
+    let sim = simulate_edit(
+        &engine,
+        VirtualEdit::Remove {
+            symbol: "runWorker".to_string(),
+        },
+    )
+    .unwrap();
+    assert!(sim.is_breaking);
+    assert!(sim.elapsed_us < 10_000);
+
+    // Restore permissions for TempDir cleanup AFTER verifying SHA-256 & zero sidecar files!
+    assert!(!cg_dir.join("codegraph.db-wal").exists());
+    assert!(!cg_dir.join("codegraph.db-shm").exists());
+    let sha_after = sha256_file(&db_path);
+    assert_eq!(sha_before, sha_after, "legacy v18 DB SHA-256 must be unchanged");
+
+    fs::set_permissions(&cg_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+fn sha256_file(path: &Path) -> [u8; 32] {
+    let bytes = fs::read(path).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
+}
+
+// ============================================================================
+// 9. End-to-End Evaluation of All Remaining Selector Predicates & Operators
+// ============================================================================
+
+#[test]
+fn selector_evaluator_executes_all_14_predicates_and_set_operators() {
+    let fx = build_rich_d1_fixture();
+    let engine = QueryEngine::open(fx.root()).unwrap();
+
+    // `kind:route`
+    let routes = engine
+        .eval_selector(&parse_selector("kind:route").unwrap())
+        .unwrap();
+    assert_eq!(routes.node_ids, vec![fx.nids["post_login_route"]]);
+
+    // `file:packages/auth/src/tokens.rs`
+    let file_nodes = engine
+        .eval_selector(&parse_selector("file:packages/auth/src/tokens.rs").unwrap())
+        .unwrap();
+    assert!(file_nodes.node_ids.contains(&fx.nids["issue_jwt"]));
+    assert!(file_nodes.node_ids.contains(&fx.nids["refresh_session"]));
+
+    // `gen:` and `~gen:`
+    let gen_nodes = engine
+        .eval_selector(&parse_selector("gen:").unwrap())
+        .unwrap();
+    assert_eq!(gen_nodes.node_ids, vec![fx.nids["generated_stub"]]);
+    let non_gen = engine
+        .eval_selector(&parse_selector("pkg:core & ~gen:").unwrap())
+        .unwrap();
+    assert!(!non_gen.node_ids.contains(&fx.nids["generated_stub"]));
+    assert!(non_gen.node_ids.contains(&fx.nids["ca"]));
+
+    // Set difference (` - ` and `\`) + union (`|` and `+`)
+    let diff_set = engine
+        .eval_selector(&parse_selector("(pkg:auth | pkg:api) - test:").unwrap())
+        .unwrap();
+    assert!(diff_set.node_ids.contains(&fx.nids["login"]));
+    assert!(diff_set.node_ids.contains(&fx.nids["post_login_route"]));
+    assert!(!diff_set.node_ids.contains(&fx.nids["test_login_flow"]));
+
+    // Traversal operators: `<-1`, `->1`, `<->1`, `~>`
+    let callers = engine
+        .eval_selector(&parse_selector("sym:issue_jwt <-1").unwrap())
+        .unwrap();
+    assert!(callers.node_ids.contains(&fx.nids["verify_password"]));
+    assert!(callers.node_ids.contains(&fx.nids["refresh_session"]));
+
+    let callees = engine
+        .eval_selector(&parse_selector("sym:login ->1").unwrap())
+        .unwrap();
+    assert!(callees.node_ids.contains(&fx.nids["verify_password"]));
+
+    let flow_eval = engine
+        .eval_selector(&parse_selector("AuthService.login ~> issueJwt").unwrap())
+        .unwrap();
+    assert_eq!(flow_eval.flows.len(), 1);
+    assert!(flow_eval.node_ids.contains(&fx.nids["verify_password"]));
+
+    // `impl:PaymentGateway`
+    let impl_eval = engine
+        .eval_selector(&parse_selector("impl:PaymentGateway").unwrap())
+        .unwrap();
+    assert_eq!(impl_eval.node_ids, vec![fx.nids["StripeGateway"]]);
+
+    // `dead:`, `orphans:`, `contract:http,drift`, `diff:` (W201 empty working tree warning)
+    let dead_eval = engine
+        .eval_selector(&parse_selector("dead:").unwrap())
+        .unwrap();
+    assert!(dead_eval.dead_code.is_some());
+    assert!(dead_eval.node_ids.contains(&fx.nids["dead_private_helper"]));
+
+    let orphan_eval = engine
+        .eval_selector(&parse_selector("orphans:").unwrap())
+        .unwrap();
+    assert!(orphan_eval.orphans.is_some());
+    assert!(orphan_eval.node_ids.contains(&fx.nids["completely_isolated_fn"]));
+
+    let contract_eval = engine
+        .eval_selector(&parse_selector("contract:sql,drift").unwrap())
+        .unwrap();
+    assert!(contract_eval.contracts.as_ref().is_some_and(|r| r.drift_count == 1));
+
+    let diff_empty = engine
+        .eval_selector(&parse_selector("diff:").unwrap())
+        .unwrap();
+    assert!(diff_empty.warnings.iter().any(|w| w.contains("W201")));
+}

@@ -72,6 +72,8 @@ pub struct IndexOptions {
     pub portable_compression_level: i32,
     /// Optional explicit dependency names to activate framework packs.
     pub extra_deps: Vec<String>,
+    /// Optional explicit commit SHA override (`pano index --commit <sha>`).
+    pub commit_oid_override: Option<String>,
 }
 
 impl Default for IndexOptions {
@@ -80,6 +82,7 @@ impl Default for IndexOptions {
             portable_out: None,
             portable_compression_level: 3,
             extra_deps: Vec::new(),
+            commit_oid_override: None,
         }
     }
 }
@@ -362,7 +365,12 @@ pub fn index_project(
     let now_secs = unix_timestamp_secs();
 
     let repo_fp_hex = discovery.repo_fingerprint_hex();
-    let commit_oid_str = discovery.head_oid.clone().unwrap_or_default();
+    let commit_oid_str = opts
+        .commit_oid_override
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| discovery.head_oid.clone())
+        .unwrap_or_default();
     let commit_oid_20 = parse_commit_oid_20(&commit_oid_str);
     let nonce = derive_snapshot_nonce(new_epoch, &discovery.repo_fingerprint, &ignore_fp);
 
@@ -536,6 +544,7 @@ pub fn sync_project(
                 portable_out: None,
                 portable_compression_level: 3,
                 extra_deps: opts.extra_deps.clone(),
+                commit_oid_override: None,
             },
         )?;
         return Ok(SyncReport {

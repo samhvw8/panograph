@@ -1,13 +1,15 @@
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::Value;
 use tempfile::TempDir;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 fn pano_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_pano"))
@@ -638,7 +640,7 @@ fn cli_config_show_hard_daemon_opt_outs_always_win() {
 }
 
 #[test]
-fn cli_help_grammar_and_phase_stubs_return_exit_code_2() {
+fn cli_help_grammar_and_bare_piped_invocation() {
     let help = pano_bin().arg("--help").output().unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8_lossy(&help.stdout);
@@ -651,30 +653,29 @@ fn cli_help_grammar_and_phase_stubs_return_exit_code_2() {
             "`pano --help` missing expected subcommand `{sub}`"
         );
     }
+    // Hidden `hook` subcommand must NOT appear in visible `--help`.
+    assert!(
+        !help_text.lines().any(|l| l.trim_start().starts_with("hook ")),
+        "`hook` subcommand must stay hidden from `--help`: {help_text}"
+    );
 
-    for (cmd, phase) in [
-        ("find", "Phase 1"),
-        ("blast", "Phase 1"),
-        ("map", "Phase 1"),
-        ("viz", "Phase 1"),
-        ("tui", "Phase 1"),
-        ("setup", "Phase 1"),
-        ("mcp", "Phase 2"),
-        ("daemon", "Phase 2"),
-        ("publish", "Phase 2"),
-    ] {
-        let out = pano_bin().args([cmd, "--example-arg"]).output().unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "`pano {cmd}` should exit with code 2"
-        );
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            stderr.contains(phase),
-            "`pano {cmd}` stderr should mention {phase}, got: {stderr}"
-        );
-    }
+    // Bare piped `pano` (non-TTY stdin/stdout) prints concise help and exits 0.
+    let bare = pano_bin()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        bare.status.success(),
+        "bare piped `pano` must exit 0, got {:?}",
+        bare.status
+    );
+    let bare_out = String::from_utf8_lossy(&bare.stdout);
+    assert!(
+        bare_out.contains("Usage: pano"),
+        "bare piped `pano` should print usage help, got: {bare_out}"
+    );
 }
 
 #[test]
@@ -1224,5 +1225,974 @@ fn cli_index_and_sync_linked_git_worktree_uses_bit31_overlay_without_mutating_ma
     assert_eq!(
         sha256_hex(&fs::read(&main_db_path).unwrap()),
         db_sha_before
+    );
+}
+
+fn create_rich_phase2_fixture(repo: &Path) {
+    fs::create_dir_all(repo.join("src/api")).unwrap();
+    fs::create_dir_all(repo.join("src/domain")).unwrap();
+    fs::create_dir_all(repo.join("tests")).unwrap();
+
+    fs::write(
+        repo.join("package.json"),
+        r#"{ "name": "phase2-demo", "version": "1.0.0", "dependencies": { "express": "^4.19.0" } }"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/domain/pricing.ts"),
+        r#"export interface DiscountPolicy {
+    apply(amount: number): number;
+}
+
+export class SeasonalDiscount implements DiscountPolicy {
+    apply(amount: number): number {
+        return computeDiscount(amount);
+    }
+}
+
+export function computeDiscount(amount: number): number {
+    return amount > 100 ? amount * 0.9 : amount;
+}
+
+function unusedInternalHelper(): number {
+    return 42;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/domain/service.ts"),
+        r#"import { computeDiscount } from './pricing';
+
+export function processOrder(total: number): number {
+    return computeDiscount(total);
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/api/server.ts"),
+        r#"import express from 'express';
+import { processOrder } from '../domain/service';
+
+const app = express();
+app.post('/api/orders', (req: any, res: any) => {
+    const net = processOrder(req.body.total);
+    res.json({ net });
+});
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("src/api/client.ts"),
+        r#"export async function submitOrder(total: number): Promise<Response> {
+    return fetch('/api/orders', { method: 'POST', body: JSON.stringify({ total }) });
+}
+"#,
+    )
+    .unwrap();
+
+    // Intentional 2-file import cycle + standalone orphan file.
+    fs::write(
+        repo.join("src/domain/cyc_a.ts"),
+        "import { cycB } from './cyc_b';\nexport function cycA(): number { return cycB(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/domain/cyc_b.ts"),
+        "import { cycA } from './cyc_a';\nexport function cycB(): number { return cycA(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/domain/orphan_module.ts"),
+        "export function orphanFn(): string { return 'alone'; }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("tests/pricing.test.ts"),
+        r#"import { processOrder } from '../src/domain/service';
+
+export function testProcessOrder(): void {
+    const out = processOrder(200);
+    if (out !== 180) throw new Error('bad discount');
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn cli_find_blast_check_map_viz_full_surface_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    create_rich_phase2_fixture(&repo);
+
+    // 1. Index fixture repo.
+    let idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "index", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+
+    // 2. `pano find <sym>` in compact tree (`@1=`), `--format raw`, and `--json`.
+    let find_tree = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "find", "computeDiscount"])
+        .output()
+        .unwrap();
+    assert!(
+        find_tree.status.success(),
+        "find tree failed: {}",
+        String::from_utf8_lossy(&find_tree.stderr)
+    );
+    let tree_out = String::from_utf8_lossy(&find_tree.stdout);
+    assert!(
+        tree_out.contains("@1=") && tree_out.contains("computeDiscount"),
+        "expected compact tree `@1=` legend & body, got:\n{tree_out}"
+    );
+
+    let find_raw = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "--format",
+            "raw",
+            "find",
+            "computeDiscount",
+        ])
+        .output()
+        .unwrap();
+    assert!(find_raw.status.success());
+    let raw_out = String::from_utf8_lossy(&find_raw.stdout);
+    assert!(
+        raw_out.contains("src/domain/pricing.ts") && raw_out.contains("```"),
+        "expected raw markdown with full path & code fence, got:\n{raw_out}"
+    );
+
+    let find_json = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "find",
+            "computeDiscount",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(find_json.status.success());
+    let find_v: Value = serde_json::from_slice(&find_json.stdout).unwrap();
+    assert_eq!(find_v["schema_version"], "pano.v1");
+    assert_eq!(find_v["command"], "find");
+    assert!(
+        find_v["data"]["result"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["detail"]["name"] == "computeDiscount")
+    );
+
+    // 3. Selector algebra `pano find "processOrder ->1"`.
+    let find_sel = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "find",
+            "processOrder ->1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        find_sel.status.success(),
+        "selector find failed: {}",
+        String::from_utf8_lossy(&find_sel.stderr)
+    );
+    let sel_v: Value = serde_json::from_slice(&find_sel.stdout).unwrap();
+    assert_eq!(sel_v["schema_version"], "pano.v1");
+    assert!(
+        !sel_v["data"]["result"]["matches"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "selector `processOrder ->1` should return matches"
+    );
+
+    // 4. `pano blast computeDiscount --sim remove --tests --json`.
+    let blast = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "blast",
+            "computeDiscount",
+            "--sim",
+            "remove",
+            "--tests",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        blast.status.success(),
+        "blast failed: {}",
+        String::from_utf8_lossy(&blast.stderr)
+    );
+    let blast_v: Value = serde_json::from_slice(&blast.stdout).unwrap();
+    assert_eq!(blast_v["command"], "blast");
+    assert_eq!(blast_v["data"]["simulation"]["is_breaking"], true);
+    assert!(
+        !blast_v["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "removing computeDiscount should break callers"
+    );
+    assert!(blast_v["data"]["tia"].is_object());
+
+    // 5. Combined `pano check --dead --orphans --contracts --cycles --impl DiscountPolicy --json`.
+    let check = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "check",
+            "--dead",
+            "--orphans",
+            "--contracts",
+            "--cycles",
+            "--impl",
+            "DiscountPolicy",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "check failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let check_v: Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check_v["command"], "check");
+    assert!(check_v["data"]["dead"]["dead_symbols"].is_array());
+    assert!(check_v["data"]["orphans"]["orphans"].is_array());
+    assert!(check_v["data"]["contracts"]["groups"].is_array());
+    assert!(
+        !check_v["data"]["cycles"].as_array().unwrap().is_empty(),
+        "expected cyc_a <-> cyc_b Tarjan SCC cycle"
+    );
+    assert!(
+        check_v["data"]["implementations"]["subtypes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "SeasonalDiscount"),
+        "expected SeasonalDiscount implementing DiscountPolicy: {}",
+        check_v["data"]["implementations"]
+    );
+
+    // 6. `pano map --json`.
+    let map = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "map", "--json"])
+        .output()
+        .unwrap();
+    assert!(map.status.success());
+    let map_v: Value = serde_json::from_slice(&map.stdout).unwrap();
+    assert_eq!(map_v["command"], "map");
+    assert!(!map_v["data"]["files"].as_array().unwrap().is_empty());
+    assert!(!map_v["data"]["cycles"].as_array().unwrap().is_empty());
+
+    // 7. `pano viz --out graph.svg`, `--out graph.html`, and `--inline`.
+    let svg_path = tmp.path().join("graph.svg");
+    let html_path = tmp.path().join("graph.html");
+
+    let viz_svg = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "viz",
+            "computeDiscount",
+            "--out",
+            svg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        viz_svg.status.success(),
+        "viz svg failed: {}",
+        String::from_utf8_lossy(&viz_svg.stderr)
+    );
+    let svg_content = fs::read_to_string(&svg_path).unwrap();
+    assert!(svg_content.contains("<svg") && svg_content.contains("</svg>"));
+
+    let viz_html = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "viz",
+            "--mode",
+            "flow",
+            "--out",
+            html_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        viz_html.status.success(),
+        "viz html failed: {}",
+        String::from_utf8_lossy(&viz_html.stderr)
+    );
+    let html_content = fs::read_to_string(&html_path).unwrap();
+    assert!(
+        html_content.contains("<html") && html_content.contains("<svg"),
+        "expected self-contained HTML with embedded SVG"
+    );
+
+    let viz_inline = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "viz", "--inline"])
+        .output()
+        .unwrap();
+    assert!(
+        viz_inline.status.success(),
+        "viz inline failed: {}",
+        String::from_utf8_lossy(&viz_inline.stderr)
+    );
+    assert!(!viz_inline.stdout.is_empty());
+}
+
+#[test]
+fn cli_setup_dry_run_hordo_symlink_protection_and_non_clobber_ignore() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("fake_home");
+    fs::create_dir_all(fake_home.join(".config/panograph")).unwrap();
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::create_dir_all(fake_home.join(".hordo/profiles/default/claude")).unwrap();
+
+    // Existing custom user ignore file (must NEVER be clobbered!).
+    let custom_ignore = "# custom user rule\nmy_secret_dir/\n";
+    let ignore_path = fake_home.join(".config/panograph/ignore");
+    fs::write(&ignore_path, custom_ignore).unwrap();
+
+    // Hordo-managed symlink at `.claude/settings.json` (must NEVER be clobbered!).
+    let hordo_target = fake_home.join(".hordo/profiles/default/claude/settings.json");
+    let hordo_payload = "{\"managed_by\": \"hordo\"}\n";
+    fs::write(&hordo_target, hordo_payload).unwrap();
+    let claude_settings = fake_home.join(".claude/settings.json");
+    #[cfg(unix)]
+    symlink(&hordo_target, &claude_settings).unwrap();
+
+    // 1. `--dry-run` must write ZERO files while reporting exact planned actions.
+    let dry = pano_bin()
+        .args([
+            "setup",
+            "--harness",
+            "all",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "setup dry-run failed: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_v: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_v["command"], "setup");
+    assert_eq!(dry_v["data"]["dry_run"], true);
+    assert!(!fake_home.join(".config/panograph/config.toml").exists());
+    assert!(!fake_home.join(".claude.json").exists());
+
+    let actions = dry_v["data"]["actions"].as_array().unwrap();
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["component"] == "global_ignore" && a["status"] == "kept_existing"),
+        "existing global ignore must be kept_existing: {actions:?}"
+    );
+    #[cfg(unix)]
+    assert!(
+        actions
+            .iter()
+            .any(|a| a["harness"] == "claude"
+                && a["component"] == "hook"
+                && a["status"] == "skipped_hordo_symlink"),
+        "hordo symlink must be skipped_hordo_symlink: {actions:?}"
+    );
+
+    // 2. Real setup run inside isolated fake_home writes all non-hordo configs cleanly.
+    let apply = pano_bin()
+        .args([
+            "setup",
+            "--harness",
+            "all",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "setup apply failed: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    // Non-clobber check on global ignore:
+    assert_eq!(fs::read_to_string(&ignore_path).unwrap(), custom_ignore);
+    // Starter config.toml created with schema_version = 1:
+    let cfg_raw = fs::read_to_string(fake_home.join(".config/panograph/config.toml")).unwrap();
+    assert!(cfg_raw.contains("schema_version = 1"));
+    // Hordo symlink and its target remain completely untouched:
+    #[cfg(unix)]
+    {
+        assert!(
+            fs::symlink_metadata(&claude_settings)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&hordo_target).unwrap(), hordo_payload);
+    }
+    // All 6 harnesses configured cleanly in isolated fake_home:
+    assert!(fake_home.join(".claude.json").is_file());
+    assert!(fake_home.join(".gemini/antigravity/mcp_config.json").is_file());
+    assert!(fake_home.join(".codex/config.toml").is_file());
+    assert!(fake_home.join(".omp/agent/mcp.json").is_file());
+    assert!(fake_home.join(".config/opencode/opencode.jsonc").is_file());
+    assert!(fake_home.join(".pi/agent/mcp.json").is_file());
+}
+
+#[test]
+fn cli_hook_claude_agy_invocation_gate_and_failure_safety() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let unindexed = tmp.path().join("unindexed");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&unindexed).unwrap();
+    create_rich_phase2_fixture(&repo);
+
+    let idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "index"])
+        .output()
+        .unwrap();
+    assert!(idx.status.success());
+
+    let run_hook_with_stdin = |harness: &str, stdin_payload: &str, extra_env: Option<(&str, &str)>| {
+        let mut cmd = pano_bin();
+        cmd.env("HOME", &fake_home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("PANO_NO_HOOK")
+            .args(["hook", "--harness", harness, "--deadline-ms", "50"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some((k, v)) = extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_payload.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Claude hook returns <= 1.5 KB JSON with `hookSpecificOutput.additionalContext`.
+    let claude_payload = serde_json::json!({
+        "prompt": "How does computeDiscount work with processOrder?",
+        "cwd": repo.to_str().unwrap()
+    })
+    .to_string();
+    let claude_out = run_hook_with_stdin("claude", &claude_payload, None);
+    assert!(claude_out.status.success());
+    assert!(
+        claude_out.stdout.len() <= 1536,
+        "claude hook output exceeded 1.5 KB: {} bytes",
+        claude_out.stdout.len()
+    );
+    let claude_v: Value = serde_json::from_slice(&claude_out.stdout).unwrap();
+    let ctx = claude_v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        ctx.contains("computeDiscount"),
+        "expected computeDiscount in claude hook context: {ctx}"
+    );
+
+    // 2. Agy hook with `invocationNum: 0` returns protojson `injectSteps` <= 1.5 KB.
+    let agy_turn0 = serde_json::json!({
+        "invocationNum": 0,
+        "prompt": "Inspect computeDiscount callers",
+        "cwd": repo.to_str().unwrap()
+    })
+    .to_string();
+    let agy_out0 = run_hook_with_stdin("agy", &agy_turn0, None);
+    assert!(agy_out0.status.success());
+    assert!(
+        agy_out0.stdout.len() <= 1536,
+        "agy hook output exceeded 1.5 KB: {} bytes",
+        agy_out0.stdout.len()
+    );
+    let agy_v: Value = serde_json::from_slice(&agy_out0.stdout).unwrap();
+    let step_text = agy_v["injectSteps"][0]["text"].as_str().unwrap();
+    assert!(
+        step_text.contains("computeDiscount"),
+        "expected computeDiscount in agy injectSteps: {step_text}"
+    );
+
+    // 3. Agy hook with `invocationNum: 1` skips silently (exit 0, empty stdout).
+    let agy_turn1 = serde_json::json!({
+        "invocationNum": 1,
+        "prompt": "Inspect computeDiscount callers",
+        "cwd": repo.to_str().unwrap()
+    })
+    .to_string();
+    let agy_out1 = run_hook_with_stdin("agy", &agy_turn1, None);
+    assert!(agy_out1.status.success());
+    assert!(
+        agy_out1.stdout.is_empty(),
+        "agy invocationNum=1 must emit zero stdout, got: {}",
+        String::from_utf8_lossy(&agy_out1.stdout)
+    );
+
+    // 4. Failure-safe invariants: unindexed repo, malformed JSON, PANO_NO_HOOK=1 -> exit 0, empty stdout.
+    let unindexed_payload = serde_json::json!({
+        "prompt": "Inspect computeDiscount",
+        "cwd": unindexed.to_str().unwrap()
+    })
+    .to_string();
+    let unidx_out = run_hook_with_stdin("claude", &unindexed_payload, None);
+    assert!(unidx_out.status.success());
+    assert!(unidx_out.stdout.is_empty());
+
+    let bad_json_out = run_hook_with_stdin("claude", "{not-valid-json", None);
+    assert!(bad_json_out.status.success());
+    assert!(bad_json_out.stdout.is_empty());
+
+    let disabled_out = run_hook_with_stdin("claude", &claude_payload, Some(("PANO_NO_HOOK", "1")));
+    assert!(disabled_out.status.success());
+    assert!(disabled_out.stdout.is_empty());
+}
+
+#[test]
+fn cli_mcp_stdio_real_binary_jsonrpc_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    create_rich_phase2_fixture(&repo);
+
+    let idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "index"])
+        .output()
+        .unwrap();
+    assert!(idx.status.success());
+
+    let mut child = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    let send_recv = |stdin: &mut std::process::ChildStdin,
+                     reader: &mut BufReader<std::process::ChildStdout>,
+                     req: Value|
+     -> Value {
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.flush().unwrap();
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).unwrap();
+        serde_json::from_str(&resp_line).unwrap_or_else(|e| {
+            panic!("invalid JSON-RPC response `{resp_line}`: {e}");
+        })
+    };
+
+    // 1. `initialize`
+    let init_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "cli-e2e", "version": "1.0" }
+            }
+        }),
+    );
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(init_resp["result"]["serverInfo"]["name"], "panograph");
+
+    // 2. `tools/list` -> exactly 3 tools (`pano_query`, `pano_impact`, `pano_audit`)
+    let list_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 3, "expected exactly 3 MCP tools: {tools:?}");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["pano_query", "pano_impact", "pano_audit"]);
+
+    // 3. `tools/call` `pano_query`
+    let call_resp = send_recv(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "pano_query",
+                "arguments": { "query": "computeDiscount" }
+            }
+        }),
+    );
+    assert_ne!(call_resp["result"]["isError"], true);
+    let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("computeDiscount"),
+        "expected computeDiscount in pano_query output: {text}"
+    );
+
+    // Close stdin -> clean EOF exit 0.
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "mcp stdio should exit 0 on EOF, got {status:?}");
+}
+
+#[test]
+fn cli_mcp_sse_publish_remote_find_and_sigterm_port_file_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let empty_cwd = tmp.path().join("empty_client_dir");
+    let snap_dir = tmp.path().join("snapshots");
+    let port_file = tmp.path().join("pano-mcp.port");
+    let bundle_path = tmp.path().join("portable.tar.zst");
+    let commit_sha = "deadbeef0123456789abcdef0123456789abcdef";
+    let token = "e2e-secret-token-42";
+
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&empty_cwd).unwrap();
+    fs::create_dir_all(&snap_dir).unwrap();
+    create_rich_phase2_fixture(&repo);
+
+    // 1. Index repo & export portable `.tar.zst` with explicit `--commit`.
+    let idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "index",
+            "--portable",
+            "--commit",
+            commit_sha,
+            "--out",
+            bundle_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "portable index failed: {}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+    assert!(bundle_path.is_file());
+
+    // 2. Spawn live `pano mcp --sse --listen 127.0.0.1:0 --port-file <tmp>`.
+    let mut server = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "mcp",
+            "--sse",
+            "--listen",
+            "127.0.0.1:0",
+            "--port-file",
+            port_file.to_str().unwrap(),
+            "--snapshot-dir",
+            snap_dir.to_str().unwrap(),
+            "--token",
+            token,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Poll until port-file is written (up to 5s).
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let port: u16 = loop {
+        if let Ok(raw) = fs::read_to_string(&port_file) {
+            if let Ok(p) = raw.trim().parse::<u16>() {
+                if p > 0 {
+                    break p;
+                }
+            }
+        }
+        if let Ok(Some(exited)) = server.try_wait() {
+            let out = server.wait_with_output().unwrap();
+            panic!(
+                "pano mcp --sse exited prematurely ({exited}): stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for port-file {}",
+            port_file.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    let remote_url = format!("http://127.0.0.1:{port}");
+
+    // 3. `pano publish` real portable `.tar.zst` bundle to the live server.
+    let pub_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "publish",
+            bundle_path.to_str().unwrap(),
+            "--remote",
+            &remote_url,
+            "--repo",
+            "phase2-demo",
+            "--commit",
+            commit_sha,
+            "--token",
+            token,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pub_out.status.success(),
+        "pano publish failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pub_out.stdout),
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    let pub_v: Value = serde_json::from_slice(&pub_out.stdout).unwrap();
+    assert_eq!(pub_v["command"], "publish");
+    assert_eq!(pub_v["data"]["repo"], "phase2-demo");
+    assert_eq!(pub_v["data"]["commit"], commit_sha);
+    assert!(pub_v["data"]["bytes"].as_u64().unwrap() > 0);
+
+    // 4. `pano find --remote ... --remote-mode remote-only` from an unindexed client directory!
+    let rem_find = pano_bin()
+        .current_dir(&empty_cwd)
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "find",
+            "computeDiscount",
+            "--remote",
+            &remote_url,
+            "--remote-mode",
+            "remote-only",
+            "--token",
+            token,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rem_find.status.success(),
+        "remote-only find failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rem_find.stdout),
+        String::from_utf8_lossy(&rem_find.stderr)
+    );
+    let rem_text = String::from_utf8_lossy(&rem_find.stdout);
+    assert!(
+        rem_text.contains("computeDiscount"),
+        "expected computeDiscount in remote-only response: {rem_text}"
+    );
+
+    // 5. Send `SIGTERM` -> verify clean exit 0 & `--port-file` removed!
+    #[cfg(unix)]
+    {
+        let pid = server.id().to_string();
+        let kill_status = Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap();
+        assert!(kill_status.success());
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = server.kill();
+    }
+
+    let status = server.wait().unwrap();
+    assert!(
+        status.success(),
+        "pano mcp --sse should exit 0 on SIGTERM, got {status:?}"
+    );
+    assert!(
+        !port_file.exists(),
+        "port-file {} should be removed on clean SIGTERM shutdown",
+        port_file.display()
+    );
+}
+
+#[test]
+fn cli_daemon_opt_out_refusal_and_status_install() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let rt_dir = tmp.path().join("run");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    // 1. Refused under `--no-daemon`.
+    let no_daemon = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("PANO_DAEMON")
+        .args([
+            "--no-daemon",
+            "-C",
+            repo.to_str().unwrap(),
+            "daemon",
+            "start",
+            "--runtime-dir",
+            rt_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !no_daemon.status.success(),
+        "`pano --no-daemon daemon start` must fail"
+    );
+    let err1 = String::from_utf8_lossy(&no_daemon.stderr);
+    assert!(
+        err1.contains("--no-daemon"),
+        "expected --no-daemon refusal reason, got: {err1}"
+    );
+
+    // 2. Refused under `PANO_DAEMON=0`.
+    let env_off = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PANO_DAEMON", "0")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "daemon",
+            "start",
+            "--runtime-dir",
+            rt_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !env_off.status.success(),
+        "`PANO_DAEMON=0 pano daemon start` must fail"
+    );
+    let err2 = String::from_utf8_lossy(&env_off.stderr);
+    assert!(
+        err2.contains("PANO_DAEMON"),
+        "expected PANO_DAEMON refusal reason, got: {err2}"
+    );
+
+    // 3. `pano daemon status` succeeds synchronously with zero daemon running.
+    let st = pano_bin()
+        .env("HOME", &fake_home)
+        .args([
+            "daemon",
+            "status",
+            "--runtime-dir",
+            rt_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(st.status.success());
+    let st_v: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(st_v["data"]["running"], false);
+
+    // 4. `pano daemon install` prints explicit user-managed service unit without mutating OS dirs.
+    let inst = pano_bin()
+        .env("HOME", &fake_home)
+        .args([
+            "daemon",
+            "install",
+            "--runtime-dir",
+            rt_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(inst.status.success());
+    let unit_txt = String::from_utf8_lossy(&inst.stdout);
+    assert!(
+        unit_txt.contains("panograph") || unit_txt.contains("pano"),
+        "expected launchd/systemd unit content, got: {unit_txt}"
     );
 }

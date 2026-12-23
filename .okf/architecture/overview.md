@@ -6,7 +6,7 @@ tags: [architecture, workspace, d1-storage, zero-tokio, mcp]
 keywords: [crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst]
 covers: ["Cargo.toml", "deny.toml", "crates/**", "bins/**"]
 status: stable
-generated: { by: process:panograph-phase1, at: "2026-12-23T19:04:00Z" }
+generated: { by: process:panograph-phase2, at: "2026-12-23T21:40:00Z" }
 ---
 
 # Overview
@@ -34,7 +34,7 @@ The Cargo workspace contains 11 library crates plus the thin binary package `bin
 | 5 | `pano-viz` | `crates/pano-viz` | Pure-Rust Sugiyama compound port-graph renderer (inline Kitty/iTerm2/Sixel/Braille, `.svg`, offline `.html`, ephemeral `127.0.0.1:0` sync). |
 | 5 | `pano-tui` | `crates/pano-tui` | 6-view synchronous `ratatui` TUI with WCAG AA tokens and Context-Packet Basket. |
 | 5 | `pano-mcp` | `crates/pano-mcp` | Sole crate linking `tokio` (`current_thread`) and `hyper`/`axum`: dual `stdio` + `SSE`/Streamable HTTP MCP, `/v1/*` remote/CI routes, file watcher, and opt-in `pano daemon`. |
-| Bin | `panograph` (`pano`) | `bins/pano` | Thin `clap` CLI router with synchronous `fn main() -> ExitCode`. |
+| Bin | `panograph` (`pano`) | `bins/pano` | Thin `clap` CLI router (`cli.rs`, `commands.rs`, `hooks.rs`, `setup.rs`, `remote.rs`) with synchronous `fn main() -> ExitCode`; boots `pano_mcp::run_current_thread` strictly inside `pano mcp` and `pano daemon`. |
 
 # Zero-`tokio` Sync CLI Boundary
 
@@ -52,6 +52,21 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 3. **Flat `ArchivedSoaRoot` + O(1) `bytecheck`:** Zero recursive pointers or nested `ArchivedVec`. Validate header magic, endian marker, format version, file length, and section counts in O(1); run full `xxh3_128` verification after writes, on bounds anomalies, and under `pano check --health`.
 4. **Clamped CSR Slices:** Guard every CSR slice with `start <= end && end <= col_dst.len()` via `.get()`. Corrupt `.cg` files return `Err(StorageError::CorruptSnapshot)` and fall back to `panograph.db` cleanly.
 5. **`yoke` Lifetime Binding:** Wrap `GraphView` in `Yoke<GraphView<'static>, Arc<Mmap>>` so all zero-copy slices and `fst::Map` views borrow safely from `Arc<Mmap>` with zero hand-rolled self-referential `unsafe`.
+
+# Phase 2 Verification Baseline
+
+Measured on macOS arm64 (`--release`, thin LTO, stripped, `pano-grammars` `opt-level = "s"`, `--offline`, `bins/pano` wired with all 15 visible subcommands + hidden `<5 ms` `pano hook`, `pano-viz`, `pano-tui`, and `pano-mcp` enabled by default):
+
+- **Zero-`tokio` gate (`mise run check-zero-tokio`):** `0` `tokio`, `hyper`, or `axum` dependencies across all `10` sync library crates (`pano-core`, `pano-grammars`, `pano-storage`, `pano-workspace`, `pano-extract`, `pano-contracts`, `pano-resolve`, `pano-query`, `pano-viz`, `pano-tui`). `bins/pano` keeps a synchronous `fn main() -> ExitCode` and instantiates `pano_mcp::run_current_thread` strictly inside `pano mcp` and `pano daemon`; `pano publish` and `--remote` queries use a zero-`tokio` std `TcpStream` HTTP/1.1 client.
+- **Workspace verification:** `cargo clippy --workspace --offline --all-targets -- -D warnings` clean (`0` warnings); `cargo test --workspace --offline` passing **`443`** tests (`18` `pano-contracts`, `21` `pano-core`, `309` `pano-extract`, `7` `pano-grammars`, `5` `pano-mcp`, `13` `pano-query`, `13` `pano-resolve`, `12` `pano-storage`, `6` `pano-tui`, `8` `pano-viz`, `13` `pano-workspace`, `18` `panograph` CLI E2E).
+- **Release binary size (`target/release/pano`):** `90,928,640` bytes (`86.72 MiB`) bundling all 31 tree-sitter code grammars, CFML tags, bundled SQLite, zstd, rkyv, FST, Roaring, `pano-viz`, `ratatui` TUI, and dual-transport `pano-mcp`.
+- **Cold-boot & prompt-hook latency (20 runs, `std::process::Command`):**
+  - `./target/release/pano version`: median **`4.339 ms`** (min `4.077 ms`, p95 `4.980 ms`).
+  - `./target/release/pano hook --harness claude` (indexed `mmap` miss, zero SQLite open): median **`4.597 ms`** (min `4.250 ms`, p95 `5.327 ms`).
+  - `./target/release/pano hook --harness agy` (`invocationNum: 1` skip): median **`4.487 ms`** (min `4.180 ms`, p95 `5.224 ms`).
+  - `./target/release/pano hook --harness claude` (unindexed): median **`4.911 ms`** (min `4.424 ms`, p95 `5.364 ms`).
+  - `./target/release/pano hook --harness claude` (indexed hit with O(1) SQLite 1-hop skeleton + TIA, `207` B `<= 1.5 KB`): median **`6.024 ms`** (min `5.705 ms`, p95 `6.427 ms`).
+- **Real-binary E2E coverage (`bins/pano/tests/cli_e2e.rs`):** bare piped help, `pano find` (tree `@1=`, `--format raw`, `--json`, Selector Algebra `->1`), `pano blast --sim remove --tests`, combined `pano check --dead --orphans --contracts --cycles --impl`, `pano map`, `pano viz` (`.svg`, `.html`, `--inline`), `pano setup` (`--dry-run`, hordo symlink protection, non-clobbering global ignore across all 6 harnesses), `pano hook` (`claude`, `agy` `invocationNum: 0`/`1`, unindexed/malformed/`PANO_NO_HOOK=1` exit-`0`), live `pano mcp` (`stdio` JSON-RPC 3-tool round-trip + `SSE` `--port-file` + `pano publish` `.tar.zst` + `pano find --remote --remote-mode remote-only` + `SIGTERM` port-file cleanup), and `pano daemon` opt-out refusal (`--no-daemon`, `PANO_DAEMON=0`, `status`, `install`).
 
 # Phase 1 Verification & Real-World Benchmark Baseline
 
