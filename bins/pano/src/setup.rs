@@ -158,23 +158,23 @@ pub fn run_setup(cli: &Cli, args: &SetupArgs) -> Result<ExitCode, String> {
         return Ok(emit_json(&env));
     }
 
-    println!(
+    outln!(
         "Panograph setup {}(home: {})",
         if report.dry_run { "[dry-run] " } else { "" },
         report.home
     );
-    println!(
+    outln!(
         "  transport: {}  hooks: {}",
         report.mcp_transport,
         if report.hooks_enabled { "enabled" } else { "disabled (--no-hooks)" }
     );
     for a in &report.actions {
-        println!(
+        outln!(
             "  [{:<21}] {:<8} {:<13} {}",
             a.status, a.harness, a.component, a.path
         );
         if let Some(note) = &a.note {
-            println!("      note: {note}");
+            outln!("      note: {note}");
         }
     }
     Ok(ExitCode::SUCCESS)

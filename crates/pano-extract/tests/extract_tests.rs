@@ -757,3 +757,211 @@ fn validates_paths_utf8_and_receiver_splitting() {
         ts.refs
     );
 }
+
+#[test]
+fn extracts_go_struct_fields_and_tags() {
+    let src = r#"package session
+
+import "time"
+
+type Base struct {
+	ID string `json:"id"`
+}
+
+type Session struct {
+	Base
+	*time.Location `json:"-"`
+	IsBot           bool      `json:"is_bot"`
+	ExpiresAt       time.Time `json:"expires_at,omitempty"`
+	DurationSeconds int64     `json:"duration_seconds"`
+	X, Y            int
+	secret          string
+	Meta            struct {
+		Region string `json:"region"`
+	} `json:"meta"`
+}
+"#;
+
+    let ext = extract_file("internal/session/session.go", src.as_bytes()).expect("extract go");
+    let session_struct = ext
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Struct && n.name == "Session")
+        .expect("Session struct node");
+
+    let field = |name: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Field && n.name == name)
+            .unwrap_or_else(|| panic!("missing Go struct field '{name}' in {:?}", ext.nodes))
+    };
+
+    let is_bot = field("IsBot");
+    assert_eq!(is_bot.qualified_name, "Session.IsBot");
+    assert_eq!(is_bot.parent_key.as_deref(), Some(session_struct.local_key.as_str()));
+    assert!(is_bot.is_exported);
+    let is_bot_sig = is_bot.signature.as_deref().expect("IsBot signature");
+    assert!(is_bot_sig.contains("bool"), "sig={is_bot_sig}");
+    assert!(is_bot_sig.contains(r#"`json:"is_bot"`"#), "sig={is_bot_sig}");
+
+    let expires_at = field("ExpiresAt");
+    assert_eq!(expires_at.qualified_name, "Session.ExpiresAt");
+    assert_eq!(expires_at.parent_key.as_deref(), Some(session_struct.local_key.as_str()));
+    let exp_sig = expires_at.signature.as_deref().expect("ExpiresAt signature");
+    assert!(exp_sig.contains("time.Time"), "sig={exp_sig}");
+    assert!(exp_sig.contains(r#"`json:"expires_at,omitempty"`"#), "sig={exp_sig}");
+
+    let duration = field("DurationSeconds");
+    assert_eq!(duration.qualified_name, "Session.DurationSeconds");
+    assert!(
+        duration
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.contains(r#"`json:"duration_seconds"`"#))
+    );
+
+    // Multi-name field line `X, Y int`
+    let x = field("X");
+    let y = field("Y");
+    assert_eq!(x.qualified_name, "Session.X");
+    assert_eq!(y.qualified_name, "Session.Y");
+    assert_eq!(x.parent_key.as_deref(), Some(session_struct.local_key.as_str()));
+    assert_eq!(y.parent_key.as_deref(), Some(session_struct.local_key.as_str()));
+
+    // Unexported field
+    let secret = field("secret");
+    assert_eq!(secret.qualified_name, "Session.secret");
+    assert!(!secret.is_exported);
+
+    // Embedded fields (`Base` and `*time.Location`)
+    let base_embed = ext
+        .nodes
+        .iter()
+        .find(|n| n.kind == NodeKind::Field && n.qualified_name == "Session.Base")
+        .expect("embedded Base field");
+    assert_eq!(base_embed.parent_key.as_deref(), Some(session_struct.local_key.as_str()));
+    let loc_embed = field("Location");
+    assert_eq!(loc_embed.qualified_name, "Session.Location");
+    assert!(
+        loc_embed
+            .signature
+            .as_deref()
+            .is_some_and(|s| s.contains("*time.Location") && s.contains(r#"`json:"-"`"#))
+    );
+
+    // Nested inline struct field `Meta.Region`
+    let meta = field("Meta");
+    let region = field("Region");
+    assert_eq!(region.qualified_name, "Session.Meta.Region");
+    assert_eq!(region.parent_key.as_deref(), Some(meta.local_key.as_str()));
+}
+
+#[test]
+fn extracts_sveltekit_nextjs_and_fastapi_flask_routes() {
+    // 1. SvelteKit +server.ts with `(group)` route group and re-export
+    let sk_src = r#"
+import { json } from '@sveltejs/kit';
+export const GET = async () => json({ ok: true });
+export async function POST() { return json({ created: true }); }
+async function remove() { return json({ deleted: true }); }
+export { remove as DELETE };
+"#;
+    let sk = extract_file(
+        "web/src/routes/(app)/api/transcripts/[id]/+server.ts",
+        sk_src.as_bytes(),
+    )
+    .expect("extract sveltekit +server.ts");
+    let sk_routes: Vec<&str> = sk
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(sk_routes.contains(&"GET /api/transcripts/[id]"), "got {sk_routes:?}");
+    assert!(sk_routes.contains(&"POST /api/transcripts/[id]"), "got {sk_routes:?}");
+    assert!(sk_routes.contains(&"DELETE /api/transcripts/[id]"), "got {sk_routes:?}");
+    assert!(sk.refs.iter().any(|r| {
+        r.edge_kind == EdgeKind::Calls && r.target_name == "remove" && r.from_key.starts_with("route:")
+    }));
+
+    // 2. SvelteKit +page.server.ts
+    let sk_page = extract_file(
+        "web/src/routes/(app)/transcripts/+page.server.ts",
+        b"export const load = async () => ({});\nexport const actions = { default: async () => ({}) };\n",
+    )
+    .expect("extract +page.server.ts");
+    let page_routes: Vec<&str> = sk_page
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(page_routes.contains(&"GET /transcripts"), "got {page_routes:?}");
+    assert!(page_routes.contains(&"POST /transcripts"), "got {page_routes:?}");
+
+    // 3. Next.js App Router `route.ts` and Pages API `pages/api/health.ts`
+    let next_app = extract_file(
+        "src/app/(admin)/users/[id]/route.ts",
+        b"export async function GET() { return new Response('ok'); }\n",
+    )
+    .expect("extract next app route.ts");
+    assert!(
+        next_app
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Route && n.name == "GET /users/[id]")
+    );
+    let next_pages = extract_file(
+        "pages/api/health.ts",
+        b"export default function handler(req: any, res: any) { res.end('ok'); }\n",
+    )
+    .expect("extract next pages api");
+    assert!(
+        next_pages
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Route && n.name == "ANY /api/health")
+    );
+
+    // 4. FastAPI (literal, local const, imported const, multi-line) + Flask `@bp.route`
+    let py_src = r#"
+from fastapi import APIRouter
+
+ITEMS_PATH = "/v1/items/{id}"
+router = APIRouter()
+
+@router.get("/items/{id}")
+async def get_item(id: str):
+    return {"id": id}
+
+@router.post(
+    ITEMS_PATH,
+    status_code=201,
+)
+async def create_item():
+    return {}
+
+@router.get(paths.PURCHASE_ORDERS_PATH)
+async def list_orders():
+    return []
+
+@bp.route("/health", methods=["GET", "HEAD"])
+def health():
+    return "ok"
+"#;
+    let py = extract_file("src/api/items.py", py_src.as_bytes()).expect("extract fastapi");
+    let py_routes: Vec<&str> = py
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(py_routes.contains(&"GET /items/{id}"), "got {py_routes:?}");
+    assert!(py_routes.contains(&"POST /v1/items/{id}"), "got {py_routes:?}");
+    assert!(py_routes.contains(&"GET paths.PURCHASE_ORDERS_PATH"), "got {py_routes:?}");
+    assert!(py_routes.contains(&"GET /health"), "got {py_routes:?}");
+    assert!(py_routes.contains(&"HEAD /health"), "got {py_routes:?}");
+    assert!(py.refs.iter().any(|r| {
+        r.edge_kind == EdgeKind::Calls && r.target_name == "get_item" && r.from_key.starts_with("route:")
+    }));
+}

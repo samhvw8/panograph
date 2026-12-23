@@ -1,3 +1,45 @@
+/// Write `text` to stdout cleanly, exiting with code `0` on `BrokenPipe` (`SIGPIPE`)
+/// instead of panicking with a Rust backtrace when piped to `head` / `sed -q`.
+pub(crate) fn write_stdout(text: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = out.write_all(text.as_bytes()) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let _ = writeln!(std::io::stderr(), "error: failed writing stdout: {err}");
+        std::process::exit(1);
+    }
+}
+
+/// Write a single line (appending `\n`) to stdout cleanly, handling `BrokenPipe`.
+pub(crate) fn write_stdout_line(line: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if let Err(err) = writeln!(out, "{line}") {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        let _ = writeln!(std::io::stderr(), "error: failed writing stdout: {err}");
+        std::process::exit(1);
+    }
+}
+
+macro_rules! out {
+    ($($arg:tt)*) => {
+        crate::write_stdout(&format!($($arg)*))
+    };
+}
+
+macro_rules! outln {
+    () => {
+        crate::write_stdout_line("")
+    };
+    ($($arg:tt)*) => {
+        crate::write_stdout_line(&format!($($arg)*))
+    };
+}
+
 mod cli;
 mod commands;
 mod hooks;
@@ -174,7 +216,7 @@ enum SyncCliReport {
 }
 
 fn print_version_plain(env_ver: &VersionEnvelope) {
-    println!(
+    outln!(
         "pano {} (min_reader={}, db_schema={}, cg_format={}, extractor_abi={}, framework_dsl={}, cli_json={}, mcp_schema={})",
         env_ver.binary_semver,
         env_ver.min_reader_ver,
@@ -248,7 +290,7 @@ fn main() -> ExitCode {
             } else {
                 let mut cmd = Cli::command();
                 let _ = cmd.print_help();
-                println!();
+                outln!();
                 ExitCode::SUCCESS
             }
         }
@@ -1047,7 +1089,7 @@ fn fail(cli: &Cli, command: &str, err: &str) -> ExitCode {
 pub(crate) fn emit_json<T: Serialize>(envelope: &PanoEnvelope<T>) -> ExitCode {
     match envelope.to_json_pretty() {
         Ok(out) => {
-            println!("{out}");
+            write_stdout_line(&out);
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -1058,11 +1100,11 @@ pub(crate) fn emit_json<T: Serialize>(envelope: &PanoEnvelope<T>) -> ExitCode {
 }
 
 fn print_worktree_report(report: &WorktreeReport) {
-    println!("repo_root: {}", report.repo_root);
+    outln!("repo_root: {}", report.repo_root);
     match &report.checkout {
         GitCheckout::MainCheckout { git_dir, .. } => {
-            println!("checkout: main_checkout");
-            println!("git_dir: {}", git_dir.display());
+            outln!("checkout: main_checkout");
+            outln!("git_dir: {}", git_dir.display());
         }
         GitCheckout::LinkedWorktree {
             main_root,
@@ -1071,10 +1113,10 @@ fn print_worktree_report(report: &WorktreeReport) {
             worktree_name,
             ..
         } => {
-            println!("checkout: linked_worktree ({worktree_name})");
-            println!("main_root: {}", main_root.display());
-            println!("git_dir: {}", git_dir.display());
-            println!("common_dir: {}", common_dir.display());
+            outln!("checkout: linked_worktree ({worktree_name})");
+            outln!("main_root: {}", main_root.display());
+            outln!("git_dir: {}", git_dir.display());
+            outln!("common_dir: {}", common_dir.display());
         }
         GitCheckout::BareWorktree {
             git_dir,
@@ -1082,35 +1124,35 @@ fn print_worktree_report(report: &WorktreeReport) {
             worktree_name,
             ..
         } => {
-            println!("checkout: bare_worktree ({worktree_name})");
-            println!("git_dir: {}", git_dir.display());
-            println!("common_dir: {}", common_dir.display());
+            outln!("checkout: bare_worktree ({worktree_name})");
+            outln!("git_dir: {}", git_dir.display());
+            outln!("common_dir: {}", common_dir.display());
         }
         GitCheckout::Submodule { git_dir, .. } => {
-            println!("checkout: submodule");
-            println!("git_dir: {}", git_dir.display());
+            outln!("checkout: submodule");
+            outln!("git_dir: {}", git_dir.display());
         }
         GitCheckout::NotGitRepo { .. } => {
-            println!("checkout: not_git_repo");
+            outln!("checkout: not_git_repo");
         }
     }
-    println!("repo_fingerprint: {}", report.repo_fingerprint);
-    println!(
+    outln!("repo_fingerprint: {}", report.repo_fingerprint);
+    outln!(
         "head_oid: {}",
         report.head_oid.as_deref().unwrap_or("<none>")
     );
-    println!(
+    outln!(
         "timing_us: git={} total={}",
         report.git_detection_us, report.total_us
     );
-    println!("packages ({}):", report.packages.len());
+    outln!("packages ({}):", report.packages.len());
     for pkg in &report.packages {
         let root_display = if pkg.root_path.is_empty() {
             "."
         } else {
             pkg.root_path.as_str()
         };
-        println!(
+        outln!(
             "  - [{}] {} ({}) at {} [{}]",
             pkg.id.0,
             pkg.name,
@@ -1123,9 +1165,9 @@ fn print_worktree_report(report: &WorktreeReport) {
 
 fn print_why_ignored_report(report: &WhyIgnoredReport) {
     let p = &report.provenance;
-    println!("repo_root: {}", report.repo_root);
-    println!("path: {}", report.path);
-    println!(
+    outln!("repo_root: {}", report.repo_root);
+    outln!("path: {}", report.path);
+    outln!(
         "result: {}",
         if p.ignored {
             "IGNORED"
@@ -1136,27 +1178,27 @@ fn print_why_ignored_report(report: &WhyIgnoredReport) {
         }
     );
     if let Some(layer) = p.layer {
-        println!("layer: {} ({})", layer as u8, format_layer(layer));
+        outln!("layer: {} ({})", layer as u8, format_layer(layer));
     }
     if let Some(src) = &p.source_file {
-        println!("source_file: {src}");
+        outln!("source_file: {src}");
     }
     if let Some(line) = p.line_no {
-        println!("line_no: {line}");
+        outln!("line_no: {line}");
     }
     if let Some(pat) = &p.pattern {
-        println!("pattern: {pat}");
+        outln!("pattern: {pat}");
     }
-    println!("negated: {}", p.negated);
-    println!("ignore_fingerprint: {}", report.ignore_fingerprint);
-    println!("active_sources ({}):", report.active_sources.len());
+    outln!("negated: {}", p.negated);
+    outln!("ignore_fingerprint: {}", report.ignore_fingerprint);
+    outln!("active_sources ({}):", report.active_sources.len());
     for src in &report.active_sources {
         let fallback_tag = if src.legacy_fallback {
             " [legacy-ro-fallback]"
         } else {
             ""
         };
-        println!(
+        outln!(
             "  - L{} ({}): {}{}",
             src.layer as u8,
             format_layer(src.layer),
@@ -1167,14 +1209,14 @@ fn print_why_ignored_report(report: &WhyIgnoredReport) {
 }
 
 fn print_status_report(report: &StatusReport) {
-    println!("repo_root: {}", report.repo_root);
-    println!("checkout: {}", format_checkout_kind(&report.checkout));
-    println!("repo_fingerprint: {}", report.repo_fingerprint);
-    println!(
+    outln!("repo_root: {}", report.repo_root);
+    outln!("checkout: {}", format_checkout_kind(&report.checkout));
+    outln!("repo_fingerprint: {}", report.repo_fingerprint);
+    outln!(
         "head_oid: {}",
         report.head_oid.as_deref().unwrap_or("<none>")
     );
-    println!(
+    outln!(
         "binary_version: {} (db_schema={}, cg_format={}, extractor_abi={}, cli_json={}, mcp_schema={})",
         report.binary_version.binary_semver,
         report.binary_version.db_schema_ver,
@@ -1186,21 +1228,21 @@ fn print_status_report(report: &StatusReport) {
 
     match &report.index {
         IndexState::Panograph(pano) => {
-            println!("index: panograph (.panograph/)");
-            println!(
+            outln!("index: panograph (.panograph/)");
+            outln!(
                 "manifest: epoch={} nonce={} delta_seq={} base_commit={}",
                 pano.manifest.epoch,
                 pano.manifest.nonce,
                 pano.manifest.delta_seq,
                 pano.manifest.base_commit_oid
             );
-            println!(
+            outln!(
                 "upgrade_class: {} ({})",
                 pano.upgrade_class.class_number(),
                 format_upgrade_class(&pano.upgrade_class)
             );
             if let Some(stats) = &pano.graph_stats {
-                println!(
+                outln!(
                     "graph_cg: {} (nodes={}, edges={}, files={}, pkgs={}, bytes={}, format_ver={}, portable={})",
                     stats.path,
                     stats.node_count,
@@ -1213,18 +1255,18 @@ fn print_status_report(report: &StatusReport) {
                 );
             }
             if let Some(err) = &pano.graph_error {
-                println!("graph_error: {err}");
+                outln!("graph_error: {err}");
             }
             if let Some(mode) = &pano.db_open_mode {
-                println!("panograph_db: present (mode={mode})");
+                outln!("panograph_db: present (mode={mode})");
             }
             if let Some(matches) = pano.ignore_fingerprint_matches_db {
-                println!("ignore_fingerprint_matches_db: {matches}");
+                outln!("ignore_fingerprint_matches_db: {matches}");
             }
         }
         IndexState::LegacyCodegraph(legacy) => {
-            println!("index: legacy_codegraph (.codegraph/codegraph.db, strictly read-only)");
-            println!(
+            outln!("index: legacy_codegraph (.codegraph/codegraph.db, strictly read-only)");
+            outln!(
                 "legacy_v18: schema_version={} files={} nodes={} edges={} open_mode={}",
                 legacy.schema_version,
                 legacy.file_count,
@@ -1232,22 +1274,22 @@ fn print_status_report(report: &StatusReport) {
                 legacy.edge_count,
                 legacy.open_mode
             );
-            println!("hint: {}", legacy.hint);
+            outln!("hint: {}", legacy.hint);
         }
         IndexState::NotIndexed => {
-            println!("index: not_indexed");
+            outln!("index: not_indexed");
         }
     }
 
-    println!("ignore_fingerprint: {}", report.ignore_fingerprint);
-    println!("active_ignore_sources: {}", report.active_ignore_sources.len());
+    outln!("ignore_fingerprint: {}", report.ignore_fingerprint);
+    outln!("active_ignore_sources: {}", report.active_ignore_sources.len());
     for src in &report.active_ignore_sources {
         let fallback_tag = if src.legacy_fallback {
             " [legacy-ro-fallback]"
         } else {
             ""
         };
-        println!(
+        outln!(
             "  - L{} ({}): {}{}",
             src.layer as u8,
             format_layer(src.layer),
@@ -1257,7 +1299,7 @@ fn print_status_report(report: &StatusReport) {
     }
 
     let cfg = &report.effective_config;
-    println!(
+    outln!(
         "daemon: mode={} idle_ttl_secs={} max_repos={} opt_out={}",
         format_daemon_mode(cfg.daemon.mode),
         cfg.daemon.idle_ttl_secs,
@@ -1266,12 +1308,12 @@ fn print_status_report(report: &StatusReport) {
             .map(format_opt_out)
             .unwrap_or("none")
     );
-    println!(
+    outln!(
         "mcp: transport={} sse_listen={}",
         format_mcp_transport(cfg.mcp.transport),
         cfg.mcp.sse_listen
     );
-    println!(
+    outln!(
         "remote: mode={} url={}",
         format_remote_mode(cfg.remote.mode),
         cfg.remote.url.as_deref().unwrap_or("<none>")
@@ -1279,25 +1321,25 @@ fn print_status_report(report: &StatusReport) {
 }
 
 fn print_migrate_report(repo_root: &Path, report: &MigrateReport, check: bool, dry_run: bool) {
-    println!("repo_root: {}", repo_root.display());
+    outln!("repo_root: {}", repo_root.display());
     match report {
         MigrateReport::UpToDate => {
-            println!("status: up_to_date");
-            println!("No migrations required.");
+            outln!("status: up_to_date");
+            outln!("No migrations required.");
         }
         MigrateReport::Pending { plan } => {
             let mode = if check { "check" } else if dry_run { "dry-run" } else { "pending" };
-            println!("status: pending ({mode})");
-            println!(
+            outln!("status: pending ({mode})");
+            outln!(
                 "upgrade_class: {} ({})",
                 plan.upgrade_class.class_number(),
                 format_upgrade_class(&plan.upgrade_class)
             );
             print_migration_actions(&plan.actions);
             if !plan.touched_files.is_empty() {
-                println!("touched_files:");
+                outln!("touched_files:");
                 for f in &plan.touched_files {
-                    println!("  - {f}");
+                    outln!("  - {f}");
                 }
             }
         }
@@ -1309,20 +1351,20 @@ fn print_migrate_report(repo_root: &Path, report: &MigrateReport, check: bool, d
             migrated_edges,
             pruned_legacy,
         } => {
-            println!("status: migrated");
-            println!(
+            outln!("status: migrated");
+            outln!(
                 "upgrade_class: {} ({})",
                 plan.upgrade_class.class_number(),
                 format_upgrade_class(&plan.upgrade_class)
             );
-            println!(
+            outln!(
                 "migrated: files={migrated_files} nodes={migrated_nodes} edges={migrated_edges} pruned_legacy={pruned_legacy}"
             );
             print_migration_actions(&plan.actions);
             if !backups.is_empty() {
-                println!("backups:");
+                outln!("backups:");
                 for b in backups {
-                    println!("  - {b}");
+                    outln!("  - {b}");
                 }
             }
         }
@@ -1340,32 +1382,32 @@ fn print_migrate_report(repo_root: &Path, report: &MigrateReport, check: bool, d
 }
 
 fn print_migration_actions(actions: &[MigrationAction]) {
-    println!("actions ({}):", actions.len());
+    outln!("actions ({}):", actions.len());
     for action in actions {
         match action {
-            MigrationAction::BackupFile { src } => println!("  - backup {src} -> {src}.bak.<ts>"),
+            MigrationAction::BackupFile { src } => outln!("  - backup {src} -> {src}.bak.<ts>"),
             MigrationAction::MigrateSqlite {
                 step_id,
                 from_ver,
                 to_ver,
                 description,
-            } => println!("  - migrate_sqlite {step_id} (v{from_ver} -> v{to_ver}): {description}"),
+            } => outln!("  - migrate_sqlite {step_id} (v{from_ver} -> v{to_ver}): {description}"),
             MigrationAction::RecompileMmap { from_ver, to_ver } => {
-                println!("  - recompile_mmap graph.cg (v{from_ver} -> v{to_ver})")
+                outln!("  - recompile_mmap graph.cg (v{from_ver} -> v{to_ver})")
             }
             MigrationAction::ShadowRebuild { reason, target_dir } => {
-                println!("  - shadow_rebuild {target_dir} ({reason})")
+                outln!("  - shadow_rebuild {target_dir} ({reason})")
             }
             MigrationAction::MigrateToml {
                 path,
                 from_ver,
                 to_ver,
-            } => println!("  - migrate_toml {path} (v{from_ver} -> v{to_ver})"),
+            } => outln!("  - migrate_toml {path} (v{from_ver} -> v{to_ver})"),
             MigrationAction::MigrateLegacyCodegraph { prune_legacy } => {
-                println!("  - migrate_legacy_codegraph (.codegraph -> .panograph, prune_legacy={prune_legacy})")
+                outln!("  - migrate_legacy_codegraph (.codegraph -> .panograph, prune_legacy={prune_legacy})")
             }
             MigrationAction::FlipManifest => {
-                println!("  - flip_manifest (.panograph/current.manifest)")
+                outln!("  - flip_manifest (.panograph/current.manifest)")
             }
         }
     }
@@ -1373,47 +1415,47 @@ fn print_migration_actions(actions: &[MigrationAction]) {
 
 fn print_config_report(loaded: &LoadedConfig) {
     let cfg = &loaded.effective;
-    println!("schema_version = {}", loaded.schema_version);
-    println!(
+    outln!("schema_version = {}", loaded.schema_version);
+    outln!(
         "# user_config = {}",
         loaded.user_config_path.as_deref().unwrap_or("<default>")
     );
-    println!(
+    outln!(
         "# project_config = {}",
         loaded.project_config_path.as_deref().unwrap_or("<none>")
     );
-    println!();
-    println!("[daemon]");
-    println!("mode = \"{}\"", format_daemon_mode(cfg.daemon.mode));
-    println!("idle_ttl_secs = {}", cfg.daemon.idle_ttl_secs);
-    println!("max_repos = {}", cfg.daemon.max_repos);
+    outln!();
+    outln!("[daemon]");
+    outln!("mode = \"{}\"", format_daemon_mode(cfg.daemon.mode));
+    outln!("idle_ttl_secs = {}", cfg.daemon.idle_ttl_secs);
+    outln!("max_repos = {}", cfg.daemon.max_repos);
     if let Some(reason) = cfg.daemon_opt_out_reason {
-        println!("opt_out_reason = \"{}\"", format_opt_out(reason));
+        outln!("opt_out_reason = \"{}\"", format_opt_out(reason));
     }
-    println!();
-    println!("[ignore]");
-    println!("respect_gitignore = {}", cfg.ignore.respect_gitignore);
-    println!("global_file = \"{}\"", cfg.ignore.global_file);
-    println!("project_file = \"{}\"", cfg.ignore.project_file);
-    println!("no_ignore = {}", cfg.no_ignore);
+    outln!();
+    outln!("[ignore]");
+    outln!("respect_gitignore = {}", cfg.ignore.respect_gitignore);
+    outln!("global_file = \"{}\"", cfg.ignore.global_file);
+    outln!("project_file = \"{}\"", cfg.ignore.project_file);
+    outln!("no_ignore = {}", cfg.no_ignore);
     if !cfg.cli_ignore_files.is_empty() {
-        println!("cli_ignore_files = {:?}", cfg.cli_ignore_files);
+        outln!("cli_ignore_files = {:?}", cfg.cli_ignore_files);
     }
     if !cfg.cli_excludes.is_empty() {
-        println!("cli_excludes = {:?}", cfg.cli_excludes);
+        outln!("cli_excludes = {:?}", cfg.cli_excludes);
     }
-    println!();
-    println!("[mcp]");
-    println!("transport = \"{}\"", format_mcp_transport(cfg.mcp.transport));
-    println!("sse_listen = \"{}\"", cfg.mcp.sse_listen);
-    println!();
-    println!("[remote]");
-    println!("mode = \"{}\"", format_remote_mode(cfg.remote.mode));
+    outln!();
+    outln!("[mcp]");
+    outln!("transport = \"{}\"", format_mcp_transport(cfg.mcp.transport));
+    outln!("sse_listen = \"{}\"", cfg.mcp.sse_listen);
+    outln!();
+    outln!("[remote]");
+    outln!("mode = \"{}\"", format_remote_mode(cfg.remote.mode));
     if let Some(url) = &cfg.remote.url {
-        println!("url = \"{url}\"");
+        outln!("url = \"{url}\"");
     }
     if let Some(token_env) = &cfg.remote.token_env {
-        println!("token_env = \"{token_env}\"");
+        outln!("token_env = \"{token_env}\"");
     }
 }
 
@@ -1493,7 +1535,7 @@ fn format_sync_mode(mode: SyncMode) -> &'static str {
 }
 
 fn print_self_test_report(report: &SelfTestCliReport) {
-    println!(
+    outln!(
         "self_test: {} ({}/{} grammars, cfml_tags={}, graph_cg_roundtrip={} [{} bytes], elapsed={:.2} ms)",
         if report.passed { "PASS" } else { "FAIL" },
         report.grammars_passed,
@@ -1504,7 +1546,7 @@ fn print_self_test_report(report: &SelfTestCliReport) {
         report.elapsed_ms,
     );
     for item in &report.grammars {
-        println!(
+        outln!(
             "  - {:<12} root={:<22} nodes={:<4} error={}",
             item.language, item.root_kind, item.node_count, item.has_error
         );
@@ -1533,26 +1575,26 @@ fn print_index_report(report: &IndexCliReport) {
                 elapsed_ms,
                 ..
             } = full.as_ref();
-            println!("repo_root: {repo_root}");
-            println!("mode: full (epoch={epoch}, forced={forced})");
-            println!(
+            outln!("repo_root: {repo_root}");
+            outln!("mode: full (epoch={epoch}, forced={forced})");
+            outln!(
                 "indexed: files={files_indexed} skipped={files_skipped} excluded={files_excluded} packages={packages_discovered}"
             );
-            println!(
+            outln!(
                 "graph: nodes={nodes_count} edges={edges_count} contracts={contracts_count} contract_links={contract_links_count} unresolved_refs={unresolved_refs_count}"
             );
-            println!(
+            outln!(
                 "storage: panograph.db={panograph_db_bytes} bytes, graph.{epoch}.cg={graph_cg_bytes} bytes"
             );
             if let Some(bundle) = portable_bundle {
-                println!(
+                outln!(
                     "portable_bundle: {} ({} bytes, graph={})",
                     bundle.path.display(),
                     bundle.compressed_bytes,
                     bundle.graph_filename
                 );
             }
-            println!("elapsed_ms: {elapsed_ms}");
+            outln!("elapsed_ms: {elapsed_ms}");
         }
         IndexCliReport::WorktreeOverlay {
             worktree_root,
@@ -1569,22 +1611,22 @@ fn print_index_report(report: &IndexCliReport) {
             elapsed_ms,
             ..
         } => {
-            println!("worktree_root: {worktree_root}");
-            println!("main_root: {main_root}");
-            println!("mode: worktree_overlay (base_epoch={base_epoch}, overlay_seq={overlay_seq})");
-            println!(
+            outln!("worktree_root: {worktree_root}");
+            outln!("main_root: {main_root}");
+            outln!("mode: worktree_overlay (base_epoch={base_epoch}, overlay_seq={overlay_seq})");
+            outln!(
                 "overlay: changed_files={changed_files} deleted_files={deleted_files} nodes={overlay_nodes} edges={overlay_edges} tombstoned={tombstoned_nodes}"
             );
-            println!(
+            outln!(
                 "storage: overlay.cg={overlay_cg_bytes} bytes, pinned_base={pinned_base_bytes} bytes"
             );
-            println!("elapsed_ms: {elapsed_ms}");
+            outln!("elapsed_ms: {elapsed_ms}");
         }
     }
 }
 
 fn print_sync_report(repo_root: &Path, report: &SyncCliReport) {
-    println!("repo_root: {}", repo_root.display());
+    outln!("repo_root: {}", repo_root.display());
     match report {
         SyncCliReport::Project {
             mode,
@@ -1602,17 +1644,17 @@ fn print_sync_report(repo_root: &Path, report: &SyncCliReport) {
             elapsed_ms,
             ..
         } => {
-            println!(
+            outln!(
                 "mode: {} (epoch={epoch}, delta_seq={delta_seq})",
                 format_sync_mode(*mode)
             );
-            println!(
+            outln!(
                 "dirty: total={dirty_files_synced} added={added_files} modified={modified_files} deleted={deleted_files} early_cutoff={early_cutoff_files} re_resolved={re_resolved_files}"
             );
-            println!(
+            outln!(
                 "delta_cg: {delta_bytes} bytes (ignore_fingerprint_changed={ignore_fingerprint_changed}, gc_removed={gc_removed_count})"
             );
-            println!("elapsed_ms: {elapsed_ms}");
+            outln!("elapsed_ms: {elapsed_ms}");
         }
         SyncCliReport::WorktreeOverlay {
             main_root,
@@ -1628,13 +1670,13 @@ fn print_sync_report(repo_root: &Path, report: &SyncCliReport) {
             elapsed_ms,
             ..
         } => {
-            println!("main_root: {main_root}");
-            println!("mode: worktree_overlay (base_epoch={base_epoch}, overlay_seq={overlay_seq})");
-            println!(
+            outln!("main_root: {main_root}");
+            outln!("mode: worktree_overlay (base_epoch={base_epoch}, overlay_seq={overlay_seq})");
+            outln!(
                 "dirty: total={dirty_files_synced} changed={changed_files} deleted={deleted_files} nodes={overlay_nodes} edges={overlay_edges} tombstoned={tombstoned_nodes}"
             );
-            println!("overlay_cg: {overlay_cg_bytes} bytes");
-            println!("elapsed_ms: {elapsed_ms}");
+            outln!("overlay_cg: {overlay_cg_bytes} bytes");
+            outln!("elapsed_ms: {elapsed_ms}");
         }
     }
 }

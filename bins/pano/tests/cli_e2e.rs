@@ -2196,3 +2196,182 @@ fn cli_daemon_opt_out_refusal_and_status_install() {
         "expected launchd/systemd unit content, got: {unit_txt}"
     );
 }
+
+#[test]
+fn p0_1_p2_1_p2_2_cli_nl_find_strict_selector_worktree_overlay_and_broken_pipe() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(
+        repo.join("src/pricing.ts"),
+        "export function computeDiscount(total: number): number {\n  return total * 0.9;\n}\n",
+    )
+    .unwrap();
+
+    // Initialize real git repo for linked worktree test.
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo, &["init", "-q"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "initial"]);
+
+    // Index main checkout.
+    let idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "--no-daemon", "index"])
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+
+    // P0-1: NL question with `()` and `?` succeeds by default, and fails with E106 under `--strict-selector`.
+    let nl_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "--no-daemon",
+            "find",
+            "How does pricing.ts computeDiscount() work?",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        nl_out.status.success(),
+        "NL find failed: {}",
+        String::from_utf8_lossy(&nl_out.stderr)
+    );
+    let nl_stdout = String::from_utf8_lossy(&nl_out.stdout);
+    assert!(
+        nl_stdout.contains("computeDiscount") && nl_stdout.contains("total * 0.9"),
+        "expected computeDiscount body in NL find output:\n{nl_stdout}"
+    );
+
+    let strict_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "--no-daemon",
+            "find",
+            "--strict-selector",
+            "How does computeDiscount() work?",
+        ])
+        .output()
+        .unwrap();
+    assert!(!strict_out.status.success());
+    let strict_err = String::from_utf8_lossy(&strict_out.stderr);
+    assert!(
+        strict_err.contains("E106"),
+        "expected E106 under --strict-selector, got: {strict_err}"
+    );
+
+    // P2-1: Linked git worktree overlay (`pano sync` + `pano find --no-sync wtOverlayNewHelper`).
+    let wt = tmp.path().join("wt-feature");
+    run_git(
+        &repo,
+        &["worktree", "add", "-q", "-b", "feat-overlay", wt.to_str().unwrap()],
+    );
+    fs::write(
+        wt.join("src/wt_overlay_new.ts"),
+        "export function wtOverlayNewHelper(x: number): number {\n  return x + 1;\n}\n",
+    )
+    .unwrap();
+
+    let wt_sync = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", wt.to_str().unwrap(), "--no-daemon", "sync"])
+        .output()
+        .unwrap();
+    assert!(
+        wt_sync.status.success(),
+        "worktree sync failed: {}",
+        String::from_utf8_lossy(&wt_sync.stderr)
+    );
+
+    let wt_find = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            wt.to_str().unwrap(),
+            "--no-daemon",
+            "find",
+            "--no-sync",
+            "wtOverlayNewHelper",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        wt_find.status.success(),
+        "worktree find failed: {}",
+        String::from_utf8_lossy(&wt_find.stderr)
+    );
+    let wt_stdout = String::from_utf8_lossy(&wt_find.stdout);
+    assert!(
+        wt_stdout.contains("wtOverlayNewHelper")
+            && wt_stdout.contains("wt_overlay_new.ts")
+            && wt_stdout.contains("return x + 1"),
+        "expected overlay symbol + path + verbatim body in worktree find:\n{wt_stdout}"
+    );
+
+    // P2-2: BrokenPipe / SIGPIPE exits 0 cleanly with zero Rust panic backtrace!
+    let mut child = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "--no-daemon",
+            "find",
+            "computeDiscount",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Immediately close the read end of stdout so the child hits EPIPE / BrokenPipe on write.
+    drop(child.stdout.take());
+    let mut stderr_str = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        let _ = err.read_to_string(&mut stderr_str);
+    }
+    let status = child.wait().unwrap();
+    assert!(
+        !stderr_str.contains("panicked at") && !stderr_str.contains("Broken pipe"),
+        "BrokenPipe must never panic, got stderr:\n{stderr_str}"
+    );
+    // On Unix, either clean exit 0 (catching BrokenPipe) or default SIGPIPE termination is clean;
+    // with Rust's SIG_IGN default, write_stdout catches BrokenPipe and exits 0.
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "expected clean exit code 0 on BrokenPipe, got: {status:?} stderr={stderr_str}"
+    );
+}

@@ -21,6 +21,7 @@ macro_rules! stack_guard {
 // --- Clean native Rust glue modules (0 warnings allowed) ---
 mod facts_extract;
 mod langs;
+mod routes;
 
 // --- Verbatim salvaged extractor, document, and pre-parse modules ---
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
@@ -797,6 +798,14 @@ fn decode_emit_out(
 
     let warnings = parse_warnings_json(errors_json.as_deref());
     let file_facts = facts_extract::extract_code_facts(rel_path, language, content, &nodes, &refs);
+    routes::append_framework_routes(
+        rel_path,
+        language,
+        content,
+        file_is_test,
+        &mut nodes,
+        &mut refs,
+    );
 
     ExtractedFile {
         rel_path: rel_path.to_owned(),

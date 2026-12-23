@@ -417,15 +417,15 @@ pub fn run_publish(cli: &Cli, args: &PublishArgs) -> Result<ExitCode, String> {
         return Ok(emit_json(&env));
     }
 
-    println!("Panograph publish complete");
-    println!("  remote:  {}", report.remote);
-    println!("  target:  {}/{}", report.repo, report.commit);
-    println!("  epoch:   {}", report.epoch);
-    println!("  bytes:   {}", report.bytes);
+    outln!("Panograph publish complete");
+    outln!("  remote:  {}", report.remote);
+    outln!("  target:  {}/{}", report.repo, report.commit);
+    outln!("  epoch:   {}", report.epoch);
+    outln!("  bytes:   {}", report.bytes);
     if !report.content_hash.is_empty() {
-        println!("  sha256:  {}", report.content_hash);
+        outln!("  sha256:  {}", report.content_hash);
     }
-    println!("  elapsed: {} ms", report.elapsed_ms);
+    outln!("  elapsed: {} ms", report.elapsed_ms);
     Ok(ExitCode::SUCCESS)
 }
 

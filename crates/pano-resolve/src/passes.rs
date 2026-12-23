@@ -23,15 +23,20 @@ use std::fs;
 use std::path::Path;
 
 use pano_contracts::{
-    ContractEngine, ContractLink, ContractLinkKind, DependencySet, DriftWarning, EmittedContract,
-    FileFacts, analyze_contracts,
+    ContractEngine, ContractLink, ContractLinkKind, ContractRole, DependencySet, DriftWarning,
+    EmittedContract, FileFacts, analyze_contracts, parse_http_contract_key,
 };
-use pano_core::{ContractKind, EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, PackageId};
+use pano_core::{
+    ContractKind, EdgeFlags, EdgeKind, FileId, IdNamespace, NodeId, NodeIdAllocator, NodeKind,
+    PackageId,
+};
 use pano_extract::{ExtractedFile, ExtractedNode, ExtractedRef};
+use pano_storage::cg_format::{NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
 use pano_storage::{ContractRecord, EdgeMetaRecord, NodeRecord, UnresolvedRefRecord};
 use pano_workspace::DiscoveredPackage;
 use serde::{Deserialize, Serialize};
 
+use crate::aliases::WorkspaceTsAliases;
 use crate::{Result, compute_node_flags, compute_sig_hash, language_to_u8};
 
 /// Maximum candidate count allowed before Pass 5 refuses to emit speculative edges.
@@ -241,6 +246,8 @@ pub struct ResolutionOutput {
     pub contract_links: Vec<ContractLink>,
     pub drift_warnings: Vec<DriftWarning>,
     pub active_pack_ids: Vec<String>,
+    /// Additional nodes materialized during resolution (e.g. Pass 4 HTTP `NodeKind::Route` nodes).
+    pub synthesized_nodes: Vec<AllocatedSymbol>,
     pub stats: ResolutionStats,
 }
 
@@ -369,7 +376,35 @@ pub fn resolve_workspace(
     extra_deps: &[String],
     preserved_contracts: Option<&[EmittedContract]>,
 ) -> Result<ResolutionOutput> {
-    let idx = WorkspaceIndex::build(packages, files);
+    let mut occupied: HashSet<u32> = HashSet::new();
+    for file in files {
+        for sym in &file.nodes {
+            occupied.insert(sym.nid.raw());
+        }
+    }
+    let mut allocator =
+        NodeIdAllocator::with_state(IdNamespace::Base, occupied, HashMap::new());
+    resolve_workspace_with_allocator(
+        repo_root,
+        packages,
+        files,
+        target_files,
+        extra_deps,
+        preserved_contracts,
+        &mut allocator,
+    )
+}
+
+pub(crate) fn resolve_workspace_with_allocator(
+    repo_root: &Path,
+    packages: &[DiscoveredPackage],
+    files: &[ResolvedFileInput],
+    target_files: Option<&HashSet<FileId>>,
+    extra_deps: &[String],
+    preserved_contracts: Option<&[EmittedContract]>,
+    allocator: &mut NodeIdAllocator,
+) -> Result<ResolutionOutput> {
+    let idx = WorkspaceIndex::build(repo_root, packages, files);
     let mut out = ResolutionOutput::default();
 
     // Dedup map keyed by (src, dst, kind, callsite_line) keeping highest confidence / merged flags.
@@ -785,7 +820,30 @@ pub fn resolve_workspace(
     out.active_pack_ids = active_packs;
     out.drift_warnings = drift_warnings;
 
-    // Persist `ContractRecord` rows (for target files when incremental, or all files when full).
+    // Track existing `NodeKind::Route` nodes per file (e.g. SvelteKit/Next.js/Python routes
+    // extracted in `pano-extract`) so Pass 4 never emits duplicates for the same file+line/route.
+    let mut existing_route_lines: HashSet<(FileId, u32)> = HashSet::new();
+    let mut existing_route_names: HashSet<(FileId, String)> = HashSet::new();
+    let mut file_meta_by_id: HashMap<FileId, (&ResolvedFileInput, Option<String>)> =
+        HashMap::with_capacity(files.len());
+    for file in files {
+        let file_local_key = file
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::File)
+            .map(|n| n.local_key.clone());
+        file_meta_by_id.insert(file.file_id, (file, file_local_key));
+        for sym in &file.nodes {
+            if sym.kind == NodeKind::Route {
+                existing_route_lines.insert((file.file_id, sym.start_line));
+                existing_route_names.insert((file.file_id, sym.name.clone()));
+            }
+        }
+    }
+
+    // Persist `ContractRecord` rows (for target files when incremental, or all files when full)
+    // and materialize `NodeKind::Route` nodes for HTTP `Producer` contracts (Express, Elysia,
+    // FastAPI, Flask, Gin, Axum, Spring, custom TOML packs).
     for c in &all_emitted {
         if !should_resolve_file(c.file_id, target_files) {
             continue;
@@ -795,7 +853,116 @@ pub fn resolve_workspace(
             .get(&c.file_id)
             .copied()
             .unwrap_or(PackageId::ROOT);
-        let nid = resolve_contract_node(&idx, c);
+        let mut nid = resolve_contract_node(&idx, c);
+
+        if c.contract_type == ContractKind::Http
+            && c.role == ContractRole::Producer
+            && let Some((method, norm_path)) = parse_http_contract_key(&c.key)
+            && let Some(&(file_input, ref file_local_key)) = file_meta_by_id.get(&c.file_id)
+        {
+            let route_name = format!("{method} {norm_path}");
+            if !existing_route_lines.contains(&(c.file_id, c.line))
+                && !existing_route_names.contains(&(c.file_id, route_name.clone()))
+            {
+                let qualified_name = format!("{}::route:{route_name}", file_input.rel_path);
+                let alloc = allocator.allocate(
+                    c.file_id,
+                    NodeKind::Route,
+                    &qualified_name,
+                    0,
+                );
+                let route_nid = alloc.id;
+                let mut route_flags = NODE_FLAG_EXPORTED | NODE_FLAG_ENTRYPOINT;
+                if file_input.is_test_file {
+                    route_flags |= NODE_FLAG_TEST;
+                }
+                let route_local_key =
+                    format!("route:{}:{method}:{norm_path}:{}", file_input.rel_path, c.line);
+                let route_sig_hash = u64::from_le_bytes([
+                    alloc.raw_hash128[0],
+                    alloc.raw_hash128[1],
+                    alloc.raw_hash128[2],
+                    alloc.raw_hash128[3],
+                    alloc.raw_hash128[4],
+                    alloc.raw_hash128[5],
+                    alloc.raw_hash128[6],
+                    alloc.raw_hash128[7],
+                ]);
+                out.synthesized_nodes.push(AllocatedSymbol {
+                    nid: route_nid,
+                    semantic_hash: alloc.raw_hash128,
+                    file_id: c.file_id,
+                    pkg_id: file_input.pkg_id,
+                    lang_code: file_input.lang_code,
+                    flags: route_flags,
+                    arity: 0,
+                    sig_hash: route_sig_hash,
+                    local_key: route_local_key,
+                    kind: NodeKind::Route,
+                    name: route_name.clone(),
+                    qualified_name,
+                    signature: Some(route_name.clone()),
+                    docstring: None,
+                    start_line: c.line,
+                    end_line: c.line,
+                    start_col: 0,
+                    end_col: 0,
+                    is_exported: true,
+                    is_test: file_input.is_test_file,
+                    parent_key: file_local_key.clone(),
+                    decorators: Vec::new(),
+                });
+                existing_route_lines.insert((c.file_id, c.line));
+                existing_route_names.insert((c.file_id, route_name));
+
+                if let Some(&file_nid) = idx.file_node_by_file.get(&c.file_id) {
+                    if insert_edge(ResolvedEdge {
+                        src: file_nid,
+                        dst: route_nid,
+                        kind: EdgeKind::Contains,
+                        callsite_line: c.line,
+                        col: 0,
+                        flags: EdgeFlags::SYNTHESIZED,
+                        confidence: 100,
+                        pass: 0,
+                        meta: None,
+                    }) {
+                        out.stats.contains_edges += 1;
+                    }
+                }
+
+                // Resolve handler symbol (same-file, Pass 1 imported symbol, same-package, or
+                // enclosing non-file symbol) and emit a `Route -> Calls -> Handler` edge.
+                let handler_nid = resolve_route_handler_node(
+                    &idx,
+                    import_table.get(&c.file_id),
+                    c,
+                    pkg_id,
+                    route_nid,
+                );
+                if let Some(target_nid) = handler_nid {
+                    if insert_edge(ResolvedEdge {
+                        src: route_nid,
+                        dst: target_nid,
+                        kind: EdgeKind::Calls,
+                        callsite_line: c.line,
+                        col: 0,
+                        flags: EdgeFlags::SYNTHESIZED,
+                        confidence: 90,
+                        pass: 4,
+                        meta: None,
+                    }) {
+                        out.stats.pass4_contract_edges += 1;
+                    }
+                }
+                if nid.is_none()
+                    || nid == idx.file_node_by_file.get(&c.file_id).copied()
+                {
+                    nid = handler_nid.or(Some(route_nid));
+                }
+            }
+        }
+
         let meta_json = c.symbol_name.as_ref().map(|sym| {
             serde_json::json!({
                 "symbol_name": sym,
@@ -964,6 +1131,7 @@ pub fn resolve_workspace(
 
 struct WorkspaceIndex<'a> {
     packages: &'a [DiscoveredPackage],
+    ts_aliases: WorkspaceTsAliases,
     pkg_by_name: HashMap<String, PackageId>,
     file_by_path: HashMap<String, FileId>,
     file_by_stem: HashMap<String, FileId>,
@@ -984,7 +1152,16 @@ struct WorkspaceIndex<'a> {
 }
 
 impl<'a> WorkspaceIndex<'a> {
-    fn build(packages: &'a [DiscoveredPackage], files: &'a [ResolvedFileInput]) -> Self {
+    fn build(
+        repo_root: &Path,
+        packages: &'a [DiscoveredPackage],
+        files: &'a [ResolvedFileInput],
+    ) -> Self {
+        let ts_aliases = WorkspaceTsAliases::load(
+            repo_root,
+            packages,
+            files.iter().map(|f| f.rel_path.as_str()),
+        );
         let mut pkg_by_name = HashMap::new();
         for pkg in packages {
             pkg_by_name.insert(pkg.name.clone(), pkg.id);
@@ -1121,6 +1298,7 @@ impl<'a> WorkspaceIndex<'a> {
 
         Self {
             packages,
+            ts_aliases,
             pkg_by_name,
             file_by_path,
             file_by_stem,
@@ -1148,8 +1326,9 @@ pub(crate) fn register_file_stems(
     file_by_stem: &mut HashMap<String, FileId>,
 ) {
     const EXTS: &[&str] = &[
-        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".py", ".go",
-        ".java", ".cs", ".kt", ".rb", ".php", ".swift", ".h", ".hpp", ".c", ".cpp",
+        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".vue", ".astro",
+        ".rs", ".py", ".go", ".java", ".cs", ".kt", ".rb", ".php", ".swift", ".h", ".hpp", ".c",
+        ".cpp",
     ];
     for ext in EXTS {
         if let Some(stem) = rel_path.strip_suffix(ext) {
@@ -1474,6 +1653,20 @@ fn resolve_import_specifier(
         let joined = normalize_posix_join(caller_dir, spec)?;
         if let Some(fids) = probe_file_candidates(idx, &joined) {
             return Some(fids);
+        }
+    }
+
+    // 1b. TypeScript/JavaScript/SvelteKit `tsconfig.json`/`jsconfig.json` path aliases
+    //     plus built-in `$lib/*`, `$app/*`, `@/*`, `~/*` conventions.
+    if is_js_ts_family(caller.lang_code) {
+        let pkg_root = package_root_for(idx, caller.pkg_id);
+        for candidate in idx
+            .ts_aliases
+            .expand_candidates(spec, &caller.rel_path, pkg_root)
+        {
+            if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                return Some(fids);
+            }
         }
     }
 
@@ -2437,6 +2630,70 @@ pub(crate) const fn pass5_kind_matches(edge_kind: EdgeKind, node_kind: NodeKind)
 // Pass 4 Helper: Contract -> NodeId Binding
 // ============================================================================
 
+fn resolve_route_handler_node(
+    idx: &WorkspaceIndex<'_>,
+    bindings: Option<&FileImportBindings>,
+    contract: &EmittedContract,
+    pkg_id: PackageId,
+    route_nid: NodeId,
+) -> Option<NodeId> {
+    let is_handler_sym = |nid: NodeId| -> bool {
+        nid != route_nid
+            && idx
+                .node_by_id
+                .get(&nid)
+                .is_some_and(|s| !matches!(s.kind, NodeKind::File | NodeKind::Route))
+    };
+
+    if let Some(sym_name) = contract.symbol_name.as_deref() {
+        let leaf = sym_name.rsplit(['.', ':']).next().unwrap_or(sym_name);
+        // 1. Same-file symbol match
+        if let Some(nids) = idx
+            .by_file_and_name
+            .get(&(contract.file_id, leaf.to_owned()))
+            && let Some(&hit) = nids.iter().find(|&&n| is_handler_sym(n))
+        {
+            return Some(hit);
+        }
+        // 2. Imported symbol via Pass 1 bindings (`import { handleCheckout } from './handlers'`)
+        if let Some(b) = bindings
+            && let Some(nids) = b.named_bindings.get(leaf)
+            && let Some(&hit) = nids.iter().find(|&&n| is_handler_sym(n))
+        {
+            return Some(hit);
+        }
+        // 3. Same-package symbol match
+        if let Some(nids) = idx.by_pkg_and_name.get(&(pkg_id, leaf.to_owned()))
+            && let Some(&hit) = nids.iter().find(|&&n| is_handler_sym(n))
+        {
+            return Some(hit);
+        }
+    }
+
+    // 4. Closest enclosing non-file, non-route symbol spanning `contract.line`.
+    if let Some(nids) = idx.nodes_by_file.get(&contract.file_id) {
+        let mut best: Option<(u32, NodeId)> = None;
+        for &nid in nids {
+            if !is_handler_sym(nid) {
+                continue;
+            }
+            let Some(sym) = idx.node_by_id.get(&nid) else {
+                continue;
+            };
+            if sym.start_line <= contract.line && contract.line <= sym.end_line {
+                let span_len = sym.end_line.saturating_sub(sym.start_line);
+                if best.is_none_or(|(best_len, _)| span_len < best_len) {
+                    best = Some((span_len, nid));
+                }
+            }
+        }
+        if let Some((_, nid)) = best {
+            return Some(nid);
+        }
+    }
+    None
+}
+
 fn resolve_contract_node(idx: &WorkspaceIndex<'_>, contract: &EmittedContract) -> Option<NodeId> {
     // 1. Exact symbol name match in the contract's file.
     if let Some(sym_name) = contract.symbol_name.as_deref()
@@ -2670,6 +2927,9 @@ fn is_js_ts_family(lang_code: u8) -> bool {
         || lang_code == language_to_u8("tsx")
         || lang_code == language_to_u8("javascript")
         || lang_code == language_to_u8("jsx")
+        || lang_code == language_to_u8("svelte")
+        || lang_code == language_to_u8("vue")
+        || lang_code == language_to_u8("astro")
 }
 
 fn full_ref_name(eref: &ExtractedRef) -> String {
@@ -3028,6 +3288,7 @@ fn add_python_req_name(spec: &str, deps: &mut DependencySet) {
 /// untouched files' symbols from SQLite.
 pub(crate) struct PathOnlyIndex<'a> {
     pub(crate) packages: &'a [DiscoveredPackage],
+    pub(crate) ts_aliases: WorkspaceTsAliases,
     pub(crate) pkg_by_name: HashMap<String, PackageId>,
     pub(crate) file_by_path: HashMap<String, FileId>,
     pub(crate) file_by_stem: HashMap<String, FileId>,
@@ -3037,6 +3298,7 @@ pub(crate) struct PathOnlyIndex<'a> {
 
 impl<'a> PathOnlyIndex<'a> {
     pub(crate) fn build(
+        repo_root: &Path,
         packages: &'a [DiscoveredPackage],
         files: impl Iterator<Item = (FileId, &'a str)>,
     ) -> Self {
@@ -3049,7 +3311,9 @@ impl<'a> PathOnlyIndex<'a> {
         let mut file_by_stem = HashMap::new();
         let mut files_by_dir: HashMap<String, Vec<FileId>> = HashMap::new();
         let mut test_files = HashSet::new();
+        let mut all_rel_paths: Vec<&'a str> = Vec::new();
         for (fid, rel_path) in files {
+            all_rel_paths.push(rel_path);
             file_by_path.insert(rel_path.to_owned(), fid);
             register_file_stems(rel_path, fid, &mut file_by_stem);
             if is_test_rel_path(rel_path) {
@@ -3060,8 +3324,10 @@ impl<'a> PathOnlyIndex<'a> {
                 .or_default()
                 .push(fid);
         }
+        let ts_aliases = WorkspaceTsAliases::load(repo_root, packages, all_rel_paths.into_iter());
         Self {
             packages,
+            ts_aliases,
             pkg_by_name,
             file_by_path,
             file_by_stem,
@@ -3092,6 +3358,20 @@ impl<'a> PathOnlyIndex<'a> {
             let joined = normalize_posix_join(caller_dir, spec)?;
             if let Some(fids) = self.probe(&joined) {
                 return Some(fids);
+            }
+        }
+
+        if matches!(
+            caller_language,
+            "typescript" | "tsx" | "javascript" | "jsx" | "svelte" | "vue" | "astro"
+        ) {
+            for candidate in self
+                .ts_aliases
+                .expand_candidates(spec, caller_rel_path, pkg_root)
+            {
+                if let Some(fids) = self.probe(&candidate) {
+                    return Some(fids);
+                }
             }
         }
 

@@ -36,7 +36,7 @@ use crate::hygiene::{DeadCodeReport, UnreachableFilesReport, analyze_dead_code, 
 use crate::observed::{AffectedTest, TestEvidence, tia_for_symbols};
 use crate::selector::{
     ContractFilterToken, ContractStatusFilter, MAX_TRAVERSAL_DEPTH, ObservedSourceFilter,
-    Predicate, SelectorExpr, TraversalDir, parse_selector,
+    Predicate, SelectorExpr, TraversalDir, parse_selector, parse_selector_lenient,
 };
 use crate::{QueryError, Result};
 
@@ -432,6 +432,7 @@ pub struct FindOptions {
     pub include_generated: bool,
     pub include_flows: bool,
     pub include_blast: bool,
+    pub strict_selector: bool,
     pub slice_budget: Duration,
 }
 
@@ -443,6 +444,7 @@ impl Default for FindOptions {
             include_generated: false,
             include_flows: true,
             include_blast: true,
+            strict_selector: false,
             slice_budget: DEFAULT_SLICE_BUDGET,
         }
     }
@@ -625,24 +627,63 @@ impl QueryEngine {
             DbOpenMode::ReadOnlyImmutable | DbOpenMode::ReadOnlyCheckpointedCache { .. }
         );
 
-        let mut delta_nodes = Vec::new();
+        let mut delta_by_nid: BTreeMap<NodeId, NodeRecord> = BTreeMap::new();
         if let Some(d) = stacked.delta() {
             for &nid in d.added_nodes.keys() {
-                if let Some(rec) = stacked.get_node(nid) {
-                    delta_nodes.push(rec);
+                if stacked.contains_node(nid)
+                    && let Some(rec) = stacked.get_node(nid)
+                {
+                    delta_by_nid.insert(nid, rec);
                 }
             }
         }
         if let Some(ov) = stacked.overlay() {
             for &nid in ov.added_nodes.keys() {
-                if let Some(rec) = stacked.get_node(nid) {
-                    delta_nodes.push(rec);
+                if stacked.contains_node(nid)
+                    && let Some(rec) = stacked.get_node(nid)
+                {
+                    delta_by_nid.insert(nid, rec);
+                }
+            }
+        }
+        let delta_nodes: Vec<NodeRecord> = delta_by_nid.into_values().collect();
+
+        let packages = load_d1_packages(&db)?;
+        let (mut files, mut file_path_to_id) = load_d1_files(&db)?;
+
+        // Merge newly added worktree/delta files (present in `overlay.cg` / `delta.cg`
+        // `NodeKind::File` records, not yet in main's read-only `panograph.db`).
+        for rec in &delta_nodes {
+            if rec.kind == NodeKind::File && !files.contains_key(&rec.file_id) {
+                let rel_path = normalize_rel_path(if !rec.qualified_name.is_empty() {
+                    &rec.qualified_name
+                } else {
+                    &rec.name
+                });
+                if !rel_path.is_empty() {
+                    let is_test = (rec.flags & NODE_FLAG_TEST) != 0 || path_looks_like_test(&rel_path);
+                    let is_generated =
+                        (rec.flags & NODE_FLAG_GENERATED) != 0 || path_looks_like_generated(&rel_path);
+                    file_path_to_id.insert(rel_path.clone(), rec.file_id);
+                    files.insert(
+                        rec.file_id,
+                        FileEntry {
+                            file_id: rec.file_id,
+                            path: rel_path,
+                            pkg_id: rec.pkg_id,
+                            language: rec.lang,
+                            language_name: language_code_to_name(rec.lang).to_string(),
+                            size: 0,
+                            node_count: 0,
+                            flags: rec.flags,
+                            is_test,
+                            is_generated,
+                        },
+                    );
                 }
             }
         }
 
-        let packages = load_d1_packages(&db)?;
-        let (files, file_path_to_id) = load_d1_files(&db)?;
         let observed_edges = load_d1_observed_edges(&db)?;
         let (observed_by_src, observed_by_dst) = index_observed(&observed_edges);
 
@@ -1593,6 +1634,10 @@ impl QueryEngine {
             return seen.into_iter().collect();
         }
 
+        let words = split_identifier_words_ordered(trimmed);
+        let snake = words.join("_");
+        let compact = words.concat();
+
         match &self.backend {
             EngineBackend::D1(d1) => {
                 for nid in d1.stacked.base().lookup_exact(&lower) {
@@ -1600,17 +1645,33 @@ impl QueryEngine {
                         seen.insert(nid);
                     }
                 }
+                for variant in [&snake, &compact] {
+                    if !variant.is_empty() && variant != &lower {
+                        for nid in d1.stacked.base().lookup_exact(variant) {
+                            if d1.stacked.contains_node(nid) {
+                                seen.insert(nid);
+                            }
+                        }
+                    }
+                }
                 for nid in d1.stacked.base().lookup_segment(&lower) {
                     if d1.stacked.contains_node(nid) {
                         seen.insert(nid);
                     }
                 }
-                // Check delta/overlay additions too.
+                // Check delta/overlay additions too (filtering out tombstoned nodes).
                 for rec in &d1.delta_nodes {
-                    if rec.name.eq_ignore_ascii_case(trimmed)
-                        || rec.qualified_name.eq_ignore_ascii_case(trimmed)
-                        || rec.qualified_name.to_ascii_lowercase().ends_with(&format!(".{lower}"))
-                        || rec.qualified_name.to_ascii_lowercase().ends_with(&format!("::{lower}"))
+                    if !d1.stacked.contains_node(rec.nid) {
+                        continue;
+                    }
+                    let n_low = rec.name.to_ascii_lowercase();
+                    let q_low = rec.qualified_name.to_ascii_lowercase();
+                    if n_low == lower
+                        || q_low == lower
+                        || (!snake.is_empty() && n_low == snake)
+                        || (!compact.is_empty() && n_low == compact)
+                        || q_low.ends_with(&format!(".{lower}"))
+                        || q_low.ends_with(&format!("::{lower}"))
                     {
                         seen.insert(rec.nid);
                     }
@@ -1649,6 +1710,15 @@ impl QueryEngine {
                         seen.insert(nid);
                     }
                 }
+                for variant in [&snake, &compact] {
+                    if !variant.is_empty() && variant != &lower {
+                        if let Some(list) = leg.exact_index.get(variant) {
+                            for &nid in list {
+                                seen.insert(nid);
+                            }
+                        }
+                    }
+                }
                 if let Some(list) = leg.segment_index.get(&lower) {
                     for &nid in list {
                         seen.insert(nid);
@@ -1663,6 +1733,8 @@ impl QueryEngine {
                         if n.contains(&lower)
                             || q.contains(&norm_dot)
                             || q.contains(&norm_colon)
+                            || (!snake.is_empty() && n.contains(&snake))
+                            || (!compact.is_empty() && n.contains(&compact))
                         {
                             seen.insert(rec.nid);
                         }
@@ -2268,7 +2340,11 @@ impl QueryEngine {
     /// filtering, automatic named-symbol flow, and bounded dynamic boundary slicing.
     pub fn find(&self, query: &str, opts: &FindOptions) -> Result<FindResult> {
         let start = Instant::now();
-        let expr = parse_selector(query)?;
+        let expr = if opts.strict_selector {
+            parse_selector(query)?
+        } else {
+            parse_selector_lenient(query)?
+        };
         let include_tests = opts.include_tests || expr.mentions_test();
         let include_gen = opts.include_generated || expr.mentions_gen();
 
@@ -2284,8 +2360,31 @@ impl QueryEngine {
             if opts.include_flows && tokens.len() >= 2 {
                 let token_groups: Vec<Vec<NodeId>> = tokens
                     .iter()
+                    .filter(|t| !is_file_like_token(t))
                     .map(|t| {
                         let mut cands = self.lookup_symbol_nodes(t);
+                        cands.sort_by_key(|&nid| {
+                            let Some(rec) = self.get_node(nid) else {
+                                return (3u8, 1u8, 1u8, nid.raw());
+                            };
+                            let kind_rank = if is_definition_kind(rec.kind) {
+                                0u8
+                            } else if matches!(
+                                rec.kind,
+                                NodeKind::Import | NodeKind::Export | NodeKind::Parameter | NodeKind::File
+                            ) {
+                                2u8
+                            } else {
+                                1u8
+                            };
+                            let fp = self.files.get(&rec.file_id).map_or("", |f| f.path.as_str());
+                            let non_core = u8::from(path_is_non_core(fp));
+                            let is_test = u8::from(
+                                (rec.flags & NODE_FLAG_TEST) != 0
+                                    || self.files.get(&rec.file_id).is_some_and(|f| f.is_test),
+                            );
+                            (kind_rank, non_core, is_test, nid.raw())
+                        });
                         cands.truncate(12);
                         cands
                     })
@@ -2415,121 +2514,447 @@ impl QueryEngine {
     fn rank_symbol_bag(
         &self,
         tokens: &[&str],
-        include_tests: bool,
+        include_tests_arg: bool,
         include_gen: bool,
         literal_hits_out: &mut Vec<LiteralHit>,
     ) -> Vec<RankedMatch> {
+        let include_tests = include_tests_arg
+            || tokens.iter().any(|t| {
+                let l = t.to_ascii_lowercase();
+                l == "test"
+                    || l == "tests"
+                    || l == "spec"
+                    || l.ends_with("_test.go")
+                    || l.contains(".test.")
+                    || l.contains(".spec.")
+            });
+        let wants_non_core = tokens.iter().any(|t| is_non_core_query_token(t));
+
         let pascal_tokens: Vec<String> = tokens
             .iter()
             .filter(|t| is_pascal_case(t))
             .map(|t| t.to_ascii_lowercase())
             .collect();
 
-        let mut scores: HashMap<NodeId, (i32, Vec<String>, Vec<u32>)> = HashMap::new();
+        #[derive(Default)]
+        struct CandAccum {
+            base_score: i32,
+            /// Distinct `(tok_idx, per_token_best_score)` matched by this candidate.
+            matched_tokens: Vec<(usize, i32)>,
+            reasons: Vec<String>,
+            matched_lines: Vec<u32>,
+        }
 
-        for &tok in tokens {
-            let lower = tok.to_ascii_lowercase();
-            // 1. Exact & segment FST lookups
-            let exact_hits = self.lookup_exact_only(&lower);
-            for nid in exact_hits {
-                let entry = scores.entry(nid).or_default();
-                entry.0 += 100;
-                entry.1.push(format!("exact:{tok}"));
-            }
-            let seg_hits = self.lookup_segment_only(&lower);
-            for nid in seg_hits {
-                let entry = scores.entry(nid).or_default();
-                entry.0 += 40;
-                entry.1.push(format!("segment:{tok}"));
-            }
+        let mut cand_map: HashMap<NodeId, CandAccum> = HashMap::new();
+        let mut file_token_matches: Vec<(usize, &str, HashSet<FileId>)> = Vec::new();
+        let mut unmatched_tokens: Vec<&str> = Vec::new();
 
-            // 2. Qualified `Class.method` or `Mod::sym` direct match
-            if tok.contains('.') || tok.contains("::") {
-                for nid in self.lookup_symbol_nodes(tok) {
-                    let entry = scores.entry(nid).or_default();
-                    entry.0 += 120;
-                    entry.1.push(format!("qualified:{tok}"));
-                }
-            }
-
-            // 3. SQLite `nodes_fts` + `object_members_fts`
-            if let EngineBackend::D1(d1) = &self.backend {
-                let fts_q = sanitize_fts_query(tok);
-                if !fts_q.is_empty() {
-                    if let Ok(fts_nids) = d1.db.search_nodes_fts(&fts_q, 60) {
-                        for (rank_idx, nid) in fts_nids.into_iter().enumerate() {
-                            if d1.stacked.contains_node(nid) {
-                                let entry = scores.entry(nid).or_default();
-                                entry.0 += 32i32.saturating_sub(rank_idx as i32 / 4);
-                                entry.1.push(format!("nodes_fts:{tok}"));
-                            }
-                        }
+        let record_tok = |map: &mut HashMap<NodeId, (i32, &'static str)>,
+                          nid: NodeId,
+                          pts: i32,
+                          tag: &'static str| {
+            map.entry(nid)
+                .and_modify(|e| {
+                    if pts > e.0 {
+                        *e = (pts, tag);
                     }
-                    if let Ok(mut stmt) = d1.db.conn().prepare(
-                        "SELECT rowid FROM object_members_fts WHERE object_members_fts MATCH ?1 LIMIT 30",
-                    ) {
-                        if let Ok(rows) = stmt.query_map([&fts_q], |r| r.get::<_, i64>(0)) {
-                            for raw in rows.flatten() {
-                                let nid = NodeId(raw as u32);
-                                if d1.stacked.contains_node(nid) {
-                                    let entry = scores.entry(nid).or_default();
-                                    entry.0 += 28;
-                                    entry.1.push(format!("object_member:{tok}"));
+                })
+                .or_insert((pts, tag));
+        };
+
+        for (tok_idx, &tok) in tokens.iter().enumerate() {
+            let lower = tok.to_ascii_lowercase();
+            let words = split_identifier_words_ordered(tok);
+            let snake = words.join("_");
+            let compact = words.concat();
+            let file_like = is_file_like_token(tok);
+
+            let mut tok_best: HashMap<NodeId, (i32, &'static str)> = HashMap::new();
+
+            // 1. Exact symbol name match (+120)
+            for nid in self.lookup_exact_only(&lower) {
+                record_tok(&mut tok_best, nid, 120, "exact");
+            }
+
+            // 2. Exact qualified `Class.method` or `Mod::sym` direct match (+115)
+            if (tok.contains('.') || tok.contains("::")) && !file_like {
+                for nid in self.lookup_symbol_nodes(tok) {
+                    record_tok(&mut tok_best, nid, 115, "qualified");
+                }
+                // Also match qualified suffix when only the leaf method name is in exact FST.
+                if let Some((owner_raw, leaf_raw)) =
+                    tok.rsplit_once('.').or_else(|| tok.rsplit_once("::"))
+                {
+                    let owner_low = owner_raw.to_ascii_lowercase();
+                    let leaf_low = leaf_raw.to_ascii_lowercase();
+                    if !owner_low.is_empty() && !leaf_low.is_empty() {
+                        for nid in self.lookup_exact_only(&leaf_low) {
+                            if let Some(rec) = self.get_node(nid) {
+                                let q = rec.qualified_name.to_ascii_lowercase();
+                                if q.contains(&format!("{owner_low}.{leaf_low}"))
+                                    || q.contains(&format!("{owner_low}::{leaf_low}"))
+                                {
+                                    record_tok(&mut tok_best, nid, 115, "qualified");
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        // 4. Literal / file_content_fts boost (only when no symbol matched or a token looks
-        // like an error/config constant, avoiding disk-fallback noise on exact symbol lookups).
-        let wants_literal_search = scores.is_empty()
-            || tokens
-                .iter()
-                .any(|t| t.len() >= 4 && t.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'));
-        if wants_literal_search {
-            let joined = tokens.join(" ");
-            let lit_hits = self.search_literals(&joined, 16);
-            for hit in lit_hits {
-                if let Some(nid) = hit.nid {
-                    let entry = scores.entry(nid).or_default();
-                    entry.0 += 25;
-                    entry.1.push("file_content_fts".to_string());
-                    entry.2.push(hit.line);
+            // 3. Cross-case (`camelCase <-> snake_case`, kebab-case) exact match (+90)
+            for variant in [&snake, &compact] {
+                if !variant.is_empty() && variant != &lower {
+                    for nid in self.lookup_exact_only(variant) {
+                        record_tok(&mut tok_best, nid, 90, "cross-case");
+                    }
                 }
-                literal_hits_out.push(hit);
+            }
+
+            // 4. Route path token (`/api/v1/users`) match (+110)
+            if tok.starts_with('/') && tok.len() >= 2 {
+                let route_nids = self.route_node_ids();
+                for nid in route_nids {
+                    if let Some(rec) = self.get_node(nid) {
+                        let n = rec.name.to_ascii_lowercase();
+                        let q = rec.qualified_name.to_ascii_lowercase();
+                        if n.contains(&lower) || q.contains(&lower) {
+                            record_tok(&mut tok_best, nid, 110, "route");
+                        }
+                    }
+                }
+            }
+
+            // 5. Filename / path token matching & seeding (+65)
+            if file_like {
+                let matched_fids = self.match_files_for_token(&lower);
+                if !matched_fids.is_empty() {
+                    let fid_set: HashSet<FileId> = matched_fids.iter().copied().collect();
+                    // Seed top definition symbols in matched files so filename-only or
+                    // filename+unindexed-word bags always surface that file's definitions!
+                    let mut seeded = 0usize;
+                    for &fid in matched_fids.iter().take(6) {
+                        for nid in self.nodes_in_file_fast(fid, 24) {
+                            if let Some(rec) = self.get_node(nid) {
+                                if !matches!(
+                                    rec.kind,
+                                    NodeKind::File
+                                        | NodeKind::Import
+                                        | NodeKind::Export
+                                        | NodeKind::Parameter
+                                ) {
+                                    record_tok(&mut tok_best, nid, 65, "file-token");
+                                    seeded += 1;
+                                    if seeded >= 32 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if seeded >= 32 {
+                            break;
+                        }
+                    }
+                    file_token_matches.push((tok_idx, tok, fid_set));
+                }
+            }
+
+            // 6. Prefix / segment FST match (+55)
+            if words.len() <= 1 {
+                for nid in self.lookup_segment_only(&lower).into_iter().take(300) {
+                    record_tok(&mut tok_best, nid, 55, "segment");
+                }
+            } else {
+                for variant in [&lower, &compact] {
+                    if !variant.is_empty() {
+                        for nid in self.lookup_segment_only(variant).into_iter().take(200) {
+                            record_tok(&mut tok_best, nid, 55, "segment");
+                        }
+                    }
+                }
+                // Sub-word segment intersection for compound identifiers (`is_bot`, `duration_seconds`,
+                // `rate-limiter`): matches symbols containing ALL constituent segments!
+                let mut seg_sets: Vec<HashSet<NodeId>> = words
+                    .iter()
+                    .filter(|w| w.len() >= 2)
+                    .map(|w| {
+                        self.lookup_segment_only(w)
+                            .into_iter()
+                            .take(1500)
+                            .collect::<HashSet<NodeId>>()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if seg_sets.len() >= 2 {
+                    seg_sets.sort_by_key(HashSet::len);
+                    let mut inter = seg_sets.remove(0);
+                    for next in seg_sets {
+                        inter.retain(|nid| next.contains(nid));
+                        if inter.is_empty() {
+                            break;
+                        }
+                    }
+                    for nid in inter.into_iter().take(120) {
+                        record_tok(&mut tok_best, nid, 55, "segment-all");
+                    }
+                }
+                // Fallback to long specific sub-words (`len >= 4`) if nothing matched yet.
+                if tok_best.is_empty() && !file_like {
+                    for w in &words {
+                        if w.len() >= 4 {
+                            for nid in self.lookup_segment_only(w).into_iter().take(60) {
+                                record_tok(&mut tok_best, nid, 35, "subword");
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. SQLite `nodes_fts` + `object_members_fts` (D1) / delta_nodes + Legacy substring (+35)
+            match &self.backend {
+                EngineBackend::D1(d1) => {
+                    let mut fts_terms = Vec::new();
+                    let primary_fts = sanitize_fts_query(tok);
+                    if !primary_fts.is_empty() {
+                        fts_terms.push(primary_fts);
+                    }
+                    for variant in [&snake, &compact] {
+                        if !variant.is_empty() && variant != &lower {
+                            let vq = sanitize_fts_query(variant);
+                            if !vq.is_empty() && !fts_terms.contains(&vq) {
+                                fts_terms.push(vq);
+                            }
+                        }
+                    }
+                    for fts_q in &fts_terms {
+                        if let Ok(fts_nids) = d1.db.search_nodes_fts(fts_q, 60) {
+                            for (rank_idx, nid) in fts_nids.into_iter().enumerate() {
+                                if d1.stacked.contains_node(nid) {
+                                    let pts = 35i32.saturating_sub(rank_idx as i32 / 5);
+                                    record_tok(&mut tok_best, nid, pts, "nodes_fts");
+                                }
+                            }
+                        }
+                        if let Ok(mut stmt) = d1.db.conn().prepare(
+                            "SELECT rowid FROM object_members_fts WHERE object_members_fts MATCH ?1 LIMIT 30",
+                        ) {
+                            if let Ok(rows) = stmt.query_map([fts_q], |r| r.get::<_, i64>(0)) {
+                                for raw in rows.flatten() {
+                                    let nid = NodeId(raw as u32);
+                                    if d1.stacked.contains_node(nid) {
+                                        record_tok(&mut tok_best, nid, 32, "object_member");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Worktree overlay / delta nodes are not in main's SQLite FTS5:
+                    // scan `delta_nodes` for substring/cross-case matches too.
+                    if lower.len() >= 3 {
+                        for rec in &d1.delta_nodes {
+                            if !d1.stacked.contains_node(rec.nid) {
+                                continue;
+                            }
+                            let n_low = rec.name.to_ascii_lowercase();
+                            let q_low = rec.qualified_name.to_ascii_lowercase();
+                            if n_low.contains(&lower)
+                                || q_low.contains(&lower)
+                                || (!snake.is_empty() && n_low.contains(&snake))
+                                || (!compact.is_empty() && n_low.contains(&compact))
+                            {
+                                record_tok(&mut tok_best, rec.nid, 35, "overlay-substr");
+                            }
+                        }
+                    }
+                }
+                EngineBackend::Legacy(leg) => {
+                    if tok_best.len() < 8 && lower.len() >= 3 {
+                        let mut added = 0usize;
+                        for rec in leg.nodes_by_id.values() {
+                            let n_low = rec.name.to_ascii_lowercase();
+                            let q_low = rec.qualified_name.to_ascii_lowercase();
+                            if n_low.contains(&lower)
+                                || q_low.contains(&lower)
+                                || (!snake.is_empty() && n_low.contains(&snake))
+                                || (!compact.is_empty() && n_low.contains(&compact))
+                            {
+                                record_tok(&mut tok_best, rec.nid, 35, "legacy-substr");
+                                added += 1;
+                                if added >= 60 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if tok_best.is_empty() {
+                unmatched_tokens.push(tok);
+            }
+
+            for (nid, (pts, tag)) in tok_best {
+                let acc = cand_map.entry(nid).or_default();
+                acc.base_score += pts;
+                acc.matched_tokens.push((tok_idx, pts));
+                acc.reasons.push(format!("{tag}:{tok}"));
             }
         }
 
-        // Build enclosing type map for PascalCase overload bias when needed.
+        // Apply filename/path token boost (+65) to every candidate located inside a matched file!
+        if !file_token_matches.is_empty() {
+            for (tok_idx, tok, matched_fids) in &file_token_matches {
+                for (&nid, acc) in &mut cand_map {
+                    if let Some(rec) = self.get_node(nid)
+                        && matched_fids.contains(&rec.file_id)
+                        && !acc.matched_tokens.iter().any(|&(ti, _)| ti == *tok_idx)
+                    {
+                        acc.base_score += 65;
+                        acc.matched_tokens.push((*tok_idx, 65));
+                        acc.reasons.push(format!("file-boost:{tok}"));
+                    }
+                }
+            }
+        }
+
+        // 8. Literal / `file_content_fts` boost (when nothing matched, an ALL_CAPS constant
+        // appears, or a snake_case/unmatched token like a JSON struct tag needs content search).
+        let wants_literal_search = cand_map.is_empty()
+            || !unmatched_tokens.is_empty()
+            || tokens.iter().any(|t| {
+                t.len() >= 4
+                    && t.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            });
+        if wants_literal_search {
+            let lit_queries: Vec<String> = if cand_map.is_empty() {
+                vec![tokens.join(" ")]
+            } else if !unmatched_tokens.is_empty() {
+                unmatched_tokens
+                    .iter()
+                    .take(3)
+                    .map(|s| (*s).to_string())
+                    .collect()
+            } else {
+                vec![tokens.join(" ")]
+            };
+            for lq in lit_queries {
+                let lit_hits = self.search_literals(&lq, 12);
+                for hit in lit_hits {
+                    if let Some(nid) = hit.nid {
+                        let acc = cand_map.entry(nid).or_default();
+                        acc.base_score += 30;
+                        acc.reasons.push("file_content_fts".to_string());
+                        acc.matched_lines.push(hit.line);
+                    }
+                    literal_hits_out.push(hit);
+                }
+            }
+        }
+
+        // Build per-file distinct query token sets for same-file co-occurrence boost.
+        let mut file_token_sets: HashMap<FileId, HashSet<usize>> = HashMap::new();
+        for (tok_idx, _, fids) in &file_token_matches {
+            for &fid in fids {
+                file_token_sets.entry(fid).or_default().insert(*tok_idx);
+            }
+        }
+        for (&nid, acc) in &cand_map {
+            if let Some(rec) = self.get_node(nid) {
+                let set = file_token_sets.entry(rec.file_id).or_default();
+                for &(ti, _) in &acc.matched_tokens {
+                    set.insert(ti);
+                }
+            }
+        }
+
+        // Build enclosing type map for PascalCase overload bias only when needed.
         let enclosing_types = if !pascal_tokens.is_empty() && tokens.len() >= 2 {
             self.build_enclosing_type_index()
         } else {
             HashMap::new()
         };
 
-        let mut ranked = Vec::new();
-        for (nid, (mut score, mut reasons, matched_lines)) in scores {
-            let Some(detail) = self.get_node_detail(nid) else {
+        // Precompute token lowercase + cross-case variants once outside the candidate loop.
+        let tok_forms: Vec<(&str, String, String, String)> = tokens
+            .iter()
+            .map(|&t| {
+                let low = t.to_ascii_lowercase();
+                let words = split_identifier_words_ordered(t);
+                let snake = words.join("_");
+                let compact = words.concat();
+                (t, low, snake, compact)
+            })
+            .collect();
+
+        // Score all candidates in pure memory (zero SQLite calls!) using `NodeRecord` + `self.files`.
+        struct PreScored {
+            nid: NodeId,
+            score: i32,
+            is_test: bool,
+            is_def: bool,
+            is_low_signal_kind: bool,
+            file_path: String,
+            start_line: u32,
+            matched_tokens: Vec<(usize, i32)>,
+            reasons: Vec<String>,
+            matched_lines: Vec<u32>,
+        }
+
+        let mut pre_scored: Vec<PreScored> = Vec::with_capacity(cand_map.len());
+        for (nid, acc) in cand_map {
+            let Some(rec) = self.get_node(nid) else {
                 continue;
             };
-            if !include_gen && detail.is_generated {
+            let file_entry = self.files.get(&rec.file_id);
+            let is_generated = (rec.flags & NODE_FLAG_GENERATED) != 0
+                || file_entry.is_some_and(|f| f.is_generated);
+            if !include_gen && is_generated {
                 continue;
             }
+            let is_test =
+                (rec.flags & NODE_FLAG_TEST) != 0 || file_entry.is_some_and(|f| f.is_test);
+            let is_exported = (rec.flags & NODE_FLAG_EXPORTED) != 0
+                || matches!(&self.backend, EngineBackend::Legacy(l) if l.details_by_id.get(&nid).is_some_and(|m| m.is_exported));
+            let file_path = file_entry.map(|f| f.path.clone()).unwrap_or_default();
 
-            let name_low = detail.name.to_ascii_lowercase();
-            let qname_low = detail.qualified_name.to_ascii_lowercase();
-            let path_low = detail.file_path.to_ascii_lowercase();
+            let name_low = rec.name.to_ascii_lowercase();
+            let qname_low = rec.qualified_name.to_ascii_lowercase();
+            let path_low = file_path.to_ascii_lowercase();
 
-            // Exact name vs substring check
-            for &tok in tokens {
-                let tl = tok.to_ascii_lowercase();
-                if qname_low == tl {
-                    score += 60;
-                } else if name_low == tl {
-                    score += 35;
+            let mut score = f64::from(acc.base_score);
+            let mut reasons = acc.reasons;
+
+            // Multi-token co-occurrence boost (+40 per additional distinct matched token)
+            let distinct_toks = acc.matched_tokens.len();
+            if distinct_toks > 1 {
+                score += 40.0 * ((distinct_toks - 1) as f64);
+                reasons.push(format!("co-occur:{distinct_toks}"));
+            }
+
+            // Same-file multi-token co-occurrence boost
+            let file_distinct = file_token_sets.get(&rec.file_id).map_or(0, HashSet::len);
+            if file_distinct > 1 {
+                score += 20.0 * ((file_distinct - 1).min(4) as f64);
+            }
+
+            // Exact / case-sensitive / cross-case name precision bonus
+            let mut exact_name_hit = false;
+            for (raw_tok, tl, snake, compact) in &tok_forms {
+                if rec.name == *raw_tok {
+                    score += 35.0;
+                    exact_name_hit = true;
+                } else if name_low == *tl {
+                    score += 22.0;
+                    exact_name_hit = true;
+                } else if qname_low == *tl {
+                    score += 45.0;
+                    exact_name_hit = true;
+                } else if (!snake.is_empty() && name_low == *snake)
+                    || (!compact.is_empty() && name_low == *compact)
+                {
+                    score += 18.0;
+                    exact_name_hit = true;
                 }
             }
 
@@ -2551,64 +2976,249 @@ impl QueryEngine {
                     let file_owned = path_low.contains(pt);
 
                     if is_method_match && (qname_owned || enclosing_owned) {
-                        score += 110;
+                        score += 110.0;
                         reasons.push(format!("pascal-overload-bias:{pt}"));
                         matched_pascal_owner = true;
                     } else if is_method_match && file_owned {
-                        score += 45;
+                        score += 45.0;
                         reasons.push(format!("pascal-file-bias:{pt}"));
                         matched_pascal_owner = true;
                     }
                 }
-                // Demote abstract base method if query specifically named a concrete PascalCase type.
-                if !matched_pascal_owner && (detail.flags & NODE_FLAG_ABSTRACT) != 0 {
-                    score -= 35;
+                if !matched_pascal_owner && (rec.flags & NODE_FLAG_ABSTRACT) != 0 {
+                    score -= 35.0;
                     reasons.push("abstract-base-demote".to_string());
                 }
             }
 
-            // Test-isolation penalty unless `test:` explicitly requested.
-            if !include_tests && detail.is_test {
-                score -= 90;
-                reasons.push("test-penalty".to_string());
+            if is_exported {
+                score += 8.0;
             }
 
-            if detail.kind == NodeKind::File {
-                score -= 20;
+            let is_def = is_definition_kind(rec.kind);
+            let is_non_core = path_is_non_core(&file_path);
+            let is_low_signal_kind = matches!(
+                rec.kind,
+                NodeKind::Import | NodeKind::Export | NodeKind::Parameter | NodeKind::File
+            );
+
+            // Core-source exact definition boost (so `class FastAPI`, `APIRouter`, `Depends`,
+            // `Engine`, `Flask`, `Router` in core library source rank strictly #1).
+            if is_def && exact_name_hit && !is_test && !is_non_core {
+                score += 20.0;
+                if is_core_source_path(&file_path) {
+                    score += 15.0;
+                }
             }
-            if detail.is_exported {
-                score += 8;
+
+            // P1-3a kind multiplier: definitions 1.25x, fields/vars 1.0x, import/export/param 0.15x
+            score *= kind_ranking_multiplier(rec.kind);
+
+            // P1-3a non-core directory penalty (`docs_src/`, `docs/`, `examples/`, `tutorials/`, ...)
+            if !wants_non_core && is_non_core {
+                score *= 0.20;
+                reasons.push("non-core-penalty".to_string());
+            }
+
+            // Test-file penalty unless `test:` / test token was requested
+            if !include_tests && is_test {
+                score *= 0.25;
+                reasons.push("test-penalty".to_string());
             }
 
             reasons.sort();
             reasons.dedup();
-            ranked.push(RankedMatch {
-                detail,
-                score,
-                match_reasons: reasons,
-                matched_lines,
+            pre_scored.push(PreScored {
+                nid,
+                score: score.round() as i32,
+                is_test,
+                is_def,
+                is_low_signal_kind,
+                file_path,
+                start_line: rec.start_line,
+                matched_tokens: acc.matched_tokens,
+                reasons,
+                matched_lines: acc.matched_lines,
             });
         }
 
-        ranked.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.detail.file_path.cmp(&b.detail.file_path))
-                .then_with(|| a.detail.start_line.cmp(&b.detail.start_line))
+        // Primary deterministic sort: non-test before test (when prod matches exist), then score desc.
+        let has_prod = !include_tests && pre_scored.iter().any(|m| !m.is_test);
+        pre_scored.sort_by(|a, b| {
+            let test_ord = if has_prod {
+                a.is_test.cmp(&b.is_test)
+            } else {
+                std::cmp::Ordering::Equal
+            };
+            test_ord
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| b.is_def.cmp(&a.is_def))
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.start_line.cmp(&b.start_line))
         });
 
-        // If production matches exist and tests were not requested, keep tests strictly below prod.
-        if !include_tests && ranked.iter().any(|m| !m.detail.is_test) {
-            ranked.sort_by(|a, b| {
-                a.detail
-                    .is_test
-                    .cmp(&b.detail.is_test)
-                    .then_with(|| b.score.cmp(&a.score))
-                    .then_with(|| a.detail.file_path.cmp(&b.detail.file_path))
-            });
+        // Multi-token diversity representation: when 2+ query tokens exist, guarantee each
+        // distinct matched query token gets its highest-scoring definition represented in the
+        // leading slots so `foo bar baz qux` surfaces ALL 4 targets with verbatim `SRC:` bodies!
+        if tokens.len() >= 2 && pre_scored.len() > 1 {
+            let mut best_for_tok: HashMap<usize, usize> = HashMap::new();
+            for (idx, item) in pre_scored.iter().enumerate() {
+                if item.is_low_signal_kind || item.score < 35 || (has_prod && item.is_test) {
+                    continue;
+                }
+                for &(ti, pts) in &item.matched_tokens {
+                    if pts >= 35 {
+                        best_for_tok.entry(ti).or_insert(idx);
+                    }
+                }
+            }
+            if best_for_tok.len() >= 2 {
+                let mut promoted_indices: Vec<usize> = Vec::with_capacity(best_for_tok.len() + 1);
+                let mut seen_idx: HashSet<usize> = HashSet::new();
+                // Always keep #1 overall highest-scoring match at slot 0.
+                promoted_indices.push(0);
+                seen_idx.insert(0);
+
+                // Sort per-token champions by their score descending (index ascending in sorted vec).
+                let mut champ_indices: Vec<usize> = best_for_tok.into_values().collect();
+                champ_indices.sort_unstable();
+                champ_indices.dedup();
+                for idx in champ_indices {
+                    if seen_idx.insert(idx) {
+                        promoted_indices.push(idx);
+                    }
+                }
+
+                let mut reordered = Vec::with_capacity(pre_scored.len());
+                let mut slots: Vec<Option<PreScored>> =
+                    pre_scored.into_iter().map(Some).collect();
+                for idx in promoted_indices {
+                    if let Some(item) = slots[idx].take() {
+                        reordered.push(item);
+                    }
+                }
+                for item in slots.into_iter().flatten() {
+                    reordered.push(item);
+                }
+                pre_scored = reordered;
+            }
         }
 
+        // Materialize full `NodeDetail` (SQLite signature/docstring lookup) ONLY for the top 80
+        // winners so 190K-node repos stay sub-20ms!
+        let mut ranked = Vec::with_capacity(pre_scored.len().min(80));
+        for item in pre_scored.into_iter().take(80) {
+            if let Some(detail) = self.get_node_detail(item.nid) {
+                ranked.push(RankedMatch {
+                    detail,
+                    score: item.score,
+                    match_reasons: item.reasons,
+                    matched_lines: item.matched_lines,
+                });
+            }
+        }
         ranked
+    }
+
+    fn route_node_ids(&self) -> Vec<NodeId> {
+        match &self.backend {
+            EngineBackend::D1(d1) => {
+                let mut out: Vec<NodeId> = d1
+                    .stacked
+                    .base()
+                    .bitmap(BitmapTag::NodeKind, u32::from(NodeKind::Route as u8))
+                    .into_iter()
+                    .flat_map(|bm| bm.iter())
+                    .map(NodeId)
+                    .filter(|&nid| d1.stacked.contains_node(nid))
+                    .collect();
+                for rec in &d1.delta_nodes {
+                    if rec.kind == NodeKind::Route && d1.stacked.contains_node(rec.nid) {
+                        out.push(rec.nid);
+                    }
+                }
+                out.sort_unstable();
+                out.dedup();
+                out
+            }
+            EngineBackend::Legacy(leg) => leg
+                .nodes_by_id
+                .values()
+                .filter(|r| r.kind == NodeKind::Route)
+                .map(|r| r.nid)
+                .collect(),
+        }
+    }
+
+    fn match_files_for_token(&self, lower_tok: &str) -> Vec<FileId> {
+        let norm = lower_tok.trim_start_matches("./").trim_start_matches('/');
+        if norm.is_empty() {
+            return Vec::new();
+        }
+        let suffix = format!("/{norm}");
+        let mut exact_or_suffix = Vec::new();
+        let mut contains = Vec::new();
+        for (&fid, fe) in &self.files {
+            let p = fe.path.to_ascii_lowercase();
+            let base = p.rsplit('/').next().unwrap_or(&p);
+            if p == norm || base == norm || p.ends_with(&suffix) {
+                exact_or_suffix.push((fe.path.as_str(), fid));
+            } else if p.contains(norm) {
+                contains.push((fe.path.as_str(), fid));
+            }
+        }
+        let mut chosen = if !exact_or_suffix.is_empty() {
+            exact_or_suffix
+        } else {
+            contains
+        };
+        chosen.sort_by(|a, b| a.0.cmp(b.0));
+        chosen.into_iter().map(|(_, fid)| fid).collect()
+    }
+
+    fn nodes_in_file_fast(&self, fid: FileId, cap: usize) -> Vec<NodeId> {
+        match &self.backend {
+            EngineBackend::D1(d1) => {
+                let mut out = Vec::new();
+                for rec in &d1.delta_nodes {
+                    if rec.file_id == fid && d1.stacked.contains_node(rec.nid) {
+                        out.push(rec.nid);
+                        if out.len() >= cap {
+                            return out;
+                        }
+                    }
+                }
+                if let Ok(mut stmt) = d1.db.conn().prepare_cached(
+                    "SELECT nid FROM nodes WHERE file_id = ?1 ORDER BY start_line ASC LIMIT ?2",
+                ) {
+                    if let Ok(rows) =
+                        stmt.query_map(rusqlite::params![fid.raw(), cap as i64], |r| {
+                            r.get::<_, u32>(0)
+                        })
+                    {
+                        for raw in rows.flatten() {
+                            let nid = NodeId(raw);
+                            if d1.stacked.contains_node(nid) {
+                                out.push(nid);
+                            }
+                        }
+                    }
+                }
+                out.sort_unstable();
+                out.dedup();
+                out
+            }
+            EngineBackend::Legacy(leg) => {
+                let mut list: Vec<(u32, NodeId)> = leg
+                    .nodes_by_id
+                    .values()
+                    .filter(|r| r.file_id == fid)
+                    .map(|r| (r.start_line, r.nid))
+                    .collect();
+                list.sort_unstable();
+                list.into_iter().take(cap).map(|(_, nid)| nid).collect()
+            }
+        }
     }
 
     fn lookup_exact_only(&self, lower: &str) -> Vec<NodeId> {
@@ -2621,6 +3231,9 @@ impl QueryEngine {
                     }
                 }
                 for rec in &d1.delta_nodes {
+                    if !d1.stacked.contains_node(rec.nid) {
+                        continue;
+                    }
                     if rec.name.to_ascii_lowercase() == lower
                         || rec.qualified_name.to_ascii_lowercase() == lower
                     {
@@ -2649,9 +3262,15 @@ impl QueryEngine {
                     }
                 }
                 for rec in &d1.delta_nodes {
-                    if split_identifier_segments(&rec.qualified_name)
+                    if !d1.stacked.contains_node(rec.nid) {
+                        continue;
+                    }
+                    if split_identifier_segments(&rec.name)
                         .iter()
                         .any(|s| s == lower)
+                        || split_identifier_segments(&rec.qualified_name)
+                            .iter()
+                            .any(|s| s == lower)
                     {
                         out.push(rec.nid);
                     }
@@ -3924,33 +4543,220 @@ pub(crate) fn is_pascal_case(token: &str) -> bool {
         && !token.contains('.')
 }
 
+/// Split an identifier into lowercase words preserving source order and acronym boundaries
+/// (e.g. `DurationSeconds` -> `["duration", "seconds"]`, `HTTPGet` -> `["http", "get"]`,
+/// `is_bot` -> `["is", "bot"]`).
 #[must_use]
-pub(crate) fn split_identifier_segments(ident: &str) -> Vec<String> {
-    let mut segs = Vec::new();
+pub(crate) fn split_identifier_words_ordered(ident: &str) -> Vec<String> {
+    let mut out = Vec::new();
     let mut cur = String::new();
-    let mut prev_lower = false;
-    for ch in ident.chars() {
+    let chars: Vec<char> = ident.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
         if !ch.is_ascii_alphanumeric() {
             if !cur.is_empty() {
-                segs.push(cur.to_ascii_lowercase());
-                cur.clear();
+                out.push(std::mem::take(&mut cur));
             }
-            prev_lower = false;
             continue;
         }
-        if prev_lower && ch.is_ascii_uppercase() && !cur.is_empty() {
-            segs.push(cur.to_ascii_lowercase());
-            cur.clear();
+        let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+        let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+        if ch.is_ascii_uppercase() && !cur.is_empty() && (prev_lower || next_lower) {
+            out.push(std::mem::take(&mut cur));
         }
-        cur.push(ch);
-        prev_lower = ch.is_ascii_lowercase();
+        cur.push(ch.to_ascii_lowercase());
     }
     if !cur.is_empty() {
-        segs.push(cur.to_ascii_lowercase());
+        out.push(cur);
     }
+    out
+}
+
+#[must_use]
+pub(crate) fn split_identifier_segments(ident: &str) -> Vec<String> {
+    let mut segs = split_identifier_words_ordered(ident);
     segs.sort();
     segs.dedup();
     segs
+}
+
+fn is_file_like_token(tok: &str) -> bool {
+    if tok.starts_with('/') {
+        // Leading `/` usually denotes an HTTP route (`/api/v1/users`) rather than a repo-relative file path.
+        return false;
+    }
+    if tok.contains('/') {
+        return true;
+    }
+    let Some((_, ext)) = tok.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "go"
+            | "py"
+            | "java"
+            | "kt"
+            | "kts"
+            | "rb"
+            | "php"
+            | "c"
+            | "h"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "hpp"
+            | "hh"
+            | "cs"
+            | "swift"
+            | "scala"
+            | "lua"
+            | "dart"
+            | "ex"
+            | "exs"
+            | "erl"
+            | "hrl"
+            | "sol"
+            | "tf"
+            | "nix"
+            | "sql"
+            | "proto"
+            | "graphql"
+            | "gql"
+            | "vue"
+            | "svelte"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "json"
+            | "md"
+            | "sh"
+            | "pas"
+            | "dfm"
+            | "vb"
+            | "m"
+            | "mm"
+            | "cob"
+            | "cbl"
+            | "cfc"
+            | "cfm"
+            | "cfs"
+            | "r"
+    )
+}
+
+const fn is_definition_kind(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Class
+            | NodeKind::Struct
+            | NodeKind::Interface
+            | NodeKind::Trait
+            | NodeKind::Protocol
+            | NodeKind::Function
+            | NodeKind::Method
+            | NodeKind::Route
+            | NodeKind::Component
+            | NodeKind::Enum
+            | NodeKind::TypeAlias
+            | NodeKind::Union
+            | NodeKind::Module
+            | NodeKind::Namespace
+    )
+}
+
+const fn kind_ranking_multiplier(kind: NodeKind) -> f64 {
+    match kind {
+        NodeKind::Class
+        | NodeKind::Struct
+        | NodeKind::Interface
+        | NodeKind::Trait
+        | NodeKind::Protocol
+        | NodeKind::Function
+        | NodeKind::Method
+        | NodeKind::Route
+        | NodeKind::Component
+        | NodeKind::Enum
+        | NodeKind::TypeAlias
+        | NodeKind::Union
+        | NodeKind::Module
+        | NodeKind::Namespace => 1.25,
+        NodeKind::Field
+        | NodeKind::Property
+        | NodeKind::Constant
+        | NodeKind::Variable
+        | NodeKind::EnumMember => 1.0,
+        NodeKind::File => 0.35,
+        NodeKind::Import | NodeKind::Export | NodeKind::Parameter => 0.15,
+    }
+}
+
+fn path_is_non_core(rel_path: &str) -> bool {
+    let p = rel_path.to_ascii_lowercase();
+    for seg in p.split('/') {
+        if matches!(
+            seg,
+            "docs_src"
+                | "docs"
+                | "examples"
+                | "example"
+                | "tutorials"
+                | "tutorial"
+                | "fixtures"
+                | "fixture"
+                | "testdata"
+                | "benchmarks"
+                | "benchmark"
+                | "migrations"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_non_core_query_token(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "docs"
+            | "doc"
+            | "docs_src"
+            | "example"
+            | "examples"
+            | "tutorial"
+            | "tutorials"
+            | "fixture"
+            | "fixtures"
+            | "testdata"
+            | "benchmark"
+            | "benchmarks"
+            | "migration"
+            | "migrations"
+    )
+}
+
+fn is_core_source_path(rel_path: &str) -> bool {
+    let p = rel_path.to_ascii_lowercase();
+    if p.starts_with("src/")
+        || p.starts_with("pkg/")
+        || p.starts_with("internal/")
+        || p.starts_with("lib/")
+        || p.starts_with("app/")
+        || p.starts_with("crates/")
+        || p.contains("/src/")
+        || p.contains("/lib/")
+    {
+        return true;
+    }
+    // Top-level library package files (e.g. `fastapi/applications.py`, `gin.go`, `flask/app.py`).
+    let depth = p.matches('/').count();
+    depth <= 2 && !p.starts_with("scripts/") && !p.starts_with("tools/")
 }
 
 #[must_use]

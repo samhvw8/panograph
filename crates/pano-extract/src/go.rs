@@ -79,6 +79,7 @@ struct Extra {
     docstring: Option<String>,
     signature: Option<String>,
     is_exported: Option<bool>,
+    visibility: u8,
     return_type: Option<String>,
     qualified_name: Option<String>,
 }
@@ -287,7 +288,7 @@ impl<'t> Walker<'t> {
         let ret_ref = opt_str(&mut self.arena, extra.return_type.as_deref());
         let row = self.tables.push_node(&NodeRow {
             kind: node_kind_index(kind).unwrap(),
-            visibility: 0,
+            visibility: extra.visibility,
             flags,
             start_line,
             end_line,
@@ -455,6 +456,9 @@ impl<'t> Walker<'t> {
             skip_children = true;
         } else if kind == "type_spec" || kind == "type_alias" {
             skip_children = self.extract_type_alias(node);
+        } else if kind == "field_declaration" && self.inside_class_like() {
+            self.extract_field(node);
+            skip_children = true;
         } else if matches!(kind, "var_declaration" | "short_var_declaration" | "const_declaration")
             && !self.inside_class_like()
         {
@@ -553,6 +557,7 @@ impl<'t> Walker<'t> {
             // methodsAreTopLevel: a Go method is a top-level declaration, so
             // extractMethod gives it the function's exportedness (name case).
             is_exported: Some(self.is_exported(node)),
+            ..Extra::default()
         };
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
 
@@ -618,7 +623,7 @@ impl<'t> Walker<'t> {
                 // field_identifier), reached via the inheritance recursion.
                 self.extract_inheritance(type_child, row);
                 // The types its fields are declared with are the struct's
-                // references: Go fields mint no nodes.
+                // references.
                 let references = edge_kind_index("references").unwrap();
                 for ty in self.struct_field_type_names(node) {
                     let text = self.text(ty).to_string();
@@ -666,6 +671,185 @@ impl<'t> Walker<'t> {
             }
         }
         false
+    }
+
+    /// Extract Go struct `field_declaration` nodes (named, multi-name like `X, Y int`,
+    /// and embedded fields) as `NodeKind::Field` with raw struct tags preserved in `signature`.
+    fn extract_field(&mut self, node: Node<'t>) {
+        stack_guard!();
+        let prefix: String = self
+            .stack
+            .iter()
+            .filter(|s| s.kind != "file")
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".");
+
+        let docstring = self.docstring_of(node);
+        let type_node = node.child_by_field_name("type");
+        let tag_node = node.child_by_field_name("tag");
+
+        let field_ids: Vec<Node<'t>> = (0..node.named_child_count())
+            .filter_map(|i| node.named_child(i))
+            .filter(|c| c.kind() == "field_identifier")
+            .collect();
+
+        if !field_ids.is_empty() {
+            let single = field_ids.len() == 1;
+            for field_id in field_ids {
+                let name = self.text(field_id).to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let exported = name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase());
+                let qualified_name = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                let signature = self.format_field_signature(Some(&name), type_node, tag_node);
+                let row = self.create_node(
+                    "field",
+                    &name,
+                    field_id,
+                    Extra {
+                        docstring: docstring.clone(),
+                        signature,
+                        is_exported: Some(exported),
+                        visibility: if exported { 1 } else { 2 },
+                        qualified_name: Some(qualified_name),
+                        ..Extra::default()
+                    },
+                );
+                // Recurse into anonymous inline `struct { ... }` field types so nested fields
+                // are extracted too.
+                if single
+                    && let Some(field_row) = row
+                    && let Some(inline_struct) = Self::unwrap_inline_struct_type(type_node)
+                {
+                    self.stack.push(Scope { row: field_row, kind: "struct", name });
+                    for c in inline_struct.named_children(&mut inline_struct.walk()) {
+                        self.visit_node(c);
+                    }
+                    self.stack.pop();
+                }
+            }
+            return;
+        }
+
+        // Embedded field (no `field_identifier`), e.g. `Base`, `*Base`, `sync.Mutex`, `*pkg.Generic[T]`.
+        if let Some(type_id) = self.embedded_field_ident(type_node) {
+            let name = self.text(type_id).to_string();
+            if name.is_empty() {
+                return;
+            }
+            let exported = name.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase());
+            let qualified_name = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            let raw_embed = self.text(node).trim();
+            let signature = if raw_embed.is_empty() {
+                self.format_field_signature(None, type_node, tag_node)
+            } else if raw_embed.contains('\n') {
+                Some(raw_embed.split_whitespace().collect::<Vec<_>>().join(" "))
+            } else {
+                Some(raw_embed.to_string())
+            };
+            self.create_node(
+                "field",
+                &name,
+                type_id,
+                Extra {
+                    docstring,
+                    signature,
+                    is_exported: Some(exported),
+                    visibility: if exported { 1 } else { 2 },
+                    qualified_name: Some(qualified_name),
+                    ..Extra::default()
+                },
+            );
+        }
+    }
+
+    fn format_field_signature(
+        &self,
+        field_name: Option<&str>,
+        type_node: Option<Node<'t>>,
+        tag_node: Option<Node<'t>>,
+    ) -> Option<String> {
+        let type_str = type_node.map(|t| {
+            let raw = self.text(t).trim();
+            if raw.contains('\n') {
+                if t.kind() == "struct_type" {
+                    "struct { ... }".to_string()
+                } else {
+                    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+                }
+            } else {
+                raw.to_string()
+            }
+        });
+        let tag_str = tag_node.map(|t| self.text(t).trim().to_string());
+
+        let mut parts: Vec<&str> = Vec::with_capacity(3);
+        if let Some(name) = field_name
+            && !name.is_empty()
+        {
+            parts.push(name);
+        }
+        if let Some(ty) = type_str.as_deref()
+            && !ty.is_empty()
+        {
+            parts.push(ty);
+        }
+        if let Some(tag) = tag_str.as_deref()
+            && !tag.is_empty()
+        {
+            parts.push(tag);
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
+
+    fn unwrap_inline_struct_type(mut ty: Option<Node<'t>>) -> Option<Node<'t>> {
+        while let Some(node) = ty {
+            match node.kind() {
+                "struct_type" => return Some(node),
+                "pointer_type" | "slice_type" | "array_type" => {
+                    ty = node
+                        .child_by_field_name("element")
+                        .or_else(|| node.named_child(0));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn embedded_field_ident(&self, mut ty: Option<Node<'t>>) -> Option<Node<'t>> {
+        while let Some(node) = ty {
+            match node.kind() {
+                "pointer_type" => {
+                    ty = node.named_child(0);
+                }
+                "generic_type" => {
+                    ty = node.child_by_field_name("type");
+                }
+                "qualified_type" => {
+                    return node.child_by_field_name("name");
+                }
+                "type_identifier" => {
+                    return Some(node);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// extractGoInterfaceMethods: method_elem/method_spec → method nodes, each

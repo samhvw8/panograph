@@ -29,7 +29,7 @@ use pano_query::{
     FindOptions, FlowOptions, KnapsackOptions, OrphanMode, QueryEngine, SeenSession,
     SelectorExpr, TestEvidence, TraversalDir, TtyStyle, VirtualEdit, WireFormat,
     analyze_dead_code, detect_coverage_format, find_unreachable_files, import_coverage_into_db,
-    pack_find_result, parse_selector, simulate_edit, tia_for_symbols,
+    pack_find_result, parse_selector, parse_selector_lenient, simulate_edit, tia_for_symbols,
 };
 use pano_storage::cg_format::{
     NODE_FLAG_ABSTRACT, NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED, NODE_FLAG_GENERATED,
@@ -1355,4 +1355,579 @@ fn selector_evaluator_executes_all_14_predicates_and_set_operators() {
         .eval_selector(&parse_selector("diff:").unwrap())
         .unwrap();
     assert!(diff_empty.warnings.iter().any(|w| w.contains("W201")));
+}
+
+// ============================================================================
+// Benchmark Gap Regression Tests (P0-1, P0-2, P1-2b, P1-3a, Knapsack, P2-1)
+// ============================================================================
+
+#[test]
+fn p0_1_lenient_nl_punctuation_fallback_and_strict_selector_mode() {
+    // NL queries with `?`, `()`, `:`, `,`, `'s`, `/api/...` must never abort with E101-E107.
+    let e1 = parse_selector_lenient("How does FastAPI resolve Depends()?").unwrap();
+    assert_eq!(
+        e1.as_bare_symbol_bag(),
+        Some(vec!["FastAPI", "resolve", "Depends"])
+    );
+
+    let e2 = parse_selector_lenient("notification bell component: unread count").unwrap();
+    assert_eq!(
+        e2.as_bare_symbol_bag(),
+        Some(vec!["notification", "bell", "component", "unread", "count"])
+    );
+
+    let e3 = parse_selector_lenient("How does Flask's url_for() handle /api/v1/users, Router.GET?").unwrap();
+    assert_eq!(
+        e3.as_bare_symbol_bag(),
+        Some(vec!["Flask", "url_for", "handle", "/api/v1/users", "Router.GET"])
+    );
+
+    let e4 = parse_selector_lenient("watch.go runWatch xcheck.go").unwrap();
+    assert_eq!(
+        e4.as_bare_symbol_bag(),
+        Some(vec!["watch.go", "runWatch", "xcheck.go"])
+    );
+
+    // Explicit Selector Algebra still parses into structured ASTs under lenient mode!
+    let sel_flow = parse_selector_lenient("AuthService.login ~> issueJwt").unwrap();
+    assert!(matches!(sel_flow, SelectorExpr::Flow { .. }));
+    let sel_lit = parse_selector_lenient("lit:\"RATE_LIMIT_EXCEEDED\"").unwrap();
+    assert!(sel_lit.as_bare_symbol_bag().is_none());
+    let sel_trav = parse_selector_lenient("processOrder ->1").unwrap();
+    assert!(matches!(sel_trav, SelectorExpr::Traverse { .. }));
+    let sel_bool = parse_selector_lenient("pkg:auth & ~test:").unwrap();
+    assert!(sel_bool.as_bare_symbol_bag().is_none());
+
+    // End-to-end `QueryEngine::find` succeeds on NL questions by default and rejects under strict.
+    let fx = build_rich_d1_fixture();
+    let engine = QueryEngine::open(fx.dir.path()).unwrap();
+
+    let nl_res = engine
+        .find("How does AuthService.login() call verify_password?", &FindOptions::default())
+        .expect("lenient default find must not fail on NL punctuation");
+    assert!(
+        nl_res
+            .matches
+            .iter()
+            .any(|m| m.detail.name == "verify_password" || m.detail.name == "login"),
+        "expected verify_password/login in NL query results, got: {:?}",
+        nl_res.matches.iter().map(|m| &m.detail.name).collect::<Vec<_>>()
+    );
+
+    let strict_err = engine
+        .find(
+            "How does FastAPI resolve Depends()?",
+            &FindOptions {
+                strict_selector: true,
+                ..FindOptions::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        strict_err.to_string().contains("E106"),
+        "strict_selector must preserve E106 diagnostic, got: {strict_err}"
+    );
+}
+
+#[test]
+fn p0_2_p1_2b_p1_3a_weighted_or_cross_case_filename_boost_ranking_and_4sym_src() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let pano = root.join(".panograph");
+    let snaps = pano.join("snapshots");
+    fs::create_dir_all(&snaps).unwrap();
+
+    // Write realistic source files on disk so knapsack emits verbatim `SRC:` bodies.
+    let files_disk = [
+        (
+            "internal/watch/watch.go",
+            "package watch\n\nfunc runWatch(dir string) error {\n\treturn watchLoop(dir)\n}\n\nfunc watchLoop(dir string) error {\n\treturn nil\n}\n",
+        ),
+        (
+            "internal/types/session.go",
+            "package types\n\ntype Session struct {\n\tDurationSeconds int64 `json:\"duration_seconds\"`\n\tIsBot bool `json:\"is_bot\"`\n\tExpiresAt int64 `json:\"expires_at\"`\n}\n",
+        ),
+        (
+            "fastapi/applications.py",
+            "class FastAPI:\n    def __init__(self):\n        self.routes = []\n",
+        ),
+        (
+            "docs_src/first_steps/tutorial001.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n",
+        ),
+        (
+            "examples/quickstart.py",
+            "from fastapi import FastAPI\ndemo = FastAPI()\n",
+        ),
+        (
+            "tests/test_fastapi.py",
+            "class FastAPI:\n    pass\n",
+        ),
+        (
+            "src/pipeline/stages.ts",
+            "export function alphaHandler() { return 'alpha'; }\nexport function betaRouter() { return 'beta'; }\nexport function gammaStore() { return 'gamma'; }\nexport function deltaMetrics() { return 'delta'; }\n",
+        ),
+    ];
+    for (rel, body) in files_disk {
+        let abs = root.join(rel);
+        fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        fs::write(&abs, body).unwrap();
+    }
+
+    let db = open_db_rw(&pano.join("panograph.db")).unwrap();
+    db.conn()
+        .execute(
+            "INSERT OR REPLACE INTO packages (pkg_id, name, root_path, ecosystem, manifest_rel, flags)
+             VALUES (0, 'root', '', 'multi', '', 0)",
+            [],
+        )
+        .unwrap();
+
+    let file_rows = [
+        (1u32, "internal/watch/watch.go", 4u8, 0u32),
+        (2, "internal/types/session.go", 4, 0),
+        (3, "fastapi/applications.py", 2, 0),
+        (4, "docs_src/first_steps/tutorial001.py", 2, 0),
+        (5, "examples/quickstart.py", 2, 0),
+        (6, "tests/test_fastapi.py", 2, 2),
+        (7, "src/pipeline/stages.ts", 1, 0),
+    ];
+    for (fid, path, lang, flags) in file_rows {
+        db.conn()
+            .execute(
+                "INSERT INTO files (file_id, path, pkg_id, content_hash, language, size, modified_at, indexed_at, node_count, flags)
+                 VALUES (?1, ?2, 0, X'01020304', ?3, 100, 1, 1, 1, ?4)",
+                rusqlite::params![fid, path, lang, flags],
+            )
+            .unwrap();
+    }
+
+    let nodes = vec![
+        NodeRecord {
+            nid: NodeId(1),
+            file_id: FileId(1),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Function,
+            lang: 4,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 1,
+            start_line: 3,
+            end_line: 5,
+            name: "runWatch".into(),
+            qualified_name: "watch.runWatch".into(),
+        },
+        NodeRecord {
+            nid: NodeId(2),
+            file_id: FileId(1),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Function,
+            lang: 4,
+            flags: 0,
+            arity: 1,
+            start_line: 7,
+            end_line: 9,
+            name: "watchLoop".into(),
+            qualified_name: "watch.watchLoop".into(),
+        },
+        NodeRecord {
+            nid: NodeId(3),
+            file_id: FileId(2),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Field,
+            lang: 4,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 4,
+            end_line: 4,
+            name: "DurationSeconds".into(),
+            qualified_name: "Session.DurationSeconds".into(),
+        },
+        NodeRecord {
+            nid: NodeId(4),
+            file_id: FileId(2),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Field,
+            lang: 4,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 5,
+            end_line: 5,
+            name: "IsBot".into(),
+            qualified_name: "Session.IsBot".into(),
+        },
+        NodeRecord {
+            nid: NodeId(5),
+            file_id: FileId(2),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Field,
+            lang: 4,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 6,
+            end_line: 6,
+            name: "ExpiresAt".into(),
+            qualified_name: "Session.ExpiresAt".into(),
+        },
+        NodeRecord {
+            nid: NodeId(6),
+            file_id: FileId(3),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Class,
+            lang: 2,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 1,
+            end_line: 3,
+            name: "FastAPI".into(),
+            qualified_name: "fastapi.applications.FastAPI".into(),
+        },
+        NodeRecord {
+            nid: NodeId(7),
+            file_id: FileId(4),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Import,
+            lang: 2,
+            flags: 0,
+            arity: 0,
+            start_line: 1,
+            end_line: 1,
+            name: "FastAPI".into(),
+            qualified_name: "docs_src.tutorial001.FastAPI".into(),
+        },
+        NodeRecord {
+            nid: NodeId(8),
+            file_id: FileId(5),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Import,
+            lang: 2,
+            flags: 0,
+            arity: 0,
+            start_line: 1,
+            end_line: 1,
+            name: "FastAPI".into(),
+            qualified_name: "examples.quickstart.FastAPI".into(),
+        },
+        NodeRecord {
+            nid: NodeId(9),
+            file_id: FileId(6),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Class,
+            lang: 2,
+            flags: NODE_FLAG_TEST,
+            arity: 0,
+            start_line: 1,
+            end_line: 2,
+            name: "FastAPI".into(),
+            qualified_name: "tests.FastAPI".into(),
+        },
+        NodeRecord {
+            nid: NodeId(10),
+            file_id: FileId(7),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Function,
+            lang: 1,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 1,
+            end_line: 1,
+            name: "alphaHandler".into(),
+            qualified_name: "stages.alphaHandler".into(),
+        },
+        NodeRecord {
+            nid: NodeId(11),
+            file_id: FileId(7),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Function,
+            lang: 1,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 2,
+            end_line: 2,
+            name: "betaRouter".into(),
+            qualified_name: "stages.betaRouter".into(),
+        },
+        NodeRecord {
+            nid: NodeId(12),
+            file_id: FileId(7),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Function,
+            lang: 1,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 3,
+            end_line: 3,
+            name: "gammaStore".into(),
+            qualified_name: "stages.gammaStore".into(),
+        },
+        NodeRecord {
+            nid: NodeId(13),
+            file_id: FileId(7),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Function,
+            lang: 1,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 4,
+            end_line: 4,
+            name: "deltaMetrics".into(),
+            qualified_name: "stages.deltaMetrics".into(),
+        },
+    ];
+
+    for n in &nodes {
+        db.conn()
+            .execute(
+                "INSERT INTO nodes (nid, semantic_hash, file_id, pkg_id, kind, language, flags, arity, name, qualified_name, start_line, end_line)
+                 VALUES (?1, zeroblob(16), ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                rusqlite::params![
+                    n.nid.raw(),
+                    n.file_id.raw(),
+                    n.kind as u8,
+                    n.lang,
+                    n.flags,
+                    n.arity,
+                    &n.name,
+                    &n.qualified_name,
+                    n.start_line,
+                    n.end_line,
+                ],
+            )
+            .unwrap();
+    }
+
+    let snap_input = SnapshotBuildInput {
+        epoch: 1,
+        nonce: 77,
+        repo_fingerprint: [0xCD; 32],
+        base_commit_oid: [0x22; 20],
+        pkg_count: 1,
+        files: file_rows
+            .iter()
+            .map(|(fid, p, _, _)| (FileId(*fid), (*p).to_string()))
+            .collect(),
+        nodes,
+        edges: Vec::new(),
+        contracts: Vec::new(),
+        is_portable: false,
+    };
+    CgSnapshotBuilder::write_atomic(&snap_input, &snaps.join("graph.1.cg")).unwrap();
+    CurrentManifest {
+        version_envelope: VersionEnvelope::current(),
+        repo_fingerprint: "cd".repeat(32),
+        base_commit_oid: "22".repeat(20),
+        epoch: 1,
+        nonce: 77,
+        delta_seq: 0,
+        db_wal_gen: 1,
+    }
+    .write_atomic(&pano.join(CURRENT_MANIFEST_FILE))
+    .unwrap();
+
+    let engine = QueryEngine::open(root).unwrap();
+
+    // P0-2: weighted OR with unindexed filename token (`xcheck.go`) + real filename (`watch.go`)
+    let res_or = engine
+        .find("watch.go runWatch xcheck.go", &FindOptions::default())
+        .unwrap();
+    assert!(
+        !res_or.matches.is_empty(),
+        "weighted OR must never return 0 matches when 1 filename token is unindexed"
+    );
+    assert_eq!(res_or.matches[0].detail.name, "runWatch");
+    assert!(
+        res_or.matches[0]
+            .match_reasons
+            .iter()
+            .any(|r| r.contains("file-boost:watch.go") || r.contains("file-token:watch.go")),
+        "expected filename token boost on runWatch, got: {:?}",
+        res_or.matches[0].match_reasons
+    );
+
+    // P1-2b: cross-case `snake_case <-> CamelCase`
+    let r_dur = engine.find("duration_seconds", &FindOptions::default()).unwrap();
+    assert_eq!(r_dur.matches[0].detail.name, "DurationSeconds");
+    let r_bot = engine.find("is_bot", &FindOptions::default()).unwrap();
+    assert_eq!(r_bot.matches[0].detail.name, "IsBot");
+    let r_exp = engine.find("expires_at", &FindOptions::default()).unwrap();
+    assert_eq!(r_exp.matches[0].detail.name, "ExpiresAt");
+
+    // P1-3a: `class FastAPI` in `fastapi/applications.py` MUST rank strictly #1 over
+    // `docs_src/.../import FastAPI`, `examples/.../import FastAPI`, and `tests/.../class FastAPI`!
+    let r_fa = engine.find("FastAPI", &FindOptions::default()).unwrap();
+    assert_eq!(r_fa.matches[0].detail.file_path, "fastapi/applications.py");
+    assert_eq!(r_fa.matches[0].detail.kind, NodeKind::Class);
+    assert!(
+        r_fa.matches[0].score > r_fa.matches[1].score * 3,
+        "core definition score ({}) should decisively beat docs_src/import/test ({})",
+        r_fa.matches[0].score,
+        r_fa.matches[1].score
+    );
+
+    // Knapsack + multi-token coverage: 4-symbol query returns ALL 4 symbols with verbatim `SRC:`!
+    let r_four = engine
+        .find(
+            "alphaHandler betaRouter gammaStore deltaMetrics",
+            &FindOptions::default(),
+        )
+        .unwrap();
+    let packed_four = pack_find_result(&engine, &r_four, &KnapsackOptions::default(), None);
+    assert!(packed_four.total_chars <= 22_000);
+    for expected in ["return 'alpha'", "return 'beta'", "return 'gamma'", "return 'delta'"] {
+        assert!(
+            packed_four.text.contains(expected),
+            "expected verbatim SRC body `{expected}` in packed output:\n{}",
+            packed_four.text
+        );
+    }
+}
+
+#[test]
+fn p2_1_worktree_overlay_new_symbol_found_and_tombstone_excluded() {
+    use pano_storage::manifest::WORKTREE_MANIFEST_FILE;
+    use pano_storage::{DeltaGraphBuilder, WorktreeManifest};
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let pano = root.join(".panograph");
+    let base_dir = pano.join("base");
+    fs::create_dir_all(&base_dir).unwrap();
+
+    // Write both base file and newly added worktree file on disk.
+    let old_file = root.join("src/old.ts");
+    let new_file = root.join("web/src/lib/server/wt_overlay_new.ts");
+    fs::create_dir_all(old_file.parent().unwrap()).unwrap();
+    fs::create_dir_all(new_file.parent().unwrap()).unwrap();
+    fs::write(&old_file, "export function obsoleteBaseHelper() { return 0; }\n").unwrap();
+    fs::write(
+        &new_file,
+        "export function wtOverlayNewHelper(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+
+    // Base `panograph.db` knows ONLY about `src/old.ts` (simulating read-only main DB!).
+    let db = open_db_rw(&pano.join("panograph.db")).unwrap();
+    db.conn()
+        .execute(
+            "INSERT OR REPLACE INTO packages (pkg_id, name, root_path, ecosystem, manifest_rel, flags)
+             VALUES (0, 'root', '', 'node', '', 0)",
+            [],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO files (file_id, path, pkg_id, content_hash, language, size, modified_at, indexed_at, node_count, flags)
+             VALUES (1, 'src/old.ts', 0, X'01020304', 1, 50, 1, 1, 1, 0)",
+            [],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "INSERT INTO nodes (nid, semantic_hash, file_id, pkg_id, kind, language, flags, arity, name, qualified_name, start_line, end_line)
+             VALUES (10, zeroblob(16), 1, 0, 7, 1, 1, 0, 'obsoleteBaseHelper', 'src/old.ts::obsoleteBaseHelper', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+    let base_snap_input = SnapshotBuildInput {
+        epoch: 1,
+        nonce: 9001,
+        repo_fingerprint: [0xEF; 32],
+        base_commit_oid: [0x33; 20],
+        pkg_count: 1,
+        files: vec![(FileId(1), "src/old.ts".into())],
+        nodes: vec![NodeRecord {
+            nid: NodeId(10),
+            file_id: FileId(1),
+            pkg_id: PackageId::ROOT,
+            kind: NodeKind::Function,
+            lang: 1,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 1,
+            end_line: 1,
+            name: "obsoleteBaseHelper".into(),
+            qualified_name: "src/old.ts::obsoleteBaseHelper".into(),
+        }],
+        edges: Vec::new(),
+        contracts: Vec::new(),
+        is_portable: false,
+    };
+    CgSnapshotBuilder::write_atomic(&base_snap_input, &base_dir.join("graph.1.cg")).unwrap();
+
+    // Build Bit-31 worktree `overlay.cg`: tombstone base node 10, add brand-new file + symbol.
+    let overlay_file_nid = NodeId(0x8000_0001);
+    let overlay_fn_nid = NodeId(0x8000_0002);
+    let mut ov = DeltaGraphBuilder::new_overlay(1, 9001, 1);
+    ov.tombstone(NodeId(10));
+    ov.add_node(NodeRecord {
+        nid: overlay_file_nid,
+        file_id: FileId(99),
+        pkg_id: PackageId::ROOT,
+        kind: NodeKind::File,
+        lang: 1,
+        flags: 0,
+        arity: 0,
+        start_line: 1,
+        end_line: 1,
+        name: "wt_overlay_new.ts".into(),
+        qualified_name: "web/src/lib/server/wt_overlay_new.ts".into(),
+    });
+    ov.add_node(NodeRecord {
+        nid: overlay_fn_nid,
+        file_id: FileId(99),
+        pkg_id: PackageId::ROOT,
+        kind: NodeKind::Function,
+        lang: 1,
+        flags: NODE_FLAG_EXPORTED,
+        arity: 1,
+        start_line: 1,
+        end_line: 1,
+        name: "wtOverlayNewHelper".into(),
+        qualified_name: "web/src/lib/server/wt_overlay_new.ts::wtOverlayNewHelper".into(),
+    });
+    ov.build().write_atomic(&pano.join("overlay.cg")).unwrap();
+
+    WorktreeManifest {
+        base_epoch: 1,
+        base_nonce: 9001,
+        overlay_seq: 1,
+        repo_fingerprint: "fp_wt".into(),
+        base_commit_oid: "head".into(),
+        pinned_base_rel: "base/graph.1.cg".into(),
+    }
+    .write_atomic(&pano.join(WORKTREE_MANIFEST_FILE))
+    .unwrap();
+
+    let engine = QueryEngine::open(root).unwrap();
+    assert!(engine.is_worktree_overlay());
+
+    // Newly added overlay symbol MUST be found with real file path and verbatim body!
+    let found = engine
+        .find("wtOverlayNewHelper", &FindOptions::default())
+        .unwrap();
+    assert_eq!(found.matches.len(), 1);
+    assert_eq!(found.matches[0].detail.name, "wtOverlayNewHelper");
+    assert_eq!(
+        found.matches[0].detail.file_path,
+        "web/src/lib/server/wt_overlay_new.ts"
+    );
+    let packed = pack_find_result(&engine, &found, &KnapsackOptions::default(), None);
+    assert!(
+        packed.text.contains("return x + 1"),
+        "expected verbatim worktree body in SRC:, got:\n{}",
+        packed.text
+    );
+
+    // Tombstoned base symbol MUST NOT appear!
+    let tomb = engine
+        .find("obsoleteBaseHelper", &FindOptions::default())
+        .unwrap();
+    assert!(
+        !tomb
+            .matches
+            .iter()
+            .any(|m| m.detail.name == "obsoleteBaseHelper" || m.detail.nid == NodeId(10)),
+        "tombstoned base node must be excluded from worktree find, got: {:?}",
+        tomb.matches
+    );
 }

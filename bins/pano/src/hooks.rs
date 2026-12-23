@@ -263,7 +263,7 @@ pub fn run_hook_direct(
 
     let rendered = format_harness_output(harness, &skeleton);
     if !rendered.is_empty() {
-        println!("{rendered}");
+        outln!("{rendered}");
     }
 
     ExitCode::SUCCESS

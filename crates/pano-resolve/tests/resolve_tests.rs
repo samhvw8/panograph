@@ -1204,3 +1204,323 @@ fn non_git_gitignore_supported_filter_and_go_single_anchor_import() {
         "both auth.Verify() and auth.Sign() across distinct package files must resolve"
     );
 }
+
+// ============================================================================
+// Test 9: P1-1 Framework Route Nodes (SvelteKit + FastAPI + Express)
+// ============================================================================
+
+#[test]
+fn materializes_route_nodes_for_sveltekit_fastapi_and_express() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let cfg = test_config();
+
+    write_file(
+        root,
+        "package.json",
+        r#"{"name":"web-app","dependencies":{"express":"^4.19.0","@sveltejs/kit":"^2.0.0"}}"#,
+    );
+    write_file(
+        root,
+        "web/src/routes/(app)/api/transcripts/[id]/+server.ts",
+        r#"
+export const GET = async () => ({ ok: true });
+export async function POST() { return { saved: true }; }
+"#,
+    );
+    write_file(
+        root,
+        "api/routes.py",
+        r#"
+from fastapi import APIRouter
+
+router = APIRouter()
+
+@router.get("/items/{id}")
+async def get_item(id: str):
+    return {"id": id}
+"#,
+    );
+    write_file(
+        root,
+        "server/checkout.ts",
+        r#"
+import express from 'express';
+
+const app = express();
+
+export function handleCheckout(req: any, res: any) {
+  return res.json({ ok: true });
+}
+
+app.post("/checkout", handleCheckout);
+"#,
+    );
+
+    let report = index_project(root, &cfg, &IndexOptions::default()).expect("index routes repo");
+    assert!(report.files_indexed >= 3);
+
+    let db = open_db_ro(&root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+        .expect("open db");
+    let mut stmt = db
+        .conn()
+        .prepare("SELECT name FROM nodes WHERE kind = 20 ORDER BY name")
+        .expect("prepare routes query");
+    let route_names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .expect("query routes")
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("collect routes");
+
+    assert!(
+        route_names.iter().any(|n| n == "GET /api/transcripts/[id]"),
+        "missing SvelteKit GET route in {route_names:?}"
+    );
+    assert!(
+        route_names.iter().any(|n| n == "POST /api/transcripts/[id]"),
+        "missing SvelteKit POST route in {route_names:?}"
+    );
+    assert!(
+        route_names.iter().any(|n| n == "GET /items/{id}"),
+        "missing FastAPI route in {route_names:?}"
+    );
+    assert!(
+        route_names.iter().any(|n| n == "POST /checkout"),
+        "missing Express route in {route_names:?}"
+    );
+
+    // Every materialized route must link via `Calls` (kind = 1) to its handler symbol!
+    for (route_name, handler_name) in [
+        ("GET /api/transcripts/[id]", "GET"),
+        ("POST /api/transcripts/[id]", "POST"),
+        ("GET /items/{id}", "get_item"),
+        ("POST /checkout", "handleCheckout"),
+    ] {
+        let edge_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM edges e
+                 JOIN nodes s ON e.src = s.nid
+                 JOIN nodes d ON e.dst = d.nid
+                 WHERE e.kind = 1 AND s.kind = 20 AND s.name = ?1 AND d.name = ?2",
+                [route_name, handler_name],
+                |r| r.get(0),
+            )
+            .expect("route->handler edge count");
+        assert!(
+            edge_count >= 1,
+            "expected Calls edge from route '{route_name}' to handler '{handler_name}'"
+        );
+    }
+
+    // Verify snapshot `graph.1.cg` also contains the materialized `NodeKind::Route` nodes.
+    let stacked = open_stacked_graph(root).expect("open stacked graph");
+    let snap_routes: Vec<String> = stacked
+        .all_live_node_ids()
+        .into_iter()
+        .filter_map(|nid| stacked.get_node(nid))
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.name)
+        .collect();
+    assert!(snap_routes.iter().any(|n| n == "POST /checkout"), "snap={snap_routes:?}");
+
+    // Incremental sync adding a second Express route materializes it cleanly.
+    drop(stmt);
+    drop(db);
+    write_file(
+        root,
+        "server/checkout.ts",
+        r#"
+import express from 'express';
+
+const app = express();
+
+export function handleCheckout(req: any, res: any) {
+  return res.json({ ok: true });
+}
+
+export function cancelCheckout(req: any, res: any) {
+  return res.json({ canceled: true });
+}
+
+app.post("/checkout", handleCheckout);
+app.delete("/checkout/:id", cancelCheckout);
+"#,
+    );
+    let _sync = sync_project(root, &cfg, &SyncOptions::default()).expect("sync new express route");
+    let db2 = open_db_ro(&root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+        .expect("reopen db");
+    let cancel_route: i64 = db2
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM nodes WHERE kind = 20 AND name LIKE 'DELETE /checkout/%'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("count DELETE route");
+    assert_eq!(cancel_route, 1, "incremental sync must materialize new Express DELETE route");
+}
+
+// ============================================================================
+// Test 10: P1-3b SvelteKit `$lib/` & `tsconfig.json` `@/*` Path Alias Resolution
+// ============================================================================
+
+#[test]
+fn resolves_sveltekit_lib_and_tsconfig_path_aliases_across_ts_and_svelte() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+    let cfg = test_config();
+
+    write_file(
+        root,
+        "web/package.json",
+        r#"{"name":"vox-web","dependencies":{"@sveltejs/kit":"^2.0.0","svelte":"^5.0.0"}}"#,
+    );
+    // JSONC tsconfig with line comments, block comments, trailing commas, baseUrl, and paths.
+    write_file(
+        root,
+        "web/tsconfig.json",
+        r#"{
+  // SvelteKit generated base (intentionally absent in clean clone)
+  "extends": "./.svelte-kit/tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": ".", /* comment */
+    "paths": {
+      "@/*": ["./src/*"],
+      "@shared/*": ["../shared/*"],
+    },
+  },
+}"#,
+    );
+    write_file(
+        root,
+        "shared/ids.ts",
+        "export function makeId(): string { return 'id-1'; }\n",
+    );
+    write_file(
+        root,
+        "web/src/lib/server/transcribe.ts",
+        "export async function runTranscription(taskId: string): Promise<string> { return taskId; }\n",
+    );
+    write_file(
+        root,
+        "web/src/utils/format.ts",
+        "export function formatDuration(sec: number): string { return `${sec}s`; }\n",
+    );
+    write_file(
+        root,
+        "web/src/routes/api/uploads/confirm/+server.ts",
+        r#"
+import {
+  runTranscription,
+} from '$lib/server/transcribe';
+import { formatDuration } from '@/utils/format';
+import { makeId } from '@shared/ids';
+
+export const POST: RequestHandler = async () => {
+  const id = makeId();
+  const label = formatDuration(42);
+  return runTranscription(id + label);
+};
+"#,
+    );
+    write_file(
+        root,
+        "web/src/routes/Viewer.svelte",
+        r#"<script lang="ts">
+import { runTranscription } from '$lib/server/transcribe';
+import { formatDuration } from '@/utils/format';
+
+export function startViewer(taskId: string) {
+  const dur = formatDuration(10);
+  return runTranscription(taskId + dur);
+}
+</script>
+<div>viewer</div>
+"#,
+    );
+
+    let _report = index_project(root, &cfg, &IndexOptions::default()).expect("index alias repo");
+    let db = open_db_ro(&root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+        .expect("open db");
+
+    // 1. `runTranscription` must have Calls edges from BOTH `+server.ts` (`POST`) and `Viewer.svelte` (`startViewer`)!
+    let mut stmt = db
+        .conn()
+        .prepare(
+            "SELECT f.path, s.name
+             FROM edges e
+             JOIN nodes s ON e.src = s.nid
+             JOIN nodes d ON e.dst = d.nid
+             JOIN files f ON s.file_id = f.file_id
+             WHERE e.kind = 1 AND d.name = 'runTranscription'
+             ORDER BY f.path, s.name",
+        )
+        .expect("prepare callers query");
+    let callers: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .expect("query callers")
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("collect callers");
+
+    assert!(
+        callers.iter().any(|(p, n)| p.ends_with("+server.ts") && n == "POST"),
+        "expected +server.ts POST to call runTranscription via $lib/, got {callers:?}"
+    );
+    assert!(
+        callers.iter().any(|(p, n)| p.ends_with("Viewer.svelte") && n == "startViewer"),
+        "expected Viewer.svelte startViewer to call runTranscription via $lib/, got {callers:?}"
+    );
+
+    // 2. `@/utils/format` (`formatDuration`) and `@shared/ids` (`makeId`) via tsconfig.json paths!
+    for target in ["formatDuration", "makeId"] {
+        let count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM edges e JOIN nodes d ON e.dst = d.nid WHERE e.kind = 1 AND d.name = ?1",
+                [target],
+                |r| r.get(0),
+            )
+            .expect("count alias calls");
+        assert!(count >= 1, "expected Calls edge to '{target}' via tsconfig paths");
+    }
+
+    // 3. Incremental early-cutoff body edit preserves `$lib/` & `@/*` resolution via `PathOnlyIndex`.
+    drop(stmt);
+    drop(db);
+    write_file(
+        root,
+        "web/src/routes/api/uploads/confirm/+server.ts",
+        r#"
+import {
+  runTranscription,
+} from '$lib/server/transcribe';
+import { formatDuration } from '@/utils/format';
+import { makeId } from '@shared/ids';
+
+export const POST: RequestHandler = async () => {
+  const id = makeId();
+  const label = formatDuration(99);
+  return runTranscription(id + label);
+};
+"#,
+    );
+    let _sync = sync_project(root, &cfg, &SyncOptions::default()).expect("sync body edit");
+    let db2 = open_db_ro(&root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+        .expect("reopen db");
+    let post_calls_transcribe: i64 = db2
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM edges e
+             JOIN nodes s ON e.src = s.nid
+             JOIN nodes d ON e.dst = d.nid
+             WHERE e.kind = 1 AND s.name = 'POST' AND d.name = 'runTranscription'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("post->runTranscription after sync");
+    assert_eq!(
+        post_calls_transcribe, 1,
+        "incremental sync must preserve $lib/ import resolution"
+    );
+}

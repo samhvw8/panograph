@@ -5,6 +5,7 @@
 
 #![deny(clippy::all)]
 
+pub(crate) mod aliases;
 pub mod incremental;
 pub mod passes;
 pub mod pipeline;

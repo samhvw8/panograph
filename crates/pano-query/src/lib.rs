@@ -51,7 +51,8 @@ pub use observed::{
 pub use selector::{
     ByteSpan, ContractFilterToken, ContractStatusFilter, DeadMode, MAX_TRAVERSAL_DEPTH,
     ObservedSourceFilter, OrphanMode, Predicate, SelectorError, SelectorExpr, TraversalDir,
-    VALID_PREDICATES, classify_bare_token, parse_selector,
+    VALID_PREDICATES, classify_bare_token, parse_selector, parse_selector_lenient,
+    sanitize_nl_to_bare_bag,
 };
 pub use simulate::{
     BreakSeverity, BrokenCaller, DriftedContract, NameCollision, SimulationReport, VirtualEdit,

@@ -49,7 +49,8 @@ use crate::incremental::{
 use crate::passes::{
     AllocatedSymbol, MAX_REEXPORT_DEPTH, PathOnlyIndex, ResolutionOutput, ResolutionStats,
     ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
-    is_barrel_file, is_hard_negative_ref, is_test_rel_path, is_type_node_kind, resolve_workspace,
+    is_barrel_file, is_hard_negative_ref, is_test_rel_path, is_type_node_kind,
+    resolve_workspace_with_allocator,
     split_last_path_symbol,
 };
 use crate::{ResolveError, Result, hex_decode, hex_encode, language_to_u8};
@@ -345,14 +346,20 @@ pub fn index_project(
     );
 
     // 5. Run the 5-pass typed resolver + Pass 4 `ContractEngine`.
-    let resolution = resolve_workspace(
+    let resolution = resolve_workspace_with_allocator(
         &canonical_root,
         &packages,
         &resolved_inputs,
         None,
         &opts.extra_deps,
         None,
+        &mut allocator,
     )?;
+
+    let mut synth_by_fid: HashMap<FileId, Vec<&AllocatedSymbol>> = HashMap::new();
+    for sym in &resolution.synthesized_nodes {
+        synth_by_fid.entry(sym.file_id).or_default().push(sym);
+    }
 
     // 6. Write canonical `panograph.db` inside one transaction.
     let db_path = panograph_dir.join("panograph.db");
@@ -395,6 +402,10 @@ pub fn index_project(
         }
 
         for (file_meta, resolved) in indexed_files.iter().zip(resolved_inputs.iter()) {
+            let extra_nodes = synth_by_fid
+                .get(&file_meta.file_id)
+                .map_or(&[][..], Vec::as_slice);
+            let total_file_nodes = resolved.nodes.len().saturating_add(extra_nodes.len());
             db.upsert_file(&FileRecord {
                 file_id: file_meta.file_id,
                 path: file_meta.extracted.rel_path.clone(),
@@ -405,7 +416,7 @@ pub fn index_project(
                 size: file_meta.size,
                 modified_at: file_meta.modified_at,
                 indexed_at: now_secs,
-                node_count: u32::try_from(resolved.nodes.len()).unwrap_or(u32::MAX),
+                node_count: u32::try_from(total_file_nodes).unwrap_or(u32::MAX),
                 flags: 0,
                 errors: if file_meta.extracted.warnings.is_empty() {
                     None
@@ -418,8 +429,11 @@ pub fn index_project(
             for sym in &resolved.nodes {
                 db.upsert_node(&symbol_to_node_row(sym))?;
             }
+            for sym in extra_nodes {
+                db.upsert_node(&symbol_to_node_row(sym))?;
+            }
 
-            insert_file_fts(&db, resolved, &file_meta.source_bytes)?;
+            insert_file_fts(&db, resolved, extra_nodes, &file_meta.source_bytes)?;
         }
 
         // Persist `nid_collisions` for exact incremental allocator replay.
@@ -989,13 +1003,14 @@ pub fn sync_project(
         slice_inputs.extend(dirty_slice);
         slice_inputs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-        let resolution = resolve_workspace(
+        let resolution = resolve_workspace_with_allocator(
             &canonical_root,
             &packages,
             &slice_inputs,
             Some(&re_resolve_set),
             &opts.extra_deps,
             Some(&targeted_contracts),
+            &mut allocator,
         )?;
 
         opened_base_snap = Some(base_snap);
@@ -1061,13 +1076,14 @@ pub fn sync_project(
             .collect();
         let preserved_contracts = load_preserved_contracts_from_db(&db, &exclude_contracts)?;
 
-        let resolution = resolve_workspace(
+        let resolution = resolve_workspace_with_allocator(
             &canonical_root,
             &packages,
             &all_resolved_inputs,
             Some(&re_resolve_set),
             &opts.extra_deps,
             Some(&preserved_contracts),
+            &mut allocator,
         )?;
         (allocator, changed_resolved_by_fid, resolution)
     };
@@ -1124,8 +1140,14 @@ pub fn sync_project(
 
         // 2. Update added & modified files and upsert their nodes WITHOUT deleting surviving
         //    `NodeId`s (preserves incoming edges from untouched callers on Salsa early cutoff!).
+        let mut synth_by_fid: HashMap<FileId, Vec<&AllocatedSymbol>> = HashMap::new();
+        for sym in &resolution.synthesized_nodes {
+            synth_by_fid.entry(sym.file_id).or_default().push(sym);
+        }
         for (fid, resolved) in &changed_resolved_by_fid {
             let meta = changed_meta_by_fid[fid];
+            let extra_nodes = synth_by_fid.get(fid).map_or(&[][..], Vec::as_slice);
+            let total_file_nodes = resolved.nodes.len().saturating_add(extra_nodes.len());
             db.upsert_file(&FileRecord {
                 file_id: meta.file_id,
                 path: meta.extracted.rel_path.clone(),
@@ -1136,7 +1158,7 @@ pub fn sync_project(
                 size: meta.size,
                 modified_at: meta.modified_at,
                 indexed_at: now_secs,
-                node_count: u32::try_from(resolved.nodes.len()).unwrap_or(u32::MAX),
+                node_count: u32::try_from(total_file_nodes).unwrap_or(u32::MAX),
                 flags: 0,
                 errors: if meta.extracted.warnings.is_empty() {
                     None
@@ -1146,7 +1168,12 @@ pub fn sync_project(
                 scip_doc_hash: None,
             })?;
 
-            let new_nids: HashSet<u32> = resolved.nodes.iter().map(|n| n.nid.raw()).collect();
+            let new_nids: HashSet<u32> = resolved
+                .nodes
+                .iter()
+                .map(|n| n.nid.raw())
+                .chain(extra_nodes.iter().map(|n| n.nid.raw()))
+                .collect();
             let mut old_nids = Vec::new();
             {
                 let mut stmt = db
@@ -1171,9 +1198,21 @@ pub fn sync_project(
             for sym in &resolved.nodes {
                 db.upsert_node(&symbol_to_node_row(sym))?;
             }
+            for sym in extra_nodes {
+                db.upsert_node(&symbol_to_node_row(sym))?;
+            }
 
             db.delete_file_content_fts_by_id(*fid)?;
-            insert_file_fts(&db, resolved, &meta.source_bytes)?;
+            insert_file_fts(&db, resolved, extra_nodes, &meta.source_bytes)?;
+        }
+        // Upsert any synthesized route nodes for untouched 1-hop re-resolved dependents.
+        for (&fid, extra_nodes) in &synth_by_fid {
+            if changed_resolved_by_fid.contains_key(&fid) {
+                continue;
+            }
+            for sym in extra_nodes {
+                db.upsert_node(&symbol_to_node_row(sym))?;
+            }
         }
 
         // Persist updated collisions.
@@ -1526,13 +1565,14 @@ pub fn sync_worktree_overlay(
     combined_files.extend(overlay_files.iter().cloned());
     combined_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
-    let resolution = resolve_workspace(
+    let resolution = resolve_workspace_with_allocator(
         &canonical_wt,
         &packages,
         &combined_files,
         Some(&overlay_fids),
         &[],
         Some(&preserved_contracts),
+        &mut overlay_alloc,
     )?;
 
     // Determine next `overlay_seq`.
@@ -1563,6 +1603,15 @@ pub fn sync_worktree_overlay(
                 sym.nid,
             );
         }
+    }
+    for sym in &resolution.synthesized_nodes {
+        debug_assert!(sym.nid.is_overlay(), "worktree overlay route node must have Bit-31 set");
+        builder.add_node(sym.to_node_record());
+        overlay_node_count += 1;
+        overlay_sym_lookup.insert(
+            (sym.file_id, sym.kind, sym.qualified_name.clone(), sym.arity),
+            sym.nid,
+        );
     }
 
     // Zero-alloc scan of base `file_id` column: materialize ONLY tombstoned base nodes!
@@ -1890,7 +1939,12 @@ fn persist_edge(db: &PanoDb, edge: &ResolvedEdge) -> Result<()> {
     Ok(())
 }
 
-fn insert_file_fts(db: &PanoDb, resolved: &ResolvedFileInput, source_bytes: &[u8]) -> Result<()> {
+fn insert_file_fts(
+    db: &PanoDb,
+    resolved: &ResolvedFileInput,
+    extra_nodes: &[&AllocatedSymbol],
+    source_bytes: &[u8],
+) -> Result<()> {
     validate_repo_rel_path(&resolved.rel_path)?;
     let imports = resolved
         .file_facts
@@ -1903,6 +1957,7 @@ fn insert_file_fts(db: &PanoDb, resolved: &ResolvedFileInput, source_bytes: &[u8
         .nodes
         .iter()
         .map(|n| n.name.as_str())
+        .chain(extra_nodes.iter().map(|n| n.name.as_str()))
         .collect::<Vec<_>>()
         .join(" ");
     let literals = resolved
@@ -2130,6 +2185,7 @@ fn load_snapshot_slice_for_dirty_files(
     extra_deps: &[String],
 ) -> Result<(Vec<ResolvedFileInput>, Vec<EmittedContract>)> {
     let path_index = PathOnlyIndex::build(
+        repo_root,
         packages,
         tracked_meta
             .iter()

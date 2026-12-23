@@ -353,6 +353,7 @@ pub fn extract_code_facts(
     let is_sql_query = language == "cfquery";
 
     let lines: Vec<&str> = source.lines().collect();
+    let mut pending_js_import: Option<(u32, String)> = None;
     for (idx, &raw_line) in lines.iter().enumerate() {
         let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
         let trimmed = raw_line.trim();
@@ -363,7 +364,26 @@ pub fn extract_code_facts(
 
         // --- Imports ---
         if is_js_like {
-            if let Some(caps) = RE_JS_IMPORT_FROM.captures(raw_line) {
+            if let Some((start_line, mut buf)) = pending_js_import.take() {
+                buf.push(' ');
+                buf.push_str(trimmed);
+                if let Some(caps) = RE_JS_IMPORT_FROM.captures(&buf) {
+                    let spec = caps[1].trim();
+                    let module_path = caps[2].to_owned();
+                    if seen_imports.insert((start_line, module_path.clone())) {
+                        let (imported_names, alias, is_default) = parse_js_import_spec(spec);
+                        facts.imports.push(ImportFact {
+                            module_path,
+                            imported_names,
+                            alias,
+                            is_default,
+                            line: start_line,
+                        });
+                    }
+                } else if buf.len() < 2048 && !trimmed.contains(';') {
+                    pending_js_import = Some((start_line, buf));
+                }
+            } else if let Some(caps) = RE_JS_IMPORT_FROM.captures(raw_line) {
                 let spec = caps[1].trim();
                 let module_path = caps[2].to_owned();
                 if seen_imports.insert((line_no, module_path.clone())) {
@@ -376,6 +396,12 @@ pub fn extract_code_facts(
                         line: line_no,
                     });
                 }
+            } else if trimmed.starts_with("import ")
+                && trimmed.contains('{')
+                && !trimmed.contains(" from ")
+                && !trimmed.ends_with(';')
+            {
+                pending_js_import = Some((line_no, trimmed.to_owned()));
             } else if let Some(caps) = RE_JS_REQUIRE.captures(raw_line) {
                 let lhs = caps[1].trim();
                 let module_path = caps[2].to_owned();

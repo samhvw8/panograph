@@ -243,8 +243,11 @@ pub fn pack_find_result(
     }
     let legend = PathLegend::build(all_paths);
 
-    // Tier budget shares: Tier 1 = 55%, Tier 2 = 25%, Tier 3 = 12%, Tier 4 = 8%.
+    // Tier budget shares: Tier 1 = 55% (expanding up to 70% when Tier 2/3 are small!),
+    // Tier 2 = 25%, Tier 3 = 12%, Tier 4 = 8%.
+    const MAX_TIER1_MATCHED_TARGETS: usize = 12;
     let t1_budget = (max_chars * 55) / 100;
+    let t1_max_budget = (max_chars * 70) / 100;
     let t2_budget = (max_chars * 25) / 100;
     let t3_budget = (max_chars * 12) / 100;
     let t4_budget = max_chars.saturating_sub(t1_budget + t2_budget + t3_budget);
@@ -261,19 +264,40 @@ pub fn pack_find_result(
         t3_budget.max(400),
     );
 
-    // Unused Tier 3 budget spills into Tier 1 so bodies get even more room!
+    // Pre-measure Tier 2 demand so unused Tier 2 + Tier 3 budget spills into Tier 1 (up to 70%)!
+    let tier2_needed = if result.neighbors.is_empty() {
+        0usize
+    } else {
+        let mut acc = 16usize;
+        for nb in &result.neighbors {
+            let line = render_neighbor_line(engine.repo_root(), nb, &legend, opts);
+            if acc + line.len() > t2_budget {
+                break;
+            }
+            acc += line.len();
+        }
+        acc.min(t2_budget)
+    };
+
     let t3_used = header_block.len() + tier3_block.len();
     let t3_spill = t3_budget.saturating_sub(tier3_block.len());
+    let t2_spill = t2_budget.saturating_sub(tier2_needed);
 
     // ------------------------------------------------------------------------
-    // Tier 1 (55% + spillover): Body-First targets + flow-spine nodes
+    // Tier 1 (55%..=70%): Body-First targets (up to 12 distinct matches) + flow-spine nodes
     // ------------------------------------------------------------------------
     let mut spine_order: Vec<(NodeDetail, Vec<u32>)> = Vec::new();
     let mut queued_nids: HashSet<NodeId> = HashSet::new();
+    let mut overflow_nodes: Vec<NodeDetail> = Vec::new();
 
-    // Direct matched symbols first (highest relevance).
+    // Direct matched symbols first (highest relevance, up to 12 distinct targets).
+    let mut matched_targets_queued = 0usize;
     for m in &result.matches {
         if queued_nids.insert(m.detail.nid) {
+            if matched_targets_queued >= MAX_TIER1_MATCHED_TARGETS {
+                overflow_nodes.push(m.detail.clone());
+                continue;
+            }
             let mut cs = m.matched_lines.clone();
             // Add callsite lines from any flow hops involving this node.
             for f in &result.flows {
@@ -284,6 +308,7 @@ pub fn pack_find_result(
                 }
             }
             spine_order.push((m.detail.clone(), cs));
+            matched_targets_queued += 1;
         }
     }
     // Flow-spine nodes next (so full execution spine has verbatim bodies!).
@@ -303,13 +328,17 @@ pub fn pack_find_result(
         }
     }
 
-    // Effective Tier 1 ceiling respecting total `max_chars` (keeping room for Tier 2 & Tier 4).
-    let effective_t1_budget = (t1_budget + t3_spill).min(max_chars.saturating_sub(t3_used + 256));
+    // Effective Tier 1 ceiling respecting total `max_chars` (55% base, expanding up to 70%
+    // when Tier 2/3 are small, while keeping room for Tier 2 & Tier 4).
+    let t1_expanded = (t1_budget + t3_spill + t2_spill).min(t1_max_budget);
+    let t1_ceiling = max_chars.saturating_sub(t3_used + tier2_needed + 256);
+    let effective_t1_budget = t1_expanded
+        .min(t1_ceiling)
+        .max(t1_budget.min(max_chars.saturating_sub(t3_used + 256)));
     let mut tier1_buf = String::new();
     let mut bodies_included = 0usize;
     let mut bodies_sliced = 0usize;
     let mut bodies_seen_deduped = 0usize;
-    let mut overflow_nodes: Vec<NodeDetail> = Vec::new();
 
     if !spine_order.is_empty() {
         let src_header = match opts.format {

@@ -176,9 +176,9 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
         ) {
             Ok(resp) => {
                 let text = String::from_utf8_lossy(&resp.body);
-                print!("{text}");
+                crate::write_stdout(&text);
                 if !text.ends_with('\n') {
-                    println!();
+                    crate::write_stdout_line("");
                 }
                 return Ok(ExitCode::SUCCESS);
             }
@@ -209,6 +209,7 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
     let find_opts = FindOptions {
         include_flows: args.mode != FindMode::Read,
         include_blast: args.mode == FindMode::Auto,
+        strict_selector: args.strict_selector,
         ..FindOptions::default()
     };
     let mut res = engine.find(&expr, &find_opts).map_err(|e| e.to_string())?;
@@ -266,9 +267,9 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
         return Ok(emit_json(&envelope));
     }
 
-    print!("{}", packed.text);
+    crate::write_stdout(&packed.text);
     if !packed.text.ends_with('\n') {
-        println!();
+        crate::write_stdout_line("");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -426,14 +427,14 @@ fn parse_virtual_edit(
 }
 
 fn print_blast_report(report: &BlastCliReport) {
-    println!(
+    outln!(
         "BLAST: {} (depth {}, {} seed(s))",
         report.target,
         report.depth,
         report.blast.seeds.len()
     );
     for s in &report.blast.seeds {
-        println!(
+        outln!(
             "  seed: {} ({}) {}:{}",
             s.qualified_name,
             s.kind.as_str(),
@@ -441,7 +442,7 @@ fn print_blast_report(report: &BlastCliReport) {
             s.start_line
         );
     }
-    println!(
+    outln!(
         "  direct callers: {}  transitive callers: {}  callees: {}  contract consumers: {}",
         report.blast.direct_callers.len(),
         report.blast.transitive_callers.len(),
@@ -449,7 +450,7 @@ fn print_blast_report(report: &BlastCliReport) {
         report.blast.contract_consumers.len()
     );
     for c in report.blast.direct_callers.iter().take(15) {
-        println!(
+        outln!(
             "  <- [d={}] {} ({}) {}:{}",
             c.distance,
             c.name,
@@ -459,7 +460,7 @@ fn print_blast_report(report: &BlastCliReport) {
         );
     }
     for c in report.blast.transitive_callers.iter().take(10) {
-        println!(
+        outln!(
             "  << [d={}] {} ({}) {}:{}",
             c.distance,
             c.name,
@@ -469,7 +470,7 @@ fn print_blast_report(report: &BlastCliReport) {
         );
     }
     for cc in report.blast.contract_consumers.iter().take(10) {
-        println!(
+        outln!(
             "  CONTRACT {} {} -> {}:{}",
             cc.contract_type.as_str(),
             cc.key,
@@ -479,25 +480,25 @@ fn print_blast_report(report: &BlastCliReport) {
     }
 
     if let Some(cov) = &report.coverage_import {
-        println!(
+        outln!(
             "COVERAGE IMPORT: {:?} — {} observed edges ({} files, {} symbols)",
             cov.format, cov.edges_written, cov.files_matched, cov.symbols_covered
         );
     }
 
     if let Some(sim) = &report.simulation {
-        println!(
+        outln!(
             "SIMULATION ({} us, breaking={}): {}",
             sim.elapsed_us, sim.is_breaking, sim.summary
         );
         for bc in sim.broken_callers.iter().take(15) {
-            println!(
+            outln!(
                 "  BROKEN [{:?}] {} ({}:{}) — {}",
                 bc.severity, bc.name, bc.file_path, bc.line, bc.reason
             );
         }
         for dc in sim.drifted_contracts.iter().take(10) {
-            println!(
+            outln!(
                 "  DRIFT [{:?}] {} {} ({}:{}) — {}",
                 dc.severity,
                 dc.contract_type.as_str(),
@@ -508,7 +509,7 @@ fn print_blast_report(report: &BlastCliReport) {
             );
         }
         for nc in &sim.name_collisions {
-            println!(
+            outln!(
                 "  COLLISION {} ({}:{})",
                 nc.existing_qualified_name, nc.file_path, nc.line
             );
@@ -521,14 +522,14 @@ fn print_blast_report(report: &BlastCliReport) {
         .map(|t| t.affected_tests.as_slice())
         .unwrap_or(report.blast.affected_tests.as_slice());
     if !tests_slice.is_empty() {
-        println!("TESTS ({}):", tests_slice.len());
+        outln!("TESTS ({}):", tests_slice.len());
         for t in tests_slice.iter().take(15) {
             let tag = match t.evidence {
                 TestEvidence::Observed => "[OBS]",
                 TestEvidence::Both => "[OBS+STATIC]",
                 TestEvidence::Static => "[STATIC]",
             };
-            println!(
+            outln!(
                 "  {} {} ({}, d={}, hits={})",
                 tag, t.test_name, t.file_path, t.distance, t.hit_count
             );
@@ -602,14 +603,14 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
     }
 
     if let Some(d) = &report.dead {
-        println!(
+        outln!(
             "DEAD CODE: {} candidate(s) (inspected {}, excluded {})",
             d.dead_symbols.len(),
             d.total_symbols_inspected,
             d.exclusion_total
         );
         for c in d.dead_symbols.iter().take(20) {
-            println!(
+            outln!(
                 "  {} ({}) {}:{}",
                 c.qualified_name,
                 c.kind.as_str(),
@@ -619,18 +620,18 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
         }
     }
     if let Some(o) = &report.orphans {
-        println!(
+        outln!(
             "ORPHAN FILES: {} unreachable (inspected {}, roots {})",
             o.orphans.len(),
             o.total_files_inspected,
             o.root_files_count
         );
         for f in o.orphans.iter().take(20) {
-            println!("  {} ({} nodes, pkg={})", f.path, f.node_count, f.pkg_name);
+            outln!("  {} ({} nodes, pkg={})", f.path, f.node_count, f.pkg_name);
         }
     }
     if let Some(c) = &report.contracts {
-        println!(
+        outln!(
             "CONTRACTS: {} group(s) (matched={}, orphan={}, drift={}, undef={})",
             c.groups.len(),
             c.matched_count,
@@ -639,7 +640,7 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             c.undef_count
         );
         for g in c.groups.iter().take(20) {
-            println!(
+            outln!(
                 "  [{:?}] {} {} (producers={}, consumers={}, schemas={}, migrations={})",
                 g.status,
                 g.contract_type.as_str(),
@@ -652,20 +653,20 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
         }
     }
     if let Some(cyc) = &report.cycles {
-        println!("IMPORT CYCLES (Tarjan SCC): {}", cyc.len());
+        outln!("IMPORT CYCLES (Tarjan SCC): {}", cyc.len());
         for c in cyc.iter().take(15) {
-            println!("  cycle ({} files): {}", c.files.len(), c.files.join(" -> "));
+            outln!("  cycle ({} files): {}", c.files.len(), c.files.join(" -> "));
         }
     }
     if let Some(im) = &report.implementations {
-        println!(
+        outln!(
             "IMPLEMENTATIONS: {} target(s), {} ancestor(s), {} subtype(s)",
             im.targets.len(),
             im.ancestors.len(),
             im.implementation_count
         );
         for a in &im.ancestors {
-            println!(
+            outln!(
                 "  ancestor [d={}] {} ({}) {}:{}",
                 a.depth,
                 a.name,
@@ -675,7 +676,7 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             );
         }
         for s in &im.subtypes {
-            println!(
+            outln!(
                 "  subtype  [d={}] {} ({}) {}:{}",
                 s.depth,
                 s.name,
@@ -760,7 +761,7 @@ fn emit_map_result(
         return Ok(emit_json(&env));
     }
 
-    println!(
+    outln!(
         "MAP: {} package(s), {} file(s), {} entrypoint(s), {} cycle(s)",
         map.packages.len(),
         map.files.len(),
@@ -768,9 +769,9 @@ fn emit_map_result(
         map.cycles.len()
     );
     if !map.packages.is_empty() {
-        println!("PACKAGES:");
+        outln!("PACKAGES:");
         for pkg in &map.packages {
-            println!(
+            outln!(
                 "  {} ({}) root={} files={} nodes={} R={}",
                 pkg.name,
                 pkg.ecosystem,
@@ -782,13 +783,13 @@ fn emit_map_result(
         }
     }
     if !map.entrypoints.is_empty() {
-        println!("ENTRYPOINTS:");
+        outln!("ENTRYPOINTS:");
         for ep in map.entrypoints.iter().take(15) {
-            println!("  {ep}");
+            outln!("  {ep}");
         }
     }
     if !map.files.is_empty() {
-        println!("FILES (top by R direct dependents):");
+        outln!("FILES (top by R direct dependents):");
         let mut sorted = map.files.clone();
         sorted.sort_by(|a, b| {
             b.direct_dependents
@@ -796,7 +797,7 @@ fn emit_map_result(
                 .then_with(|| a.path.cmp(&b.path))
         });
         for f in sorted.iter().take(25) {
-            println!(
+            outln!(
                 "  {} [{}] nodes={} R={} deps={}{}",
                 f.path,
                 f.language,
@@ -808,9 +809,9 @@ fn emit_map_result(
         }
     }
     if !map.cycles.is_empty() {
-        println!("CYCLES (Tarjan SCC):");
+        outln!("CYCLES (Tarjan SCC):");
         for c in &map.cycles {
-            println!("  {}", c.files.join(" -> "));
+            outln!("  {}", c.files.join(" -> "));
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1105,7 +1106,7 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
             return Ok(emit_json(&env));
         }
 
-        println!(
+        outln!(
             "Rendered {} ({} bytes, sha256={}..., {} cards, {} pills) -> {}",
             format_name,
             content.len(),
@@ -1120,8 +1121,8 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
     // 2. `--serve` (zero-`tokio` ephemeral `127.0.0.1:0` live sync)
     if args.serve {
         let server = BrowserSyncServer::start(graph, theme).map_err(|e| e.to_string())?;
-        println!("Panograph live visual server listening at: {}", server.url());
-        println!("Press Ctrl-C to stop.");
+        outln!("Panograph live visual server listening at: {}", server.url());
+        outln!("Press Ctrl-C to stop.");
         loop {
             std::thread::sleep(Duration::from_millis(250));
             if server.try_recv_intent().is_ok() {
@@ -1156,9 +1157,9 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
             );
             return Ok(emit_json(&env));
         }
-        print!("{preview}");
+        out!("{preview}");
         if !preview.ends_with('\n') {
-            println!();
+            outln!();
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -1183,13 +1184,13 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
                 ..TerminalRenderOptions::default()
             },
         );
-        print!("{preview}");
+        out!("{preview}");
         if !preview.ends_with('\n') {
-            println!();
+            outln!();
         }
     } else {
         let svg = render_laid_out_svg(&graph, theme);
-        print!("{svg}");
+        out!("{svg}");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1357,18 +1358,18 @@ pub fn run_daemon(cli: &Cli, args: &DaemonArgs) -> Result<ExitCode, String> {
             }
             match status {
                 Some(st) => {
-                    println!("Panograph daemon: warm (pid={})", st.pid);
-                    println!("  runtime:   {}", runtime_dir.display());
-                    println!("  mode:      {:?}", st.mode);
-                    println!("  idle_ttl:  {}s", st.idle_ttl_secs);
+                    outln!("Panograph daemon: warm (pid={})", st.pid);
+                    outln!("  runtime:   {}", runtime_dir.display());
+                    outln!("  mode:      {:?}", st.mode);
+                    outln!("  idle_ttl:  {}s", st.idle_ttl_secs);
                     if let Some(sse) = &st.mcp_sse_addr {
-                        println!("  mcp_sse:   http://{sse}");
+                        outln!("  mcp_sse:   http://{sse}");
                     }
-                    println!("  repos:     {}", st.repos.len());
+                    outln!("  repos:     {}", st.repos.len());
                 }
                 None => {
-                    println!("Panograph daemon: off (not running)");
-                    println!("  runtime: {}", runtime_dir.display());
+                    outln!("Panograph daemon: off (not running)");
+                    outln!("  runtime: {}", runtime_dir.display());
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -1397,9 +1398,9 @@ pub fn run_daemon(cli: &Cli, args: &DaemonArgs) -> Result<ExitCode, String> {
                 return Ok(emit_json(&env));
             }
             if stopped {
-                println!("Panograph daemon stopped.");
+                outln!("Panograph daemon stopped.");
             } else {
-                println!("Panograph daemon was not running.");
+                outln!("Panograph daemon was not running.");
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -1561,9 +1562,9 @@ WantedBy=default.target\n",
     }
 
     if let Some(out) = &args.out {
-        println!("Wrote user-managed {platform} unit ({unit_name}) -> {}", out.display());
+        outln!("Wrote user-managed {platform} unit ({unit_name}) -> {}", out.display());
     } else {
-        print!("{content}");
+        out!("{content}");
     }
     Ok(ExitCode::SUCCESS)
 }

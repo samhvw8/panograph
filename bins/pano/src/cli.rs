@@ -181,6 +181,10 @@ pub struct FindArgs {
     /// Skip implicit `<6 ms` incremental sync before querying.
     #[arg(long = "no-sync")]
     pub no_sync: bool,
+
+    /// Enforce strict Selector Algebra parsing (disable natural-language punctuation fallback).
+    #[arg(long = "strict-selector")]
+    pub strict_selector: bool,
 }
 
 #[derive(Debug, Args)]

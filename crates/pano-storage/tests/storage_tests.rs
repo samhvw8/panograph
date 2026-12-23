@@ -1710,3 +1710,118 @@ fn portable_unpack_rejects_corrupt_xxh3_and_tar_e302_paths() {
         ))
     ));
 }
+
+#[test]
+fn legacy_v18_ro_handles_sqlite_real_modified_at_and_numeric_columns_on_0444_db() {
+    let tmp = TempDir::new().unwrap();
+    let codegraph_dir = tmp.path().join(".codegraph");
+    fs::create_dir_all(&codegraph_dir).unwrap();
+    let db_path = codegraph_dir.join("codegraph.db");
+
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY);
+             INSERT INTO schema_versions (version) VALUES (18);
+             CREATE TABLE files (
+                 path TEXT PRIMARY KEY,
+                 content_hash TEXT,
+                 language TEXT,
+                 size NUMERIC,
+                 modified_at NUMERIC,
+                 indexed_at NUMERIC
+             );
+             CREATE TABLE nodes (
+                 id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 qualified_name TEXT,
+                 file_path TEXT NOT NULL,
+                 language TEXT,
+                 start_line NUMERIC,
+                 end_line NUMERIC,
+                 start_column NUMERIC,
+                 end_column NUMERIC,
+                 docstring TEXT,
+                 signature TEXT,
+                 is_exported NUMERIC,
+                 is_async NUMERIC,
+                 is_static NUMERIC
+             );
+             CREATE TABLE edges (
+                 source TEXT NOT NULL,
+                 target TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 line NUMERIC,
+                 metadata TEXT
+             );",
+        )
+        .unwrap();
+
+        // Insert SQLite REAL float timestamps (Node `mtimeMs` = `1734912345678.5`),
+        // plus REAL values in other numeric columns that JS/Node SQLite can emit.
+        conn.execute(
+            "INSERT INTO files (path, content_hash, language, size, modified_at, indexed_at)
+             VALUES ('src/app.ts', 'abc123', 'typescript', 4096.0, 1734912345678.5, 1734912345999.25)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column, end_column, is_exported, is_async, is_static)
+             VALUES ('n1', 'function', 'boot', 'src/app.ts::boot', 'src/app.ts', 'typescript', 10.0, 25.0, 0.0, 1.0, 1.0, 0.0, 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO nodes (id, kind, name, qualified_name, file_path, language, start_line, end_line, start_column, end_column, is_exported, is_async, is_static)
+             VALUES ('n2', 'function', 'init', 'src/app.ts::init', 'src/app.ts', 'typescript', 1.0, 8.0, 0.0, 1.0, 1.0, 0.0, 0.0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edges (source, target, kind, line, metadata)
+             VALUES ('n1', 'n2', 'calls', 14.0, NULL)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    let store = LegacyV18Store::open(&db_path, &RoOpenOptions::default())
+        .expect("0444 legacy v18 DB with REAL modified_at must open strictly RO");
+    assert_eq!(store.schema_version(), 18);
+
+    let files = store
+        .read_files()
+        .expect("read_files must cast REAL modified_at to INTEGER cleanly");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "src/app.ts");
+    assert_eq!(files[0].size, 4096);
+    assert_eq!(files[0].modified_at, 1_734_912_345_678);
+    assert_eq!(files[0].indexed_at, 1_734_912_345_999);
+
+    let nodes = store
+        .read_nodes()
+        .expect("read_nodes must cast REAL numeric columns cleanly");
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].start_line, 10);
+    assert_eq!(nodes[0].end_line, 25);
+    assert!(nodes[0].is_exported);
+
+    let edges = store
+        .read_edges()
+        .expect("read_edges must cast REAL line column cleanly");
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].line, 14);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644));
+    }
+}

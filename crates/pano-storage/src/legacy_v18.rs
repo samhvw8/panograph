@@ -179,17 +179,17 @@ impl LegacyV18Store {
             "'unknown'"
         };
         let size_col = if cols.iter().any(|c| c == "size") {
-            "COALESCE(size, 0)"
+            "CAST(COALESCE(size, 0) AS INTEGER)"
         } else {
             "0"
         };
         let mod_col = if cols.iter().any(|c| c == "modified_at") {
-            "COALESCE(modified_at, 0)"
+            "CAST(COALESCE(modified_at, 0) AS INTEGER)"
         } else {
             "0"
         };
         let idx_col = if cols.iter().any(|c| c == "indexed_at") {
-            "COALESCE(indexed_at, 0)"
+            "CAST(COALESCE(indexed_at, 0) AS INTEGER)"
         } else {
             "0"
         };
@@ -229,16 +229,16 @@ impl LegacyV18Store {
             "'unknown'"
         };
         let start_col_expr = if cols.iter().any(|c| c == "start_column") {
-            "COALESCE(start_column, 0)"
+            "CAST(COALESCE(start_column, 0) AS INTEGER)"
         } else if cols.iter().any(|c| c == "start_col") {
-            "COALESCE(start_col, 0)"
+            "CAST(COALESCE(start_col, 0) AS INTEGER)"
         } else {
             "0"
         };
         let end_col_expr = if cols.iter().any(|c| c == "end_column") {
-            "COALESCE(end_column, 0)"
+            "CAST(COALESCE(end_column, 0) AS INTEGER)"
         } else if cols.iter().any(|c| c == "end_col") {
-            "COALESCE(end_col, 0)"
+            "CAST(COALESCE(end_col, 0) AS INTEGER)"
         } else {
             "0"
         };
@@ -253,24 +253,24 @@ impl LegacyV18Store {
             "NULL"
         };
         let exp_expr = if cols.iter().any(|c| c == "is_exported") {
-            "COALESCE(is_exported, 0)"
+            "CAST(COALESCE(is_exported, 0) AS INTEGER)"
         } else {
             "0"
         };
         let async_expr = if cols.iter().any(|c| c == "is_async") {
-            "COALESCE(is_async, 0)"
+            "CAST(COALESCE(is_async, 0) AS INTEGER)"
         } else {
             "0"
         };
         let static_expr = if cols.iter().any(|c| c == "is_static") {
-            "COALESCE(is_static, 0)"
+            "CAST(COALESCE(is_static, 0) AS INTEGER)"
         } else {
             "0"
         };
 
         let sql = format!(
             "SELECT rowid, id, kind, name, {qname_col}, file_path, {lang_col},
-                    COALESCE(start_line, 0), COALESCE(end_line, 0),
+                    CAST(COALESCE(start_line, 0) AS INTEGER), CAST(COALESCE(end_line, 0) AS INTEGER),
                     {start_col_expr}, {end_col_expr}, {doc_expr}, {sig_expr},
                     {exp_expr}, {async_expr}, {static_expr}
              FROM nodes
@@ -314,7 +314,7 @@ impl LegacyV18Store {
         }
         let cols = table_columns(&self.conn, "edges")?;
         let line_col = if cols.iter().any(|c| c == "line") {
-            "COALESCE(line, 0)"
+            "CAST(COALESCE(line, 0) AS INTEGER)"
         } else {
             "0"
         };
@@ -388,9 +388,11 @@ fn detect_legacy_schema(conn: &Connection) -> Result<Option<u32>> {
     }
 
     let ver = if table_exists(conn, "schema_versions")? {
-        conn.query_row("SELECT MAX(version) FROM schema_versions", [], |r| {
-            r.get::<_, Option<i64>>(0)
-        })
+        conn.query_row(
+            "SELECT CAST(MAX(version) AS INTEGER) FROM schema_versions",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )
         .optional()?
         .flatten()
         .and_then(|v| u32::try_from(v).ok())

@@ -1316,6 +1316,299 @@ pub fn parse_selector(input: &str) -> Result<SelectorExpr, SelectorError> {
     Ok(expr)
 }
 
+/// Natural-language English stopwords dropped during lenient fallback when other
+/// content tokens exist.
+const NL_STOPWORDS: &[&str] = &[
+    "how", "does", "do", "what", "where", "when", "why", "which", "who", "is", "are", "was",
+    "were", "the", "a", "an", "in", "on", "at", "to", "for", "of", "with", "from", "by", "as",
+    "and", "or", "not", "it", "its", "this", "that", "these", "those", "be", "can", "will",
+    "into", "about", "work", "works", "used", "use",
+];
+
+/// Lenient Selector Algebra parser used by default in [`crate::QueryEngine::find`] and
+/// `pano find` (unless `--strict-selector` is requested).
+///
+/// - If strict [`parse_selector`] succeeds **and** the query uses explicit Selector Algebra
+///   syntax (known predicates like `pkg:`, `lit:`, `kind:`, `diff:`, or symbolic operators
+///   like `->`, `<-`, `~>`, `&`, `|`, `~`), the structured AST is returned unchanged.
+/// - Otherwise (including natural-language questions with `?`, `:`, `()`, `,`, `'`, `"` or
+///   multi-token symbol+filename bags like `watch.go runWatch`), falls back cleanly to a
+///   sanitized bare symbol-bag [`SelectorExpr`] without emitting `E101`–`E107`.
+pub fn parse_selector_lenient(input: &str) -> Result<SelectorExpr, SelectorError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(SelectorError {
+            code: "E106".to_string(),
+            input: input.to_string(),
+            span: (0, 0),
+            message: "selector expression cannot be empty".to_string(),
+            hint: "pass a symbol (`AuthService`), predicate (`diff:`, `dead:`, `cycles:`), or flow (`A ~> B`)".to_string(),
+        });
+    }
+
+    if let Ok(expr) = parse_selector(trimmed)
+        && is_explicit_selector_query(trimmed, &expr)
+    {
+        return Ok(expr);
+    }
+
+    Ok(sanitize_nl_to_bare_bag(trimmed))
+}
+
+fn is_explicit_selector_query(input: &str, expr: &SelectorExpr) -> bool {
+    // Natural-language questions ending in `?` should always fall back to the sanitized bag
+    // unless they explicitly use a known predicate.
+    let has_known_pred = has_known_predicate_prefix(input);
+    if has_known_pred {
+        return true;
+    }
+    if input.ends_with('?') {
+        return false;
+    }
+    if has_explicit_symbolic_op(input) {
+        return true;
+    }
+    matches!(expr, SelectorExpr::Predicate(Predicate::Diff(_)))
+}
+
+fn has_known_predicate_prefix(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Skip quoted strings so `"component: foo"` doesn't trigger.
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                if q == b'"' && bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            let prev_is_ident_or_path = start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[start - 1], b'_' | b'/' | b'.' | b':'));
+            while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if !prev_is_ident_or_path
+                && i < bytes.len()
+                && bytes[i] == b':'
+                && bytes.get(i + 1) != Some(&b':')
+            {
+                let name = input[start..i].to_ascii_lowercase();
+                if name == "flow" || VALID_PREDICATES.contains(&name.as_str()) {
+                    return true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn has_explicit_symbolic_op(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() && bytes[i] != q {
+                    if q == b'"' && bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'&' | b'|' | b'+' | b'\\' | b'~' => return true,
+            b'<' if bytes.get(i + 1) == Some(&b'-') => return true,
+            b'-' if bytes.get(i + 1) == Some(&b'>') => return true,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Sanitize a natural-language question or bare symbol/filename bag into a bare
+/// whitespace-juxtaposed `SelectorExpr` so `as_bare_symbol_bag()` returns clean tokens.
+#[must_use]
+pub fn sanitize_nl_to_bare_bag(input: &str) -> SelectorExpr {
+    let raw_tokens = extract_sanitized_tokens(input);
+    let content_tokens: Vec<String> = raw_tokens
+        .iter()
+        .filter(|t| !is_nl_stopword(t))
+        .cloned()
+        .collect();
+    let chosen = if content_tokens.is_empty() {
+        raw_tokens
+    } else {
+        content_tokens
+    };
+
+    if chosen.is_empty() {
+        return SelectorExpr::Predicate(Predicate::Sym {
+            name: input.trim().to_string(),
+            bare: true,
+        });
+    }
+
+    let mut iter = chosen.into_iter().map(|name| {
+        SelectorExpr::Predicate(Predicate::Sym { name, bare: true })
+    });
+    let first = iter.next().expect("non-empty sanitized token list");
+    iter.fold(first, |lhs, rhs| SelectorExpr::And {
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        implicit: true,
+    })
+}
+
+fn is_nl_stopword(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    NL_STOPWORDS.contains(&lower.as_str())
+}
+
+fn extract_sanitized_tokens(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen_lower = std::collections::HashSet::new();
+
+    // Split on whitespace and NL punctuation delimiters while keeping `.`, `/`, `_`, `-`, `::`
+    // inside identifiers, qualified names (`Class.method`, `mod::fn`), filenames (`watch.go`),
+    // and routes (`/api/v1/users`).
+    let mut cur = String::new();
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        // Strip English possessive `'s` cleanly (e.g. `Flask's` -> `Flask`).
+        if (ch == '\'' || ch == '\u{2019}')
+            && i + 1 < chars.len()
+            && matches!(chars[i + 1], 's' | 'S')
+            && (i + 2 == chars.len() || !chars[i + 2].is_alphanumeric())
+        {
+            push_cleaned_piece(&mut cur, &mut out, &mut seen_lower);
+            i += 2;
+            continue;
+        }
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | ','
+                    | ';'
+                    | '?'
+                    | '!'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '\u{2018}'
+                    | '\u{2019}'
+                    | '\u{201c}'
+                    | '\u{201d}'
+            )
+        {
+            push_cleaned_piece(&mut cur, &mut out, &mut seen_lower);
+        } else {
+            cur.push(ch);
+        }
+        i += 1;
+    }
+    push_cleaned_piece(&mut cur, &mut out, &mut seen_lower);
+    out
+}
+
+fn push_cleaned_piece(
+    buf: &mut String,
+    out: &mut Vec<String>,
+    seen_lower: &mut std::collections::HashSet<String>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let piece = std::mem::take(buf);
+
+    // Split on single `:` while preserving `::` (Rust/C++ qualified paths).
+    let mut sub = String::new();
+    let bytes = piece.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            if bytes.get(i + 1) == Some(&b':') {
+                sub.push_str("::");
+                i += 2;
+                continue;
+            }
+            push_trimmed_token(&mut sub, out, seen_lower);
+            i += 1;
+            continue;
+        }
+        let ch = piece[i..].chars().next().unwrap();
+        sub.push(ch);
+        i += ch.len_utf8();
+    }
+    push_trimmed_token(&mut sub, out, seen_lower);
+}
+
+fn push_trimmed_token(
+    buf: &mut String,
+    out: &mut Vec<String>,
+    seen_lower: &mut std::collections::HashSet<String>,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let raw = std::mem::take(buf);
+    let trimmed = raw.trim_matches(|c: char| {
+        matches!(
+            c,
+            ':' | '.'
+                | '-'
+                | '*'
+                | '='
+                | '<'
+                | '>'
+                | '&'
+                | '|'
+                | '~'
+                | '^'
+                | '$'
+                | '#'
+                | '@'
+                | '%'
+                | '+'
+                | '\\'
+        )
+    });
+    // Trim trailing `/` on non-root paths while preserving leading `/` for routes like `/api/users`.
+    let trimmed = if trimmed.len() > 1 {
+        trimmed.trim_end_matches('/')
+    } else {
+        trimmed
+    };
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if seen_lower.insert(lower) {
+        out.push(trimmed.to_string());
+    }
+}
+
 /// Auto-classify a bare unprefixed token into `file:`, `diff:`, or bare `sym:`.
 #[must_use]
 pub fn classify_bare_token(raw: &str) -> SelectorExpr {
