@@ -164,7 +164,7 @@ impl ResolvedFileInput {
         local_key_map: HashMap<String, NodeId>,
     ) -> Self {
         let lang_code = language_to_u8(&extracted.language);
-        let is_test_file = nodes.iter().any(|n| n.is_test) || is_test_rel_path(&extracted.rel_path);
+        let is_test_file = is_test_file(&extracted.rel_path, &nodes);
         let mut facts = extracted.file_facts.clone();
         facts.file_id = file_id;
         Self {
@@ -2426,10 +2426,11 @@ impl<'a> ReceiverGate<'a> {
                 })
             });
         in_object
-            || self.idx.path_by_file.get(&cand.file_id).is_some_and(|p| {
-                let stem = p.rsplit('/').next().and_then(|f| f.split('.').next());
-                stem == Some(name) || parent_posix_dir(p).rsplit('/').next() == Some(name)
-            })
+            || self
+                .idx
+                .path_by_file
+                .get(&cand.file_id)
+                .is_some_and(|p| path_container_names(p).any(|c| c == name))
     }
 }
 
@@ -3327,7 +3328,7 @@ fn is_abstract_interface_kind(idx: &WorkspaceIndex<'_>, nid: NodeId) -> bool {
     })
 }
 
-fn is_js_ts_family(lang_code: u8) -> bool {
+pub(crate) fn is_js_ts_family(lang_code: u8) -> bool {
     lang_code == language_to_u8("typescript")
         || lang_code == language_to_u8("tsx")
         || lang_code == language_to_u8("javascript")
@@ -3354,6 +3355,13 @@ pub(crate) fn owner_name_from_qname<'a>(qname: &'a str, name: &str) -> Option<&'
         }
     }
     None
+}
+
+/// Names under which code can refer to a file as a whole: its stem and its folder.
+pub(crate) fn path_container_names(rel_path: &str) -> impl Iterator<Item = &str> {
+    let stem = rel_path.rsplit('/').next().and_then(|f| f.split('.').next());
+    let folder = parent_posix_dir(rel_path).rsplit('/').next();
+    stem.into_iter().chain(folder).filter(|n| !n.is_empty())
 }
 
 pub(crate) fn parent_posix_dir(rel_path: &str) -> &str {
@@ -3415,6 +3423,14 @@ pub(crate) fn is_barrel_file(rel_path: &str) -> bool {
             | "mod.rs"
             | "__init__.py"
     )
+}
+
+/// `true` when the whole file is test code.
+///
+/// A Rust source file with an inline `#[cfg(test)]` module is not: its test symbols carry
+/// their own flag, and the production symbols next to them stay visible.
+pub(crate) fn is_test_file(rel_path: &str, nodes: &[AllocatedSymbol]) -> bool {
+    is_test_rel_path(rel_path) || nodes.iter().any(|n| n.kind == NodeKind::File && n.is_test)
 }
 
 pub(crate) fn is_test_rel_path(rel_path: &str) -> bool {

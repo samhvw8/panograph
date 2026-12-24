@@ -193,6 +193,29 @@ impl Walker {
 }
 
 #[test]
+fn an_inline_test_module_does_not_hide_the_production_code_next_to_it() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
+    write_file(dir.path(), "a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
+    write_file(dir.path(), "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_file(
+        dir.path(),
+        "a/src/lib.rs",
+        "pub fn compute_total() -> u32 { 1 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn works() { assert_eq!(super::compute_total(), 1); }
+}
+",
+    );
+    write_file(dir.path(), "b/src/lib.rs", "pub fn report() -> u32 { compute_total() }\n");
+    let graph = index(dir.path());
+    assert!(caller_names(&graph, "compute_total").contains("report"));
+}
+
+#[test]
 fn a_dropped_receiver_does_not_turn_a_method_call_into_a_free_function_call() {
     let dir = TempDir::new().expect("tempdir");
     write_file(dir.path(), "Cargo.toml", "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n");

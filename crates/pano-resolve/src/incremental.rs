@@ -6,7 +6,7 @@
 //!   explicitly excluding line spans and function bodies.
 //! - [`compute_dirty_plan`]: implements Salsa early cutoff (`new_hash == old_hash` -> `O(1)`
 //!   dirty scope = only the changed file) vs interface-changed 1-hop expansion (direct importers,
-//!   reverse callers, contract peers, and symbol-name / unresolved-ref dependents).
+//!   reverse callers, contract peers, and the name-based dependents that `crate::impact` keeps).
 //! - [`build_cumulative_delta`]: constructs an exact DBSP Z-set [`DeltaGraph`] against the active
 //!   immutable `graph.<epoch>.cg` base snapshot (`tombstone_nids`, `replaced_source_nids`,
 //!   `added_nodes`, and updated edges) so `StackedGraph(base + delta)` is 100% isomorphic to a
@@ -23,6 +23,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 
 use crate::Result;
+use crate::impact::{WorkspaceFiles, affected_files};
 
 /// 32-byte position-independent `blake3` interface hash for one file.
 pub type FileInterfaceHash = [u8; 32];
@@ -188,12 +189,11 @@ pub struct IncrementalDeltaPlan {
 /// - Modified files with `new_interface_hash == old_interface_hash` trigger **Salsa early cutoff**:
 ///   only that file itself enters `re_resolve_files` (never its importers or callers!).
 /// - Added, deleted, or interface-changed files expand `re_resolve_files` to:
-///   1. Direct importers and reverse callers (`edges` targeting nodes in the changed file).
+///   1. Files whose references a changed symbol can alter (see [`crate::impact`]).
 ///   2. Direct contract peers (files sharing a `contracts.key` with old or new contracts).
-///   3. Files referencing or having `unresolved_refs` on any symbol name added, removed, or
-///      changed in the interface-changed files (ensures Pass 3 / Pass 5 exact differential parity).
 pub fn compute_dirty_plan(
     db: &PanoDb,
+    workspace: &WorkspaceFiles<'_>,
     added_files: &[(FileId, &ExtractedFile, FileInterfaceHash)],
     modified_files: &[(FileId, &ExtractedFile, FileInterfaceHash)],
     deleted_files: &[FileId],
@@ -206,22 +206,17 @@ pub fn compute_dirty_plan(
         plan.interface_changed_files.insert(fid);
     }
 
-    let mut changed_symbol_names: BTreeSet<String> = BTreeSet::new();
     let mut changed_contract_keys: BTreeSet<String> = BTreeSet::new();
 
     // Classify added files (always interface-changed).
     for &(fid, extracted, _new_hash) in added_files {
         plan.interface_changed_files.insert(fid);
         plan.re_resolve_files.insert(fid);
-        for n in &extracted.nodes {
-            if n.kind != NodeKind::File {
-                changed_symbol_names.insert(n.name.clone());
-            }
-        }
         collect_potential_contract_keys(extracted, &mut changed_contract_keys);
     }
 
     // Classify modified files: Salsa early cutoff when interface hash matches!
+    let mut interface_changed: Vec<(FileId, &ExtractedFile)> = Vec::new();
     for &(fid, extracted, new_hash) in modified_files {
         plan.re_resolve_files.insert(fid);
         let unchanged = old_interface_hashes
@@ -231,11 +226,7 @@ pub fn compute_dirty_plan(
             plan.early_cutoff_files.insert(fid);
         } else {
             plan.interface_changed_files.insert(fid);
-            for n in &extracted.nodes {
-                if n.kind != NodeKind::File {
-                    changed_symbol_names.insert(n.name.clone());
-                }
-            }
+            interface_changed.push((fid, extracted));
             collect_potential_contract_keys(extracted, &mut changed_contract_keys);
         }
     }
@@ -247,38 +238,27 @@ pub fn compute_dirty_plan(
 
     let conn = db.conn();
 
-    // Gather old symbol names and old contract keys for all interface-changed / deleted files.
-    for &fid in &plan.interface_changed_files {
-        let mut stmt = conn.prepare("SELECT name FROM nodes WHERE file_id = ?1 AND kind != 0")?;
-        let rows = stmt.query_map(params![i64::from(fid.raw())], |r| r.get::<_, String>(0))?;
-        for row in rows {
-            changed_symbol_names.insert(row?);
-        }
+    // Expansion A: importers, callers and name-based dependents of the changed symbols.
+    let added: Vec<(FileId, &ExtractedFile)> =
+        added_files.iter().map(|&(fid, ext, _)| (fid, ext)).collect();
+    plan.re_resolve_files.extend(affected_files(
+        db,
+        workspace,
+        &added,
+        &interface_changed,
+        deleted_files,
+    )?);
 
+    // Old contract keys of all interface-changed / deleted files.
+    for &fid in &plan.interface_changed_files {
         let mut cstmt = conn.prepare("SELECT key FROM contracts WHERE file_id = ?1")?;
         let crows = cstmt.query_map(params![i64::from(fid.raw())], |r| r.get::<_, String>(0))?;
         for row in crows {
             changed_contract_keys.insert(row?);
         }
-
-        // 1-hop expansion A: direct importers and callers targeting any node in `fid`.
-        let mut rstmt = conn.prepare(
-            "SELECT DISTINCT src_n.file_id
-             FROM edges e
-             JOIN nodes dst_n ON e.dst = dst_n.nid
-             JOIN nodes src_n ON e.src = src_n.nid
-             WHERE dst_n.file_id = ?1",
-        )?;
-        let rrows = rstmt.query_map(params![i64::from(fid.raw())], |r| r.get::<_, u32>(0))?;
-        for row in rrows {
-            let dep_fid = FileId(row?);
-            if !deleted_set.contains(&dep_fid) {
-                plan.re_resolve_files.insert(dep_fid);
-            }
-        }
     }
 
-    // 1-hop expansion B: contract peers sharing any affected contract key (including normalized
+    // Expansion B: contract peers sharing any affected contract key (including normalized
     // table/env/http prefixes).
     if !changed_contract_keys.is_empty() {
         let mut stmt = conn.prepare("SELECT DISTINCT file_id, key FROM contracts")?;
@@ -294,51 +274,6 @@ pub fn compute_dirty_plan(
                 })
             {
                 plan.re_resolve_files.insert(peer_fid);
-            }
-        }
-    }
-
-    // 1-hop expansion C: any file with `unresolved_refs` matching a changed/added symbol name,
-    // OR any file with an existing outgoing edge targeting a symbol whose name is in
-    // `changed_symbol_names` (handles Pass 3/5 ambiguity & un-shadowing accurately!).
-    for name in &changed_symbol_names {
-        let mut ustmt =
-            conn.prepare("SELECT DISTINCT file_id FROM unresolved_refs WHERE name_tail = ?1")?;
-        let urows = ustmt.query_map(params![name], |r| r.get::<_, u32>(0))?;
-        for row in urows {
-            let dep_fid = FileId(row?);
-            if !deleted_set.contains(&dep_fid) {
-                plan.re_resolve_files.insert(dep_fid);
-            }
-        }
-
-        let mut estmt = conn.prepare(
-            "SELECT DISTINCT src_n.file_id
-             FROM edges e
-             JOIN nodes dst_n ON e.dst = dst_n.nid
-             JOIN nodes src_n ON e.src = src_n.nid
-             WHERE dst_n.name = ?1",
-        )?;
-        let erows = estmt.query_map(params![name], |r| r.get::<_, u32>(0))?;
-        for row in erows {
-            let dep_fid = FileId(row?);
-            if !deleted_set.contains(&dep_fid) {
-                plan.re_resolve_files.insert(dep_fid);
-            }
-        }
-    }
-
-    // Also re-resolve any file whose `unresolved_refs` has a `module:` tail when files were added
-    // (newly added/un-ignored module may now satisfy a previously broken import!).
-    if !added_files.is_empty() {
-        let mut mstmt = conn.prepare(
-            "SELECT DISTINCT file_id FROM unresolved_refs WHERE name_tail GLOB 'module:*'",
-        )?;
-        let mrows = mstmt.query_map([], |r| r.get::<_, u32>(0))?;
-        for row in mrows {
-            let dep_fid = FileId(row?);
-            if !deleted_set.contains(&dep_fid) {
-                plan.re_resolve_files.insert(dep_fid);
             }
         }
     }

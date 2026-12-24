@@ -43,21 +43,27 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::impact::WorkspaceFiles;
 use crate::incremental::{
     FileInterfaceHash, build_cumulative_delta, compute_dirty_plan, compute_interface_hash,
 };
 use crate::passes::{
     AllocatedSymbol, MAX_REEXPORT_DEPTH, PathOnlyIndex, ResolutionOutput, ResolutionStats,
     ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
-    is_barrel_file, is_hard_negative_ref, is_test_rel_path, is_type_node_kind,
-    owner_name_from_qname, resolve_workspace_with_allocator, split_last_path_symbol,
+    is_barrel_file, is_hard_negative_ref, is_test_file, is_test_rel_path, is_type_node_kind,
+    owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
+    split_last_path_symbol,
 };
 use crate::receiver::{is_common_method_name, names_type, receiver_tail};
 use crate::source_facts::SourceFacts;
-use crate::{ResolveError, Result, hex_decode, hex_encode, language_to_u8};
+use crate::{ResolveError, Result, hex_decode, hex_encode, language_name, language_to_u8};
 
 /// Maximum number of dirty files before `sync_project` compacts into `graph.<epoch+1>.cg`.
 pub const MAX_INCREMENTAL_DIRTY_FILES: usize = 32;
+
+/// Candidates of one class that a snapshot slice keeps for a name with many definitions. An
+/// ambiguous reference reports at most 8 candidates, and the caller itself never counts.
+const MAX_HITS_PER_CLASS: usize = 9;
 
 /// Largest add/modify set that is resolved against a snapshot slice when interfaces changed.
 pub const MAX_SCOPED_CHANGED_FILES: usize = 16;
@@ -897,8 +903,23 @@ pub fn sync_project(
         .map(|f| (f.file_id, &f.extracted, f.interface_hash))
         .collect();
 
+    let deleted_set: HashSet<FileId> = deleted_fids.iter().copied().collect();
+    let workspace = WorkspaceFiles {
+        repo_root: &canonical_root,
+        packages: &packages,
+        files: tracked_by_path
+            .values()
+            .filter(|t| !deleted_set.contains(&t.file_id))
+            .map(|t| (t.file_id, (t.path.as_str(), t.pkg_id, t.language)))
+            .chain(added_extracted.iter().chain(&modified_extracted).map(|f| {
+                let lang = language_to_u8(&f.extracted.language);
+                (f.file_id, (f.extracted.rel_path.as_str(), f.pkg_id, lang))
+            }))
+            .collect(),
+    };
     let dirty_plan = compute_dirty_plan(
         &db,
+        &workspace,
         &added_refs,
         &mod_refs,
         &deleted_fids,
@@ -2517,9 +2538,11 @@ fn load_snapshot_slice_for_dirty_files(
         if type_query_names.contains(name) {
             continue;
         }
-        let hits = base_snap.lookup_exact(name);
+        let mut hits = base_snap.lookup_exact(name);
+        hits.sort_unstable();
         let high_fanout = hits.len() > 32;
-        let mut global_kept = 0usize;
+        // Hits kept per class of candidates that Pass 5 filters alike.
+        let mut kept: HashMap<(bool, u8, NodeKind, bool, bool), usize> = HashMap::new();
         for nid in hits {
             if materialized_nodes.contains_key(&nid) {
                 continue;
@@ -2528,27 +2551,36 @@ fn load_snapshot_slice_for_dirty_files(
                 continue;
             };
             if high_fanout {
-                // Keep all same-package hits (for exact Pass 3 resolution) plus up to 16 global
-                // hits (more than enough to preserve Pass 5 ambiguity & candidate_qnames).
-                let in_dirty_pkg = dirty_pkgs.contains(&rec.pkg_id);
-                let is_named_receiver = is_common_method_name(name)
-                    && owner_name_from_qname(&rec.qualified_name, &rec.name)
-                        .is_some_and(|o| receiver_names.iter().any(|r| names_type(r, o)));
-                if !in_dirty_pkg && !is_named_receiver {
-                    if global_kept >= 16 {
+                // Keep all same-package hits (for exact Pass 3 resolution), all hits that a
+                // receiver names, and the first few of every class that Pass 5 tells apart:
+                // dropping a whole class would make an ambiguous name look unique.
+                let path = tracked_meta.get(&rec.file_id).map(|&(p, _, _)| p);
+                let is_named_receiver = owner_name_from_qname(&rec.qualified_name, &rec.name)
+                    .is_some_and(|o| receiver_names.iter().any(|r| names_type(r, o)))
+                    || path.is_some_and(|p| {
+                        path_container_names(p).any(|c| receiver_names.contains(c))
+                    });
+                if !dirty_pkgs.contains(&rec.pkg_id) && !is_named_receiver {
+                    let class = (
+                        rec.name == *name,
+                        rec.lang,
+                        rec.kind,
+                        rec.flags & NODE_FLAG_EXPORTED != 0,
+                        rec.flags & NODE_FLAG_TEST != 0 || path.is_some_and(is_test_rel_path),
+                    );
+                    let n = kept.entry(class).or_default();
+                    if *n >= MAX_HITS_PER_CLASS {
                         continue;
                     }
-                    global_kept += 1;
+                    *n += 1;
                 }
-                materialized_nodes.insert(nid, (rec, None));
-            } else {
-                let parent = if rec.kind == NodeKind::File {
-                    None
-                } else {
-                    reverse_contains_parent(nid)
-                };
-                materialized_nodes.insert(nid, (rec, parent));
             }
+            let parent = if rec.kind == NodeKind::File {
+                None
+            } else {
+                reverse_contains_parent(nid)
+            };
+            materialized_nodes.insert(nid, (rec, parent));
         }
     }
 
@@ -2804,9 +2836,9 @@ fn load_snapshot_slice_for_dirty_files(
             .iter()
             .map(|s| (s.local_key.clone(), s.nid))
             .collect();
-        let is_test_file = is_test_rel_path(rel_path) || syms.iter().any(|s| s.is_test);
+        let is_test_file = is_test_file(rel_path, &syms);
         let refs = extra_refs_by_file.remove(&fid).unwrap_or_default();
-        let lang_str = language_from_u8(lang_code);
+        let lang_str = language_name(lang_code);
         out.push(ResolvedFileInput {
             file_id: fid,
             pkg_id,
@@ -2956,7 +2988,7 @@ fn dependent_file_input(
         rel_path: ext.rel_path.clone(),
         language: ext.language.clone(),
         lang_code: dep.lang_code,
-        is_test_file: syms.iter().any(|s| s.is_test) || is_test_rel_path(&ext.rel_path),
+        is_test_file: is_test_file(&ext.rel_path, &syms),
         nodes: syms,
         local_key_map,
         refs: ext.refs.clone(),
@@ -3124,9 +3156,9 @@ fn load_untouched_files_from_db(
                 .iter()
                 .map(|s| (s.local_key.clone(), s.nid))
                 .collect();
-            let is_test_file = syms.iter().any(|s| s.is_test);
+            let is_test_file = is_test_file(&rel_path, &syms);
             let refs = hierarchy_refs_by_file.remove(&fid).unwrap_or_default();
-            let lang_str = language_from_u8(lang_code);
+            let lang_str = language_name(lang_code);
             out.push(ResolvedFileInput {
                 file_id: fid,
                 pkg_id,
@@ -3186,27 +3218,6 @@ fn load_preserved_contracts_from_db(
         }
     }
     Ok(out)
-}
-
-fn language_from_u8(code: u8) -> &'static str {
-    if (1..=31).contains(&code)
-        && let Some(lang) = pano_grammars::ALL_LANGUAGES.get((code - 1) as usize)
-    {
-        return lang.as_str();
-    }
-    if (64..=72).contains(&code)
-        && let Some(doc) = pano_grammars::ALL_DOC_FORMATS.get((code - 64) as usize)
-    {
-        return doc.as_str();
-    }
-    match code {
-        128 => "sql",
-        129 => "dotenv",
-        130 => "proto",
-        131 => "graphql",
-        132 => "xml",
-        _ => "unknown",
-    }
 }
 
 fn metadata_mtime_ns(meta: &fs::Metadata) -> i64 {

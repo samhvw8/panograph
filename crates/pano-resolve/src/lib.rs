@@ -6,6 +6,7 @@
 #![deny(clippy::all)]
 
 pub(crate) mod aliases;
+pub mod impact;
 pub mod incremental;
 pub(crate) mod lexer;
 pub mod passes;
@@ -26,6 +27,7 @@ use pano_storage::cg_format::{
 use pano_workspace::WorkspaceError;
 use thiserror::Error;
 
+pub use impact::WorkspaceFiles;
 pub use incremental::{
     DirtyPlan, FileInterfaceHash, IncrementalDeltaPlan, build_cumulative_delta,
     compute_dirty_plan, compute_interface_hash,
@@ -110,6 +112,28 @@ pub fn language_to_u8(language: &str) -> u8 {
         "graphql" | "gql" => 131,
         "xml" => 132,
         _ => 0,
+    }
+}
+
+/// Language name behind a [`language_to_u8`] code.
+pub(crate) fn language_name(code: u8) -> &'static str {
+    if (1..=31).contains(&code)
+        && let Some(lang) = pano_grammars::ALL_LANGUAGES.get((code - 1) as usize)
+    {
+        return lang.as_str();
+    }
+    if (64..=72).contains(&code)
+        && let Some(doc) = pano_grammars::ALL_DOC_FORMATS.get((code - 64) as usize)
+    {
+        return doc.as_str();
+    }
+    match code {
+        128 => "sql",
+        129 => "dotenv",
+        130 => "proto",
+        131 => "graphql",
+        132 => "xml",
+        _ => "unknown",
     }
 }
 
