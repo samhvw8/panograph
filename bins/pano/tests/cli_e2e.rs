@@ -2375,3 +2375,175 @@ fn p0_1_p2_1_p2_2_cli_nl_find_strict_selector_worktree_overlay_and_broken_pipe()
         "expected clean exit code 0 on BrokenPipe, got: {status:?} stderr={stderr_str}"
     );
 }
+
+#[test]
+fn cli_cross_language_ts_fastapi_http_and_topic_flow_scoped_and_inline_arrow() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let repo = tmp.path().join("crosslang-app");
+    fs::create_dir_all(repo.join("frontend")).unwrap();
+    fs::create_dir_all(repo.join("backend/tests")).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+
+    fs::write(
+        repo.join("frontend/package.json"),
+        r#"{"name": "frontend", "version": "1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("frontend/notifications.ts"),
+        r#"export async function markRead(notificationId: string) {
+  const res = await fetch('/api/notifications/read', {
+    method: 'POST',
+    body: JSON.stringify({ notificationId }),
+  });
+  publish('notification.read', { notificationId });
+  return res.json();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("backend/requirements.txt"), "fastapi>=0.115.0\n").unwrap();
+    fs::write(
+        repo.join("backend/routes.py"),
+        r#"from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.post('/api/notifications/read')
+def mark_notification_read(payload: dict):
+    return {"status": "read", "id": payload.get("notificationId")}
+
+def register_notification_consumer():
+    subscribe('notification.read', handle_notification_read)
+
+def handle_notification_read(event: dict):
+    return event
+"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("backend/tests/test_routes.py"),
+        r#"def test_mark_notification_read():
+    return True
+"#,
+    )
+    .unwrap();
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial cross-language fixture"]);
+
+    // Index with real D1 `pano index`.
+    let idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "--no-daemon", "index"])
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "pano index failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&idx.stdout),
+        String::from_utf8_lossy(&idx.stderr)
+    );
+
+    let run_find = |q: &str| -> String {
+        let out = pano_bin()
+            .env("HOME", &fake_home)
+            .env_remove("XDG_CONFIG_HOME")
+            .args([
+                "-C",
+                repo.to_str().unwrap(),
+                "--no-daemon",
+                "find",
+                "--no-sync",
+                q,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pano find `{q}` failed:\nstderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // 1. Unscoped single `pano find`: surfaces BOTH HTTP and Topic cross-language links in FLOW:
+    let unscoped = run_find("markRead");
+    assert!(
+        unscoped.contains("FLOW:")
+            && unscoped.contains("cross-tier HTTP POST /api/notifications/read")
+            && unscoped.contains("mark_notification_read")
+            && unscoped.contains("cross-tier Topic notification.read")
+            && unscoped.contains("register_notification_consumer"),
+        "unscoped pano find must surface both HTTP and Topic cross-language bridges in FLOW:\n{unscoped}"
+    );
+
+    // 2. Scoped `file:frontend/* & ~test: & (markRead)`: STILL surfaces BOTH cross-language bridges!
+    let scoped = run_find("file:frontend/* & ~test: & (markRead)");
+    assert!(
+        scoped.contains("FLOW:")
+            && scoped.contains("cross-tier HTTP POST /api/notifications/read")
+            && scoped.contains("mark_notification_read")
+            && scoped.contains("cross-tier Topic notification.read")
+            && scoped.contains("register_notification_consumer"),
+        "scoped file:frontend/* & ~test: must still surface both cross-language bridges:\n{scoped}"
+    );
+    assert!(
+        !scoped.contains("test_routes.py"),
+        "~test: must exclude test files:\n{scoped}"
+    );
+
+    // 3. Explicit negative exclusion `~file:backend/*` MUST still block backend hops!
+    let excluded = run_find("file:frontend/* & ~test: & ~file:backend/* & (markRead)");
+    assert!(
+        !excluded.contains("mark_notification_read"),
+        "explicit ~file:backend/* must exclude backend cross-tier targets:\n{excluded}"
+    );
+
+    // 4. Inline `markRead ~> mark_notification_read` traces TS -> HTTP -> Python + both SRC bodies in ONE call!
+    let arrow = run_find("markRead ~> mark_notification_read");
+    assert!(
+        arrow.contains("FLOW:")
+            && arrow.contains("cross-tier HTTP POST /api/notifications/read")
+            && arrow.contains("SRC:")
+            && arrow.contains("export async function markRead")
+            && arrow.contains("def mark_notification_read"),
+        "inline A ~> B must trace TS -> HTTP -> Python and return both SRC bodies in one call:\n{arrow}"
+    );
+
+    // 5. Verify PATHS: has zero unreferenced @N aliases and stays strictly sequential @1..@K!
+    for label_out in [&unscoped, &scoped, &arrow] {
+        let mut aliases: Vec<usize> = Vec::new();
+        let mut non_code = String::new();
+        for line in label_out.lines() {
+            if let Some(rest) = line.strip_prefix("PATHS: ") {
+                for tok in rest.split_whitespace() {
+                    if let Some((n, _)) = tok.strip_prefix('@').and_then(|s| s.split_once('=')) {
+                        aliases.push(n.parse::<usize>().unwrap());
+                    }
+                }
+            } else if !line.starts_with("PANO: ") {
+                let is_code = line.strip_prefix("  ").is_some_and(|r| {
+                    let d = r.bytes().take_while(u8::is_ascii_digit).count();
+                    d > 0 && r.as_bytes().get(d) == Some(&b'\t')
+                });
+                if !is_code {
+                    non_code.push_str(line);
+                    non_code.push('\n');
+                }
+            }
+        }
+        let seq: Vec<usize> = (1..=aliases.len()).collect();
+        assert_eq!(aliases, seq, "PATHS aliases must be sequential:\n{label_out}");
+        for a in aliases {
+            assert!(
+                non_code.contains(&format!("@{a}/")),
+                "PATHS alias @{a} is unreferenced:\n{label_out}"
+            );
+        }
+    }
+}

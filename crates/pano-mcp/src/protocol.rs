@@ -758,12 +758,7 @@ impl McpServerState {
 
         match mode.as_str() {
             "auto" => {
-                let effective_query = match input.scope.as_deref().map(str::trim) {
-                    Some(sc) if !sc.is_empty() && !input.query.contains(sc) => {
-                        format!("{sc} {}", input.query)
-                    }
-                    _ => input.query.clone(),
-                };
+                let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
                 let find_opts = FindOptions {
                     limit: input.limit.unwrap_or(25).clamp(1, 200),
                     ..FindOptions::default()
@@ -772,7 +767,10 @@ impl McpServerState {
                     Ok(r) => r,
                     Err(err) => return map_error_to_tool_result(McpError::Query(err)),
                 };
-                if find_res.matches.is_empty() && find_res.literal_hits.is_empty() {
+                if find_res.matches.is_empty()
+                    && find_res.literal_hits.is_empty()
+                    && find_res.flows.is_empty()
+                {
                     return ToolCallResult::recoverable(format!(
                         "No symbols matched '{}'. Try a shorter symbol name, `file:<path>`, or `pano_query(mode=\"map\")` to inspect indexed packages and files (epoch={current_epoch}).",
                         input.query
@@ -947,11 +945,12 @@ impl McpServerState {
                 )
             }
             _ => {
+                let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
                 let opts = FindOptions {
                     limit: input.limit.unwrap_or(25).clamp(1, 200),
                     ..FindOptions::default()
                 };
-                let res: FindResult = engine.find(&input.query, &opts)?;
+                let res: FindResult = engine.find(&effective_query, &opts)?;
                 ("query", serde_json::to_value(res)?)
             }
         };
@@ -1842,6 +1841,19 @@ fn map_error_to_tool_result(err: McpError) -> ToolCallResult {
 // =============================================================================
 // Query & Formatting Helpers
 // =============================================================================
+
+fn combine_scope_and_query(scope: Option<&str>, query: &str) -> String {
+    match scope.map(str::trim) {
+        Some(sc) if !sc.is_empty() && !query.contains(sc) => {
+            if query.contains("~>") || query.contains('|') {
+                format!("({sc}) & ({query})")
+            } else {
+                format!("{sc} {query}")
+            }
+        }
+        _ => query.to_string(),
+    }
+}
 
 fn split_flow_query(query: &str) -> (String, String) {
     for sep in ["~>", "->", "=>"] {

@@ -925,10 +925,20 @@ fn parse_edge_kind(kind: &str) -> EdgeKind {
 pub fn legacy_edge_flags(metadata_json: Option<&str>) -> EdgeFlags {
     let mut flags = EdgeFlags::NONE;
     if let Some(meta) = metadata_json {
-        if meta.contains("synthesized") || meta.contains("synthBy") || meta.contains("synth_by") {
+        let is_cross_tier = meta.contains("tier-synthesizer")
+            || meta.contains("\"tier\"")
+            || meta.contains("\"channel\"")
+            || meta.contains("\"http-client\"")
+            || meta.contains("\"queue-job\"")
+            || meta.contains("\"event-bus\"");
+        if meta.contains("synthesized")
+            || meta.contains("synthBy")
+            || meta.contains("synth_by")
+            || is_cross_tier
+        {
             flags.insert(EdgeFlags::SYNTHESIZED);
         }
-        if meta.contains("tier") || meta.contains("channel") {
+        if is_cross_tier {
             flags.insert(EdgeFlags::CROSS_TIER);
         }
     }

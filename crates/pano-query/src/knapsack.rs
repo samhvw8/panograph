@@ -194,6 +194,131 @@ impl PathLegend {
     pub fn entries(&self) -> &[(usize, String)] {
         &self.entries
     }
+
+    /// Prune unused directories from this legend using ONLY the aliases actually referenced
+    /// on non-code lines of `body`, inline singleton directories (`count == 1`) whenever at
+    /// least one repeated directory (`count >= 2`) exists, renumber strictly `1..=K`, and
+    /// rewrite all non-code `@N/` references in `body` to match.
+    ///
+    /// Verbatim source code lines (`"  <digits>\t..."`) are never inspected or modified.
+    #[must_use]
+    pub fn prune_and_renumber(&self, body: &str) -> (Self, String) {
+        if self.entries.is_empty() {
+            return (self.clone(), body.to_string());
+        }
+        let max_alias = self.entries.len();
+        let mut ref_counts: HashMap<usize, usize> = HashMap::new();
+
+        for line in body.split_inclusive('\n') {
+            if is_verbatim_code_line(line) {
+                continue;
+            }
+            for_each_alias_span(line, max_alias, |_start, _end, alias| {
+                *ref_counts.entry(alias).or_insert(0) += 1;
+            });
+        }
+
+        if ref_counts.is_empty() {
+            return (Self::default(), body.to_string());
+        }
+
+        let has_repeated = ref_counts.values().any(|&c| c >= 2);
+        let min_keep = if has_repeated { 2usize } else { 1usize };
+
+        let mut kept: Vec<(usize, String, usize)> = Vec::new();
+        let mut inline_dirs: HashMap<usize, &str> = HashMap::new();
+        for (old_alias, dir) in &self.entries {
+            let cnt = ref_counts.get(old_alias).copied().unwrap_or(0);
+            if cnt >= min_keep {
+                kept.push((*old_alias, dir.clone(), cnt));
+            } else if cnt > 0 {
+                inline_dirs.insert(*old_alias, dir.as_str());
+            }
+        }
+        // Rank surviving directories by rendered reference frequency desc, then path asc.
+        kept.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+
+        let mut remap: HashMap<usize, usize> = HashMap::with_capacity(kept.len());
+        let mut dir_to_alias = HashMap::with_capacity(kept.len());
+        let mut entries = Vec::with_capacity(kept.len());
+        for (idx, (old_alias, dir, _)) in kept.into_iter().enumerate() {
+            let new_alias = idx + 1;
+            remap.insert(old_alias, new_alias);
+            dir_to_alias.insert(dir.clone(), new_alias);
+            entries.push((new_alias, dir));
+        }
+
+        let mut rewritten = String::with_capacity(body.len());
+        for line in body.split_inclusive('\n') {
+            if is_verbatim_code_line(line) {
+                rewritten.push_str(line);
+                continue;
+            }
+            let mut cursor = 0usize;
+            for_each_alias_span(line, max_alias, |start, end, old_alias| {
+                rewritten.push_str(&line[cursor..start]);
+                if let Some(&new_alias) = remap.get(&old_alias) {
+                    rewritten.push('@');
+                    rewritten.push_str(&new_alias.to_string());
+                    rewritten.push('/');
+                } else if let Some(dir) = inline_dirs.get(&old_alias) {
+                    rewritten.push_str(dir);
+                    rewritten.push('/');
+                } else {
+                    rewritten.push_str(&line[start..end]);
+                }
+                cursor = end;
+            });
+            rewritten.push_str(&line[cursor..]);
+        }
+
+        (
+            Self {
+                dir_to_alias,
+                entries,
+            },
+            rewritten,
+        )
+    }
+}
+
+/// True iff `line` is a verbatim `SRC:` source line (`"  <line_no>\t..."`).
+fn is_verbatim_code_line(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("  ") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && rest.as_bytes().get(digits) == Some(&b'\t')
+}
+
+/// Invoke `cb(start_byte, end_byte_after_slash, alias_num)` for every `@<digits>/` legend
+/// alias token in `line` (preceded by start-of-line, whitespace, `(`, `,`, or `[`).
+fn for_each_alias_span(line: &str, max_alias: usize, mut cb: impl FnMut(usize, usize, usize)) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let boundary_ok = i == 0
+                || matches!(bytes[i - 1], b' ' | b'\t' | b'(' | b',' | b'[');
+            if boundary_ok {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1
+                    && j < bytes.len()
+                    && bytes[j] == b'/'
+                    && let Ok(num) = line[i + 1..j].parse::<usize>()
+                    && (1..=max_alias).contains(&num)
+                {
+                    cb(i, j + 1, num);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Pack and render a [`FindResult`] under the 4-Tier Body-First Knapsack.
@@ -256,6 +381,17 @@ pub fn pack_find_result(
     // Header + Tier 3 (12% budget): PANO header, PATHS legend, FLOW, BLAST, CONTRACTS, TESTS
     // ------------------------------------------------------------------------
     let header_block = render_header_and_paths(engine, result, &legend, opts);
+    // Reserve a realistic compact PATHS estimate during packing so an unpruned legend from
+    // 40 neighbors does not artificially starve Tier 1/2/4 before post-render pruning.
+    let est_header_len = if opts.format == WireFormat::Tree {
+        let paths_len = legend.render_header().len();
+        header_block
+            .len()
+            .saturating_sub(paths_len)
+            .saturating_add(paths_len.min(512))
+    } else {
+        header_block.len()
+    };
     let tier3_block = render_tier3(
         engine.repo_root(),
         result,
@@ -279,7 +415,7 @@ pub fn pack_find_result(
         acc.min(t2_budget)
     };
 
-    let t3_used = header_block.len() + tier3_block.len();
+    let t3_used = est_header_len + tier3_block.len();
     let t3_spill = t3_budget.saturating_sub(tier3_block.len());
     let t2_spill = t2_budget.saturating_sub(tier2_needed);
 
@@ -431,7 +567,7 @@ pub fn pack_find_result(
     // matched modules are immediately visible without wasting budget.
     let mut tier2_buf = String::new();
     let mut overflow_neighbors: Vec<&ImpactedSymbol> = Vec::new();
-    let used_so_far = header_block.len() + tier3_block.len() + tier1_buf.len();
+    let used_so_far = est_header_len + tier3_block.len() + tier1_buf.len();
     let remaining_for_t2_t4 = max_chars.saturating_sub(used_so_far);
     let t1_unused = t1_budget.saturating_sub(tier1_buf.len());
     let t2_expanded = (t2_budget + t1_unused * 3 / 4).min((max_chars * 45) / 100);
@@ -652,7 +788,7 @@ pub fn pack_find_result(
     // Tier 4 (8% budget + remaining): Lossless MORE: overflow pointers + NOTE: dynamic boundaries
     // ------------------------------------------------------------------------
     let used_before_t4 =
-        header_block.len() + tier3_block.len() + tier1_buf.len() + tier2_buf.len();
+        est_header_len + tier3_block.len() + tier1_buf.len() + tier2_buf.len();
     let effective_t4_budget = max_chars.saturating_sub(used_before_t4);
     let (tier4_buf, overflow_count, truncated) = render_tier4(
         engine.repo_root(),
@@ -667,21 +803,38 @@ pub fn pack_find_result(
 
     // Canonical wire order: PANO + PATHS -> Tier 3 (FLOW/BLAST/CONTRACTS) -> Tier 1 (SRC)
     // -> Tier 2 (OUTLINE) -> Tier 4 (MORE/NOTE).
-    let mut text = String::with_capacity(
-        header_block.len()
-            + tier3_block.len()
-            + tier1_buf.len()
-            + tier2_buf.len()
-            + tier4_buf.len(),
+    let mut body = String::with_capacity(
+        tier3_block.len() + tier1_buf.len() + tier2_buf.len() + tier4_buf.len(),
     );
-    text.push_str(&header_block);
-    text.push_str(&tier3_block);
-    text.push_str(&tier1_buf);
-    text.push_str(&tier2_buf);
-    text.push_str(&tier4_buf);
+    body.push_str(&tier3_block);
+    body.push_str(&tier1_buf);
+    body.push_str(&tier2_buf);
+    body.push_str(&tier4_buf);
+
+    let mut final_truncated = truncated;
+    let (final_header, final_body) = if opts.format == WireFormat::Tree {
+        let (mut pruned_legend, mut rewritten_body) = legend.prune_and_renumber(&body);
+        let mut hdr = render_header_and_paths(engine, result, &pruned_legend, opts);
+        if hdr.len() + rewritten_body.len() > max_chars {
+            let body_cap = max_chars.saturating_sub(hdr.len());
+            rewritten_body = truncate_utf8_at_line_boundary(&rewritten_body, body_cap);
+            final_truncated = true;
+            // Re-prune after truncation so directories from truncated lines never linger in PATHS.
+            let (re_legend, re_body) = pruned_legend.prune_and_renumber(&rewritten_body);
+            pruned_legend = re_legend;
+            rewritten_body = re_body;
+            hdr = render_header_and_paths(engine, result, &pruned_legend, opts);
+        }
+        (hdr, rewritten_body)
+    } else {
+        (header_block, body)
+    };
+
+    let mut text = String::with_capacity(final_header.len() + final_body.len());
+    text.push_str(&final_header);
+    text.push_str(&final_body);
 
     // Final hard ceiling guard.
-    let mut final_truncated = truncated;
     if text.len() > max_chars {
         text = truncate_utf8_at_line_boundary(&text, max_chars);
         final_truncated = true;
@@ -694,7 +847,7 @@ pub fn pack_find_result(
         max_chars,
         tier1_chars: tier1_buf.len(),
         tier2_chars: tier2_buf.len(),
-        tier3_chars: header_block.len() + tier3_block.len(),
+        tier3_chars: final_header.len() + tier3_block.len(),
         tier4_chars: tier4_buf.len(),
         bodies_included,
         bodies_sliced,
@@ -856,11 +1009,29 @@ fn render_tier3(
         }
     }
 
-    // 3. CONTRACTS:
+    // 3. CONTRACTS: omit `Matched` (linked) contracts already represented in `FLOW:` as
+    // cross-tier hops, prioritizing `Drift` warnings ahead of `Orphan`/`Undef`/`Matched`.
     if !result.contracts.is_empty() {
+        let mut ordered: Vec<&ContractGroup> = result
+            .contracts
+            .iter()
+            .filter(|c| {
+                !(c.status == crate::engine::ContractStatus::Matched
+                    && contract_shown_in_flows(c, &result.flows))
+            })
+            .collect();
+        ordered.sort_by_key(|c| match c.status {
+            crate::engine::ContractStatus::Drift => 0u8,
+            crate::engine::ContractStatus::Orphan => 1u8,
+            crate::engine::ContractStatus::Undef => 2u8,
+            crate::engine::ContractStatus::Matched => 3u8,
+        });
         let mut buf = String::from("CONTRACTS:\n");
         let mut added = 0usize;
-        for c in result.contracts.iter().take(6) {
+        for c in ordered {
+            if added >= 6 {
+                break;
+            }
             let line = format_contract_line(repo_root, c, legend, opts);
             if out.len() + buf.len() + line.len() <= budget {
                 buf.push_str(&line);
@@ -875,16 +1046,61 @@ fn render_tier3(
     out
 }
 
+fn contract_shown_in_flows(c: &ContractGroup, flows: &[FlowPath]) -> bool {
+    let expected_label = crate::engine::format_contract_hop_label(c.contract_type, &c.key);
+    let ep_files: HashSet<&str> = c
+        .producers
+        .iter()
+        .chain(&c.consumers)
+        .chain(&c.schemas)
+        .chain(&c.migrations)
+        .map(|ep| ep.file_path.as_str())
+        .collect();
+    for fp in flows {
+        for hop in &fp.hops {
+            if !hop.cross_tier {
+                continue;
+            }
+            if hop
+                .dynamic_label
+                .as_deref()
+                .is_some_and(|l| l == expected_label || l.contains(&c.key))
+            {
+                return true;
+            }
+            if ep_files.contains(hop.from_file.as_str())
+                && ep_files.contains(hop.to_file.as_str())
+                && hop.from_file != hop.to_file
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn format_flow_path(
     repo_root: &Path,
     fp: &FlowPath,
     legend: &PathLegend,
     opts: &KnapsackOptions,
 ) -> String {
-    // Concise dynamic-dispatch link format for 1-hop synthesized links (e.g.
-    // `Page -> InboxContainer   [dynamic: renders <InboxContainer> @file:line]`).
+    // Concise 1-hop rendering: cross-tier hops show both endpoint locations and a clean
+    // `[cross-tier ...]` arrow; in-process dynamic-dispatch links preserve `[dynamic: ...]`.
     if fp.hops.len() == 1 {
         let hop = &fp.hops[0];
+        if hop.cross_tier {
+            let lbl = hop
+                .dynamic_label
+                .as_deref()
+                .unwrap_or("cross-tier");
+            let from_loc = format_loc(repo_root, &hop.from_file, hop.from_line, legend, opts);
+            let to_loc = format_loc(repo_root, &hop.to_file, hop.to_line, legend, opts);
+            return format!(
+                "  {} ({from_loc}) -[{lbl}]-> {} ({to_loc})\n",
+                hop.from_name, hop.to_name
+            );
+        }
         if let Some(ref dyn_lbl) = hop.dynamic_label {
             let reg = hop
                 .registered_at
@@ -909,12 +1125,16 @@ fn format_flow_path(
         }
         let mut tags = Vec::new();
         if let Some(ref dyn_lbl) = hop.dynamic_label {
-            let reg = hop
-                .registered_at
-                .as_deref()
-                .map(|r| format!(" @{r}"))
-                .unwrap_or_default();
-            tags.push(format!("dynamic: {dyn_lbl}{reg}"));
+            if hop.cross_tier && dyn_lbl.starts_with("cross-tier") {
+                tags.push(dyn_lbl.clone());
+            } else {
+                let reg = hop
+                    .registered_at
+                    .as_deref()
+                    .map(|r| format!(" @{r}"))
+                    .unwrap_or_default();
+                tags.push(format!("dynamic: {dyn_lbl}{reg}"));
+            }
         } else {
             tags.push(hop.edge_kind.as_str().to_string());
             if let Some(ref via) = hop.via {
@@ -927,7 +1147,12 @@ fn format_flow_path(
         if hop.observed {
             tags.push("OBS".to_string());
         }
-        if hop.cross_tier {
+        if hop.cross_tier
+            && !hop
+                .dynamic_label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("cross-tier"))
+        {
             tags.push("cross-tier".to_string());
         }
         let edge_label = tags.join(" ");

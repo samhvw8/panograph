@@ -3047,6 +3047,9 @@ impl QueryEngine {
         let mut missing_symbols = Vec::new();
         let mut flows = Vec::new();
         let mut ranked: Vec<RankedMatch>;
+        let mut eff_include_tests = include_tests;
+        let mut eff_exclude_files: HashSet<FileId> = HashSet::new();
+        let mut is_explicit_flow_query = false;
 
         if let Some(tokens) = expr.as_bare_symbol_bag() {
             ranked = self.rank_symbol_bag(
@@ -3078,20 +3081,19 @@ impl QueryEngine {
             // `~test: & file:<p>*`, `~test:`, `~test: & ~file:...`, and `(file:a | file:b) & ~test:`
             // directly without a slow full-monorepo universe bitmap scan.
             if let Some(plan) = self.try_plan_fast_scope(scope_expr) {
-                let eff_include_tests = if plan.force_exclude_tests {
-                    false
-                } else {
-                    include_tests
-                };
+                if plan.force_exclude_tests {
+                    eff_include_tests = false;
+                }
                 let eff_include_gen = if plan.force_exclude_gen {
                     false
                 } else {
                     include_gen
                 };
-                let exclude_opt = if plan.exclude_files.is_empty() {
+                eff_exclude_files = plan.exclude_files.clone();
+                let exclude_opt = if eff_exclude_files.is_empty() {
                     None
                 } else {
-                    Some(&plan.exclude_files)
+                    Some(&eff_exclude_files)
                 };
                 ranked = self.rank_symbol_bag(
                     &tokens,
@@ -3108,8 +3110,8 @@ impl QueryEngine {
                 if let Some(ref inc) = plan.include_files {
                     literal_hits.retain(|h| inc.contains(&h.file_id));
                 }
-                if !plan.exclude_files.is_empty() {
-                    literal_hits.retain(|h| !plan.exclude_files.contains(&h.file_id));
+                if !eff_exclude_files.is_empty() {
+                    literal_hits.retain(|h| !eff_exclude_files.contains(&h.file_id));
                 }
                 if plan.force_exclude_tests {
                     literal_hits.retain(|h| !self.files.get(&h.file_id).is_some_and(|f| f.is_test));
@@ -3126,17 +3128,26 @@ impl QueryEngine {
                     );
                 }
             } else {
+                self.collect_excluded_files(scope_expr, &mut eff_exclude_files);
+                if self.expr_negates_test(scope_expr) {
+                    eff_include_tests = false;
+                }
+                let exclude_opt = if eff_exclude_files.is_empty() {
+                    None
+                } else {
+                    Some(&eff_exclude_files)
+                };
                 let mut ctx = EvalCollector::default();
                 let scope_bm = self.eval_expr_bitmap(scope_expr, &mut ctx)?;
                 warnings.extend(ctx.warnings);
                 ranked = self.rank_symbol_bag(
                     &tokens,
-                    include_tests,
+                    eff_include_tests,
                     false,
                     include_gen,
                     Some(&scope_bm),
                     None,
-                    None,
+                    exclude_opt,
                     None,
                     &mut literal_hits,
                     &mut missing_symbols,
@@ -3148,12 +3159,193 @@ impl QueryEngine {
                         &ranked,
                         Some(&scope_bm),
                         None,
-                        None,
-                        include_tests,
+                        exclude_opt,
+                        eff_include_tests,
                         opts,
                     );
                 }
             }
+        } else if let Some((scope_opt, from_expr, to_expr)) = expr.as_scoped_flow() {
+            is_explicit_flow_query = true;
+            let mut scope_files: Option<HashSet<FileId>> = None;
+            let mut scope_bm: Option<RoaringBitmap> = None;
+            if let Some(scope_expr) = scope_opt {
+                if let Some(plan) = self.try_plan_fast_scope(scope_expr) {
+                    if plan.force_exclude_tests {
+                        eff_include_tests = false;
+                    }
+                    eff_exclude_files = plan.exclude_files;
+                    scope_files = plan.include_files;
+                } else {
+                    self.collect_excluded_files(scope_expr, &mut eff_exclude_files);
+                    if self.expr_negates_test(scope_expr) {
+                        eff_include_tests = false;
+                    }
+                    let mut sctx = EvalCollector::default();
+                    scope_bm = Some(self.eval_expr_bitmap(scope_expr, &mut sctx)?);
+                    warnings.extend(sctx.warnings);
+                }
+            }
+
+            let mut fctx = EvalCollector::default();
+            let from_bm = self.eval_expr_bitmap(from_expr, &mut fctx)?;
+            let to_bm = self.eval_expr_bitmap(to_expr, &mut fctx)?;
+            warnings.extend(fctx.warnings);
+
+            let allowed_node = |nid: NodeId| -> bool {
+                let Some(rec) = self.get_node(nid) else {
+                    return false;
+                };
+                if eff_exclude_files.contains(&rec.file_id) {
+                    return false;
+                }
+                if !eff_include_tests
+                    && ((rec.flags & NODE_FLAG_TEST) != 0
+                        || self.files.get(&rec.file_id).is_some_and(|f| f.is_test)
+                        || is_inline_test_symbol(&rec.qualified_name))
+                {
+                    return false;
+                }
+                if !include_gen
+                    && ((rec.flags & NODE_FLAG_GENERATED) != 0
+                        || self
+                            .files
+                            .get(&rec.file_id)
+                            .is_some_and(|f| f.is_generated))
+                {
+                    return false;
+                }
+                true
+            };
+
+            let rank_endpoint = |nid: NodeId| -> (u8, u8, u8, u32) {
+                let Some(rec) = self.get_node(nid) else {
+                    return (3, 1, 1, nid.raw());
+                };
+                let kind_rank = if is_definition_kind(rec.kind) {
+                    0u8
+                } else if matches!(
+                    rec.kind,
+                    NodeKind::Import | NodeKind::Export | NodeKind::Parameter | NodeKind::File
+                ) {
+                    2u8
+                } else {
+                    1u8
+                };
+                let fp = self.files.get(&rec.file_id).map_or("", |f| f.path.as_str());
+                let non_core = u8::from(path_is_non_core(fp));
+                let is_test = u8::from(
+                    (rec.flags & NODE_FLAG_TEST) != 0
+                        || self.files.get(&rec.file_id).is_some_and(|f| f.is_test),
+                );
+                (kind_rank, non_core, is_test, nid.raw())
+            };
+
+            let mut srcs: Vec<NodeId> = from_bm
+                .iter()
+                .map(NodeId)
+                .filter(|&n| allowed_node(n))
+                .collect();
+            // Apply positive scope to `srcs` when it retains at least one candidate, without
+            // clipping cross-tier `dsts` across languages/directories.
+            if let Some(ref sf) = scope_files {
+                let scoped: Vec<NodeId> = srcs
+                    .iter()
+                    .copied()
+                    .filter(|&n| self.get_node(n).is_some_and(|r| sf.contains(&r.file_id)))
+                    .collect();
+                if !scoped.is_empty() {
+                    srcs = scoped;
+                }
+            } else if let Some(ref bm) = scope_bm {
+                let scoped: Vec<NodeId> = srcs
+                    .iter()
+                    .copied()
+                    .filter(|&n| bm.contains(n.raw()))
+                    .collect();
+                if !scoped.is_empty() {
+                    srcs = scoped;
+                }
+            }
+            srcs.sort_by_key(|&n| rank_endpoint(n));
+            srcs.truncate(24);
+
+            let mut dsts: Vec<NodeId> = to_bm
+                .iter()
+                .map(NodeId)
+                .filter(|&n| allowed_node(n))
+                .collect();
+            dsts.sort_by_key(|&n| rank_endpoint(n));
+            dsts.truncate(24);
+
+            let flow_opts = FlowOptions {
+                max_hops: 8,
+                max_paths: 5,
+                max_unnamed_bridges: None,
+                include_observed: true,
+                include_cross_tier: true,
+                slice_budget: opts.slice_budget,
+            };
+            let fr = self.flow_between_nodes(&srcs, &dsts, &flow_opts);
+            for path in fr.paths {
+                if path.nodes.iter().all(|&n| allowed_node(n)) {
+                    flows.push(path);
+                }
+            }
+            warnings.extend(fr.warnings);
+
+            // Contract-group fallback when no CSR path connected `srcs` -> `dsts` directly.
+            if flows.is_empty() && !srcs.is_empty() && !dsts.is_empty() {
+                if let Some(fp) = self.find_contract_bridge_flow(
+                    &srcs,
+                    &dsts,
+                    eff_include_tests,
+                    &eff_exclude_files,
+                ) {
+                    flows.push(fp);
+                }
+            }
+
+            // Populate `ranked` with flow spine nodes (endpoints first) so Tier 1 `SRC:`
+            // always returns the source & target bodies in one call.
+            let mut seen_rank: HashSet<NodeId> = HashSet::new();
+            let mut scored: Vec<RankedMatch> = Vec::new();
+            let mut push_ranked = |nid: NodeId, score: i32, reason: &str| {
+                if seen_rank.insert(nid)
+                    && let Some(detail) = self.get_node_detail(nid)
+                {
+                    if !include_gen && detail.is_generated {
+                        return;
+                    }
+                    scored.push(RankedMatch {
+                        detail,
+                        score,
+                        match_reasons: vec![reason.to_string()],
+                        matched_lines: Vec::new(),
+                    });
+                }
+            };
+            for path in &flows {
+                let len = path.nodes.len();
+                for (idx, &nid) in path.nodes.iter().enumerate() {
+                    let is_end = idx == 0 || idx + 1 == len;
+                    let score = if idx == 0 {
+                        220
+                    } else if is_end {
+                        210
+                    } else {
+                        160
+                    };
+                    push_ranked(nid, score, "flow");
+                }
+            }
+            for &nid in srcs.iter().take(4) {
+                push_ranked(nid, 150, "flow-source");
+            }
+            for &nid in dsts.iter().take(4) {
+                push_ranked(nid, 145, "flow-target");
+            }
+            ranked = scored;
         } else {
             // Structured Selector Algebra query (predicates, operators, flows, negations).
             let eval = self.eval_selector(&expr)?;
@@ -3222,10 +3414,17 @@ impl QueryEngine {
                 ) {
                     return false;
                 }
+                if !eff_exclude_files.is_empty()
+                    && self
+                        .get_node(item.nid)
+                        .is_some_and(|r| eff_exclude_files.contains(&r.file_id))
+                {
+                    return false;
+                }
                 if !wants_non_core_nb && path_is_non_core(&item.file_path) {
                     return false;
                 }
-                if !include_tests
+                if !eff_include_tests
                     && (path_looks_like_test(&item.file_path)
                         || is_inline_test_symbol(&item.qualified_name))
                 {
@@ -3283,6 +3482,16 @@ impl QueryEngine {
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
+
+        if opts.include_flows && !is_explicit_flow_query && !contracts.is_empty() {
+            self.fold_contract_flows(
+                &contracts,
+                &ranked,
+                &eff_exclude_files,
+                eff_include_tests,
+                &mut flows,
+            );
+        }
 
         let mut boundary_seeds = top_nids;
         for path in &flows {
@@ -3410,6 +3619,374 @@ impl QueryEngine {
         }
     }
 
+    fn collect_excluded_files(&self, expr: &SelectorExpr, out: &mut HashSet<FileId>) {
+        match expr {
+            SelectorExpr::And { lhs, rhs, .. } => {
+                self.collect_excluded_files(lhs, out);
+                self.collect_excluded_files(rhs, out);
+            }
+            SelectorExpr::Not(inner) => {
+                if let SelectorExpr::Predicate(Predicate::File(pat)) = inner.as_ref() {
+                    for fid in self.match_files_by_pattern(pat) {
+                        out.insert(fid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn expr_negates_test(&self, expr: &SelectorExpr) -> bool {
+        match expr {
+            SelectorExpr::And { lhs, rhs, .. } => {
+                self.expr_negates_test(lhs) || self.expr_negates_test(rhs)
+            }
+            SelectorExpr::Not(inner) => {
+                matches!(inner.as_ref(), SelectorExpr::Predicate(Predicate::Test(None)))
+            }
+            _ => false,
+        }
+    }
+
+    fn resolve_contract_endpoint_node(&self, ep: &ContractEndpoint) -> Option<NodeRecord> {
+        if let Some(nid) = ep.nid
+            && let Some(rec) = self.get_node(nid)
+        {
+            return Some(rec);
+        }
+        if let Some(rec) = self.find_enclosing_node(ep.file_id, ep.line) {
+            return Some(rec);
+        }
+        self.nodes_in_file_fast(ep.file_id, 16)
+            .into_iter()
+            .filter_map(|nid| self.get_node(nid))
+            .find(|rec| rec.kind == NodeKind::File)
+    }
+
+    fn endpoint_allowed(
+        &self,
+        rec: &NodeRecord,
+        include_tests: bool,
+        exclude_files: &HashSet<FileId>,
+    ) -> bool {
+        if exclude_files.contains(&rec.file_id) {
+            return false;
+        }
+        if !include_tests
+            && ((rec.flags & NODE_FLAG_TEST) != 0
+                || self.files.get(&rec.file_id).is_some_and(|f| f.is_test)
+                || is_inline_test_symbol(&rec.qualified_name))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Fold `Matched` and `Drift` cross-language [`ContractGroup`]s (`HTTP`, `gRPC`,
+    /// `GraphQL`, `WS`, `Topic`, `Temporal`, `Table`) directly into `flows` when not already
+    /// represented by a CSR `CROSS_TIER` edge.
+    fn fold_contract_flows(
+        &self,
+        contracts: &[ContractGroup],
+        ranked: &[RankedMatch],
+        exclude_files: &HashSet<FileId>,
+        include_tests: bool,
+        flows: &mut Vec<FlowPath>,
+    ) {
+        let mut seen_pairs: HashSet<(NodeId, NodeId)> = HashSet::new();
+        let mut seen_file_labels: HashSet<(String, String, String)> = HashSet::new();
+        for fp in flows.iter() {
+            for hop in &fp.hops {
+                seen_pairs.insert((hop.from_nid, hop.to_nid));
+                if let Some(ref lbl) = hop.dynamic_label {
+                    seen_file_labels.insert((
+                        hop.from_file.clone(),
+                        hop.to_file.clone(),
+                        lbl.clone(),
+                    ));
+                }
+            }
+        }
+
+        let ranked_nids: HashSet<NodeId> = ranked.iter().take(12).map(|m| m.detail.nid).collect();
+        let ranked_files: HashSet<FileId> = ranked.iter().take(12).map(|m| m.detail.file_id).collect();
+
+        struct FoldCand {
+            priority: u8,
+            cross_file: bool,
+            src_rec: NodeRecord,
+            dst_rec: NodeRecord,
+            callsite_line: u32,
+            label: String,
+            registered_at: Option<String>,
+        }
+
+        let mut cands: Vec<FoldCand> = Vec::new();
+        for group in contracts {
+            if !matches!(group.status, ContractStatus::Matched | ContractStatus::Drift) {
+                continue;
+            }
+            if !matches!(
+                group.contract_type,
+                ContractKind::Http
+                    | ContractKind::Grpc
+                    | ContractKind::GraphQl
+                    | ContractKind::Ws
+                    | ContractKind::Topic
+                    | ContractKind::Temporal
+                    | ContractKind::Table
+            ) {
+                continue;
+            }
+
+            let (from_eps, to_eps): (&[ContractEndpoint], &[ContractEndpoint]) =
+                match group.contract_type {
+                    ContractKind::Http
+                    | ContractKind::Grpc
+                    | ContractKind::GraphQl
+                    | ContractKind::Ws => (&group.consumers, &group.producers),
+                    ContractKind::Topic | ContractKind::Temporal => {
+                        (&group.producers, &group.consumers)
+                    }
+                    ContractKind::Table => {
+                        if !group.schemas.is_empty() {
+                            (&group.consumers, &group.schemas)
+                        } else {
+                            (&group.consumers, &group.producers)
+                        }
+                    }
+                    _ => continue,
+                };
+            if from_eps.is_empty() || to_eps.is_empty() {
+                continue;
+            }
+
+            let base_label = format_contract_hop_label(group.contract_type, &group.key);
+            let label = if group.status == ContractStatus::Drift {
+                format!("{base_label} (drift)")
+            } else {
+                base_label
+            };
+
+            'pair: for f_ep in from_eps.iter().take(3) {
+                let Some(src_rec) = self.resolve_contract_endpoint_node(f_ep) else {
+                    continue;
+                };
+                if !self.endpoint_allowed(&src_rec, include_tests, exclude_files) {
+                    continue;
+                }
+                for t_ep in to_eps.iter().take(3) {
+                    let Some(dst_rec) = self.resolve_contract_endpoint_node(t_ep) else {
+                        continue;
+                    };
+                    if src_rec.nid == dst_rec.nid
+                        || !self.endpoint_allowed(&dst_rec, include_tests, exclude_files)
+                    {
+                        continue;
+                    }
+                    if seen_pairs.contains(&(src_rec.nid, dst_rec.nid)) {
+                        continue;
+                    }
+                    let touches_ranked = ranked_nids.contains(&src_rec.nid)
+                        || ranked_nids.contains(&dst_rec.nid);
+                    let touches_file = ranked_files.contains(&src_rec.file_id)
+                        || ranked_files.contains(&dst_rec.file_id);
+                    let priority = match (group.status == ContractStatus::Matched, touches_ranked, touches_file) {
+                        (true, true, _) => 0,
+                        (true, false, true) => 1,
+                        (false, true, _) => 2,
+                        (false, false, true) => 3,
+                        _ => 4,
+                    };
+                    cands.push(FoldCand {
+                        priority,
+                        cross_file: src_rec.file_id != dst_rec.file_id,
+                        src_rec,
+                        dst_rec,
+                        callsite_line: f_ep.line,
+                        label: label.clone(),
+                        registered_at: Some(format!("{}:{}", f_ep.file_path, f_ep.line)),
+                    });
+                    break 'pair;
+                }
+            }
+        }
+
+        cands.sort_by(|a, b| {
+            a.priority
+                .cmp(&b.priority)
+                .then_with(|| b.cross_file.cmp(&a.cross_file))
+                .then_with(|| a.src_rec.nid.cmp(&b.src_rec.nid))
+                .then_with(|| a.dst_rec.nid.cmp(&b.dst_rec.nid))
+        });
+
+        let mut added = 0usize;
+        for cand in cands {
+            if added >= 4 {
+                break;
+            }
+            if !seen_pairs.insert((cand.src_rec.nid, cand.dst_rec.nid)) {
+                continue;
+            }
+            let from_file = self
+                .files
+                .get(&cand.src_rec.file_id)
+                .map(|f| f.path.clone())
+                .unwrap_or_default();
+            let to_file = self
+                .files
+                .get(&cand.dst_rec.file_id)
+                .map(|f| f.path.clone())
+                .unwrap_or_default();
+            if !seen_file_labels.insert((from_file.clone(), to_file.clone(), cand.label.clone())) {
+                continue;
+            }
+            let same_name = cand.src_rec.name == cand.dst_rec.name;
+            let hop = FlowHop {
+                from_nid: cand.src_rec.nid,
+                from_name: if same_name {
+                    cand.src_rec.qualified_name
+                } else {
+                    cand.src_rec.name
+                },
+                from_file,
+                from_line: cand.src_rec.start_line,
+                to_nid: cand.dst_rec.nid,
+                to_name: if same_name {
+                    cand.dst_rec.qualified_name
+                } else {
+                    cand.dst_rec.name
+                },
+                to_file,
+                to_line: cand.dst_rec.start_line,
+                edge_kind: EdgeKind::Calls,
+                callsite_line: cand.callsite_line,
+                via: Some(cand.label.clone()),
+                when_guard: None,
+                observed: false,
+                cross_tier: true,
+                dynamic: true,
+                synthesized: true,
+                dynamic_label: Some(cand.label),
+                registered_at: cand.registered_at,
+            };
+            flows.push(FlowPath {
+                nodes: vec![hop.from_nid, hop.to_nid],
+                has_observed: false,
+                has_cross_tier: true,
+                hops: vec![hop],
+                unnamed_bridge_count: 0,
+            });
+            added += 1;
+        }
+    }
+
+    /// Fallback for `A ~> B`: synthesize a direct cross-tier `FlowPath` when `srcs` and
+    /// `dsts` are linked by a `Matched` or `Drift` [`ContractGroup`] without a CSR edge.
+    fn find_contract_bridge_flow(
+        &self,
+        srcs: &[NodeId],
+        dsts: &[NodeId],
+        include_tests: bool,
+        exclude_files: &HashSet<FileId>,
+    ) -> Option<FlowPath> {
+        let src_set: HashSet<NodeId> = srcs.iter().copied().collect();
+        let dst_set: HashSet<NodeId> = dsts.iter().copied().collect();
+        let src_files: HashSet<FileId> = srcs
+            .iter()
+            .filter_map(|&n| self.get_node(n).map(|r| r.file_id))
+            .collect();
+        let report = self
+            .contracts(&ContractQuery {
+                file_ids: Some(src_files),
+                ..ContractQuery::default()
+            })
+            .ok()?;
+
+        for group in &report.groups {
+            if !matches!(group.status, ContractStatus::Matched | ContractStatus::Drift) {
+                continue;
+            }
+            let (from_eps, to_eps): (&[ContractEndpoint], &[ContractEndpoint]) =
+                match group.contract_type {
+                    ContractKind::Http
+                    | ContractKind::Grpc
+                    | ContractKind::GraphQl
+                    | ContractKind::Ws => (&group.consumers, &group.producers),
+                    ContractKind::Topic | ContractKind::Temporal => {
+                        (&group.producers, &group.consumers)
+                    }
+                    ContractKind::Table => {
+                        if !group.schemas.is_empty() {
+                            (&group.consumers, &group.schemas)
+                        } else {
+                            (&group.consumers, &group.producers)
+                        }
+                    }
+                    _ => continue,
+                };
+            for f_ep in from_eps {
+                let Some(src_rec) = self.resolve_contract_endpoint_node(f_ep) else {
+                    continue;
+                };
+                if !src_set.contains(&src_rec.nid)
+                    || !self.endpoint_allowed(&src_rec, include_tests, exclude_files)
+                {
+                    continue;
+                }
+                for t_ep in to_eps {
+                    let Some(dst_rec) = self.resolve_contract_endpoint_node(t_ep) else {
+                        continue;
+                    };
+                    if !dst_set.contains(&dst_rec.nid)
+                        || !self.endpoint_allowed(&dst_rec, include_tests, exclude_files)
+                    {
+                        continue;
+                    }
+                    let label = format_contract_hop_label(group.contract_type, &group.key);
+                    let from_file = self
+                        .files
+                        .get(&src_rec.file_id)
+                        .map(|f| f.path.clone())
+                        .unwrap_or_default();
+                    let to_file = self
+                        .files
+                        .get(&dst_rec.file_id)
+                        .map(|f| f.path.clone())
+                        .unwrap_or_default();
+                    let hop = FlowHop {
+                        from_nid: src_rec.nid,
+                        from_name: src_rec.name,
+                        from_file,
+                        from_line: src_rec.start_line,
+                        to_nid: dst_rec.nid,
+                        to_name: dst_rec.name,
+                        to_file,
+                        to_line: dst_rec.start_line,
+                        edge_kind: EdgeKind::Calls,
+                        callsite_line: f_ep.line,
+                        via: Some(label.clone()),
+                        when_guard: None,
+                        observed: false,
+                        cross_tier: true,
+                        dynamic: true,
+                        synthesized: true,
+                        dynamic_label: Some(label),
+                        registered_at: Some(format!("{}:{}", f_ep.file_path, f_ep.line)),
+                    };
+                    return Some(FlowPath {
+                        nodes: vec![hop.from_nid, hop.to_nid],
+                        has_observed: false,
+                        has_cross_tier: true,
+                        hops: vec![hop],
+                        unnamed_bridge_count: 0,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// Compute automatic call flows AND synthesized / dynamic-dispatch links for both bare
     /// symbol bags and scoped queries (`file:... & ~test: & (...)`).
     #[allow(clippy::too_many_arguments)]
@@ -3436,6 +4013,27 @@ impl QueryEngine {
             if scope_files.is_some_and(|sf| !sf.contains(&rec.file_id)) {
                 return false;
             }
+            if exclude_files.is_some_and(|ef| ef.contains(&rec.file_id)) {
+                return false;
+            }
+            if !include_tests
+                && ((rec.flags & NODE_FLAG_TEST) != 0
+                    || self.files.get(&rec.file_id).is_some_and(|f| f.is_test)
+                    || is_inline_test_symbol(&rec.qualified_name))
+            {
+                return false;
+            }
+            true
+        };
+
+        // For `EdgeFlags::CROSS_TIER` edges whose anchor is in scope, relax the positive
+        // `scope_files` / `scope` restriction on the far endpoint so scoped frontend queries
+        // (`file:frontend/* & ~test:`) still surface cross-language backend bridges — while
+        // strictly enforcing `include_tests` (`~test:`) and explicit `exclude_files` (`~file:`).
+        let cross_tier_peer_allowed = |nid: NodeId| -> bool {
+            let Some(rec) = self.get_node(nid) else {
+                return false;
+            };
             if exclude_files.is_some_and(|ef| ef.contains(&rec.file_id)) {
                 return false;
             }
@@ -3776,8 +4374,15 @@ impl QueryEngine {
                         continue;
                     }
                     // Respect scope & test exclusions on the other endpoint too.
+                    // For CROSS_TIER edges, relax positive `file:` scope on the far endpoint
+                    // while still strictly enforcing `~test:` and explicit `~file:` exclusions.
                     let other = if is_fwd { dst } else { src };
-                    if !node_in_scope(other) {
+                    let other_ok = if edge.flags.contains(EdgeFlags::CROSS_TIER) {
+                        cross_tier_peer_allowed(other)
+                    } else {
+                        node_in_scope(other)
+                    };
+                    if !other_ok {
                         continue;
                     }
                     let Some(src_rec) = self.get_node(src) else {
@@ -3836,8 +4441,11 @@ impl QueryEngine {
         }
 
         synth_links.sort_by(|a, b| {
+            let a_ct = a.edge.flags.contains(EdgeFlags::CROSS_TIER);
+            let b_ct = b.edge.flags.contains(EdgeFlags::CROSS_TIER);
             a.low_value
                 .cmp(&b.low_value)
+                .then_with(|| b_ct.cmp(&a_ct))
                 .then_with(|| b.weight.cmp(&a.weight))
                 .then_with(|| a.turn.cmp(&b.turn))
                 .then_with(|| a.src.cmp(&b.src))
@@ -6728,20 +7336,13 @@ impl QueryEngine {
         let all = self.persisted_contracts();
         let total_records = all.len();
 
+        // Group across the full repository BEFORE applying `file_ids`/`pkg_ids` filters so
+        // cross-file / cross-language contracts retain both producer and consumer endpoints
+        // and compute their true Matched/Drift/Orphan status.
         let mut grouped: BTreeMap<(ContractKind, String), Vec<PersistedContract>> = BTreeMap::new();
         for rec in all {
             if !filter.types.is_empty() && !filter.types.contains(&rec.contract_type) {
                 continue;
-            }
-            if let Some(ref pkgs) = filter.pkg_ids {
-                if !pkgs.contains(&rec.pkg_id) {
-                    continue;
-                }
-            }
-            if let Some(ref fids) = filter.file_ids {
-                if !fids.contains(&rec.file_id) {
-                    continue;
-                }
             }
             if let Some(ref sub) = filter.key_contains {
                 if !rec
@@ -6759,12 +7360,47 @@ impl QueryEngine {
                 .push(rec);
         }
 
-        let mut groups = Vec::new();
-        let mut matched_count = 0usize;
-        let mut orphan_count = 0usize;
-        let mut drift_count = 0usize;
-        let mut undef_count = 0usize;
+        // Merge wildcard HTTP `ANY` consumers/producers (e.g. `fetch('/api/x')` ->
+        // `http::ANY::/api/x`) into specific-verb HTTP groups sharing the same normalized path.
+        let mut http_by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (ctype, key) in grouped.keys() {
+            if *ctype == ContractKind::Http
+                && let Some((_, path)) = split_http_method_and_path(key)
+            {
+                http_by_path.entry(path).or_default().push(key.clone());
+            }
+        }
+        let mut any_merges: Vec<(String, Vec<String>)> = Vec::new();
+        for keys in http_by_path.values() {
+            let mut any_keys = Vec::new();
+            let mut specific_keys = Vec::new();
+            for k in keys {
+                if let Some((verb, _)) = split_http_method_and_path(k) {
+                    if verb == "ANY" {
+                        any_keys.push(k.clone());
+                    } else {
+                        specific_keys.push(k.clone());
+                    }
+                }
+            }
+            if !any_keys.is_empty() && !specific_keys.is_empty() {
+                for ak in any_keys {
+                    any_merges.push((ak, specific_keys.clone()));
+                }
+            }
+        }
+        for (any_key, targets) in any_merges {
+            if let Some(any_recs) = grouped.remove(&(ContractKind::Http, any_key)) {
+                for tgt in targets {
+                    if let Some(entry) = grouped.get_mut(&(ContractKind::Http, tgt)) {
+                        entry.extend(any_recs.iter().cloned());
+                    }
+                }
+            }
+        }
 
+        // Build raw groups with full repo endpoints so status classification is exact.
+        let mut raw_groups: Vec<ContractGroup> = Vec::new();
         for ((ctype, key), records) in grouped {
             let mut producers = Vec::new();
             let mut consumers = Vec::new();
@@ -6801,16 +7437,7 @@ impl QueryEngine {
             let (status, drift_reason) =
                 classify_contract_status(ctype, &producers, &consumers, &schemas, &migrations);
 
-            if !filter.statuses.is_empty() && !filter.statuses.contains(&status) {
-                continue;
-            }
-            match status {
-                ContractStatus::Matched => matched_count += 1,
-                ContractStatus::Orphan => orphan_count += 1,
-                ContractStatus::Drift => drift_count += 1,
-                ContractStatus::Undef => undef_count += 1,
-            }
-            groups.push(ContractGroup {
+            raw_groups.push(ContractGroup {
                 contract_type: ctype,
                 key,
                 status,
@@ -6820,6 +7447,82 @@ impl QueryEngine {
                 migrations,
                 drift_reason,
             });
+        }
+
+        // Detect HTTP method drift: a consumer-only specific-verb HTTP group sharing the
+        // exact normalized path with a producer-having group of a different HTTP verb.
+        let mut prod_by_http_path: HashMap<String, Vec<(String, Vec<ContractEndpoint>)>> =
+            HashMap::new();
+        for g in &raw_groups {
+            if g.contract_type == ContractKind::Http
+                && !g.producers.is_empty()
+                && let Some((verb, path)) = split_http_method_and_path(&g.key)
+                && verb != "ANY"
+            {
+                prod_by_http_path
+                    .entry(path)
+                    .or_default()
+                    .push((verb, g.producers.clone()));
+            }
+        }
+        for g in &mut raw_groups {
+            if g.contract_type == ContractKind::Http
+                && g.producers.is_empty()
+                && !g.consumers.is_empty()
+                && let Some((c_verb, path)) = split_http_method_and_path(&g.key)
+                && c_verb != "ANY"
+                && let Some(prods) = prod_by_http_path.get(&path)
+                && let Some((p_verb, p_eps)) = prods.iter().find(|(pv, _)| pv != &c_verb)
+            {
+                g.producers.extend(p_eps.iter().cloned());
+                g.status = ContractStatus::Drift;
+                g.drift_reason = Some(format!(
+                    "HTTP method drift on {path}: consumer uses {c_verb}, producer serves {p_verb}"
+                ));
+            }
+        }
+
+        let mut groups = Vec::new();
+        let mut matched_count = 0usize;
+        let mut orphan_count = 0usize;
+        let mut drift_count = 0usize;
+        let mut undef_count = 0usize;
+
+        for g in raw_groups {
+            if let Some(ref pkgs) = filter.pkg_ids {
+                let any_pkg = g
+                    .producers
+                    .iter()
+                    .chain(&g.consumers)
+                    .chain(&g.schemas)
+                    .chain(&g.migrations)
+                    .any(|ep| pkgs.contains(&ep.pkg_id));
+                if !any_pkg {
+                    continue;
+                }
+            }
+            if let Some(ref fids) = filter.file_ids {
+                let any_file = g
+                    .producers
+                    .iter()
+                    .chain(&g.consumers)
+                    .chain(&g.schemas)
+                    .chain(&g.migrations)
+                    .any(|ep| fids.contains(&ep.file_id));
+                if !any_file {
+                    continue;
+                }
+            }
+            if !filter.statuses.is_empty() && !filter.statuses.contains(&g.status) {
+                continue;
+            }
+            match g.status {
+                ContractStatus::Matched => matched_count += 1,
+                ContractStatus::Orphan => orphan_count += 1,
+                ContractStatus::Drift => drift_count += 1,
+                ContractStatus::Undef => undef_count += 1,
+            }
+            groups.push(g);
         }
 
         Ok(ContractsReport {
@@ -7142,9 +7845,97 @@ fn parse_edge_annotation(
     }
 }
 
+/// Format a concise cross-tier contract hop label (e.g. `cross-tier HTTP POST /api/x`,
+/// `cross-tier Topic notification.read`, `cross-tier gRPC Auth.Verify`).
+pub(crate) fn format_contract_hop_label(ctype: ContractKind, key: &str) -> String {
+    let trimmed = key.trim();
+    match ctype {
+        ContractKind::Http => {
+            if let Some((verb, path)) = split_http_method_and_path(trimmed) {
+                if verb == "ANY" {
+                    format!("cross-tier HTTP {path}")
+                } else {
+                    format!("cross-tier HTTP {verb} {path}")
+                }
+            } else {
+                let clean = trimmed.strip_prefix("http::").unwrap_or(trimmed);
+                format!("cross-tier HTTP {clean}")
+            }
+        }
+        ContractKind::Grpc => {
+            let clean = trimmed
+                .strip_prefix("grpc::")
+                .unwrap_or(trimmed)
+                .replace("::", ".");
+            format!("cross-tier gRPC {clean}")
+        }
+        ContractKind::GraphQl => {
+            let clean = trimmed
+                .strip_prefix("graphql::")
+                .or_else(|| trimmed.strip_prefix("graph_ql::"))
+                .unwrap_or(trimmed)
+                .replace("::", ".");
+            format!("cross-tier GraphQL {clean}")
+        }
+        ContractKind::Ws => {
+            let clean = trimmed
+                .strip_prefix("ws::")
+                .or_else(|| trimmed.strip_prefix("web_socket::"))
+                .unwrap_or(trimmed);
+            format!("cross-tier WS {clean}")
+        }
+        ContractKind::Topic => {
+            let clean = trimmed.strip_prefix("topic::").unwrap_or(trimmed);
+            format!("cross-tier Topic {clean}")
+        }
+        ContractKind::Temporal => {
+            let clean = trimmed.strip_prefix("temporal::").unwrap_or(trimmed);
+            format!("cross-tier Temporal {clean}")
+        }
+        ContractKind::Table => {
+            let clean = trimmed.strip_prefix("table::").unwrap_or(trimmed);
+            format!("cross-tier Table {clean}")
+        }
+        ContractKind::Migration => {
+            let clean = trimmed
+                .strip_prefix("migration::")
+                .or_else(|| trimmed.strip_prefix("table::"))
+                .unwrap_or(trimmed);
+            format!("cross-tier Migration {clean}")
+        }
+        ContractKind::Env => {
+            let clean = trimmed.strip_prefix("env::").unwrap_or(trimmed);
+            format!("cross-tier Env {clean}")
+        }
+        ContractKind::OpenApi => {
+            let clean = trimmed.strip_prefix("openapi::").unwrap_or(trimmed);
+            format!("cross-tier OpenAPI {clean}")
+        }
+    }
+}
+
+fn split_http_method_and_path(key: &str) -> Option<(String, String)> {
+    let trimmed = key.trim();
+    if let Some(rest) = trimmed.strip_prefix("http::") {
+        let (verb, path) = rest.split_once("::")?;
+        return Some((verb.to_ascii_uppercase(), path.to_string()));
+    }
+    if let Some((verb, path)) = trimmed.split_once(' ') {
+        let v = verb.to_ascii_uppercase();
+        if matches!(
+            v.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "ANY"
+        ) && path.starts_with('/')
+        {
+            return Some((v, path.trim().to_string()));
+        }
+    }
+    None
+}
+
 /// Produce a human-readable dynamic-dispatch label (`renders <Component>`,
-/// `Next proxy, matcher ...`, `callback via ...`, `HTTP GET /...`, etc.) plus optional
-/// wiring site (`registeredAt`) from an edge's synthesis metadata.
+/// `Next proxy, matcher ...`, `callback via ...`, `cross-tier HTTP POST /...`, etc.) plus
+/// optional wiring site (`registeredAt`) from an edge's synthesis metadata.
 fn describe_synthesized_hop(ann: &EdgeAnnotation) -> Option<(String, Option<String>)> {
     let by = ann.synth_by.as_deref()?;
     let val: Option<serde_json::Value> = ann
@@ -7162,19 +7953,40 @@ fn describe_synthesized_hop(ann: &EdgeAnnotation) -> Option<(String, Option<Stri
             .filter(|s| !s.is_empty())
             .map_or_else(|| fallback.to_string(), |s| format!("`{s}`"))
     };
+    if by.starts_with("pano-contracts:")
+        && let (Some(ct), Some(ck)) = (get_str("contract_type"), get_str("contract_key"))
+        && let Ok(kind) = ct.parse::<ContractKind>()
+    {
+        return Some((
+            format_contract_hop_label(kind, &ck),
+            ann.registered_at.clone(),
+        ));
+    }
     let label = match by {
         "callback" => format!("callback via {}", quoted("via", "a registrar")),
+        "tier-synthesizer" => match get_str("channel").as_deref() {
+            Some("http") => {
+                let method = get_str("method").unwrap_or_else(|| "GET".to_string());
+                let href = get_str("href").unwrap_or_default();
+                format!("cross-tier HTTP {method} {href}").trim().to_string()
+            }
+            Some("queue") => format!("cross-tier Topic {}", quoted("event", "a job")),
+            Some("socket") => format!("cross-tier WS {}", quoted("event", "a message")),
+            Some("event") => format!("cross-tier Topic {}", quoted("event", "an event")),
+            Some(ch) => format!("cross-tier {ch}"),
+            None => "cross-tier".to_string(),
+        },
         "http-client" => {
             let method = get_str("method").unwrap_or_else(|| "GET".to_string());
             let href = get_str("href").unwrap_or_default();
-            format!("HTTP {} {}", method, href).trim().to_string()
+            format!("cross-tier HTTP {method} {href}").trim().to_string()
         }
-        "queue-job" => format!("queue job {}", quoted("event", "a job")),
+        "queue-job" => format!("cross-tier Topic {}", quoted("event", "a job")),
         "event-bus" => {
             let kind = if get_str("channel").as_deref() == Some("socket") {
-                "socket message"
+                "cross-tier WS"
             } else {
-                "bus event"
+                "cross-tier Topic"
             };
             format!("{kind} {}", quoted("event", "an event"))
         }

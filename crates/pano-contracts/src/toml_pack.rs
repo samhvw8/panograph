@@ -599,6 +599,14 @@ produce_calls = ["emit", "broadcast"]
 consume_calls = ["on", "once"]
 key_arg_index = 0
 match_literals = true
+
+[[rules]]
+id = "universal-http-fetch-clients"
+primitive = "builder_call_route"
+receivers = ["", "window", "globalThis", "axios", "api", "http", "client"]
+methods = ["fetch"]
+path_arg_index = 0
+role = "consumer"
 "#;
 
 /// Embedded built-in environment configuration pack (`env-config`).

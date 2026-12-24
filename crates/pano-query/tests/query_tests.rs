@@ -2708,3 +2708,523 @@ fn p4_principled_ir_ranking_2hop_subtype_scoped_stopwords_doc_comments_and_exten
         "expected Extends FLOW: path on scoped contracts query"
     );
 }
+
+#[test]
+fn p4_cross_tier_flow_scoped_contracts_inline_arrow_and_compact_paths() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+
+    // Multi-directory fixture: TS frontend calling HTTP + Topic, Python backend handlers,
+    // a MethodDrift HTTP contract, an Orphan HTTP contract, a test file, and many decoy
+    // neighbor directories so PATHS pruning + sequential renumbering is thoroughly exercised.
+    fs::create_dir_all(root.join("frontend/notifications")).unwrap();
+    fs::create_dir_all(root.join("backend/api")).unwrap();
+    fs::create_dir_all(root.join("backend/tests")).unwrap();
+    fs::create_dir_all(root.join("backend/secret")).unwrap();
+
+    fs::write(
+        root.join("frontend/notifications/client.ts"),
+        "export async function markRead(id: string) {\n  // literal comment with @1/keep and @9/keep\n  return fetch('/api/notifications/read', { method: 'POST' });\n}\nexport function emitReadEvent(id: string) {\n  publish('notification.read', { id });\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("backend/api/routes.py"),
+        "def mark_notification_read(req):\n    return {'ok': True}\n\ndef on_notification_read(ev):\n    return ev\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("backend/tests/test_routes.py"),
+        "def test_mark_notification_read():\n    return mark_notification_read({})\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("backend/secret/internal.py"),
+        "def secret_handler():\n    return None\n",
+    )
+    .unwrap();
+
+    let pano_dir = root.join(".panograph");
+    let snap_dir = pano_dir.join("snapshots");
+    fs::create_dir_all(&snap_dir).unwrap();
+    let db = open_db_rw(&pano_dir.join("panograph.db")).unwrap();
+    db.upsert_package(&PackageRecord {
+        pkg_id: PackageId(1),
+        name: "app".to_string(),
+        root_path: "app".to_string(),
+        ecosystem: "mixed".to_string(),
+        manifest_rel: String::new(),
+        flags: 0,
+    })
+    .unwrap();
+
+    let mut snap_files = Vec::new();
+    let files = [
+        (FileId(1), "frontend/notifications/client.ts", 1u8, 0u32),
+        (FileId(2), "backend/api/routes.py", 2u8, 0u32),
+        (FileId(3), "backend/tests/test_routes.py", 2u8, 1u32),
+        (FileId(4), "backend/secret/internal.py", 2u8, 0u32),
+    ];
+    for (fid, path, lang, flags) in files {
+        let fr = FileRecord {
+            file_id: fid,
+            path: path.to_string(),
+            pkg_id: PackageId(1),
+            content_hash: vec![fid.raw() as u8; 16],
+            git_blob_oid: None,
+            language: lang,
+            size: 200,
+            modified_at: 1,
+            indexed_at: 1,
+            node_count: 2,
+            flags,
+            errors: None,
+            scip_doc_hash: None,
+        };
+        db.upsert_file(&fr).unwrap();
+        snap_files.push((fid, path.to_string()));
+    }
+
+    let nodes = [
+        (NodeId(1), FileId(1), 1u8, 1u32, 4u32, "markRead", "frontend/notifications/client.ts::markRead", NODE_FLAG_EXPORTED),
+        (NodeId(2), FileId(1), 1u8, 5u32, 7u32, "emitReadEvent", "frontend/notifications/client.ts::emitReadEvent", NODE_FLAG_EXPORTED),
+        (NodeId(3), FileId(2), 2u8, 1u32, 2u32, "mark_notification_read", "backend/api/routes.py::mark_notification_read", NODE_FLAG_EXPORTED),
+        (NodeId(4), FileId(2), 2u8, 4u32, 5u32, "on_notification_read", "backend/api/routes.py::on_notification_read", NODE_FLAG_EXPORTED),
+        (NodeId(5), FileId(3), 2u8, 1u32, 2u32, "test_mark_notification_read", "backend/tests/test_routes.py::test_mark_notification_read", NODE_FLAG_TEST),
+        (NodeId(6), FileId(4), 2u8, 1u32, 2u32, "secret_handler", "backend/secret/internal.py::secret_handler", NODE_FLAG_EXPORTED),
+    ];
+    let mut cg_nodes = Vec::new();
+    for (nid, fid, lang, sl, el, name, qname, flags) in nodes {
+        db.upsert_node(&NodeRow {
+            nid,
+            semantic_hash: [nid.raw() as u8; 16],
+            file_id: fid,
+            pkg_id: PackageId(1),
+            kind: NodeKind::Function,
+            language: lang,
+            flags,
+            arity: 1,
+            start_line: sl,
+            end_line: el,
+            start_col: 0,
+            end_col: 1,
+            sig_hash: nid.raw() as u64,
+            name: name.to_string(),
+            qualified_name: qname.to_string(),
+            docstring: None,
+            signature: Some(format!("fn {name}()")),
+            decorators: None,
+            type_params: None,
+            return_type: None,
+        })
+        .unwrap();
+        cg_nodes.push(NodeRecord {
+            nid,
+            file_id: fid,
+            pkg_id: PackageId(1),
+            kind: NodeKind::Function,
+            lang,
+            flags,
+            arity: 1,
+            start_line: sl,
+            end_line: el,
+            name: name.to_string(),
+            qualified_name: qname.to_string(),
+        });
+    }
+
+    // Add 12 extra neighbor files across distinct directories (only a subset fit in output)
+    // to prove PATHS pruning drops unused aliases and stays strictly sequential @1..@K.
+    let mut cg_edges = Vec::new();
+    for i in 0..12u32 {
+        let fid = FileId(10 + i);
+        let nid = NodeId(100 + i);
+        let rel = format!("extra/dir_{i:02}/helper_{i:02}.ts");
+        fs::create_dir_all(root.join(format!("extra/dir_{i:02}"))).unwrap();
+        fs::write(root.join(&rel), format!("export function helper_{i:02}() {{ return {i}; }}\n")).unwrap();
+        let fr = FileRecord {
+            file_id: fid,
+            path: rel.clone(),
+            pkg_id: PackageId(1),
+            content_hash: vec![(10 + i) as u8; 16],
+            git_blob_oid: None,
+            language: 1,
+            size: 64,
+            modified_at: 1,
+            indexed_at: 1,
+            node_count: 1,
+            flags: 0,
+            errors: None,
+            scip_doc_hash: None,
+        };
+        db.upsert_file(&fr).unwrap();
+        snap_files.push((fid, rel));
+        let name = format!("helper_{i:02}");
+        db.upsert_node(&NodeRow {
+            nid,
+            semantic_hash: [nid.raw() as u8; 16],
+            file_id: fid,
+            pkg_id: PackageId(1),
+            kind: NodeKind::Function,
+            language: 1,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 1,
+            end_line: 1,
+            start_col: 0,
+            end_col: 1,
+            sig_hash: nid.raw() as u64,
+            name: name.clone(),
+            qualified_name: name.clone(),
+            docstring: None,
+            signature: Some(format!("function {name}()")),
+            decorators: None,
+            type_params: None,
+            return_type: None,
+        })
+        .unwrap();
+        cg_nodes.push(NodeRecord {
+            nid,
+            file_id: fid,
+            pkg_id: PackageId(1),
+            kind: NodeKind::Function,
+            lang: 1,
+            flags: NODE_FLAG_EXPORTED,
+            arity: 0,
+            start_line: 1,
+            end_line: 1,
+            name: name.clone(),
+            qualified_name: name,
+        });
+        cg_edges.push(CsrEdgeInput {
+            src: NodeId(1),
+            dst: nid,
+            kind: EdgeKind::Calls,
+            flags: EdgeFlags::NONE,
+            callsite_line: 2,
+        });
+    }
+
+    // CSR CROSS_TIER HTTP edge: markRead (TS) -> mark_notification_read (Python)
+    // Plus a CROSS_TIER edge to a test node (must be filtered by ~test:) and a secret node
+    // (must be filtered by ~file:backend/secret*).
+    let meta_http = db
+        .intern_edge_meta(&EdgeMetaRecord {
+            metadata_json: r#"{"contract_type":"http","contract_key":"http::POST::/api/notifications/read"}"#.to_string(),
+            synth_by: Some("pano-contracts:fastapi".to_string()),
+            registered_at: Some(FileId(1)),
+        })
+        .unwrap();
+    db.upsert_edge(&EdgeRow {
+        src: NodeId(1),
+        dst: NodeId(3),
+        kind: EdgeKind::Calls,
+        callsite_line: 3,
+        col: 2,
+        flags: EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED,
+        meta_id: Some(meta_http),
+    })
+    .unwrap();
+    for dst in [NodeId(3), NodeId(5), NodeId(6)] {
+        cg_edges.push(CsrEdgeInput {
+            src: NodeId(1),
+            dst,
+            kind: EdgeKind::Calls,
+            flags: EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED,
+            callsite_line: 3,
+        });
+    }
+
+    // Contracts table:
+    // 1. Matched HTTP (already in CSR FLOW -> must NOT duplicate in CONTRACTS:)
+    db.insert_contract(&ContractRecord {
+        contract_type: ContractKind::Http,
+        key: "http::ANY::/api/notifications/read".to_string(),
+        role: ContractRole::Consumer as u8,
+        seq_order: None,
+        file_id: FileId(1),
+        pkg_id: PackageId(1),
+        nid: Some(NodeId(1)),
+        line: 3,
+        confidence: 90,
+        flags: 0,
+        source_tag: Some("fetch".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    db.insert_contract(&ContractRecord {
+        contract_type: ContractKind::Http,
+        key: "http::POST::/api/notifications/read".to_string(),
+        role: ContractRole::Producer as u8,
+        seq_order: None,
+        file_id: FileId(2),
+        pkg_id: PackageId(1),
+        nid: Some(NodeId(3)),
+        line: 1,
+        confidence: 95,
+        flags: 0,
+        source_tag: Some("fastapi".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    // 2. Matched Topic (NOT in CSR edges -> MUST be folded from c_report into FLOW: AND omitted from CONTRACTS:!)
+    db.insert_contract(&ContractRecord {
+        contract_type: ContractKind::Topic,
+        key: "topic::notification.read".to_string(),
+        role: ContractRole::Producer as u8,
+        seq_order: None,
+        file_id: FileId(1),
+        pkg_id: PackageId(1),
+        nid: Some(NodeId(2)),
+        line: 6,
+        confidence: 90,
+        flags: 0,
+        source_tag: Some("publish".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    db.insert_contract(&ContractRecord {
+        contract_type: ContractKind::Topic,
+        key: "topic::notification.read".to_string(),
+        role: ContractRole::Consumer as u8,
+        seq_order: None,
+        file_id: FileId(2),
+        pkg_id: PackageId(1),
+        nid: Some(NodeId(4)),
+        line: 4,
+        confidence: 90,
+        flags: 0,
+        source_tag: Some("subscribe".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    // 3. MethodDrift HTTP (consumer GET vs producer DELETE -> MUST appear in CONTRACTS: as Drift!)
+    db.insert_contract(&ContractRecord {
+        contract_type: ContractKind::Http,
+        key: "http::GET::/api/notifications/clear".to_string(),
+        role: ContractRole::Consumer as u8,
+        seq_order: None,
+        file_id: FileId(1),
+        pkg_id: PackageId(1),
+        nid: Some(NodeId(1)),
+        line: 3,
+        confidence: 90,
+        flags: 0,
+        source_tag: Some("axios".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    db.insert_contract(&ContractRecord {
+        contract_type: ContractKind::Http,
+        key: "http::DELETE::/api/notifications/clear".to_string(),
+        role: ContractRole::Producer as u8,
+        seq_order: None,
+        file_id: FileId(2),
+        pkg_id: PackageId(1),
+        nid: Some(NodeId(3)),
+        line: 1,
+        confidence: 95,
+        flags: 0,
+        source_tag: Some("fastapi".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+    // 4. Orphan HTTP -> MUST appear in CONTRACTS: as Orphan!
+    db.insert_contract(&ContractRecord {
+        contract_type: ContractKind::Http,
+        key: "http::GET::/api/legacy/orphan".to_string(),
+        role: ContractRole::Consumer as u8,
+        seq_order: None,
+        file_id: FileId(1),
+        pkg_id: PackageId(1),
+        nid: Some(NodeId(1)),
+        line: 3,
+        confidence: 80,
+        flags: 0,
+        source_tag: Some("fetch".to_string()),
+        meta_json: None,
+    })
+    .unwrap();
+
+    let snap_input = SnapshotBuildInput {
+        epoch: 1,
+        nonce: 42,
+        repo_fingerprint: [0xCD; 32],
+        base_commit_oid: [0x22; 20],
+        pkg_count: 1,
+        files: snap_files,
+        nodes: cg_nodes,
+        edges: cg_edges,
+        contracts: Vec::new(),
+        is_portable: false,
+    };
+    CgSnapshotBuilder::write_atomic(&snap_input, &snap_dir.join("graph.1.cg")).unwrap();
+    CurrentManifest {
+        version_envelope: VersionEnvelope::current(),
+        repo_fingerprint: "cd".repeat(32),
+        base_commit_oid: "22".repeat(20),
+        epoch: 1,
+        nonce: 42,
+        delta_seq: 0,
+        db_wal_gen: 1,
+    }
+    .write_atomic(&pano_dir.join(CURRENT_MANIFEST_FILE))
+    .unwrap();
+
+    let engine = QueryEngine::open(root).unwrap();
+
+    // A. Scoped query `file:frontend/* & ~test: & ~file:backend/secret* & (markRead emitReadEvent)`
+    // MUST surface BOTH HTTP (CSR) and Topic (folded from c_report) cross-tier flows,
+    // while strictly excluding `test_mark_notification_read` and `secret_handler`!
+    let scoped = engine
+        .find(
+            "file:frontend/* & ~test: & ~file:backend/secret* & (markRead emitReadEvent)",
+            &FindOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        scoped
+            .flows
+            .iter()
+            .any(|f| f.has_cross_tier
+                && f.hops
+                    .iter()
+                    .any(|h| h.from_name == "markRead" && h.to_name == "mark_notification_read")),
+        "expected HTTP cross-tier flow across file:frontend/* scope, got: {:?}",
+        scoped.flows
+    );
+    assert!(
+        scoped
+            .flows
+            .iter()
+            .any(|f| f.has_cross_tier
+                && f.hops
+                    .iter()
+                    .any(|h| h.from_name == "emitReadEvent" && h.to_name == "on_notification_read")),
+        "expected folded Topic cross-tier flow across file:frontend/* scope, got: {:?}",
+        scoped.flows
+    );
+    assert!(
+        !scoped.flows.iter().any(|f| f.hops.iter().any(|h| h.to_name == "test_mark_notification_read")),
+        "~test: must still exclude test endpoints on cross-tier edges"
+    );
+    assert!(
+        !scoped.flows.iter().any(|f| f.hops.iter().any(|h| h.to_name == "secret_handler")),
+        "~file:backend/secret* must still exclude explicitly excluded files on cross-tier edges"
+    );
+
+    // B. Knapsack rendering:
+    //  - Matched contracts already in FLOW: are NOT duplicated in CONTRACTS:
+    //  - Drift & Orphan still appear in CONTRACTS:
+    //  - PATHS: has ZERO unreferenced @N entries, strictly sequential @1..@K
+    //  - Verbatim code comment `@1/keep and @9/keep` inside SRC: is untouched!
+    let packed = pack_find_result(
+        &engine,
+        &scoped,
+        &KnapsackOptions {
+            max_chars: 8000,
+            ..KnapsackOptions::default()
+        },
+        None,
+    );
+    assert!(packed.total_chars <= 8000);
+    assert!(
+        packed.text.contains("cross-tier HTTP POST /api/notifications/read"),
+        "expected crisp HTTP cross-tier label in FLOW:\n{}",
+        packed.text
+    );
+    assert!(
+        packed.text.contains("cross-tier Topic notification.read"),
+        "expected crisp Topic cross-tier label in FLOW:\n{}",
+        packed.text
+    );
+    assert!(
+        packed.text.contains("// literal comment with @1/keep and @9/keep"),
+        "verbatim code lines in SRC: must never be modified by PathLegend renumbering:\n{}",
+        packed.text
+    );
+    if let Some((_, after_contracts)) = packed.text.split_once("CONTRACTS:\n") {
+        let contracts_section = after_contracts
+            .split("\nSRC:\n")
+            .next()
+            .unwrap_or(after_contracts);
+        assert!(
+            !contracts_section.contains("/api/notifications/read"),
+            "Matched HTTP contract already in FLOW: must not duplicate in CONTRACTS:\n{contracts_section}"
+        );
+        assert!(
+            !contracts_section.contains("notification.read"),
+            "Matched Topic contract already in FLOW: must not duplicate in CONTRACTS:\n{contracts_section}"
+        );
+        assert!(
+            contracts_section.contains("/api/notifications/clear")
+                && contracts_section.contains("[Drift]"),
+            "MethodDrift contract must remain in CONTRACTS:\n{contracts_section}"
+        );
+        assert!(
+            contracts_section.contains("/api/legacy/orphan")
+                && contracts_section.contains("[Orphan]"),
+            "Orphan contract must remain in CONTRACTS:\n{contracts_section}"
+        );
+    } else {
+        panic!("expected CONTRACTS: section for Drift & Orphan entries:\n{}", packed.text);
+    }
+
+    // Verify PATHS: sequential @1..@K with zero unreferenced aliases!
+    let mut declared_aliases: Vec<usize> = Vec::new();
+    let mut body_non_code = String::new();
+    for line in packed.text.lines() {
+        if let Some(rest) = line.strip_prefix("PATHS: ") {
+            for tok in rest.split_whitespace() {
+                if let Some((num_s, _)) = tok.strip_prefix('@').and_then(|s| s.split_once('=')) {
+                    declared_aliases.push(num_s.parse::<usize>().unwrap());
+                }
+            }
+        } else if !line.starts_with("PANO: ") {
+            let is_code = line.strip_prefix("  ").is_some_and(|r| {
+                let d = r.bytes().take_while(u8::is_ascii_digit).count();
+                d > 0 && r.as_bytes().get(d) == Some(&b'\t')
+            });
+            if !is_code {
+                body_non_code.push_str(line);
+                body_non_code.push('\n');
+            }
+        }
+    }
+    let expected_seq: Vec<usize> = (1..=declared_aliases.len()).collect();
+    assert_eq!(
+        declared_aliases, expected_seq,
+        "PATHS aliases must be strictly sequential 1..=K:\n{}",
+        packed.text
+    );
+    for &alias in &declared_aliases {
+        let needle = format!("@{alias}/");
+        assert!(
+            body_non_code.contains(&needle),
+            "PATHS alias @{alias} is unreferenced in rendered output!\n{}",
+            packed.text
+        );
+    }
+
+    // C. Inline `A ~> B` and `~test: & (A ~> B)` in `find()` resolve cross-tier path + endpoint SRC in ONE call!
+    for q in [
+        "markRead ~> mark_notification_read",
+        "~test: & (markRead ~> mark_notification_read)",
+    ] {
+        let res = engine.find(q, &FindOptions::default()).unwrap();
+        assert!(
+            !res.flows.is_empty() && res.flows[0].has_cross_tier,
+            "query `{q}` must return cross-tier FLOW, got: {:?}",
+            res.flows
+        );
+        let out = pack_find_result(&engine, &res, &KnapsackOptions::default(), None);
+        assert!(
+            out.text.contains("FLOW:")
+                && out.text.contains("cross-tier HTTP POST /api/notifications/read")
+                && out.text.contains("SRC:")
+                && out.text.contains("export async function markRead")
+                && out.text.contains("def mark_notification_read"),
+            "inline `{q}` must emit FLOW + both endpoint SRC bodies in one call:\n{}",
+            out.text
+        );
+    }
+}

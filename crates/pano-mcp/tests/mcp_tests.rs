@@ -1104,6 +1104,40 @@ async fn http_sse_streamable_legacy_v1_snapshots_and_port_file_e2e() {
     let tree_txt = v1_tree_resp.text();
     assert!(tree_txt.contains("PATHS: @1="), "expected @1= compact tree, got: {tree_txt}");
 
+    // Inline `A ~> B` inside default `mode="auto"` (and with `scope="~test:"`) traces flow
+    // and includes endpoint SRC bodies in ONE tool call without needing `mode="flow"`.
+    let flow_auto_resp = serde_json::to_value(
+        state
+            .handle_jsonrpc_value(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 91,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "pano_query",
+                        "arguments": {
+                            "query": "authenticateUser ~> issueToken",
+                            "scope": "~test:"
+                        }
+                    }
+                }),
+                "inline-flow-sess",
+            )
+            .expect("json-rpc response"),
+    )
+    .unwrap();
+    let flow_txt = flow_auto_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert_eq!(flow_auto_resp["result"]["isError"], json!(false));
+    assert!(
+        flow_txt.contains("FLOW:")
+            && flow_txt.contains("authenticateUser")
+            && flow_txt.contains("issueToken")
+            && flow_txt.contains("SRC:"),
+        "expected inline A ~> B in mode=auto to emit FLOW + endpoint SRC in one call:\n{flow_txt}"
+    );
+
     // Graceful shutdown must drain cleanly and remove `--port-file`!
     handle.shutdown().await;
     assert!(

@@ -263,6 +263,31 @@ impl SelectorExpr {
         None
     }
 
+    /// If the expression is a bare flow (`A ~> B`) or a conjunction of scope predicates
+    /// (`~test:`, `file:...`, `pkg:...`, etc.) with a flow (`scope & (A ~> B)`), return
+    /// `(optional_scope, from, to)` so `find` can trace guarded cross-tier shortest paths
+    /// directly without evaluating a full-repo universe bitmap.
+    #[must_use]
+    pub fn as_scoped_flow(&self) -> Option<(Option<&Self>, &Self, &Self)> {
+        match self {
+            Self::Flow { from, to } => Some((None, from.as_ref(), to.as_ref())),
+            Self::And { lhs, rhs, .. } => {
+                if lhs.is_scope_only()
+                    && let Self::Flow { from, to } = rhs.as_ref()
+                {
+                    return Some((Some(lhs.as_ref()), from.as_ref(), to.as_ref()));
+                }
+                if rhs.is_scope_only()
+                    && let Self::Flow { from, to } = lhs.as_ref()
+                {
+                    return Some((Some(rhs.as_ref()), from.as_ref(), to.as_ref()));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn is_scope_only(&self) -> bool {
         match self {
             Self::Predicate(

@@ -1825,3 +1825,41 @@ fn legacy_v18_ro_handles_sqlite_real_modified_at_and_numeric_columns_on_0444_db(
         let _ = fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644));
     }
 }
+
+#[test]
+fn legacy_edge_flags_maps_tier_synthesizer_and_channel_to_cross_tier_synthesized() {
+    use pano_storage::legacy_v18::legacy_edge_flags;
+
+    let f_tier_synth = legacy_edge_flags(Some(
+        r#"{"synth_by":"tier-synthesizer","tier":"client->server","channel":"http","method":"POST","href":"/api/notifications/read"}"#,
+    ));
+    assert!(
+        f_tier_synth.contains(EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED),
+        "tier-synthesizer metadata must map to CROSS_TIER | SYNTHESIZED, got {f_tier_synth:?}"
+    );
+
+    let f_http = legacy_edge_flags(Some(
+        r#"{"synthesizedBy":"http-client","channel":"http","href":"/api/users"}"#,
+    ));
+    assert!(f_http.contains(EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED));
+
+    let f_channel_only = legacy_edge_flags(Some(r#"{"channel":"queue","event":"job.done"}"#));
+    assert!(f_channel_only.contains(EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED));
+
+    let f_tier_only = legacy_edge_flags(Some(r#"{"tier":"server->client"}"#));
+    assert!(f_tier_only.contains(EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED));
+
+    // A non-cross-tier synthesized edge whose file path happens to contain "tier" must NOT
+    // falsely receive CROSS_TIER.
+    let f_jsx_in_tier_dir = legacy_edge_flags(Some(
+        r#"{"synthesizedBy":"jsx-render","via":"Row","registeredAt":"src/tier/page.tsx:12"}"#,
+    ));
+    assert!(f_jsx_in_tier_dir.contains(EdgeFlags::SYNTHESIZED));
+    assert!(
+        !f_jsx_in_tier_dir.contains(EdgeFlags::CROSS_TIER),
+        "path substring 'tier' must not falsely set CROSS_TIER"
+    );
+
+    assert_eq!(legacy_edge_flags(None), EdgeFlags::NONE);
+    assert_eq!(legacy_edge_flags(Some("{}")), EdgeFlags::NONE);
+}
