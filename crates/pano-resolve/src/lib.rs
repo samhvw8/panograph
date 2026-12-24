@@ -12,6 +12,7 @@ pub(crate) mod lexer;
 pub mod passes;
 pub mod pipeline;
 pub mod receiver;
+pub mod rust_source;
 pub mod slicer;
 pub mod source_facts;
 pub mod synthesizers;
