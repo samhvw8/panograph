@@ -45,6 +45,14 @@ use crate::selector::{
 };
 use crate::{QueryError, Result};
 
+/// Start of the [`FindResult::warnings`] entry for selector-looking input that did not parse.
+pub const SYNTAX_WARNING_PREFIX: &str = "WARNING: selector syntax error";
+
+/// Start of the [`FindResult::warnings`] entry for a flow query that found no path.
+pub const NO_PATH_PREFIX: &str = "no path found";
+
+const EMPTY_FLOW_SET: &str = "flow: empty source or target set";
+
 /// Options controlling how [`QueryEngine::open_with_options`] opens an index.
 #[derive(Debug, Clone, Default)]
 pub struct EngineOpenOptions {
@@ -3124,6 +3132,14 @@ impl QueryEngine {
         let include_gen = opts.include_generated || expr.mentions_positive_gen();
 
         let mut warnings = Vec::new();
+        if !opts.strict_selector
+            && let Some(err) = crate::selector::lenient_syntax_warning(query)
+        {
+            warnings.push(format!(
+                "{SYNTAX_WARNING_PREFIX}: the query ran as plain words, not as a selector\n{}",
+                err.format_rustc().trim_end()
+            ));
+        }
         let mut literal_hits = Vec::new();
         let mut missing_symbols = Vec::new();
         let mut flows = Vec::new();
@@ -3377,6 +3393,29 @@ impl QueryEngine {
             );
             flows.extend(stitched_paths);
             warnings.extend(chain_warnings);
+            for leg in &legs {
+                self.collect_missing_symbols(leg, &mut missing_symbols);
+            }
+            if flows.is_empty() {
+                if missing_symbols.is_empty() {
+                    let hops: Vec<String> = leg_hops
+                        .iter()
+                        .map(|h| h.unwrap_or(base_flow_opts.max_hops).to_string())
+                        .collect();
+                    warnings.push(format!(
+                        "{NO_PATH_PREFIX} for `{}` within {} hop(s)",
+                        query.trim(),
+                        hops.join(" + ")
+                    ));
+                } else {
+                    warnings.retain(|w| w != EMPTY_FLOW_SET);
+                    warnings.push(format!(
+                        "{NO_PATH_PREFIX} for `{}`: not in the index: {}",
+                        query.trim(),
+                        missing_symbols.join(", ")
+                    ));
+                }
+            }
 
             // Populate `ranked` with flow spine nodes (endpoints & waypoints first) so Tier 1 `SRC:`
             // always returns the source, waypoint, and target bodies in one call.
@@ -3453,6 +3492,10 @@ impl QueryEngine {
             }
             literal_hits.extend(eval.literal_hits);
             flows.extend(eval.flows);
+            self.collect_missing_symbols(&expr, &mut missing_symbols);
+            if flows.is_empty() && expr.mentions_flow() {
+                warnings.push(format!("{NO_PATH_PREFIX} for `{}`", query.trim()));
+            }
 
             let mut scored = Vec::new();
             for nid in eval.node_ids {
@@ -3497,6 +3540,14 @@ impl QueryEngine {
         }
 
         ranked.truncate(opts.limit.max(1));
+        // A lowercase single word is not identifier-shaped, so `rank_symbol_bag` skips it.
+        if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
+            && ranked.is_empty()
+            && literal_hits.is_empty()
+            && missing_symbols.is_empty()
+        {
+            missing_symbols.push((*only).to_string());
+        }
 
         let top_nids: Vec<NodeId> = ranked.iter().take(10).map(|m| m.detail.nid).collect();
         let wants_non_core_nb = query
@@ -3600,6 +3651,9 @@ impl QueryEngine {
             );
         }
 
+        let mut seen_sequences: HashSet<Vec<NodeId>> = HashSet::new();
+        flows.retain(|path| seen_sequences.insert(path.nodes.clone()));
+
         let mut boundary_seeds = top_nids;
         for path in &flows {
             if let Some(&last) = path.nodes.last() {
@@ -3623,6 +3677,30 @@ impl QueryEngine {
             warnings,
             elapsed_us: start.elapsed().as_micros() as u64,
         })
+    }
+
+    /// True when a blast target names nothing in the index: no symbol, route or table.
+    #[must_use]
+    pub fn is_blast_target_missing(&self, target: &str, blast: &BlastResult) -> bool {
+        if !blast.seeds.is_empty() || !blast.contract_consumers.is_empty() {
+            return false;
+        }
+        let by_key = ContractQuery {
+            key_contains: Some(target.trim().to_string()),
+            ..ContractQuery::default()
+        };
+        !self.contracts(&by_key).is_ok_and(|r| !r.groups.is_empty())
+    }
+
+    /// Append the symbols `expr` asks for that match nothing in the index.
+    pub fn collect_missing_symbols(&self, expr: &SelectorExpr, out: &mut Vec<String>) {
+        let mut names = Vec::new();
+        expr.requested_symbols(&mut names);
+        for name in names {
+            if !out.iter().any(|m| m == name) && self.lookup_symbol_nodes(name).is_empty() {
+                out.push(name.to_string());
+            }
+        }
     }
 
     /// Plan a fast file/flag scope pushdown for conjunctive scope expressions without
@@ -4045,7 +4123,7 @@ impl QueryEngine {
             let dsts = &leg_nodes[leg_idx + 1];
             if srcs.is_empty() || dsts.is_empty() {
                 if leg_idx == 0 {
-                    warnings.push("flow: empty source or target set".to_string());
+                    warnings.push(EMPTY_FLOW_SET.to_string());
                 } else {
                     warnings.push(format!(
                         "flow: waypoint leg {} did not reach any valid endpoint",
@@ -7174,7 +7252,7 @@ impl QueryEngine {
         let mut warnings = Vec::new();
 
         if sources.is_empty() || targets.is_empty() {
-            warnings.push("flow: empty source or target set".to_string());
+            warnings.push(EMPTY_FLOW_SET.to_string());
             return FlowResult {
                 paths,
                 dynamic_boundaries: Vec::new(),
@@ -7187,8 +7265,9 @@ impl QueryEngine {
         let mut queue: VecDeque<(NodeId, FlowTrace)> = VecDeque::new();
         let mut best_depth: HashMap<NodeId, usize> = HashMap::new();
         for &src in sources {
-            queue.push_back((src, vec![(src, None)]));
-            best_depth.insert(src, 0);
+            if best_depth.insert(src, 0).is_none() {
+                queue.push_back((src, vec![(src, None)]));
+            }
         }
 
         let mut reached_frontier = Vec::new();
@@ -7218,8 +7297,11 @@ impl QueryEngine {
             }
 
             let mut expanded_any = false;
+            // Several callsites of one callee are parallel edges. Follow the first only, so each
+            // node sequence appears once and repeats cannot use up `max_paths`.
+            let mut expanded_peers: HashSet<NodeId> = HashSet::new();
             for edge in self.forward_neighbors(curr) {
-                if !is_flow_traversable_edge(&edge, opts) {
+                if !is_flow_traversable_edge(&edge, opts) || !expanded_peers.insert(edge.peer) {
                     continue;
                 }
                 if trace.iter().any(|(n, _)| *n == edge.peer) {

@@ -352,6 +352,41 @@ impl SelectorExpr {
         }
     }
 
+    /// Return `true` if a flow (`A ~> B`) appears anywhere in this expression.
+    #[must_use]
+    pub fn mentions_flow(&self) -> bool {
+        match self {
+            Self::Flow { .. } => true,
+            Self::Predicate(_) => false,
+            Self::Not(inner) | Self::Traverse { expr: inner, .. } => inner.mentions_flow(),
+            Self::And { lhs, rhs, .. } | Self::Or { lhs, rhs } | Self::Diff { lhs, rhs } => {
+                lhs.mentions_flow() || rhs.mentions_flow()
+            }
+        }
+    }
+
+    /// Collect the symbol names this expression asks for. Skips negated operands: a name in
+    /// `~foo` or `A - foo` is excluded from the result, so its absence is not a miss.
+    pub fn requested_symbols<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Predicate(Predicate::Sym { name, .. }) => {
+                if !out.contains(&name.as_str()) {
+                    out.push(name);
+                }
+            }
+            Self::Predicate(_) | Self::Not(_) => {}
+            Self::Traverse { expr, .. } | Self::Diff { lhs: expr, .. } => {
+                expr.requested_symbols(out);
+            }
+            Self::Flow { from: a, to: b, .. }
+            | Self::And { lhs: a, rhs: b, .. }
+            | Self::Or { lhs: a, rhs: b } => {
+                a.requested_symbols(out);
+                b.requested_symbols(out);
+            }
+        }
+    }
+
     /// Return `true` if `test:` appears explicitly anywhere in this expression.
     #[must_use]
     pub fn mentions_test(&self) -> bool {
@@ -817,9 +852,13 @@ impl<'a> Lexer<'a> {
                     b'n' => out.push('\n'),
                     b't' => out.push('\t'),
                     b'r' => out.push('\r'),
-                    other => {
+                    _ => {
+                        // An unknown escape keeps its backslash. The escaped character can be
+                        // multi-byte, so step over all of it.
                         out.push('\\');
-                        out.push(other as char);
+                        let ch = self.input[self.pos - 1..].chars().next().unwrap();
+                        out.push(ch);
+                        self.pos += ch.len_utf8() - 1;
                     }
                 }
                 continue;
@@ -1569,6 +1608,83 @@ pub fn parse_selector_lenient(input: &str) -> Result<SelectorExpr, SelectorError
     }
 
     Ok(sanitize_nl_to_bare_bag(trimmed))
+}
+
+/// Explain why [`parse_selector_lenient`] treated selector-looking input as plain words.
+///
+/// Returns the strict parse error only when the input reads as Selector Algebra: unbalanced
+/// parentheses, a graph or set operator, or a `word:value` token (`kind:banana`, `foo:bar`).
+/// Questions and prose (`How does Gin's Context...`, `bell component: Unread`) return `None`.
+#[must_use]
+pub fn lenient_syntax_warning(input: &str) -> Option<SelectorError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let err = parse_selector(trimmed).err()?;
+
+    let tokens = extract_sanitized_tokens(trimmed);
+    let first_token = &tokens[..tokens.len().min(1)];
+    let is_question = crate::rank_signals::is_natural_language_query(trimmed, first_token);
+    let is_prose = crate::rank_signals::is_natural_language_query(trimmed, &tokens)
+        && !has_explicit_symbolic_op(trimmed)
+        && !has_known_predicate_prefix(trimmed);
+    if is_question || is_prose {
+        return None;
+    }
+
+    let unquoted = blank_double_quoted(trimmed);
+    let looks_like_selector = has_unbalanced_parens(&unquoted)
+        || ["->", "<-", "&", "|", "~"].iter().any(|op| unquoted.contains(op))
+        || unquoted.split_whitespace().any(is_predicate_shaped);
+    looks_like_selector.then_some(err)
+}
+
+/// Replace the content of `"..."` spans with spaces.
+fn blank_double_quoted(input: &str) -> String {
+    let mut in_quotes = false;
+    input
+        .chars()
+        .map(|c| {
+            if c == '"' {
+                in_quotes = !in_quotes;
+                return c;
+            }
+            if in_quotes { ' ' } else { c }
+        })
+        .collect()
+}
+
+fn has_unbalanced_parens(input: &str) -> bool {
+    let mut depth = 0i32;
+    for c in input.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth < 0 {
+            return true;
+        }
+    }
+    depth != 0
+}
+
+/// True for `name:value` with no space after the colon. Excludes paths, URLs, `a::b` and
+/// `host:port` / `file:line` numbers unless `name` is a real predicate.
+fn is_predicate_shaped(word: &str) -> bool {
+    let word = word.trim_start_matches(['(', '~']);
+    let Some((name, value)) = word.split_once(':') else {
+        return false;
+    };
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') {
+        return false;
+    }
+    let Some(next) = value.chars().next() else {
+        return false;
+    };
+    let known = VALID_PREDICATES.contains(&name.to_ascii_lowercase().as_str());
+    next != ':' && (known || !(next == '/' || next.is_ascii_digit()))
 }
 
 /// Split leading/trailing scope predicates (`file:`, `pkg:`, `kind:`, `test:`, `gen:`) off a
