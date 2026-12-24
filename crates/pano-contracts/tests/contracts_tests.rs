@@ -45,12 +45,11 @@ impl Drop for TempDirGuard {
 // ============================================================================
 
 #[test]
-fn all_nine_builtin_packs_parse_and_validate_schema_v1() {
+fn all_builtin_packs_parse_and_validate_schema_v1() {
     let raw_list = builtin_pack_tomls();
-    assert_eq!(raw_list.len(), 9);
 
     let registry = PackRegistry::with_builtins().expect("all built-in packs must parse");
-    assert_eq!(registry.len(), 9);
+    assert_eq!(registry.len(), raw_list.len(), "two built-in packs share an id");
     for expected_id in [
         "express",
         "nextjs",
@@ -61,6 +60,29 @@ fn all_nine_builtin_packs_parse_and_validate_schema_v1() {
         "sql-migrations",
         "grpc-async",
         "env-config",
+        "angular",
+        "aspnet",
+        "astro",
+        "codeigniter",
+        "django",
+        "elysia",
+        "expo",
+        "flask",
+        "go-http",
+        "goframe",
+        "http-clients",
+        "laravel",
+        "nestjs",
+        "nuxt",
+        "rails",
+        "razor",
+        "react",
+        "react-router",
+        "sveltekit",
+        "tanstack-router",
+        "tauri",
+        "vapor",
+        "vue-router",
     ] {
         let pack = registry
             .get(expected_id)
@@ -1219,4 +1241,33 @@ fn websocket_and_graphql_cross_tier_linking() {
         "WebSocket link failed: {:?}",
         res.links
     );
+}
+
+// ============================================================================
+// ts_query rules: checks that need no grammar
+// ============================================================================
+
+#[test]
+fn ts_query_rules_are_checked_when_the_pack_is_parsed() {
+    let pack = |languages: &str, rule: &str| {
+        parse_framework_pack(
+            &format!(
+                "schema_version = 1\nid = \"custom\"\nname = \"Custom\"\n{languages}\n[[rules]]\nid = \"r\"\nprimitive = \"ts_query\"\n{rule}"
+            ),
+            None,
+        )
+    };
+    let ts = "languages = [\"typescript\"]";
+    assert!(pack(ts, "query = '((string) @route.path)'").is_ok());
+    assert!(pack(ts, "emit = \"topic\"\ncapture_map = { t = \"topic.name\" }\nquery = '((string) @t)'").is_ok());
+
+    for (languages, rule, reason) in [
+        ("", "query = '((string) @route.path)'", "languages"),
+        (ts, "query = ''", "route.path"),
+        (ts, "emit = \"topic\"\nquery = '((string) @route.path)'", "topic.name"),
+        (ts, "capture_map = { t = \"topic.nme\" }\nquery = '((string) @t)'", "topic.nme"),
+    ] {
+        let err = pack(languages, rule).expect_err(reason).to_string();
+        assert!(err.contains(reason), "{err}");
+    }
 }

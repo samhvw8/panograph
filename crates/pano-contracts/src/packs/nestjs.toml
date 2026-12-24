@@ -1,0 +1,59 @@
+schema_version = 1
+id = "nestjs"
+name = "NestJS Controllers"
+languages = ["typescript", "tsx"]
+detect_deps = ["@nestjs/common","@nestjs/core"]
+
+[[rules]]
+id = "nestjs-controllers"
+primitive = "ts_query"
+emit = "scope"
+requires = ["@Controller"]
+query = '''
+(export_statement
+  decorator: (decorator (call_expression function: (identifier) @_c arguments: (arguments . (string) @scope.prefix)))
+  declaration: (class_declaration name: (type_identifier) @scope.name body: (class_body) @scope.body)
+  (#eq? @_c "Controller"))
+(export_statement
+  decorator: (decorator (call_expression function: (identifier) @_c
+    arguments: (arguments . (object (pair key: (property_identifier) @_k value: (string) @scope.prefix)))))
+  declaration: (class_declaration name: (type_identifier) @scope.name body: (class_body) @scope.body)
+  (#eq? @_c "Controller") (#eq? @_k "path"))
+(class_declaration
+  decorator: (decorator (call_expression function: (identifier) @_c arguments: (arguments . (string) @scope.prefix)))
+  name: (type_identifier) @scope.name body: (class_body) @scope.body
+  (#eq? @_c "Controller"))
+(class_declaration
+  decorator: (decorator (call_expression function: (identifier) @_c
+    arguments: (arguments . (object (pair key: (property_identifier) @_k value: (string) @scope.prefix)))))
+  name: (type_identifier) @scope.name body: (class_body) @scope.body
+  (#eq? @_c "Controller") (#eq? @_k "path"))
+'''
+
+[[rules]]
+id = "nestjs-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["@Controller"]
+query = '''
+(class_body
+  (decorator (call_expression function: (identifier) @route.method arguments: (arguments . (string) @route.path)))
+  . (decorator)* . (method_definition name: (property_identifier) @route.handler)
+  (#any-of? @route.method "Get" "Post" "Put" "Patch" "Delete" "Head" "Options" "All"))
+(class_body
+  (decorator (call_expression function: (identifier) @route.method))
+  . (decorator)* . (method_definition name: (property_identifier) @route.handler)
+  (#any-of? @route.method "Get" "Post" "Put" "Patch" "Delete" "Head" "Options" "All"))
+'''
+
+[[rules]]
+id = "nestjs-global-prefix"
+primitive = "ts_query"
+emit = "mount"
+requires = ["setGlobalPrefix"]
+query = '''
+(call_expression
+  function: (member_expression property: (property_identifier) @_g)
+  arguments: (arguments . (_) @mount.prefix)
+  (#eq? @_g "setGlobalPrefix"))
+'''

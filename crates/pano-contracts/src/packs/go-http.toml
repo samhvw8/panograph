@@ -1,0 +1,72 @@
+schema_version = 1
+id = "go-http"
+name = "Go net/http, Chi, Echo, Fiber & Gorilla"
+languages = ["go"]
+detect_deps = ["net/http","github.com/go-chi/chi","github.com/labstack/echo","github.com/gofiber/fiber","github.com/gorilla/mux"]
+
+[[rules]]
+id = "go-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["net/http","go-chi/chi","labstack/echo","gofiber/fiber","gorilla/mux"]
+query = '''
+(call_expression
+  function: (selector_expression operand: (_) @route.owner field: (field_identifier) @route.method)
+  arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @route.path . (_) @route.handler)
+  (#match? @route.method "^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Any|Get|Post|Put|Patch|Delete|Head|Options|All|Handle|HandleFunc)$") (#match? @route.path "^.([A-Z]+ )?/|^..$"))
+'''
+
+[[rules]]
+id = "gorilla-methods"
+primitive = "ts_query"
+emit = "route"
+requires = ["gorilla/mux"]
+query = '''
+(call_expression
+  function: (selector_expression
+    operand: (call_expression
+      function: (selector_expression operand: (_) @route.owner field: (field_identifier) @_h)
+      arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @route.path . (_) @route.handler))
+    field: (field_identifier) @_m)
+  arguments: (argument_list (_) @route.method)
+  (#any-of? @_h "HandleFunc" "Handle") (#eq? @_m "Methods"))
+'''
+
+[[rules]]
+id = "go-groups"
+primitive = "ts_query"
+emit = "mount"
+requires = ["net/http","go-chi/chi","labstack/echo","gofiber/fiber","gorilla/mux"]
+query = '''
+(short_var_declaration
+  left: (expression_list . (identifier) @mount.target)
+  right: (expression_list . (call_expression
+    function: (selector_expression operand: (_) @mount.owner field: (field_identifier) @_g)
+    arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @mount.prefix)))
+  (#eq? @_g "Group"))
+(short_var_declaration
+  left: (expression_list . (identifier) @mount.target)
+  right: (expression_list . (call_expression
+    function: (selector_expression
+      operand: (call_expression
+        function: (selector_expression operand: (_) @mount.owner field: (field_identifier) @_p)
+        arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @mount.prefix))
+      field: (field_identifier) @_s)))
+  (#eq? @_p "PathPrefix") (#eq? @_s "Subrouter"))
+(call_expression
+  function: (selector_expression operand: (_) @mount.owner field: (field_identifier) @_m)
+  arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @mount.prefix . [(identifier) (call_expression) (selector_expression)] @mount.target)
+  (#eq? @_m "Mount"))
+'''
+
+[[rules]]
+id = "chi-route-blocks"
+primitive = "ts_query"
+emit = "scope"
+requires = ["net/http","go-chi/chi","labstack/echo","gofiber/fiber","gorilla/mux"]
+query = '''
+(call_expression
+  function: (selector_expression field: (field_identifier) @_r)
+  arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @scope.prefix . (func_literal body: (block) @scope.body))
+  (#any-of? @_r "Route" "Group"))
+'''

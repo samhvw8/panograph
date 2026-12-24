@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::facts::EnvSanitizeError;
-use crate::primitives::RulePrimitive;
+use crate::primitives::{RulePrimitive, TS_QUERY_CAPTURES, TsQueryEmitKind};
 
 /// Errors produced while loading, validating, or evaluating framework packs.
 #[derive(Debug, Error)]
@@ -248,9 +248,48 @@ pub fn parse_framework_pack(
                 reason: "every rule in `[[rules]]` must have a non-empty `id`".to_owned(),
             });
         }
+        if let RulePrimitive::TsQuery { query, emit, capture_map, .. } = &rule.primitive {
+            validate_ts_query(&pack, rule, query, *emit, capture_map)?;
+        }
     }
 
     Ok(pack)
+}
+
+/// Checks that need no grammar: languages to run on, a capture the emit kind can use, and capture
+/// names that exist. The query itself is compiled by `pano-extract`.
+fn validate_ts_query(
+    pack: &FrameworkPack,
+    rule: &PackRule,
+    query: &str,
+    emit: TsQueryEmitKind,
+    capture_map: &BTreeMap<String, String>,
+) -> Result<(), ContractError> {
+    let invalid = |reason: String| ContractError::InvalidPack {
+        pack_id: pack.id.clone(),
+        reason: format!("ts_query rule `{}`: {reason}", rule.id),
+    };
+    if pack.languages.is_empty() && rule.languages.is_empty() {
+        return Err(invalid("needs `languages` on the rule or the pack".to_owned()));
+    }
+    if let Some(unknown) = capture_map
+        .values()
+        .find(|name| !TS_QUERY_CAPTURES.contains(&name.as_str()))
+    {
+        return Err(invalid(format!("`capture_map` names an unknown capture `{unknown}`")));
+    }
+    let required = emit.required_captures();
+    let binds = |standard: &str| {
+        query.contains(&format!("@{standard}"))
+            || capture_map
+                .iter()
+                .any(|(from, to)| to == standard && query.contains(&format!("@{from}")))
+    };
+    if required.iter().any(|c| binds(c)) {
+        Ok(())
+    } else {
+        Err(invalid(format!("the query binds none of @{}", required.join(", @"))))
+    }
 }
 
 /// Registry holding built-in and user-defined `.panograph/frameworks/*.toml` packs.
@@ -266,7 +305,7 @@ impl PackRegistry {
         Self::default()
     }
 
-    /// Create a registry pre-populated with all 9 embedded built-in framework packs.
+    /// Create a registry pre-populated with all embedded built-in framework packs.
     pub fn with_builtins() -> Result<Self, ContractError> {
         static BUILTINS: OnceLock<PackRegistry> = OnceLock::new();
         if let Some(cached) = BUILTINS.get() {
@@ -379,10 +418,62 @@ role = "producer"
 [[rules]]
 id = "express-http-clients"
 primitive = "builder_call_route"
-receivers = ["", "axios", "api", "http", "client"]
+receivers = ["", "axios"]
 methods = ["fetch", "get", "post", "put", "patch", "delete"]
 path_arg_index = 0
 role = "consumer"
+
+[[rules]]
+id = "express-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["express","Router"]
+query = '''
+(call_expression
+  function: (member_expression object: (_) @route.owner property: (property_identifier) @route.method)
+  arguments: (arguments . [(string) (template_string)] @route.path
+    [(identifier) (member_expression) (arrow_function) (function_expression) (call_expression)] @route.handler .)
+  (#any-of? @route.method "get" "post" "put" "patch" "delete" "head" "options" "all")
+  (#match? @route.owner "([aA]pp|[rR]outes?|[rR]outer|^server|^api)$|^express\\(") (#match? @route.path "^.[/*]"))
+(call_expression
+  function: (member_expression
+    object: (call_expression
+      function: (member_expression object: (_) @route.owner property: (property_identifier) @_r)
+      arguments: (arguments . (string) @route.path))
+    property: (property_identifier) @route.method)
+  arguments: (arguments (_) @route.handler .)
+  (#eq? @_r "route") (#any-of? @route.method "get" "post" "put" "patch" "delete" "all"))
+(call_expression
+  function: (member_expression
+    object: (call_expression function: (member_expression
+      object: (call_expression
+        function: (member_expression object: (_) @route.owner property: (property_identifier) @_r)
+        arguments: (arguments . (string) @route.path))))
+    property: (property_identifier) @route.method)
+  arguments: (arguments (_) @route.handler .)
+  (#eq? @_r "route") (#any-of? @route.method "get" "post" "put" "patch" "delete" "all"))
+'''
+
+[[rules]]
+id = "express-mounts"
+primitive = "ts_query"
+emit = "mount"
+requires = ["express","Router"]
+query = '''
+(call_expression
+  function: (member_expression object: (_) @mount.owner property: (property_identifier) @_u)
+  arguments: (arguments . [(string) (template_string)] @mount.prefix [(identifier) (member_expression)] @mount.target)
+  (#eq? @_u "use"))
+(call_expression
+  function: (member_expression object: (_) @mount.owner property: (property_identifier) @_u)
+  arguments: (arguments . [(string) (template_string)] @mount.prefix
+    (call_expression function: (identifier) @_q arguments: (arguments . (string) @mount.module)))
+  (#eq? @_u "use") (#eq? @_q "require"))
+(call_expression
+  function: (member_expression object: (_) @mount.owner property: (property_identifier) @_u)
+  arguments: (arguments . (identifier) @mount.target .)
+  (#eq? @_u "use"))
+'''
 "#;
 
 /// Embedded built-in Next.js pack (`nextjs`).
@@ -426,7 +517,7 @@ role = "producer"
 [[rules]]
 id = "nextjs-client-fetch-and-links"
 primitive = "builder_call_route"
-receivers = ["", "router", "axios", "api"]
+receivers = ["", "router", "axios"]
 methods = ["fetch", "push", "replace", "prefetch", "get", "post", "put", "patch", "delete"]
 path_arg_index = 0
 role = "consumer"
@@ -458,6 +549,57 @@ id = "fastapi-depends-di"
 primitive = "di_binding"
 consume_calls = ["Depends"]
 key_arg_index = 0
+
+[[rules]]
+id = "fastapi-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["fastapi","starlette","APIRouter"]
+query = '''
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @route.method)
+    arguments: (argument_list . (string) @route.path)))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#any-of? @route.method "get" "post" "put" "patch" "delete" "head" "options"))
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @route.method)
+    arguments: (argument_list (keyword_argument name: (identifier) @_k value: (string) @route.path))))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#any-of? @route.method "get" "post" "put" "patch" "delete" "head" "options")
+  (#any-of? @_k "path" "rule"))
+'''
+
+[[rules]]
+id = "fastapi-routers"
+primitive = "ts_query"
+emit = "mount"
+requires = ["APIRouter"]
+query = '''
+(assignment
+  left: (identifier) @mount.target
+  right: (call function: (_) @_c
+    arguments: (argument_list (keyword_argument name: (identifier) @_k value: (_) @mount.prefix)))
+  (#match? @_c "(^|\\.)APIRouter$") (#eq? @_k "prefix"))
+'''
+
+[[rules]]
+id = "fastapi-include-router"
+primitive = "ts_query"
+emit = "mount"
+requires = ["include_router"]
+query = '''
+(call
+  function: (attribute object: (_) @mount.owner attribute: (identifier) @_i)
+  arguments: (argument_list . [(identifier) (attribute)] @mount.target
+    (keyword_argument name: (identifier) @_k value: (_) @mount.prefix))
+  (#eq? @_i "include_router") (#eq? @_k "prefix"))
+(call
+  function: (attribute object: (_) @mount.owner attribute: (identifier) @_i)
+  arguments: (argument_list . [(identifier) (attribute)] @mount.target)
+  (#eq? @_i "include_router"))
+'''
 "#;
 
 /// Embedded built-in Go Gin pack (`gin`).
@@ -477,6 +619,32 @@ case_insensitive_method = false
 path_arg_index = 0
 handler_arg_index = 1
 role = "producer"
+
+[[rules]]
+id = "gin-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["gin-gonic/gin"]
+query = '''
+(call_expression
+  function: (selector_expression operand: (_) @route.owner field: (field_identifier) @route.method)
+  arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @route.path . (_) @route.handler)
+  (#match? @route.method "^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|Any)$") (#match? @route.path "^.([A-Z]+ )?/|^..$"))
+'''
+
+[[rules]]
+id = "gin-groups"
+primitive = "ts_query"
+emit = "mount"
+requires = ["gin-gonic/gin"]
+query = '''
+(short_var_declaration
+  left: (expression_list . (identifier) @mount.target)
+  right: (expression_list . (call_expression
+    function: (selector_expression operand: (_) @mount.owner field: (field_identifier) @_g)
+    arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @mount.prefix)))
+  (#eq? @_g "Group"))
+'''
 "#;
 
 /// Embedded built-in Rust Axum / Actix-Web pack (`axum`).
@@ -498,7 +666,7 @@ role = "producer"
 id = "axum-builder-routes"
 primitive = "builder_call_route"
 receivers = ["Router", "router", "app"]
-methods = ["route", "nest"]
+methods = ["route"]
 path_arg_index = 0
 handler_arg_index = 1
 http_method_override = "ANY"
@@ -510,6 +678,52 @@ primitive = "di_binding"
 provide_calls = ["with_state"]
 consume_calls = ["State"]
 key_arg_index = 0
+
+[[rules]]
+id = "axum-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["axum","actix_web"]
+query = '''
+(call_expression
+  function: (field_expression value: (_) @route.owner field: (field_identifier) @_r)
+  arguments: (arguments . (string_literal) @route.path . (_) @route.chain)
+  (#eq? @_r "route"))
+(call_expression
+  function: (field_expression
+    value: (call_expression function: (_) @_s arguments: (arguments . (string_literal) @route.path))
+    field: (field_identifier) @_r)
+  arguments: (arguments . (_) @route.chain)
+  (#match? @_s "(^|::)resource$") (#eq? @_r "route"))
+'''
+
+[[rules]]
+id = "axum-nest"
+primitive = "ts_query"
+emit = "mount"
+requires = ["axum"]
+query = '''
+(call_expression
+  function: (field_expression value: (_) @mount.owner field: (field_identifier) @_n)
+  arguments: (arguments . (string_literal) @mount.prefix . [(identifier) (call_expression)] @mount.target)
+  (#any-of? @_n "nest" "nest_service"))
+(call_expression
+  function: (field_expression value: (_) @mount.owner field: (field_identifier) @_n)
+  arguments: (arguments . [(identifier) (call_expression)] @mount.target)
+  (#eq? @_n "merge"))
+'''
+
+[[rules]]
+id = "axum-inline-nest"
+primitive = "ts_query"
+emit = "scope"
+requires = ["axum"]
+query = '''
+(call_expression
+  function: (field_expression field: (field_identifier) @_n)
+  arguments: (arguments . (string_literal) @scope.prefix . (call_expression function: (field_expression)) @scope.body)
+  (#eq? @_n "nest"))
+'''
 "#;
 
 /// Embedded built-in Java/Kotlin Spring pack (`spring`).
@@ -577,7 +791,7 @@ match_literals = true
 id = "async-topics-queues"
 primitive = "async_topic_and_rpc"
 channel = "topic"
-produce_calls = ["publish", "produce", "enqueue", "sendMessage", "emitEvent"]
+produce_calls = ["publish", "produce", "enqueue", "sendMessage", "emitEvent", "send_to_queue"]
 consume_calls = ["subscribe", "consume", "processQueue", "onEvent"]
 key_arg_index = 0
 match_literals = true
@@ -631,7 +845,7 @@ key_arg_index = 0
 match_literals = true
 "#;
 
-/// All 9 embedded built-in framework packs as `(id, toml_source)` pairs.
+/// All embedded built-in framework packs as `(id, toml_source)` pairs.
 #[must_use]
 pub const fn builtin_pack_tomls() -> &'static [(&'static str, &'static str)] {
     &[
@@ -644,5 +858,30 @@ pub const fn builtin_pack_tomls() -> &'static [(&'static str, &'static str)] {
         ("sql-migrations", BUILTIN_SQL_MIGRATIONS_TOML),
         ("grpc-async", BUILTIN_GRPC_ASYNC_TOML),
         ("env-config", BUILTIN_ENV_CONFIG_TOML),
+        ("angular", include_str!("packs/angular.toml")),
+        ("aspnet", include_str!("packs/aspnet.toml")),
+        ("astro", include_str!("packs/astro.toml")),
+        ("codeigniter", include_str!("packs/codeigniter.toml")),
+        ("django", include_str!("packs/django.toml")),
+        ("drupal", include_str!("packs/drupal.toml")),
+        ("elysia", include_str!("packs/elysia.toml")),
+        ("expo", include_str!("packs/expo.toml")),
+        ("flask", include_str!("packs/flask.toml")),
+        ("go-http", include_str!("packs/go-http.toml")),
+        ("goframe", include_str!("packs/goframe.toml")),
+        ("http-clients", include_str!("packs/http-clients.toml")),
+        ("laravel", include_str!("packs/laravel.toml")),
+        ("nestjs", include_str!("packs/nestjs.toml")),
+        ("nuxt", include_str!("packs/nuxt.toml")),
+        ("play", include_str!("packs/play.toml")),
+        ("rails", include_str!("packs/rails.toml")),
+        ("razor", include_str!("packs/razor.toml")),
+        ("react", include_str!("packs/react.toml")),
+        ("react-router", include_str!("packs/react-router.toml")),
+        ("sveltekit", include_str!("packs/sveltekit.toml")),
+        ("tanstack-router", include_str!("packs/tanstack-router.toml")),
+        ("tauri", include_str!("packs/tauri.toml")),
+        ("vapor", include_str!("packs/vapor.toml")),
+        ("vue-router", include_str!("packs/vue-router.toml")),
     ]
 }

@@ -1,0 +1,54 @@
+schema_version = 1
+id = "elysia"
+name = "Elysia"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+detect_deps = ["elysia"]
+
+[[rules]]
+id = "elysia-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["lysia"]
+query = '''
+(call_expression
+  function: (member_expression object: (_) @route.owner property: (property_identifier) @route.method)
+  arguments: (arguments . [(string) (template_string)] @route.path . (_)? @route.handler)
+  (#any-of? @route.method "get" "post" "put" "patch" "delete" "head" "options" "all")
+  (#match? @route.path "^.(/|.$)"))
+'''
+
+[[rules]]
+id = "elysia-groups"
+primitive = "ts_query"
+emit = "scope"
+requires = ["lysia"]
+query = '''
+(call_expression
+  function: (member_expression property: (property_identifier) @_g)
+  arguments: (arguments . (string) @scope.prefix [(arrow_function) (function_expression)] @scope.body)
+  (#eq? @_g "group"))
+'''
+
+[[rules]]
+id = "elysia-prefix"
+primitive = "ts_query"
+emit = "mount"
+requires = ["lysia"]
+query = '''
+(new_expression
+  constructor: (identifier) @_e
+  arguments: (arguments . (object (pair key: (property_identifier) @_k value: (_) @mount.prefix)))
+  (#eq? @_e "Elysia") (#eq? @_k "prefix")) @mount.owner
+'''
+
+[[rules]]
+id = "elysia-plugins"
+primitive = "ts_query"
+emit = "mount"
+requires = ["lysia"]
+query = '''
+(call_expression
+  function: (member_expression object: (_) @mount.owner property: (property_identifier) @_u)
+  arguments: (arguments . [(identifier) (member_expression) (call_expression)] @mount.target)
+  (#eq? @_u "use"))
+'''

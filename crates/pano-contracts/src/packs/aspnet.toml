@@ -1,0 +1,74 @@
+schema_version = 1
+id = "aspnet"
+name = "ASP.NET Core Controllers & Minimal APIs"
+languages = ["csharp"]
+detect_deps = []
+
+[[rules]]
+id = "aspnet-controllers"
+primitive = "ts_query"
+emit = "scope"
+requires = ["[Route("]
+query = '''
+(class_declaration
+  (attribute_list (attribute name: (identifier) @_r
+    (attribute_argument_list . (attribute_argument (string_literal) @scope.prefix))))
+  name: (identifier) @scope.name
+  body: (declaration_list) @scope.body
+  (#eq? @_r "Route"))
+'''
+
+[[rules]]
+id = "aspnet-actions"
+primitive = "ts_query"
+emit = "route"
+requires = ["[Http","Http"]
+query = '''
+(method_declaration
+  (attribute_list (attribute name: (identifier) @route.method
+    (attribute_argument_list . (attribute_argument (string_literal) @route.path))))
+  name: (identifier) @route.handler
+  (#match? @route.method "^Http(Get|Post|Put|Patch|Delete|Head|Options)$"))
+(method_declaration
+  (attribute_list (attribute name: (identifier) @route.method))
+  (attribute_list (attribute name: (identifier) @_r
+    (attribute_argument_list . (attribute_argument (string_literal) @route.path))))
+  name: (identifier) @route.handler
+  (#match? @route.method "^Http(Get|Post|Put|Patch|Delete|Head|Options)$") (#eq? @_r "Route"))
+(method_declaration
+  (attribute_list (attribute name: (identifier) @route.method))
+  name: (identifier) @route.handler
+  (#match? @route.method "^Http(Get|Post|Put|Patch|Delete|Head|Options)$"))
+'''
+
+[[rules]]
+id = "aspnet-minimal-api"
+primitive = "ts_query"
+emit = "route"
+requires = [".Map"]
+query = '''
+(invocation_expression
+  function: (member_access_expression expression: (_) @route.owner name: (identifier) @route.method)
+  arguments: (argument_list . (argument (string_literal) @route.path) . (argument (_) @route.handler))
+  (#match? @route.method "^Map(Get|Post|Put|Patch|Delete)$"))
+'''
+
+[[rules]]
+id = "aspnet-map-group"
+primitive = "ts_query"
+emit = "mount"
+requires = ["MapGroup"]
+query = '''
+(variable_declarator
+  name: (identifier) @mount.target
+  (invocation_expression
+    function: (member_access_expression expression: (_) @mount.owner name: (identifier) @_g)
+    arguments: (argument_list . (argument (string_literal) @mount.prefix)))
+  (#eq? @_g "MapGroup"))
+(variable_declarator
+  name: (identifier) @mount.target
+  (invocation_expression function: (member_access_expression expression: (invocation_expression
+    function: (member_access_expression expression: (_) @mount.owner name: (identifier) @_g)
+    arguments: (argument_list . (argument (string_literal) @mount.prefix)))))
+  (#eq? @_g "MapGroup"))
+'''

@@ -1,0 +1,96 @@
+schema_version = 1
+id = "rails"
+name = "Ruby on Rails Routes"
+languages = ["ruby"]
+detect_deps = []
+
+[[rules]]
+id = "rails-routes"
+primitive = "ts_query"
+emit = "route"
+paths = ["routes.rb","config/routes/"]
+query = '''
+(call !receiver
+  method: (identifier) @route.method
+  arguments: (argument_list . [(string) (simple_symbol)] @route.path
+    (pair key: (hash_key_symbol) @_t value: (string) @route.handler))
+  (#any-of? @route.method "get" "post" "put" "patch" "delete") (#eq? @_t "to"))
+(call !receiver
+  method: (identifier) @route.method
+  arguments: (argument_list . [(string) (simple_symbol)] @route.path)
+  (#any-of? @route.method "get" "post" "put" "patch" "delete"))
+(call !receiver
+  method: (identifier) @route.method
+  arguments: (argument_list . (pair key: (string) @route.path value: (string) @route.handler))
+  (#any-of? @route.method "get" "post" "put" "patch" "delete"))
+'''
+
+[[rules]]
+id = "rails-root"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+paths = ["routes.rb","config/routes/"]
+query = '''
+(call !receiver
+  method: (identifier) @route.path
+  arguments: (argument_list . [(string) @route.handler (pair value: (string) @route.handler)])
+  (#eq? @route.path "root"))
+'''
+
+[[rules]]
+id = "rails-match"
+primitive = "ts_query"
+emit = "route"
+paths = ["routes.rb","config/routes/"]
+query = '''
+(call !receiver
+  method: (identifier) @_m
+  arguments: (argument_list . (string) @route.path
+    (pair key: (hash_key_symbol) @_v value: [(simple_symbol) @route.method (array (simple_symbol) @route.method)]))
+  (#eq? @_m "match") (#eq? @_v "via"))
+'''
+
+[[rules]]
+id = "rails-resources"
+primitive = "ts_query"
+emit = "route"
+paths = ["routes.rb","config/routes/"]
+query = '''
+(call !receiver
+  method: (identifier) @route.method
+  arguments: (argument_list . (simple_symbol) @route.resource
+    (pair key: (hash_key_symbol) @_k value: (_) @route.only))
+  (#any-of? @route.method "resources" "resource") (#eq? @_k "only"))
+(call !receiver
+  method: (identifier) @route.method
+  arguments: (argument_list . (simple_symbol) @route.resource
+    (pair key: (hash_key_symbol) @_k value: (_) @route.except))
+  (#any-of? @route.method "resources" "resource") (#eq? @_k "except"))
+(call !receiver
+  method: (identifier) @route.method
+  arguments: (argument_list (simple_symbol) @route.resource)
+  (#any-of? @route.method "resources" "resource"))
+'''
+
+[[rules]]
+id = "rails-scopes"
+primitive = "ts_query"
+emit = "scope"
+paths = ["routes.rb","config/routes/"]
+query = '''
+(call !receiver
+  method: (identifier) @_n
+  arguments: (argument_list . [(simple_symbol) (string)] @scope.prefix)
+  block: [(do_block) (block)] @scope.body
+  (#any-of? @_n "namespace" "scope" "resource"))
+(call !receiver
+  method: (identifier) @_n
+  arguments: (argument_list . (simple_symbol) @scope.resource)
+  block: [(do_block) (block)] @scope.body
+  (#eq? @_n "resources"))
+(call !receiver
+  method: (identifier) @scope.collection
+  block: [(do_block) (block)] @scope.body
+  (#eq? @scope.collection "collection"))
+'''

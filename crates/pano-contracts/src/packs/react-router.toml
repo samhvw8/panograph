@@ -1,0 +1,106 @@
+schema_version = 1
+id = "react-router"
+name = "React Router"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+detect_deps = ["react-router","react-router-dom","@remix-run/react"]
+
+[[rules]]
+id = "react-router-elements"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+languages = ["tsx", "javascript", "jsx"]
+requires = ["react-router"]
+query = '''
+(jsx_opening_element name: (identifier) @_r
+  attribute: (jsx_attribute (property_identifier) @_p (string) @route.path)
+  attribute: (jsx_attribute (property_identifier) @_e (jsx_expression (_) @route.handler))
+  (#eq? @_r "Route") (#eq? @_p "path") (#any-of? @_e "element" "component" "Component"))
+(jsx_opening_element name: (identifier) @_r
+  attribute: (jsx_attribute (property_identifier) @_e (jsx_expression (_) @route.handler))
+  attribute: (jsx_attribute (property_identifier) @_p (string) @route.path)
+  (#eq? @_r "Route") (#eq? @_p "path") (#any-of? @_e "element" "component" "Component"))
+(jsx_opening_element name: (identifier) @_r
+  attribute: (jsx_attribute (property_identifier) @_p (string) @route.path)
+  (#eq? @_r "Route") (#eq? @_p "path"))
+(jsx_self_closing_element name: (identifier) @_r
+  attribute: (jsx_attribute (property_identifier) @_p (string) @route.path)
+  attribute: (jsx_attribute (property_identifier) @_e (jsx_expression (_) @route.handler))
+  (#eq? @_r "Route") (#eq? @_p "path") (#any-of? @_e "element" "component" "Component"))
+(jsx_self_closing_element name: (identifier) @_r
+  attribute: (jsx_attribute (property_identifier) @_e (jsx_expression (_) @route.handler))
+  attribute: (jsx_attribute (property_identifier) @_p (string) @route.path)
+  (#eq? @_r "Route") (#eq? @_p "path") (#any-of? @_e "element" "component" "Component"))
+(jsx_self_closing_element name: (identifier) @_r
+  attribute: (jsx_attribute (property_identifier) @_p (string) @route.path)
+  (#eq? @_r "Route") (#eq? @_p "path"))
+'''
+
+[[rules]]
+id = "react-router-nested-elements"
+primitive = "ts_query"
+emit = "scope"
+languages = ["tsx", "javascript", "jsx"]
+requires = ["react-router"]
+query = '''
+(jsx_element
+  open_tag: (jsx_opening_element name: (identifier) @_r
+    attribute: (jsx_attribute (property_identifier) @_p (string) @scope.prefix))
+  [(jsx_element) (jsx_self_closing_element) (jsx_expression)] @scope.body
+  (#eq? @_r "Route") (#eq? @_p "path"))
+'''
+
+[[rules]]
+id = "react-router-objects"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+requires = ["createBrowserRouter","createHashRouter","createMemoryRouter","useRoutes","RouteObject"]
+query = '''
+(object
+  (pair key: (property_identifier) @_p value: (string) @route.path)
+  (pair key: (property_identifier) @_h value: (_) @route.handler)
+  (#eq? @_p "path") (#any-of? @_h "element" "Component" "component" "lazy"))
+(object
+  (pair key: (property_identifier) @_p value: (string) @route.path)
+  (#eq? @_p "path"))
+'''
+
+[[rules]]
+id = "react-router-object-children"
+primitive = "ts_query"
+emit = "scope"
+requires = ["createBrowserRouter","createHashRouter","createMemoryRouter","useRoutes","RouteObject"]
+query = '''
+(object
+  (pair key: (property_identifier) @_p value: (string) @scope.prefix)
+  (pair key: (property_identifier) @_c value: (array) @scope.body)
+  (#eq? @_p "path") (#eq? @_c "children"))
+'''
+
+[[rules]]
+id = "react-router-navigation"
+primitive = "ts_query"
+emit = "client"
+requires = ["react-router","@remix-run"]
+query = '''
+(call_expression
+  function: (identifier) @_n
+  arguments: (arguments . [(string) (template_string)] @client.url)
+  (#any-of? @_n "navigate" "nav" "redirect"))
+'''
+
+[[rules]]
+id = "react-router-links"
+primitive = "ts_query"
+emit = "client"
+languages = ["tsx", "javascript", "jsx"]
+requires = ["react-router","@remix-run"]
+query = '''
+(jsx_opening_element name: (identifier) @_l
+  attribute: (jsx_attribute (property_identifier) @_t [(string) @client.url (jsx_expression [(string) (template_string)] @client.url)])
+  (#any-of? @_l "Link" "NavLink" "Navigate") (#eq? @_t "to"))
+(jsx_self_closing_element name: (identifier) @_l
+  attribute: (jsx_attribute (property_identifier) @_t [(string) @client.url (jsx_expression [(string) (template_string)] @client.url)])
+  (#any-of? @_l "Link" "NavLink" "Navigate") (#eq? @_t "to"))
+'''

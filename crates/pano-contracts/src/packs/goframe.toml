@@ -1,0 +1,47 @@
+schema_version = 1
+id = "goframe"
+name = "GoFrame"
+languages = ["go"]
+detect_deps = ["github.com/gogf/gf"]
+
+[[rules]]
+id = "goframe-meta-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["g.Meta"]
+query = '''
+(type_spec
+  name: (type_identifier) @route.handler
+  type: (struct_type (field_declaration_list (field_declaration
+    type: (qualified_type package: (package_identifier) @_g name: (type_identifier) @_m)
+    tag: (raw_string_literal) @route.path)))
+  (#eq? @_g "g") (#eq? @_m "Meta") (#match? @route.path "path:"))
+'''
+
+[[rules]]
+id = "goframe-group-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["gogf/gf"]
+query = '''
+(call_expression
+  function: (selector_expression operand: (_) @route.owner field: (field_identifier) @route.method)
+  arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @route.path . (_) @route.handler)
+  (#match? @route.method "^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ALL)$") (#match? @route.path "^.([A-Z]+ )?/|^..$"))
+(call_expression
+  function: (selector_expression field: (field_identifier) @_b)
+  arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @route.path . (_) @route.handler)
+  (#eq? @_b "BindHandler"))
+'''
+
+[[rules]]
+id = "goframe-group-scopes"
+primitive = "ts_query"
+emit = "scope"
+requires = ["gogf/gf"]
+query = '''
+(call_expression
+  function: (selector_expression field: (field_identifier) @_r)
+  arguments: (argument_list . [(interpreted_string_literal) (raw_string_literal)] @scope.prefix . (func_literal body: (block) @scope.body))
+  (#eq? @_r "Group"))
+'''
