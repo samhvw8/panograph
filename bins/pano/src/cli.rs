@@ -99,8 +99,14 @@ pub enum Command {
     /// Compute transitive blast radius, virtual pre-edit simulation, and affected tests.
     Blast(BlastArgs),
 
+    /// Simulate an edit without touching any file (same as `pano blast <TARGET> --sim <EDIT>`).
+    Simulate(SimulateArgs),
+
     /// Run hygiene, contracts, cycles, implementations, worktree, ignore, and index diagnostics.
     Check(CheckArgs),
+
+    /// Show index status (same as `pano check --status`).
+    Status,
 
     /// Inspect repository architecture, file/package topology, and Tarjan SCC cycles.
     Map(MapArgs),
@@ -160,7 +166,44 @@ impl FindMode {
     }
 }
 
+/// Inclusive 1-based line range parsed from `10..80`, `10-80` or `42`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl std::str::FromStr for LineRange {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let text = raw.trim();
+        let (lo, hi) = text
+            .split_once("..")
+            .or_else(|| text.split_once('-'))
+            .unwrap_or((text, text));
+        let number = |part: &str| part.trim().parse::<u32>().ok().filter(|n| *n > 0);
+        let (Some(start), Some(end)) = (number(lo), number(hi)) else {
+            return Err("expected `START..END` with line numbers from 1, for example `10..80`".into());
+        };
+        if start > end {
+            return Err(format!("start line {start} is after end line {end}"));
+        }
+        Ok(Self { start, end })
+    }
+}
+
+const SELECTOR_CHEAT_SHEET: &str = "\
+Selector Algebra (quote the expression in your shell):
+  pano find 'login ~> issueJwt'            call path between two symbols (`~>4` allows up to 4 hops)
+  pano find 'issueJwt <-2'                 callers, up to 2 hops
+  pano find 'login ->2'                    callees, up to 2 hops
+  pano find '(login | logout) & file:src/*'  `|` is union, `&` is intersection, `file:` is a path glob
+  pano find 'issueJwt & ~test:'            `~` excludes; here it drops tests
+  pano find 'literal:\"RATE_LIMIT\"'        string literal in source or config";
+
 #[derive(Debug, Args)]
+#[command(after_help = SELECTOR_CHEAT_SHEET)]
 pub struct FindArgs {
     /// Selector Algebra expression or bare symbol bag.
     #[arg(required = true, num_args = 1..)]
@@ -178,7 +221,12 @@ pub struct FindArgs {
     #[arg(long = "epoch")]
     pub epoch: Option<u64>,
 
-    /// Skip implicit `<6 ms` incremental sync before querying.
+    /// Print these source lines of an indexed file (`pano find <FILE> --lines 10..80` or `10-80`).
+    #[arg(long = "lines", value_name = "START..END")]
+    pub lines: Option<LineRange>,
+
+    /// Query the index as it is. By default a sync of changed files runs first: it takes
+    /// milliseconds for a few files, and longer after large changes or when it compacts the index.
     #[arg(long = "no-sync")]
     pub no_sync: bool,
 
@@ -219,6 +267,44 @@ pub struct BlastArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SimulateArgs {
+    /// Target symbol, route, or table expression.
+    #[arg(required = true, num_args = 1..)]
+    pub expr: Vec<String>,
+
+    /// Edit to simulate (`remove`, `rename`, `change_sig`, `drop_column`, `change_route`, or `op:value`).
+    #[arg(long = "sim", visible_alias = "edit", value_name = "EDIT", required = true)]
+    pub sim: String,
+
+    /// Target value for the edit (new name, signature, column, or route).
+    #[arg(
+        long = "to",
+        visible_aliases = ["new-name", "new-sig", "column", "new-route"],
+        value_name = "VALUE"
+    )]
+    pub sim_arg: Option<String>,
+
+    /// Maximum reverse traversal depth (`1..=16`).
+    #[arg(long = "depth", default_value_t = 3)]
+    pub depth: u8,
+}
+
+impl SimulateArgs {
+    /// The equivalent `pano blast --sim` arguments.
+    #[must_use]
+    pub fn to_blast_args(&self) -> BlastArgs {
+        BlastArgs {
+            expr: self.expr.clone(),
+            depth: self.depth,
+            sim: Some(self.sim.clone()),
+            sim_arg: self.sim_arg.clone(),
+            tests: false,
+            coverage: None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Args)]
 pub struct CheckArgs {
     /// Detect git checkout/worktree/submodule/bare layout, repo fingerprint, and packages.
     #[arg(
@@ -273,9 +359,22 @@ pub struct CheckArgs {
     /// List ancestors and subtypes implementing/extending `<SYMBOL>`.
     #[arg(long = "impl", value_name = "SYMBOL")]
     pub impl_symbol: Option<String>,
+
+    /// Maximum rows per `--dead`, `--orphans`, `--contracts` or `--cycles` list (`0` = all).
+    #[arg(long = "limit", value_name = "N", default_value_t = 20)]
+    pub limit: usize,
 }
 
 impl CheckArgs {
+    /// The equivalent of `pano check --status`.
+    #[must_use]
+    pub fn status_only() -> Self {
+        Self {
+            status: true,
+            ..Self::default()
+        }
+    }
+
     #[must_use]
     pub fn has_query_checks(&self) -> bool {
         self.dead

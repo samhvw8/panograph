@@ -25,6 +25,8 @@ use pano_query::{
     WireFormat, analyze_dead_code, find_unreachable_files, import_coverage_into_db,
     load_effective_config, load_env_overrides, pack_find_result, simulate_edit, tia_for_symbols,
 };
+use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
+use pano_query::knapsack::MCP_READ_MAX_LINES;
 use pano_resolve::{SyncOptions, sync_project, sync_worktree_overlay};
 use pano_storage::manifest::CURRENT_MANIFEST_FILE;
 use pano_storage::open_db_rw;
@@ -34,7 +36,7 @@ use serde_json::json;
 
 use crate::cli::{
     BlastArgs, CheckArgs, Cli, CliKeymap, CliMcpTransport, CliTuiTheme, CliVizMode, CliVizTheme,
-    DaemonAction, DaemonArgs, FindArgs, FindMode, MapArgs, McpArgs, TuiArgs, VizArgs,
+    DaemonAction, DaemonArgs, FindArgs, FindMode, LineRange, MapArgs, McpArgs, TuiArgs, VizArgs,
     build_cli_overrides, resolve_cwd, resolve_wire_format, wants_json,
 };
 use crate::remote::remote_v1_query;
@@ -137,6 +139,12 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
     if expr.is_empty() {
         return Err("`pano find` requires a non-empty query or selector expression".to_string());
     }
+    if args.lines.is_some() && matches!(args.mode, FindMode::Flow | FindMode::Map) {
+        return Err(format!(
+            "`--lines` reads source, so it cannot be used with `--mode {}`",
+            args.mode.as_str()
+        ));
+    }
 
     // Check remote configuration before touching local index (supports `--remote-mode remote-only`
     // even in an unindexed directory!).
@@ -161,8 +169,21 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
         };
         let mut qargs = serde_json::Map::new();
         qargs.insert("query".to_string(), json!(expr));
-        qargs.insert("mode".to_string(), json!(args.mode.as_str()));
         qargs.insert("max_chars".to_string(), json!(args.max_chars));
+        if let Some(range) = args.lines {
+            let count = range.end - range.start + 1;
+            if count > MCP_READ_MAX_LINES {
+                return Err(format!(
+                    "a remote read returns at most {MCP_READ_MAX_LINES} lines; `--lines {}..{}` asks for {count}",
+                    range.start, range.end
+                ));
+            }
+            qargs.insert("mode".to_string(), json!("read"));
+            qargs.insert("offset".to_string(), json!(range.start));
+            qargs.insert("limit".to_string(), json!(count));
+        } else {
+            qargs.insert("mode".to_string(), json!(args.mode.as_str()));
+        }
         if let Some(epoch) = args.epoch {
             qargs.insert("epoch".to_string(), json!(epoch));
         }
@@ -195,6 +216,13 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
 
     let (opened, _cfg) = open_repo_engine(cli, !args.no_sync)?;
     let engine = &opened.engine;
+
+    if let Some(range) = args.lines {
+        for w in &fallback_warnings {
+            eprintln!("warning: {w}");
+        }
+        return emit_line_range(cli, &opened, &cwd, &expr, range, args.max_chars);
+    }
 
     if args.mode == FindMode::Map {
         return emit_map_result(
@@ -230,11 +258,15 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
                 res.warnings.extend(flow_res.warnings);
             }
         }
+        if res.flows.is_empty() && !res.warnings.iter().any(|w| w.starts_with(NO_PATH_PREFIX)) {
+            res.warnings.push(format!("{NO_PATH_PREFIX} for `{expr}`"));
+        }
     }
 
     let wire_fmt = resolve_wire_format(cli);
+    let tag = freshness_tag(&opened.freshness);
     let knapsack_opts = KnapsackOptions {
-        max_chars: args.max_chars,
+        max_chars: args.max_chars.saturating_sub(tag.len()),
         format: wire_fmt,
         tty: TtyStyle::default(),
         ..KnapsackOptions::default()
@@ -267,11 +299,137 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
         return Ok(emit_json(&envelope));
     }
 
-    crate::write_stdout(&packed.text);
-    if !packed.text.ends_with('\n') {
+    let text = append_to_find_header(&packed.text, &tag);
+    crate::write_stdout(&text);
+    if !text.ends_with('\n') {
         crate::write_stdout_line("");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Index state for the `find` header line. It matches the JSON envelope's `freshness`.
+fn freshness_tag(freshness: &Freshness) -> String {
+    let state = if freshness.legacy_compat {
+        "legacy read-only index".to_string()
+    } else if freshness.read_only {
+        "read-only index".to_string()
+    } else if freshness.dirty_files_synced > 0 {
+        format!(
+            "synced {} file(s) in {:.1}ms",
+            freshness.dirty_files_synced, freshness.sync_ms
+        )
+    } else if freshness.sync_ms > 0.0 {
+        "fresh".to_string()
+    } else {
+        // `--no-sync`, or the sync did not run: the index may be behind the working tree.
+        "not synced".to_string()
+    };
+    format!(" · [{state}]")
+}
+
+/// Append `tag` to the `PANO: find` / `# find` line, which may follow a warning banner.
+fn append_to_find_header(text: &str, tag: &str) -> String {
+    let mut out = String::with_capacity(text.len() + tag.len());
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        let is_header = !done
+            && ["PANO:", "\x1b[1mPANO:", "# find "]
+                .iter()
+                .any(|p| line.starts_with(p));
+        if is_header {
+            out.push_str(line.trim_end_matches('\n'));
+            out.push_str(tag);
+            out.push('\n');
+            done = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+/// `pano find <file> --lines A..B`: print a numbered source range of one indexed file.
+fn emit_line_range(
+    cli: &Cli,
+    opened: &OpenedRepo,
+    cwd: &Path,
+    raw_path: &str,
+    range: LineRange,
+    max_chars: usize,
+) -> Result<ExitCode, String> {
+    let engine = &opened.engine;
+    let file_path = resolve_indexed_file(engine, &opened.repo_root, cwd, raw_path).ok_or_else(|| {
+        format!("`{raw_path}` is not an indexed file; `--lines` needs a file path from the repository root")
+    })?;
+    let lines = engine
+        .read_source_lines(&file_path, range.start, range.end)
+        .ok_or_else(|| format!("could not read `{file_path}` from disk"))?;
+    let Some(&(last_line, _)) = lines.last() else {
+        let total = engine
+            .read_source_lines(&file_path, 1, u32::MAX)
+            .map_or(0, |all| all.len());
+        return Err(format!(
+            "`{file_path}` has {total} line(s); line {} is past the end",
+            range.start
+        ));
+    };
+
+    if wants_json(cli) {
+        let envelope = PanoEnvelope::new(
+            "find",
+            Some(raw_path.to_string()),
+            opened.repo_root.display().to_string(),
+            engine.snapshot_epoch(),
+            opened.freshness.clone(),
+            json!({
+                "mode": "read",
+                "result": {
+                    "file_path": file_path,
+                    "start_line": range.start,
+                    "end_line": last_line,
+                    "lines": lines,
+                },
+            }),
+        );
+        return Ok(emit_json(&envelope));
+    }
+
+    let mut out = format!("READ: {file_path}:{}-{last_line}\n", range.start);
+    for (idx, (number, text)) in lines.iter().enumerate() {
+        let entry = format!("{number}\t{text}\n");
+        if idx > 0 && out.len() + entry.len() > max_chars {
+            out.push_str(&format!(
+                "... [L{number}-L{last_line} omitted — pano find {file_path} --lines {number}..{last_line}]\n"
+            ));
+            break;
+        }
+        out.push_str(&entry);
+    }
+    crate::write_stdout(&out);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Map a path from the repository root, the working directory, or the filesystem root to its
+/// indexed repo-relative path.
+fn resolve_indexed_file(
+    engine: &QueryEngine,
+    repo_root: &Path,
+    cwd: &Path,
+    raw: &str,
+) -> Option<String> {
+    let direct = raw.trim().trim_start_matches("./");
+    if engine.file_by_path(direct).is_some() {
+        return Some(direct.to_string());
+    }
+    let root = fs::canonicalize(repo_root).ok()?;
+    let full = fs::canonicalize(cwd.join(raw.trim())).ok()?;
+    let rel = full.strip_prefix(&root).ok()?;
+    let rel = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    engine.file_by_path(&rel).is_some().then_some(rel)
 }
 
 // =============================================================================
@@ -335,6 +493,10 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
         None
     };
 
+    let unresolved = simulation
+        .as_ref()
+        .and_then(|sim: &SimulationReport| sim.unresolved_reason.clone());
+
     let report = BlastCliReport {
         target: expr.clone(),
         depth: args.depth,
@@ -353,11 +515,22 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
             opened.freshness,
             report,
         );
-        return Ok(emit_json(&env));
+        let code = emit_json(&env);
+        return Ok(if unresolved.is_some() {
+            ExitCode::from(1)
+        } else {
+            code
+        });
     }
 
-    print_blast_report(&report);
-    Ok(ExitCode::SUCCESS)
+    print_blast_report(
+        &report,
+        engine.is_blast_target_missing(&report.target, &report.blast),
+    );
+    match unresolved {
+        Some(reason) => Err(format!("simulation target not resolved: {reason}")),
+        None => Ok(ExitCode::SUCCESS),
+    }
 }
 
 fn parse_virtual_edit(
@@ -401,7 +574,7 @@ fn parse_virtual_edit(
                     table: target.to_string(),
                     column: col.to_string(),
                 })
-            } else if let Some((table, col)) = target.split_once('.') {
+            } else if let Some((table, col)) = target.rsplit_once('.') {
                 Ok(VirtualEdit::DropColumn {
                     table: table.to_string(),
                     column: col.to_string(),
@@ -426,13 +599,16 @@ fn parse_virtual_edit(
     }
 }
 
-fn print_blast_report(report: &BlastCliReport) {
+fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
     outln!(
         "BLAST: {} (depth {}, {} seed(s))",
         report.target,
         report.depth,
         report.blast.seeds.len()
     );
+    if target_missing {
+        outln!("MISSING: {}", report.target);
+    }
     for s in &report.blast.seeds {
         outln!(
             "  seed: {} ({}) {}:{}",
@@ -489,7 +665,7 @@ fn print_blast_report(report: &BlastCliReport) {
     if let Some(sim) = &report.simulation {
         outln!(
             "SIMULATION ({} us, breaking={}): {}",
-            sim.elapsed_us, sim.is_breaking, sim.summary
+            sim.elapsed_us, sim.breaking_label(), sim.summary
         );
         for bc in sim.broken_callers.iter().take(15) {
             outln!(
@@ -497,7 +673,13 @@ fn print_blast_report(report: &BlastCliReport) {
                 bc.severity, bc.name, bc.file_path, bc.line, bc.reason
             );
         }
-        for dc in sim.drifted_contracts.iter().take(10) {
+        if sim.broken_callers.len() > 15 {
+            outln!(
+                "  ... (+{} more broken; pass --json for all)",
+                sim.broken_callers.len() - 15
+            );
+        }
+        for dc in &sim.drifted_contracts {
             outln!(
                 "  DRIFT [{:?}] {} {} ({}:{}) — {}",
                 dc.severity,
@@ -522,7 +704,7 @@ fn print_blast_report(report: &BlastCliReport) {
         .map(|t| t.affected_tests.as_slice())
         .unwrap_or(report.blast.affected_tests.as_slice());
     if !tests_slice.is_empty() {
-        outln!("TESTS ({}):", tests_slice.len());
+        outln!("TESTS ({}, within depth {}):", tests_slice.len(), report.depth);
         for t in tests_slice.iter().take(15) {
             let tag = match t.evidence {
                 TestEvidence::Observed => "[OBS]",
@@ -602,6 +784,17 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
         return Ok(emit_json(&env));
     }
 
+    let limit = if args.limit == 0 {
+        usize::MAX
+    } else {
+        args.limit
+    };
+    let print_omitted = |total: usize| {
+        if total > limit {
+            outln!("  ... (+{} more; pass --limit 0 for all)", total - limit);
+        }
+    };
+
     if let Some(d) = &report.dead {
         outln!(
             "DEAD CODE: {} candidate(s) (inspected {}, excluded {})",
@@ -609,7 +802,7 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             d.total_symbols_inspected,
             d.exclusion_total
         );
-        for c in d.dead_symbols.iter().take(20) {
+        for c in d.dead_symbols.iter().take(limit) {
             outln!(
                 "  {} ({}) {}:{}",
                 c.qualified_name,
@@ -618,6 +811,7 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
                 c.start_line
             );
         }
+        print_omitted(d.dead_symbols.len());
     }
     if let Some(o) = &report.orphans {
         outln!(
@@ -626,9 +820,10 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             o.total_files_inspected,
             o.root_files_count
         );
-        for f in o.orphans.iter().take(20) {
+        for f in o.orphans.iter().take(limit) {
             outln!("  {} ({} nodes, pkg={})", f.path, f.node_count, f.pkg_name);
         }
+        print_omitted(o.orphans.len());
     }
     if let Some(c) = &report.contracts {
         outln!(
@@ -639,7 +834,7 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             c.drift_count,
             c.undef_count
         );
-        for g in c.groups.iter().take(20) {
+        for g in c.groups.iter().take(limit) {
             outln!(
                 "  [{:?}] {} {} (producers={}, consumers={}, schemas={}, migrations={})",
                 g.status,
@@ -651,12 +846,14 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
                 g.migrations.len()
             );
         }
+        print_omitted(c.groups.len());
     }
     if let Some(cyc) = &report.cycles {
         outln!("IMPORT CYCLES (Tarjan SCC): {}", cyc.len());
-        for c in cyc.iter().take(15) {
+        for c in cyc.iter().take(limit) {
             outln!("  cycle ({} files): {}", c.files.len(), c.files.join(" -> "));
         }
+        print_omitted(cyc.len());
     }
     if let Some(im) = &report.implementations {
         outln!(
@@ -906,18 +1103,32 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
         HashSet::new()
     };
 
+    let mut flow_nids: HashSet<NodeId> = HashSet::new();
     let (selected_nids, boundaries_raw, focus_nid) = if !expr.is_empty() {
         let find_res = engine
             .find(&expr, &FindOptions::default())
             .map_err(|e| e.to_string())?;
-        let focus = find_res.matches.first().map(|m| m.detail.nid);
-        let mut nids: Vec<NodeId> = find_res.matches.iter().map(|m| m.detail.nid).collect();
-        for p in &find_res.flows {
-            for &nid in &p.nodes {
-                if !nids.contains(&nid) {
-                    nids.push(nid);
-                }
+        for w in &find_res.warnings {
+            if w.starts_with(SYNTAX_WARNING_PREFIX) || w.starts_with(NO_PATH_PREFIX) {
+                eprintln!("{w}");
             }
+        }
+        let focus = find_res.matches.first().map(|m| m.detail.nid);
+        // Focus, then whole flow paths, then the other matches: the card budget cuts the tail.
+        let mut nids: Vec<NodeId> = focus.into_iter().collect();
+        for &nid in find_res.flows.iter().flat_map(|p| &p.nodes) {
+            flow_nids.insert(nid);
+            if !nids.contains(&nid) {
+                nids.push(nid);
+            }
+        }
+        for m in &find_res.matches {
+            if !nids.contains(&m.detail.nid) {
+                nids.push(m.detail.nid);
+            }
+        }
+        if nids.is_empty() {
+            return Err(format!("no symbols matched `{expr}`; nothing was rendered"));
         }
         (nids, find_res.dynamic_boundaries, focus)
     } else {
@@ -977,6 +1188,17 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
         });
         nid_to_card.insert(d.nid, card_id);
     }
+    if cards.is_empty() {
+        return Err("the index has no symbols; nothing was rendered".to_string());
+    }
+    if !expr.is_empty() {
+        packages_map.retain(|_, pkg| !pkg.card_ids.is_empty());
+    }
+    let mut flow_card_ids: Vec<String> = flow_nids
+        .iter()
+        .filter_map(|n| nid_to_card.get(n).cloned())
+        .collect();
+    flow_card_ids.sort_unstable();
 
     let mut pills = Vec::new();
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
@@ -1058,7 +1280,10 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
         cards,
         pills,
         boundaries,
-        stats: VizStats::default(),
+        stats: VizStats {
+            flow_card_ids,
+            ..VizStats::default()
+        },
     };
     layout_graph(&mut graph);
 

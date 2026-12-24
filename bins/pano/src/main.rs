@@ -303,6 +303,16 @@ fn main() -> ExitCode {
             Ok(code) => code,
             Err(err) => fail(&cli, "blast", &err),
         },
+        Some(Command::Simulate(args)) => {
+            match commands::run_blast(&cli, &args.to_blast_args()) {
+                Ok(code) => code,
+                Err(err) => fail(&cli, "blast", &err),
+            }
+        }
+        Some(Command::Status) => match run_check(&cli, &CheckArgs::status_only()) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "check", &err),
+        },
         Some(Command::Check(args)) => match run_check(&cli, args) {
             Ok(code) => code,
             Err(err) => fail(&cli, "check", &err),
