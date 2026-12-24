@@ -143,6 +143,28 @@ const FILES: Slots = &[
         ],
     ),
     (
+        "core/src/walk/mod.rs",
+        &[
+            "mod more;\npub struct Walker;\nimpl Walker { fn emit(&self) {} }\nfn is_hoc() {}\n",
+            "mod more;\nfn is_hoc() {}\npub fn deep() { more::deep(); }\n",
+            "mod more;\npub struct Walker;\n",
+        ],
+    ),
+    (
+        "core/src/walk/more.rs",
+        &[
+            "use super::{is_hoc, Walker};\nimpl Walker { pub fn more(&self) { self.emit(); is_hoc(); } }\npub fn deep() {}\n",
+            "use super::is_hoc;\nimpl super::Walker { pub fn emit(&self) { self.more(); } }\n#[cfg(test)]\nmod tests { use super::*; use super::deep; }\n",
+        ],
+    ),
+    (
+        "core/src/zeta.rs",
+        &[
+            "pub struct Walker;\nimpl Walker { pub fn zeta(&self) { self.emit(); self.more(); } fn more(&self) {} }\nfn is_hoc() {}\n",
+            "impl Walker { pub fn zeta(&self) { self.emit(); self.more(); } }\n",
+        ],
+    ),
+    (
         "app/src/main.rs",
         &[
             "use core_lib::engine::Engine;\nfn main() { let engine = Engine::new(); engine.map(); engine.step(); }\nfn other(o: Option<u32>) { o.map(|x| x); shared(); }\n",

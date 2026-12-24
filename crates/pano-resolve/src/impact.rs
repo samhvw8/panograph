@@ -128,7 +128,7 @@ pub(crate) fn affected_files(
         symbols.extend(differing);
     }
 
-    out.extend(q.newly_satisfied_imports(workspace, added)?);
+    out.extend(q.newly_satisfied_imports(workspace, added, &symbols)?);
     let (package_importers, new_anchor) = q.go_package_importers(workspace, added)?;
     if new_anchor {
         out.extend(package_importers.iter().copied());
@@ -560,16 +560,20 @@ impl Queries<'_> {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Files with an unresolved import that now leads to an added file.
+    /// Files with an unresolved import that now leads to an added file, or to a name that a
+    /// changed file gained (`use super::name`).
     fn newly_satisfied_imports(
         &self,
         workspace: &WorkspaceFiles<'_>,
         added: &[(FileId, &ExtractedFile)],
+        symbols: &[Changed],
     ) -> Result<BTreeSet<FileId>> {
         let mut out = BTreeSet::new();
-        if added.is_empty() {
+        if symbols.is_empty() && added.is_empty() {
             return Ok(out);
         }
+        let gained: HashSet<(&str, FileId)> =
+            symbols.iter().map(|s| (s.name.as_str(), s.file)).collect();
         let added: HashSet<FileId> = added.iter().map(|(f, _)| *f).collect();
         let index = PathOnlyIndex::build(
             workspace.repo_root,
@@ -589,14 +593,18 @@ impl Queries<'_> {
             let Some(spec) = tail.strip_prefix("module:") else {
                 continue;
             };
-            let leads_to_added = |spec: &str| {
+            let targets = |spec: &str| {
                 index
                     .resolve_specifier(path, language_name(lang), pkg, spec)
-                    .is_some_and(|targets| targets.iter().any(|t| added.contains(t)))
+                    .unwrap_or_default()
             };
             if !out.contains(&fid)
-                && (leads_to_added(spec)
-                    || split_last_path_symbol(spec).is_some_and(|(prefix, _)| leads_to_added(prefix)))
+                && (targets(spec).iter().any(|t| added.contains(t))
+                    || split_last_path_symbol(spec).is_some_and(|(prefix, name)| {
+                        targets(prefix)
+                            .iter()
+                            .any(|&t| added.contains(&t) || gained.contains(&(name, t)))
+                    }))
             {
                 out.insert(fid);
             }

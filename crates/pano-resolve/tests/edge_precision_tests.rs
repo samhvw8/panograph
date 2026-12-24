@@ -369,6 +369,70 @@ export function a() { const cg = CodeGraph.init(); cg.close(); expect(cg); }
 }
 
 #[test]
+fn split_impl_blocks_belong_to_the_nearest_type_of_that_name() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "Cargo.toml", "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n");
+    write_file(dir.path(), "src/lib.rs", "mod walk;\nmod zeta;\npub fn go() { walk::run(); }\n");
+    // Sorts after `walk/`, so it used to pick up the methods of `walk/more.rs`.
+    write_file(
+        dir.path(),
+        "src/zeta.rs",
+        "pub struct Walker;
+impl Walker {
+    pub fn zeta(&self) { self.more(); self.step(); }
+    fn more(&self) {}
+    fn step(&self) {}
+}
+fn is_hoc() {}
+",
+    );
+    write_file(
+        dir.path(),
+        "src/walk/mod.rs",
+        "mod more;
+pub struct Walker;
+impl Walker { fn step(&self) {} }
+fn is_hoc() {}
+pub fn run() {}
+",
+    );
+    write_file(
+        dir.path(),
+        "src/walk/more.rs",
+        "use super::{is_hoc, Walker};
+impl Walker {
+    pub fn more(&self) { self.step(); is_hoc(); }
+}
+#[cfg(test)]
+mod tests {
+    use super::Walker;
+    use super::*;
+}
+",
+    );
+    let graph = index(dir.path());
+    let callers = |path: &str, name: &str| -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let file = graph.get_node(only_node(&graph, path)).expect("file node").file_id;
+        for nid in graph.all_live_node_ids() {
+            let node = graph.get_node(nid).expect("live node");
+            if node.name == name && node.file_id == file {
+                out.extend(graph.reverse_neighbors(nid).into_iter().filter_map(|e| {
+                    (e.kind == EdgeKind::Calls)
+                        .then(|| graph.get_node(e.peer).expect("caller").qualified_name)
+                }));
+            }
+        }
+        out
+    };
+    assert_eq!(callers("src/zeta.rs", "more"), names(&["Walker::zeta"]));
+    assert_eq!(callers("src/zeta.rs", "step"), names(&["Walker::zeta"]));
+    assert_eq!(callers("src/walk/mod.rs", "step"), names(&["Walker::more"]));
+    assert_eq!(callers("src/walk/mod.rs", "is_hoc"), names(&["Walker::more"]));
+    assert!(callers("src/zeta.rs", "is_hoc").is_empty());
+}
+
+#[test]
 fn built_in_collections_are_not_workspace_classes() {
     let dir = TempDir::new().expect("tempdir");
     write_file(

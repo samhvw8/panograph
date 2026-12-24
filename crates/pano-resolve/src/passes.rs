@@ -1354,35 +1354,55 @@ impl<'a> WorkspaceIndex<'a> {
         // Link `members_by_owner_name` into `members_by_owner` for matching types in the same package.
         // Several files of one package can each declare a private type with the same name
         // (`struct Walker` per language walker), so a member that sits next to its own declaration
-        // of that type never attaches to a namesake in another file.
+        // of that type never attaches to a namesake in another file. A member without one
+        // attaches to the nearest namesake.
+        let types_named = |pkg: PackageId, name: &str| -> Vec<&AllocatedSymbol> {
+            by_pkg_and_name
+                .get(&(pkg, name.to_owned()))
+                .into_iter()
+                .flatten()
+                .filter_map(|n| node_by_id.get(n).copied())
+                .filter(|s| is_type_node_kind(s.kind))
+                .collect()
+        };
         for file in files {
             for sym in &file.nodes {
                 if is_type_node_kind(sym.kind)
                     && let Some(by_member) = members_by_owner_name.get(&sym.name)
                 {
+                    let namesakes = types_named(sym.pkg_id, &sym.name);
+                    let mut owns: HashMap<FileId, bool> = HashMap::new();
+                    let mut is_owner_of = |member_file: FileId| {
+                        *owns.entry(member_file).or_insert_with(|| {
+                            nearest_types(&namesakes, member_file, &path_by_file)
+                                .contains(&sym.nid)
+                        })
+                    };
                     let entry = members_by_owner.entry(sym.nid).or_default();
                     for (mname, nids) in by_member {
                         for &mnid in nids {
                             if let Some(msym) = node_by_id.get(&mnid)
                                 && msym.pkg_id == sym.pkg_id
-                                && (msym.file_id == sym.file_id
-                                    || !by_file_and_name
-                                        .get(&(msym.file_id, sym.name.clone()))
-                                        .is_some_and(|same: &Vec<NodeId>| {
-                                            same.iter().any(|n| {
-                                                node_by_id
-                                                    .get(n)
-                                                    .is_some_and(|s: &&AllocatedSymbol| {
-                                                        is_type_node_kind(s.kind)
-                                                    })
-                                            })
-                                        }))
+                                && is_owner_of(msym.file_id)
                             {
                                 let list = entry.entry(mname.clone()).or_default();
                                 if !list.contains(&mnid) {
                                     list.push(mnid);
                                 }
                             }
+                        }
+                        // The first one wins a lookup: the one next to the type, whatever order
+                        // the files came in.
+                        if let Some(list) = entry.get_mut(mname) {
+                            list.sort_by_key(|n| {
+                                let m = node_by_id.get(n);
+                                let file = m.map(|m| m.file_id);
+                                (
+                                    file != Some(sym.file_id),
+                                    file.and_then(|f| path_by_file.get(&f).copied()),
+                                    m.map(|m| m.start_line),
+                                )
+                            });
                         }
                     }
                 }
@@ -1411,6 +1431,31 @@ impl<'a> WorkspaceIndex<'a> {
             members_by_owner_name,
         }
     }
+}
+
+/// Which of several types with one name the members in `member_file` belong to: the ones declared
+/// in that file, else the ones whose module or directory is nearest.
+fn nearest_types(
+    namesakes: &[&AllocatedSymbol],
+    member_file: FileId,
+    path_by_file: &HashMap<FileId, &str>,
+) -> Vec<NodeId> {
+    let here: Vec<NodeId> =
+        namesakes.iter().filter(|s| s.file_id == member_file).map(|s| s.nid).collect();
+    if !here.is_empty() || namesakes.len() < 2 {
+        return if here.is_empty() { namesakes.iter().map(|s| s.nid).collect() } else { here };
+    }
+    let module_dir = |f: FileId| {
+        path_by_file.get(&f).map_or("", |p| {
+            if p.ends_with(".rs") { rust_module_dir(p) } else { parent_posix_dir(p) }
+        })
+    };
+    let from = module_dir(member_file);
+    let depth = |s: &AllocatedSymbol| {
+        module_dir(s.file_id).split('/').zip(from.split('/')).take_while(|(a, b)| a == b).count()
+    };
+    let nearest = namesakes.iter().map(|s| depth(s)).max();
+    namesakes.iter().filter(|s| Some(depth(s)) == nearest).map(|s| s.nid).collect()
 }
 
 pub(crate) fn register_file_stems(
@@ -1679,7 +1724,7 @@ fn build_import_table(
                 }
                 // Rust `use crate::foo::bar` where `bar` is a symbol inside `foo.rs`.
                 if let Some((mod_prefix, sym_name)) = split_last_path_symbol(&eref.target_name)
-                    && let Some(mod_files) = resolve_import_specifier(idx, file, mod_prefix)
+                    && let Some(mod_files) = resolve_module_prefix(idx, file, mod_prefix, sym_name)
                 {
                     let syms = lookup_exported_with_reexports(
                         idx,
@@ -1699,7 +1744,7 @@ fn build_import_table(
                     }
                 }
             } else if let Some((mod_prefix, sym_name)) = split_last_path_symbol(&eref.target_name)
-                && let Some(mod_files) = resolve_import_specifier(idx, file, mod_prefix)
+                && let Some(mod_files) = resolve_module_prefix(idx, file, mod_prefix, sym_name)
             {
                 for &tfid in &mod_files {
                     if tfid != file.file_id && seen_files.insert(tfid) {
@@ -1812,6 +1857,91 @@ fn lookup_exported_with_reexports(
     found
 }
 
+/// A Rust path that starts at `crate`, `self` or `super`, as the module directory it leads to.
+struct RustPath<'a> {
+    /// Directories that hold the submodules of the module the leading keywords name.
+    bases: Vec<String>,
+    /// Segments after the leading keywords.
+    rest: Vec<&'a str>,
+}
+
+impl<'a> RustPath<'a> {
+    fn parse(spec: &'a str, caller_rel_path: &str, pkg_root: &str) -> Option<Self> {
+        let mut segments = spec.split("::").peekable();
+        let bases = match segments.next()? {
+            "crate" => vec![join_prefix(pkg_root, "src"), pkg_root.to_owned()],
+            first @ ("self" | "super") => {
+                let mut dir = rust_module_dir(caller_rel_path);
+                if first == "super" {
+                    dir = parent_posix_dir(dir);
+                }
+                while segments.next_if_eq(&"super").is_some() {
+                    dir = parent_posix_dir(dir);
+                }
+                vec![dir.to_owned()]
+            }
+            _ => return None,
+        };
+        Some(Self { bases, rest: segments.collect() })
+    }
+
+    /// `super`, `crate`, ...: the path names a module by its position only.
+    fn is_module_only(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    fn candidates(&self) -> Vec<String> {
+        if !self.rest.is_empty() {
+            let rel = self.rest.join("/");
+            return self.bases.iter().map(|b| join_prefix(b, &rel)).collect();
+        }
+        self.bases
+            .iter()
+            .flat_map(|b| {
+                ["mod.rs", "lib.rs", "main.rs"]
+                    .map(|name| join_prefix(b, name))
+                    .into_iter()
+                    .chain([format!("{b}.rs")])
+            })
+            .collect()
+    }
+}
+
+/// Directory of the submodules of a Rust file: `a/b` for both `a/b.rs` and `a/b/mod.rs`.
+fn rust_module_dir(rel_path: &str) -> &str {
+    match rel_path.rsplit_once('/').map_or(rel_path, |(_, base)| base) {
+        "mod.rs" | "lib.rs" | "main.rs" => parent_posix_dir(rel_path),
+        _ => rel_path.strip_suffix(".rs").unwrap_or(rel_path),
+    }
+}
+
+/// Files of the module `prefix` in an import of `prefix::name`.
+fn resolve_module_prefix(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    prefix: &str,
+    name: &str,
+) -> Option<Vec<FileId>> {
+    let path = (file.language == "rust")
+        .then(|| RustPath::parse(prefix, &file.rel_path, package_root_for(idx, file.pkg_id)))
+        .flatten()
+        .filter(RustPath::is_module_only);
+    let Some(path) = path else {
+        return resolve_import_specifier(idx, file, prefix);
+    };
+    // `use super::name` in an inline module of the file that defines `name`.
+    if idx.by_file_and_name.get(&(file.file_id, name.to_owned())).is_some_and(|nids| {
+        nids.iter()
+            .any(|n| idx.node_by_id.get(n).is_some_and(|s| s.kind != NodeKind::Import))
+    }) {
+        return None;
+    }
+    path.candidates()
+        .iter()
+        .find_map(|c| idx.file_by_path.get(c))
+        .map(|&fid| vec![fid])
+}
+
 fn resolve_import_specifier(
     idx: &WorkspaceIndex<'_>,
     caller: &ResolvedFileInput,
@@ -1869,24 +1999,15 @@ fn resolve_import_specifier(
 
     // 3. Rust `crate::`, `self::`, `super::`, or workspace crate imports
     if caller.language == "rust" || spec.contains("::") {
-        if let Some(rest) = spec.strip_prefix("crate::") {
-            let pkg_root = package_root_for(idx, caller.pkg_id);
-            let rel_path = rest.replace("::", "/");
-            for base in [join_prefix(pkg_root, "src"), pkg_root.to_owned()] {
-                let candidate = join_prefix(&base, &rel_path);
-                if let Some(fids) = probe_file_candidates(idx, &candidate) {
-                    return Some(fids);
-                }
-            }
-        } else if let Some(rest) = spec.strip_prefix("self::") {
-            let candidate = join_prefix(caller_dir, &rest.replace("::", "/"));
-            if let Some(fids) = probe_file_candidates(idx, &candidate) {
-                return Some(fids);
-            }
-        } else if let Some(rest) = spec.strip_prefix("super::") {
-            let up = parent_posix_dir(caller_dir);
-            let candidate = join_prefix(up, &rest.replace("::", "/"));
-            if let Some(fids) = probe_file_candidates(idx, &candidate) {
+        if let Some(path) =
+            RustPath::parse(spec, &caller.rel_path, package_root_for(idx, caller.pkg_id))
+        {
+            // A lone `super` also stands for `use super::*` in an inline module, which means
+            // this very file. See `resolve_module_prefix` for `super::name`.
+            if !path.is_module_only()
+                && let Some(fids) =
+                    path.candidates().iter().find_map(|c| probe_file_candidates(idx, c))
+            {
                 return Some(fids);
             }
         } else if let Some((crate_name, rest)) = spec.split_once("::")
@@ -2634,7 +2755,22 @@ pub(crate) fn resolve_pass2(
                 .get(n)
                 .is_some_and(|s| s.file_id == file.file_id)
         });
-        if let Some(member) = in_file.or((same_pkg.len() == 1).then(|| same_pkg[0])) {
+        let in_own_type = || {
+            let namesakes: Vec<&AllocatedSymbol> = idx
+                .by_pkg_and_name
+                .get(&(file.pkg_id, owner.to_owned()))?
+                .iter()
+                .filter_map(|n| idx.node_by_id.get(n).copied())
+                .filter(|s| is_type_node_kind(s.kind) && s.lang_code == file.lang_code)
+                .collect();
+            match nearest_types(&namesakes, file.file_id, &idx.path_by_file)[..] {
+                [own] => lookup_own_member(idx, own, &eref.target_name, from_nid),
+                _ => None,
+            }
+        };
+        if let Some(member) =
+            in_file.or((same_pkg.len() == 1).then(|| same_pkg[0])).or_else(in_own_type)
+        {
             return Some((member, 92, EdgeFlags::NONE));
         }
     }
@@ -4002,23 +4138,8 @@ impl<'a> PathOnlyIndex<'a> {
         }
 
         if caller_language == "rust" || spec.contains("::") {
-            if let Some(rest) = spec.strip_prefix("crate::") {
-                let rel_path = rest.replace("::", "/");
-                for base in [join_prefix(pkg_root, "src"), pkg_root.to_owned()] {
-                    let candidate = join_prefix(&base, &rel_path);
-                    if let Some(fids) = self.probe(&candidate) {
-                        return Some(fids);
-                    }
-                }
-            } else if let Some(rest) = spec.strip_prefix("self::") {
-                let candidate = join_prefix(caller_dir, &rest.replace("::", "/"));
-                if let Some(fids) = self.probe(&candidate) {
-                    return Some(fids);
-                }
-            } else if let Some(rest) = spec.strip_prefix("super::") {
-                let up = parent_posix_dir(caller_dir);
-                let candidate = join_prefix(up, &rest.replace("::", "/"));
-                if let Some(fids) = self.probe(&candidate) {
+            if let Some(path) = RustPath::parse(spec, caller_rel_path, pkg_root) {
+                if let Some(fids) = path.candidates().iter().find_map(|c| self.probe(c)) {
                     return Some(fids);
                 }
             } else if let Some((crate_name, rest)) = spec.split_once("::")
