@@ -626,6 +626,87 @@ fn byte_offset_to_line(content: &str, offset: usize) -> u32 {
 // Test-Impact Analysis (TIA) — Passive [OBS] + Static CSR
 // ============================================================================
 
+/// True for a runnable test: a test function or method, or a test file whose cases are
+/// anonymous callbacks (`it(...)`, `describe(...)`) that belong to the file node.
+///
+/// `NodeDetail::is_test` alone is too wide here. It covers every symbol in a test file, so
+/// fixtures, fakes and builders would be reported as tests to run.
+fn is_test_case(engine: &QueryEngine, detail: &crate::NodeDetail) -> bool {
+    if !detail.is_test {
+        return false;
+    }
+    match detail.kind {
+        NodeKind::Function | NodeKind::Method => {
+            has_test_name(&detail.name) || has_test_marker(engine, detail)
+        }
+        NodeKind::File => is_test_file_name(&detail.file_path),
+        _ => false,
+    }
+}
+
+/// `test_x`, `x_test`, `testX`, `TestX`, `it(...)`, `describe(...)`, `test(...)`.
+fn has_test_name(name: &str) -> bool {
+    if name.ends_with("_test") {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix("test").or_else(|| name.strip_prefix("Test")) {
+        return rest
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_lowercase());
+    }
+    ["it", "describe"].iter().any(|call| {
+        name.strip_prefix(call)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['(', '.']))
+    })
+}
+
+/// True when an attribute or decorator marks the function as a test (`#[test]`,
+/// `#[tokio::test]`, `@Test`, `[Fact]`). `#[cfg(test)]` marks helpers too, so it does not count.
+fn has_test_marker(engine: &QueryEngine, detail: &crate::NodeDetail) -> bool {
+    let is_marker = |raw: &str| {
+        let text = raw
+            .trim()
+            .trim_start_matches(['#', '@', '[', '!'])
+            .to_ascii_lowercase();
+        let name = text.split(['(', ']', ' ', ',']).next().unwrap_or_default();
+        let leaf = name.rsplit([':', '.']).next().unwrap_or_default();
+        matches!(
+            leaf,
+            "test" | "rstest" | "test_case" | "parameterizedtest" | "repeatedtest" | "testmethod"
+                | "testcase" | "fact" | "theory" | "wasm_bindgen_test" | "quickcheck"
+        )
+    };
+    if detail.decorators.iter().any(|d| is_marker(d)) {
+        return true;
+    }
+    // Not every extractor or legacy index stores attributes: read the lines above the symbol.
+    let end = detail.start_line.saturating_sub(1);
+    if end == 0 {
+        return false;
+    }
+    engine
+        .read_source_lines(&detail.file_path, end.saturating_sub(7).max(1), end)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .map(|(_, text)| text.trim())
+        .take_while(|t| t.starts_with(['#', '@', '[']) || t.starts_with("//"))
+        .any(|t| !t.starts_with("//") && is_marker(t))
+}
+
+/// True for file names that test runners collect (`x.test.ts`, `x_spec.rb`, `test_x.py`).
+fn is_test_file_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    stem.starts_with("test_")
+        || [".test", ".spec", "_test", "_spec", "-test", "-spec"]
+            .iter()
+            .any(|suffix| stem.ends_with(suffix))
+        || lower.contains("__tests__/")
+}
+
 /// Compute the minimal affected test set for a set of changed `NodeId`s, combining
 /// passive `[OBS]` runtime/coverage edges and static reverse CSR traversal.
 #[must_use]
@@ -643,7 +724,9 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
             let test_node = if obs.test_nid != 0 {
                 engine.get_node_detail(NodeId(obs.test_nid))
             } else if obs.src_nid != target_nid {
-                engine.get_node_detail(obs.src_nid).filter(|d| d.is_test)
+                engine
+                    .get_node_detail(obs.src_nid)
+                    .filter(|d| is_test_case(engine, d))
             } else {
                 None
             };
@@ -731,7 +814,7 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
                 continue;
             }
             if let Some(detail) = engine.get_node_detail(edge.peer) {
-                if detail.is_test {
+                if is_test_case(engine, &detail) {
                     record_test(
                         &detail,
                         next_dist,
@@ -761,7 +844,7 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
                             continue;
                         }
                         if let Some(detail) = engine.get_node_detail(edge.peer) {
-                            if detail.is_test {
+                            if is_test_case(engine, &detail) {
                                 record_test(
                                     &detail,
                                     next_dist,
@@ -780,6 +863,18 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
     }
 
     let mut affected_tests: Vec<AffectedTest> = by_key.into_values().collect();
+    // A test file stands in for its cases only when no named case in it was reached.
+    let is_file_entry = |t: &AffectedTest| {
+        t.test_nid
+            .and_then(|n| engine.get_node(n))
+            .is_some_and(|r| r.kind == NodeKind::File)
+    };
+    let files_with_named_cases: HashSet<String> = affected_tests
+        .iter()
+        .filter(|t| !is_file_entry(t))
+        .map(|t| t.file_path.clone())
+        .collect();
+    affected_tests.retain(|t| !is_file_entry(t) || !files_with_named_cases.contains(&t.file_path));
     affected_tests.sort_by(|a, b| {
         evidence_rank(a.evidence)
             .cmp(&evidence_rank(b.evidence))
