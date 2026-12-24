@@ -27,7 +27,7 @@ Layer 1 — Grammars, D1 storage & monorepo discovery (100% sync, zero tokio)
 
 Layer 2 — Single-pass extraction & declarative contracts (sync + lazy rayon)
   crates/pano-extract     AST walkers + document extractors emitting FileFacts & literals
-  crates/pano-contracts   6 declarative rule primitives + .panograph/frameworks/*.toml
+  crates/pano-contracts   7 declarative rule primitives (incl. ts_query), 34 packs + .panograph/frameworks/*.toml
 
 Layer 3 — Typed resolution & incremental synthesis (sync + lazy rayon)
   crates/pano-resolve     5-pass typed resolver, Roaring package gating, Salsa cutoff,

@@ -3,10 +3,10 @@ type: Decision
 title: CLI, MCP, Ignore Stack, Version-Lock, and Portable Snapshots
 description: Locks owner decisions D1 through D6, 5-layer BurntSushi ignore precedence, dual stdio/SSE MCP with /v1/* HTTP routes, Version-Lock plus pano migrate, and portable commit-keyed snapshots.
 tags: [decision, cli, mcp, sse, ignore, version-lock, migrate, snapshots, d1-d6]
-keywords: [d1, d2, d3, d4, d5, d6, selector-algebra, panographignore, ignore-fingerprint, stdio, streamable-http, v1, version-envelope, pano-migrate, portable-snapshot, remote, publish]
+keywords: [simulate, status, verbs, d1, d2, d3, d4, d5, d6, selector-algebra, panographignore, ignore-fingerprint, stdio, streamable-http, v1, version-envelope, pano-migrate, portable-snapshot, remote, publish]
 covers: ["crates/pano-workspace/**", "crates/pano-query/**", "crates/pano-mcp/**", "bins/pano/**"]
 status: stable
-generated: { by: process:panograph-bootstrap, at: "2026-12-23T17:04:00Z" }
+generated: { by: process:panograph-v3.5, at: "2026-12-25T00:52:00+07:00" }
 ---
 
 # Context
@@ -19,7 +19,7 @@ Phase 0 locks the user-facing CLI grammar, legacy migration behavior, MCP and re
 
 | ID | Area | Locked Choice |
 |---|---|---|
-| `D1` | CLI Paradigm & Bare `pano` | Hybrid 9 core intent verbs + 1 opt-in `daemon` verb (10 visible + 1 hidden `hook`) sharing one Selector Algebra; bare `pano` opens the 6-view TUI on a TTY and prints compact help on a pipe. |
+| `D1` | CLI Paradigm & Bare `pano` | Hybrid core intent verbs + 1 opt-in `daemon` verb + 1 hidden `hook`, sharing one Selector Algebra. `v3.5` shows 17 verbs: `version`, `find`, `blast`, `simulate`, `check`, `status`, `map`, `viz`, `tui`, `setup`, `index`, `sync`, `migrate`, `config`, `publish`, `mcp`, `daemon`. `simulate` is `blast --sim` and `status` is `check --status` under a shorter name; bare `pano` opens the 6-view TUI on a TTY and prints compact help on a pipe. |
 | `D2` | `.panograph/` vs `.codegraph/` | Always write `.panograph/`; open legacy `.codegraph/codegraph.db` (`v18`) strictly read-only with a 1-line TTY hint until explicit `pano migrate` / `pano index --migrate`. |
 | `D3` | MCP Surface & Prompt Hooks | All 3 orthogonal MCP tools (`pano_query`, `pano_impact`, `pano_audit`) enabled by default over dual transport (`stdio` default + `SSE`/Streamable HTTP), plus `<5 ms` daemonless prompt hooks across 6 harnesses (`--no-hooks` opt-out). |
 | `D4` | TUI & Visual Sync Defaults | Vim-primary keymap (`j/k/h/l`, `/`, `Space`, `y`, `e`, `v`, `g`) with arrow/mouse parity (`keymap = "vim"\|"cua"`), OSC 11 auto-theme (Dark fallback), on-demand `v` inline preview, zero-`tokio` `127.0.0.1:0` HTTP+SSE+POST live sync on `g`. |

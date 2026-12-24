@@ -6,12 +6,14 @@ tags: [architecture, workspace, d1-storage, zero-tokio, mcp]
 keywords: [crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst]
 covers: ["Cargo.toml", "deny.toml", "crates/**", "bins/**", ".github/workflows/release.yml"]
 status: stable
-generated: { by: process:panograph-phase3, at: "2026-12-23T21:53:00Z" }
+generated: { by: process:panograph-v3.5, at: "2026-12-25T00:52:00+07:00" }
 ---
 
 # Overview
 
 Panograph replaces a Node.js/TypeScript runtime, standing daemon, and browser-based viewer with a single static Rust binary (`panograph` package, `pano` executable). Every design choice optimizes for post-ship **infra**, **operational**, and **maintenance** cost rather than build effort.
+
+Framework support is described in [Framework Packs and Dynamic Dispatch](framework-packs.md).
 
 Related decisions:
 - [D1 Storage and Daemon Policy](../decisions/2026-12-23-d1-storage-and-daemon-policy.md)
@@ -27,9 +29,9 @@ The Cargo workspace contains 11 library crates plus the thin binary package `bin
 | 1 | `pano-grammars` | `crates/pano-grammars` | Tree-sitter grammars, patched scanners, `require_signed_char()` build guard. |
 | 1 | `pano-storage` | `crates/pano-storage` | D1 hybrid store: bundled SQLite (`panograph.db`), immutable `mmap` `graph.cg`, `delta.cg`, worktree `overlay.{db,cg}`, `0444`/`0555` RO fallback, `v18` `.codegraph/` RO adapter, migrations, portable `.tar.zst` snapshots. |
 | 1 | `pano-workspace` | `crates/pano-workspace` | Monorepo manifest discovery, 5-layer BurntSushi `ignore` walker, `blake3` `ignore_fingerprint`, `--why-ignored` provenance, `gix` plumbing. |
-| 2 | `pano-extract` | `crates/pano-extract` | Single-pass AST walkers and document extractors emitting `FileFacts` and high-signal literals. |
-| 2 | `pano-contracts` | `crates/pano-contracts` | 6 declarative rule primitives plus `.panograph/frameworks/*.toml` loader and stateful escape hatches. |
-| 3 | `pano-resolve` | `crates/pano-resolve` | 5-pass typed resolver, Roaring package gating, Salsa interface-hash early cutoff, DBSP incremental synthesis. |
+| 2 | `pano-extract` | `crates/pano-extract` | Single-pass AST walkers and document extractors emitting `FileFacts` and high-signal literals. Runs the `ts_query` rules of all packs in the same pass. |
+| 2 | `pano-contracts` | `crates/pano-contracts` | 7 declarative rule primitives (the 7th is `ts_query`), 34 built-in framework packs, the `.panograph/frameworks/*.toml` loader, and stateful escape hatches. |
+| 3 | `pano-resolve` | `crates/pano-resolve` | 5-pass typed resolver, Roaring package gating, Salsa interface-hash early cutoff, DBSP incremental synthesis, 7 dynamic-dispatch synthesizers. |
 | 4 | `pano-query` | `crates/pano-query` | Selector algebra parser, `mmap` CSR traversal, branch guards, Body-First 4-tier knapsack, FTS5+FST hybrid, dead-code, virtual `simulate`, output formatters. |
 | 5 | `pano-viz` | `crates/pano-viz` | Pure-Rust Sugiyama compound port-graph renderer (inline Kitty/iTerm2/Sixel/Braille, `.svg`, offline `.html`, ephemeral `127.0.0.1:0` sync). |
 | 5 | `pano-tui` | `crates/pano-tui` | 6-view synchronous `ratatui` TUI with WCAG AA tokens and Context-Packet Basket. |
@@ -52,6 +54,15 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 3. **Flat `ArchivedSoaRoot` + O(1) `bytecheck`:** Zero recursive pointers or nested `ArchivedVec`. Validate header magic, endian marker, format version, file length, and section counts in O(1); run full `xxh3_128` verification after writes, on bounds anomalies, and under `pano check --health`.
 4. **Clamped CSR Slices:** Guard every CSR slice with `start <= end && end <= col_dst.len()` via `.get()`. Corrupt `.cg` files return `Err(StorageError::CorruptSnapshot)` and fall back to `panograph.db` cleanly.
 5. **`yoke` Lifetime Binding:** Wrap `GraphView` in `Yoke<GraphView<'static>, Arc<Mmap>>` so all zero-copy slices and `fst::Map` views borrow safely from `Arc<Mmap>` with zero hand-rolled self-referential `unsafe`.
+
+# v3.5 Verification Baseline
+
+Measured on macOS arm64 with the release binary built from `5c1e498` (2026-12-25):
+
+- **Gates:** `cargo test --workspace --offline` passes **`612`** tests, clippy reports `0` warnings, `mise run check-zero-tokio` passes `10/10` crates, and no `pano mcp --sse` process stays behind.
+- **130-case 4-arm run:** `3` `PANO+OP WINS`, `14` `PANO WINS`, `111` `TIE`, `2` `705F WINS` (`A01`, `axum-002`), and `0` arm-level regressions against `v3.4`.
+- **Beyond-Benchmark v2:** `15/15` checks pass. On the nine fix checks `B7–B15`, `v3.4` passes `0/9` and `705f0fe1` passes `2/9`.
+- **Limit of these numbers:** gate cases `D5` and `D7` score on counts, so wrong extra output can look like a win. Check the extra rows before you report such a win.
 
 # Phase 3 Chaos Verification & Cross-Platform Release CI
 
