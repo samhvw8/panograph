@@ -18,7 +18,8 @@ use pano_core::{FileId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    ContractGroup, DynamicBoundary, FindResult, FlowPath, ImpactedSymbol, NodeDetail, QueryEngine,
+    ContractGroup, DynamicBoundary, FindResult, FlowPath, ImpactedSymbol, NO_PATH_PREFIX,
+    NodeDetail, QueryEngine, SYNTAX_WARNING_PREFIX,
 };
 use crate::observed::{AffectedTest, TestEvidence};
 
@@ -27,6 +28,19 @@ pub const DEFAULT_MAX_CHARS: usize = 22_000;
 
 /// Line-count threshold above which Tier 1 bodies switch to callsite-sliced hunks.
 pub const CALLSITE_SLICE_THRESHOLD: usize = 120;
+
+/// Highest-ranked matches shown whole past [`CALLSITE_SLICE_THRESHOLD`] when budget allows.
+const TOP_RANK_COUNT: usize = 2;
+/// Line limit for a whole top-ranked body.
+const TOP_RANK_MAX_LINES: usize = 200;
+/// Character limit for a whole top-ranked body.
+const TOP_RANK_MAX_CHARS: usize = 6_500;
+/// Share of Tier 1 the top-ranked bodies may fill before rank 2 is sliced, so that bodies
+/// from other files still fit.
+const TOP_RANK_SHARE_PERCENT: usize = 65;
+
+/// Largest `limit` that MCP `pano_query(mode="read")` serves in one call.
+pub const MCP_READ_MAX_LINES: u32 = 500;
 
 /// Context lines kept above and below each callsite when slicing huge bodies.
 pub const CALLSITE_CONTEXT_LINES: usize = 12;
@@ -88,6 +102,16 @@ impl SeenSession {
     }
 }
 
+/// Which interface the "omitted lines" hint must name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReadHint {
+    /// `pano find <file> --lines <start>..<end>`
+    #[default]
+    Cli,
+    /// `pano_query(query="<file>", mode="read", offset=<start>, limit=<count>)`
+    Mcp,
+}
+
 /// Configuration for [`pack_find_result`].
 #[derive(Debug, Clone)]
 pub struct KnapsackOptions {
@@ -96,6 +120,10 @@ pub struct KnapsackOptions {
     pub tty: TtyStyle,
     pub slice_threshold_lines: usize,
     pub callsite_context_lines: usize,
+    pub read_hint: ReadHint,
+    /// Replace bodies already in the [`SeenSession`] with `@seen` pointers. When false, the
+    /// session only records what this call emits.
+    pub compress_seen: bool,
 }
 
 impl Default for KnapsackOptions {
@@ -109,6 +137,8 @@ impl Default for KnapsackOptions {
             },
             slice_threshold_lines: CALLSITE_SLICE_THRESHOLD,
             callsite_context_lines: CALLSITE_CONTEXT_LINES,
+            read_hint: ReadHint::Cli,
+            compress_seen: true,
         }
     }
 }
@@ -499,7 +529,7 @@ pub fn pack_find_result(
         for (idx, (detail, callsites)) in spine_order.into_iter().enumerate() {
             // Session `@seen` dedup: compress unchanged already-emitted bodies into 1-line pointer!
             if let Some(ref sess) = seen {
-                if sess.epoch == epoch && sess.seen_nids.contains(&detail.nid) {
+                if opts.compress_seen && sess.epoch == epoch && sess.seen_nids.contains(&detail.nid) {
                     let line = render_seen_pointer(
                         engine.repo_root(),
                         &detail,
@@ -517,13 +547,34 @@ pub fn pack_find_result(
                 }
             }
 
-            let (mut rendered_body, mut was_sliced) = render_symbol_body(
-                engine,
-                &detail,
-                &callsites,
-                &legend,
-                opts,
-            );
+            let whole_top_body = if idx < TOP_RANK_COUNT {
+                let allowed = if idx == 0 || total_spine <= TOP_RANK_COUNT {
+                    effective_t1_budget
+                } else {
+                    effective_t1_budget * TOP_RANK_SHARE_PERCENT / 100
+                };
+                let top_opts = KnapsackOptions {
+                    slice_threshold_lines: opts.slice_threshold_lines.max(TOP_RANK_MAX_LINES),
+                    ..opts.clone()
+                };
+                Some(render_symbol_body(engine, &detail, &callsites, &legend, &top_opts)).filter(
+                    |(body, sliced)| {
+                        !sliced
+                            && body.len() <= TOP_RANK_MAX_CHARS
+                            && tier1_buf.len() + body.len() <= allowed
+                    },
+                )
+            } else {
+                None
+            };
+            let single_body_cap = if whole_top_body.is_some() {
+                single_body_cap.max(TOP_RANK_MAX_CHARS)
+            } else {
+                single_body_cap
+            };
+            let (mut rendered_body, mut was_sliced) = whole_top_body.unwrap_or_else(|| {
+                render_symbol_body(engine, &detail, &callsites, &legend, opts)
+            });
             // Prevent one oversized container/class (e.g. a 5,000-line app class) from
             // monopolizing all of Tier 1 and starving the remaining matched targets.
             if rendered_body.len() > single_body_cap {
@@ -910,6 +961,15 @@ fn render_header_and_paths(
     let epoch = engine.snapshot_epoch();
     let ms = (result.elapsed_us as f64) / 1000.0;
     let mut out = String::new();
+    for w in result.warnings.iter().filter(|w| w.starts_with(SYNTAX_WARNING_PREFIX)) {
+        match opts.format {
+            WireFormat::Raw => out.push_str(&format!("```\n{w}\n```\n\n")),
+            WireFormat::Tty if opts.tty.color => {
+                out.push_str(&format!("\x1b[1;33m{w}\x1b[0m\n"));
+            }
+            WireFormat::Tree | WireFormat::Tty => out.push_str(&format!("{w}\n")),
+        }
+    }
 
     match opts.format {
         WireFormat::Tree => {
@@ -967,7 +1027,15 @@ fn render_header_and_paths(
             }
         }
     }
+    for w in result.warnings.iter().filter(|w| w.starts_with(NO_PATH_PREFIX)) {
+        out.push_str(&format!("{w}\n"));
+    }
     out
+}
+
+/// True for warnings that [`render_header_and_paths`] already prints at the top.
+fn is_header_warning(warning: &str) -> bool {
+    warning.starts_with(SYNTAX_WARNING_PREFIX) || warning.starts_with(NO_PATH_PREFIX)
 }
 
 fn render_tier3(
@@ -1050,10 +1118,14 @@ fn render_tier3(
 
     // 3. CONTRACTS: omit `Matched` (linked) contracts already represented in `FLOW:` as
     // cross-tier hops, prioritizing `Drift` warnings ahead of `Orphan`/`Undef`/`Matched`.
+    // `Undef` (a consumer with no indexed definition, such as an env var) is noise here unless
+    // the query asks for contracts.
     if !result.contracts.is_empty() {
+        let show_undef = result.query.contains("contract:");
         let mut ordered: Vec<&ContractGroup> = result
             .contracts
             .iter()
+            .filter(|c| show_undef || c.status != crate::engine::ContractStatus::Undef)
             .filter(|c| {
                 !(c.status == crate::engine::ContractStatus::Matched
                     && contract_shown_in_flows(c, &result.flows))
@@ -1348,6 +1420,7 @@ fn render_symbol_body(
                 callsites,
                 opts.callsite_context_lines,
                 &detail.file_path,
+                opts.read_hint,
             ),
             true,
         )
@@ -1395,6 +1468,7 @@ fn slice_huge_body(
     callsites: &[u32],
     ctx: usize,
     file_path: &str,
+    read_hint: ReadHint,
 ) -> Vec<BodyLine> {
     let total = lines.len();
     let mut keep = vec![false; total];
@@ -1434,8 +1508,19 @@ fn slice_huge_body(
                 i += 1;
             }
             let gap_end_line = lines[i - 1].0;
+            let how = match read_hint {
+                ReadHint::Cli => {
+                    format!("pano find {file_path} --lines {gap_start_line}..{gap_end_line}")
+                }
+                ReadHint::Mcp => {
+                    let count = (gap_end_line - gap_start_line + 1).min(MCP_READ_MAX_LINES);
+                    format!(
+                        "pano_query(query=\"{file_path}\", mode=\"read\", offset={gap_start_line}, limit={count})"
+                    )
+                }
+            };
             out.push(BodyLine::Omitted(format!(
-                "... [L{gap_start_line}-L{gap_end_line} omitted — pano find {file_path} --lines {gap_start_line}..{gap_end_line}]"
+                "... [L{gap_start_line}-L{gap_end_line} omitted — {how}]"
             )));
         }
     }
@@ -1568,7 +1653,7 @@ fn render_tier4(
                 truncated = true;
             }
         }
-        for w in warnings {
+        for w in warnings.iter().filter(|w| !is_header_warning(w)) {
             let line = format!("  {w}\n");
             if out.len() + note_buf.len() + line.len() <= budget {
                 note_buf.push_str(&line);

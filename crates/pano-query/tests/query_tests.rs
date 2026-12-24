@@ -70,7 +70,7 @@ fn build_rich_d1_fixture() -> TestFixture {
 
     // Write real source files on disk so Tier 1 Body-First knapsack reads verbatim bodies!
     let mut huge_fn_lines = String::from("pub fn huge_pipeline(input: &str) -> bool {\n");
-    for i in 2..=150 {
+    for i in 2..=230 {
         if i == 80 {
             huge_fn_lines.push_str("    let ok = issue_jwt(input); // CALLSITE_TARGET\n");
         } else {
@@ -347,7 +347,7 @@ fn build_rich_d1_fixture() -> TestFixture {
 
     let n_jwt = add_node("issue_jwt", 2, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 1, 1, 4, "issue_jwt", "issueJwt", Some("pub fn issue_jwt(user: &str) -> String"), None);
     let n_refresh = add_node("refresh_session", 2, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 5, 5, "refresh_session", "refreshSession", Some("pub fn refresh_session()"), None);
-    let n_huge = add_node("huge_pipeline", 3, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 1, 1, 152, "huge_pipeline", "huge_pipeline", Some("pub fn huge_pipeline(input: &str) -> bool"), None);
+    let n_huge = add_node("huge_pipeline", 3, pkg_auth, NodeKind::Function, NODE_FLAG_EXPORTED, 1, 1, 232, "huge_pipeline", "huge_pipeline", Some("pub fn huge_pipeline(input: &str) -> bool"), None);
 
     let n_route_login = add_node("post_login_route", 4, pkg_api, NodeKind::Route, NODE_FLAG_EXPORTED | NODE_FLAG_ENTRYPOINT, 0, 1, 1, "post_login_route", "POST /v1/login", Some("pub fn post_login_route()"), None);
     let n_client_login = add_node("call_login_client", 4, pkg_api, NodeKind::Function, NODE_FLAG_EXPORTED, 0, 2, 2, "call_login_client", "api::call_login_client", Some("pub fn call_login_client()"), None);
@@ -839,7 +839,7 @@ fn knapsack_enforces_budget_body_first_slicing_formats_and_seen_dedup() {
     let fx = build_rich_d1_fixture();
     let engine = QueryEngine::open(fx.root()).unwrap();
 
-    // Query huge >120-line function + flow spine
+    // Query huge >200-line function + flow spine (rank #1 stays whole up to 200 lines)
     let find_huge = engine
         .find("huge_pipeline issueJwt", &FindOptions::default())
         .unwrap();
@@ -849,7 +849,7 @@ fn knapsack_enforces_budget_body_first_slicing_formats_and_seen_dedup() {
     let out1 = pack_find_result(&engine, &find_huge, &KnapsackOptions::default(), Some(&mut sess));
     assert!(out1.total_chars <= 22_000);
     assert!(out1.bodies_included >= 1, "primary target body must always be included");
-    assert!(out1.bodies_sliced >= 1, "huge >120-line function must be callsite-sliced");
+    assert!(out1.bodies_sliced >= 1, "huge >200-line function must be callsite-sliced");
     assert!(out1.text.contains("PATHS: @1="));
     assert!(out1.text.contains("FLOW:"));
     assert!(out1.text.contains("SRC:"));
