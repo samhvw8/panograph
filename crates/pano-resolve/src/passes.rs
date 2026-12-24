@@ -1908,7 +1908,7 @@ impl<'a> RustPath<'a> {
 }
 
 /// Directory of the submodules of a Rust file: `a/b` for both `a/b.rs` and `a/b/mod.rs`.
-fn rust_module_dir(rel_path: &str) -> &str {
+pub(crate) fn rust_module_dir(rel_path: &str) -> &str {
     match rel_path.rsplit_once('/').map_or(rel_path, |(_, base)| base) {
         "mod.rs" | "lib.rs" | "main.rs" => parent_posix_dir(rel_path),
         _ => rel_path.strip_suffix(".rs").unwrap_or(rel_path),
@@ -2232,6 +2232,32 @@ pub(crate) fn resolve_pass1(
             return Some((target_file_nid, EdgeFlags::NONE));
         }
         return None;
+    }
+
+    // 1a'. Rust path from a module keyword (`super::verify()`, `crate::auth::verify()`)
+    if file.language == "rust"
+        && let Some(recv) = eref.receiver.as_deref()
+        && matches!(recv.split("::").next(), Some("super" | "crate" | "self"))
+        && (recv != "self")
+        && let Some(files) = resolve_module_prefix(idx, file, recv, &eref.target_name)
+    {
+        let free: Vec<NodeId> = files
+            .iter()
+            .filter_map(|&f| idx.by_file_and_name.get(&(f, eref.target_name.clone())))
+            .flatten()
+            .copied()
+            .filter(|n| {
+                idx.node_by_id.get(n).is_some_and(|s| {
+                    owner_name_from_qname(&s.qualified_name, &s.name).is_none()
+                        && !matches!(s.kind, NodeKind::File | NodeKind::Import)
+                })
+            })
+            .collect();
+        if let Some(best) =
+            pick_best_candidate(idx, &free, eref.edge_kind, file.lang_code, from_nid)
+        {
+            return Some((best, EdgeFlags::NONE));
+        }
     }
 
     if let Some(bindings) = bindings {

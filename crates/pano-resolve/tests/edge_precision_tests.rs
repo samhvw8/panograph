@@ -384,6 +384,8 @@ impl Walker {
     fn step(&self) {}
 }
 fn is_hoc() {}
+fn signal() {}
+fn get() {}
 ",
     );
     write_file(
@@ -393,6 +395,8 @@ fn is_hoc() {}
 pub struct Walker;
 impl Walker { fn step(&self) {} }
 fn is_hoc() {}
+fn signal() {}
+fn get() {}
 pub fn run() {}
 ",
     );
@@ -401,7 +405,7 @@ pub fn run() {}
         "src/walk/more.rs",
         "use super::{is_hoc, Walker};
 impl Walker {
-    pub fn more(&self) { self.step(); is_hoc(); }
+    pub fn more(&self) { self.step(); is_hoc(); super::signal(); super::get(); }
 }
 #[cfg(test)]
 mod tests {
@@ -417,10 +421,13 @@ mod tests {
         for nid in graph.all_live_node_ids() {
             let node = graph.get_node(nid).expect("live node");
             if node.name == name && node.file_id == file {
-                out.extend(graph.reverse_neighbors(nid).into_iter().filter_map(|e| {
-                    (e.kind == EdgeKind::Calls)
-                        .then(|| graph.get_node(e.peer).expect("caller").qualified_name)
-                }));
+                out.extend(
+                    graph
+                        .reverse_neighbors(nid)
+                        .into_iter()
+                        .filter(|e| e.kind == EdgeKind::Calls)
+                        .map(|e| graph.get_node(e.peer).expect("caller").qualified_name),
+                );
             }
         }
         out
@@ -428,8 +435,10 @@ mod tests {
     assert_eq!(callers("src/zeta.rs", "more"), names(&["Walker::zeta"]));
     assert_eq!(callers("src/zeta.rs", "step"), names(&["Walker::zeta"]));
     assert_eq!(callers("src/walk/mod.rs", "step"), names(&["Walker::more"]));
-    assert_eq!(callers("src/walk/mod.rs", "is_hoc"), names(&["Walker::more"]));
-    assert!(callers("src/zeta.rs", "is_hoc").is_empty());
+    for name in ["is_hoc", "signal", "get"] {
+        assert_eq!(callers("src/walk/mod.rs", name), names(&["Walker::more"]), "{name}");
+        assert!(callers("src/zeta.rs", name).is_empty(), "{name}");
+    }
 }
 
 #[test]
