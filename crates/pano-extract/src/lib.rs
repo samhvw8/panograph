@@ -738,10 +738,28 @@ fn decode_emit_out(
     }
 
     let file_is_test = is_test_path(rel_path);
+    let rust_test_ranges = if language == "rust" && !file_is_test {
+        find_rust_cfg_test_line_ranges(content)
+    } else {
+        Vec::new()
+    };
+    let rust_lines: Vec<&str> = if language == "rust" && !file_is_test {
+        content.lines().collect()
+    } else {
+        Vec::new()
+    };
     let mut nodes: Vec<ExtractedNode> = Vec::with_capacity(vresult.nodes.len());
     for vnode in &vresult.nodes {
         let kind = NodeKind::from_u8(vnode.kind).unwrap_or(NodeKind::Variable);
-        let is_exported = (vnode.flags & 0b11) == 0b11;
+        let is_exported = (vnode.flags & 0b11) == 0b11
+            || (language == "rust"
+                && (vnode.visibility == 1
+                    || rust_lines
+                        .get(vnode.start_line.saturating_sub(1) as usize)
+                        .is_some_and(|l| {
+                            let t = l.trim_start();
+                            t.starts_with("pub ") || t.starts_with("pub(")
+                        })));
         let decorators: Vec<String> = vnode
             .decorators
             .as_deref()
@@ -753,7 +771,14 @@ fn decode_emit_out(
             })
             .unwrap_or_default();
         let arity = parse_signature_arity(kind, vnode.signature.as_deref());
-        let is_test = file_is_test || is_test_symbol(kind, &vnode.name, &decorators);
+        let is_rust_inline_test = language == "rust"
+            && !file_is_test
+            && (rust_test_ranges
+                .iter()
+                .any(|&(lo, hi)| vnode.start_line >= lo && vnode.start_line <= hi)
+                || has_rust_test_attr_above(&rust_lines, vnode.start_line));
+        let is_test =
+            file_is_test || is_rust_inline_test || is_test_symbol(kind, &vnode.name, &decorators);
         let parent_key = parent_by_child.get(&vnode.id).cloned();
         let metadata_json = build_node_metadata(vnode);
 
@@ -922,6 +947,103 @@ fn is_test_symbol(kind: NodeKind, name: &str, decorators: &[String]) -> bool {
         return true;
     }
     name.starts_with("test_") || (name.starts_with("Test") && name.len() > 4)
+}
+
+/// Find 1-based inclusive `(start_line, end_line)` spans of Rust `#[cfg(test)]` blocks
+/// (such as `#[cfg(test)] mod tests { ... }`) using a lightweight brace-balanced line scan.
+fn find_rust_cfg_test_line_ranges(content: &str) -> Vec<(u32, u32)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut ranges = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let compact: String = lines[i].chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("#[cfg(test)]") || compact.contains("#[cfg(all(test,") {
+            let start_line = (i + 1) as u32;
+            let mut j = i;
+            let mut depth = 0i32;
+            let mut saw_open = false;
+            while j < lines.len() {
+                let code_part = lines[j].split("//").next().unwrap_or("");
+                let mut in_str = false;
+                let mut prev_esc = false;
+                for ch in code_part.chars() {
+                    if in_str {
+                        if prev_esc {
+                            prev_esc = false;
+                        } else if ch == '\\' {
+                            prev_esc = true;
+                        } else if ch == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match ch {
+                        '"' => in_str = true,
+                        '{' => {
+                            depth += 1;
+                            saw_open = true;
+                        }
+                        '}' => {
+                            depth -= 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if saw_open && depth <= 0 {
+                    ranges.push((start_line, (j + 1) as u32));
+                    i = j + 1;
+                    break;
+                }
+                // Single-line item without braces (e.g. `#[cfg(test)] mod tests;`)
+                if !saw_open && j > i && code_part.trim().ends_with(';') {
+                    ranges.push((start_line, (j + 1) as u32));
+                    i = j + 1;
+                    break;
+                }
+                j += 1;
+            }
+            if j >= lines.len() {
+                if saw_open {
+                    ranges.push((start_line, lines.len() as u32));
+                }
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+/// True when the Rust item at 1-based `start_line` is immediately preceded by a test attribute
+/// such as `#[test]`, `#[tokio::test]`, `#[crate::test]`, `#[async_std::test]`, or `#[rstest]`.
+fn has_rust_test_attr_above(lines: &[&str], start_line: u32) -> bool {
+    if start_line <= 1 || lines.is_empty() {
+        return false;
+    }
+    let idx = (start_line as usize).saturating_sub(2).min(lines.len() - 1);
+    let lo = idx.saturating_sub(4);
+    for l in lines[lo..=idx].iter().rev() {
+        let trimmed = l.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        if trimmed.starts_with("#[") {
+            let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact == "#[test]"
+                || compact.starts_with("#[test(")
+                || compact.contains("::test]")
+                || compact.contains("::test(")
+                || compact.starts_with("#[rstest")
+                || compact.starts_with("#[cfg(test)]")
+            {
+                return true;
+            }
+            continue;
+        }
+        break;
+    }
+    false
 }
 
 fn build_node_metadata(vnode: &doc::values::VNode) -> Option<String> {

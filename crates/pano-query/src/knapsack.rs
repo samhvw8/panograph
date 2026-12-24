@@ -460,11 +460,15 @@ pub fn pack_find_result(
             .collect();
         let nb_nids: HashSet<NodeId> = result.neighbors.iter().map(|n| n.nid).collect();
         let mut per_file_lists: Vec<Vec<NodeDetail>> = Vec::with_capacity(seen_files.len());
-        let per_file_defs_cap = if seen_files.len() <= 2 { 48 } else { 28 };
+        let per_file_defs_cap = if seen_files.len() <= 2 { 48 } else { 32 };
         for fid in seen_files {
-            // Rank definitions in each matched file: types/traits/aliases first, then
-            // functions/methods (query-matching, exported, then centrality), and also preserve
-            // top struct/class fields (up to 6) so key fields aren't starved by methods.
+            let is_go_file = engine
+                .file_entry(fid)
+                .is_some_and(|f| f.path.ends_with(".go"));
+            // Rank definitions in each matched file: public/exported before private,
+            // query-matching (name or docstring) first, active types & functions before
+            // zero-centrality helper classes, then inbound centrality. Preserve up to 6
+            // struct/class fields so key fields aren't starved by methods.
             let mut defs: Vec<(u8, u8, u8, usize, u32, NodeId)> = Vec::new();
             let mut fields: Vec<(u8, usize, u32, NodeId)> = Vec::new();
             for nid in engine.nodes_in_file_fast(fid, 400) {
@@ -489,11 +493,29 @@ pub fn pack_find_result(
                     && crate::rank_signals::split_identifier_words_ordered(&rec.name)
                         .iter()
                         .any(|w| query_words.contains(&crate::rank_signals::light_stem(w)));
-                let not_exported = u8::from(
-                    (rec.flags & pano_storage::cg_format::NODE_FLAG_EXPORTED) == 0
-                        && !rec.name.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
-                );
+                let doc_matches_q = !name_matches_q
+                    && !query_words.is_empty()
+                    && engine
+                        .get_node_detail(nid)
+                        .and_then(|d| d.docstring)
+                        .is_some_and(|doc| {
+                            doc.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                                .filter(|w| w.len() >= 3)
+                                .any(|w| query_words.contains(&crate::rank_signals::light_stem(w)))
+                        });
+                let is_private = rec.name.starts_with('_')
+                    || (is_go_file
+                        && (rec.flags & pano_storage::cg_format::NODE_FLAG_EXPORTED) == 0
+                        && !rec.name.chars().next().is_some_and(|c| c.is_ascii_uppercase()));
+                let not_exported = u8::from(is_private);
                 let in_deg = engine.reverse_neighbors(nid).len();
+                let q_tier = if name_matches_q {
+                    0u8
+                } else if doc_matches_q {
+                    1u8
+                } else {
+                    2u8
+                };
                 match rec.kind {
                     pano_core::NodeKind::Class
                     | pano_core::NodeKind::Struct
@@ -502,10 +524,13 @@ pub fn pack_find_result(
                     | pano_core::NodeKind::Protocol
                     | pano_core::NodeKind::TypeAlias
                     | pano_core::NodeKind::Enum => {
+                        // Active types (referenced or query-matching) lead; zero-caller
+                        // auxiliary/exception classes trail behind module functions.
+                        let kind_tier = if in_deg > 0 || name_matches_q { 0u8 } else { 2u8 };
                         defs.push((
-                            0u8,
-                            u8::from(!name_matches_q),
                             not_exported,
+                            q_tier,
+                            kind_tier,
                             usize::MAX - in_deg,
                             rec.start_line,
                             nid,
@@ -513,9 +538,9 @@ pub fn pack_find_result(
                     }
                     pano_core::NodeKind::Function | pano_core::NodeKind::Method => {
                         defs.push((
-                            1u8,
-                            u8::from(!name_matches_q),
                             not_exported,
+                            q_tier,
+                            1u8,
                             usize::MAX - in_deg,
                             rec.start_line,
                             nid,
@@ -552,13 +577,18 @@ pub fn pack_find_result(
                 per_file_lists.push(list);
             }
         }
-        // Round-robin across the top matched files (3 items per file per pass) so every
-        // matched module gets outline coverage before any single file consumes Tier 2.
+        // Relevance-weighted round-robin across top matched files: the primary matched module
+        // gets deeper coverage (6 items/pass), the runner-up 4, and secondary files 2.
         let mut cursors = vec![0usize; per_file_lists.len()];
         loop {
             let mut progressed = false;
             for (fi, list) in per_file_lists.iter().enumerate() {
-                let end = (cursors[fi] + 3).min(list.len());
+                let step = match fi {
+                    0 => 6,
+                    1 => 4,
+                    _ => 2,
+                };
+                let end = (cursors[fi] + step).min(list.len());
                 if cursors[fi] < end {
                     for det in &list[cursors[fi]..end] {
                         file_outline_items.push(det.clone());
@@ -993,14 +1023,41 @@ fn render_symbol_body(
     legend: &PathLegend,
     opts: &KnapsackOptions,
 ) -> (String, bool) {
+    // Include up to 14 contiguous leading doc-comment lines directly above the symbol so
+    // contract notes matched by `nodes_fts` / docstrings stay visible alongside the signature.
+    let effective_start = if detail.start_line > 1 {
+        let probe_lo = detail.start_line.saturating_sub(14).max(1);
+        let probe_hi = detail.start_line - 1;
+        let above = engine
+            .read_source_lines(&detail.file_path, probe_lo, probe_hi)
+            .unwrap_or_default();
+        let mut doc_start = detail.start_line;
+        for (ln, txt) in above.iter().rev() {
+            let t = txt.trim();
+            let is_doc_line = t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || t.ends_with("*/")
+                || t.starts_with('#');
+            if is_doc_line {
+                doc_start = *ln;
+            } else {
+                break;
+            }
+        }
+        doc_start
+    } else {
+        detail.start_line
+    };
+
     let lines = engine
-        .read_source_lines(&detail.file_path, detail.start_line, detail.end_line)
+        .read_source_lines(&detail.file_path, effective_start, detail.end_line)
         .unwrap_or_default();
 
     let loc = format_span_loc(
         engine.repo_root(),
         &detail.file_path,
-        detail.start_line,
+        effective_start,
         detail.end_line,
         legend,
         opts,

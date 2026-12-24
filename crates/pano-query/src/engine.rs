@@ -2425,23 +2425,28 @@ impl QueryEngine {
             "test", "tests", "ext", "code", "project",
         ];
         let mut out = HashSet::new();
-        let mut add = |raw: &str| {
+        let mut add_words = |raw: &str, split_subwords: bool| {
             let low = raw.to_ascii_lowercase();
             let compact: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
             if compact.len() >= 3 && !GENERIC.contains(&compact.as_str()) {
                 out.insert(compact);
             }
-            for w in split_identifier_words_ordered(raw) {
-                if w.len() >= 3 && !GENERIC.contains(&w.as_str()) {
-                    out.insert(w);
+            if split_subwords {
+                for w in split_identifier_words_ordered(raw) {
+                    if w.len() >= 3 && !GENERIC.contains(&w.as_str()) {
+                        out.insert(w);
+                    }
                 }
             }
         };
         if let Some(name) = self.repo_root.file_name().and_then(|s| s.to_str()) {
-            add(name);
+            add_words(name, true);
         }
+        // Only register the full compact package name (not sub-words like `connect` in
+        // `talotrace-connect` or `extra` in `axum-extra`) so subcommand/component nouns
+        // are never blacklisted as project-wide noise tokens.
         for pkg in self.packages.values() {
-            add(&pkg.name);
+            add_words(&pkg.name, false);
         }
         out
     }
@@ -3067,7 +3072,8 @@ impl QueryEngine {
                     opts,
                 );
             }
-        } else if let Some((scope_expr, tokens)) = expr.as_scoped_bag() {
+        } else if let Some((scope_expr, raw_tokens)) = expr.as_scoped_bag() {
+            let tokens = crate::selector::filter_bag_stopwords(&raw_tokens);
             // Compound scope SQL pushdown: handle `file:<p>*`, `file:<p>* & ~test:`,
             // `~test: & file:<p>*`, `~test:`, `~test: & ~file:...`, and `(file:a | file:b) & ~test:`
             // directly without a slow full-monorepo universe bitmap scan.
@@ -3518,10 +3524,11 @@ impl QueryEngine {
             }
         }
 
-        // Stage B: NL fallback — when pairwise raw-token flow found 0 paths, search short
-        // <=3-hop call paths among the top 10 distinct ranked definition symbols.
+        // Stage B: NL fallback — when pairwise raw-token flow found 0 paths, first scan direct
+        // 1-hop traversable edges among all top 25 ranked definitions (O(25) neighbor lookups),
+        // then search short <=3-hop call paths among the top 12 distinct ranked definitions.
         if flows.is_empty() && ranked.len() >= 2 {
-            let top_defs: Vec<NodeId> = ranked
+            let all_defs: Vec<NodeId> = ranked
                 .iter()
                 .filter(|m| {
                     is_definition_kind(m.detail.kind)
@@ -3535,9 +3542,42 @@ impl QueryEngine {
                         && (include_tests || !m.detail.is_test)
                 })
                 .map(|m| m.detail.nid)
-                .take(10)
+                .take(25)
                 .collect();
-            if top_defs.len() >= 2 {
+            let all_def_set: HashSet<NodeId> = all_defs.iter().copied().collect();
+            let direct_opts = FlowOptions {
+                max_hops: 1,
+                max_paths: 2,
+                max_unnamed_bridges: Some(0),
+                include_observed: true,
+                include_cross_tier: true,
+                slice_budget: Duration::from_millis(5),
+            };
+            'direct: for &src in &all_defs {
+                if !node_in_scope(src) {
+                    continue;
+                }
+                for edge in self.forward_neighbors(src) {
+                    if edge.peer == src
+                        || !all_def_set.contains(&edge.peer)
+                        || !is_flow_traversable_edge(&edge, &direct_opts)
+                        || !node_in_scope(edge.peer)
+                    {
+                        continue;
+                    }
+                    let trace = vec![(src, None), (edge.peer, Some(edge))];
+                    if let Some(fp) = self.materialize_flow_path(&trace, 0)
+                        && flow_seen.insert(fp.nodes.clone())
+                    {
+                        flows.push(fp);
+                        if flows.len() >= 2 {
+                            break 'direct;
+                        }
+                    }
+                }
+            }
+            let top_defs: Vec<NodeId> = all_defs.into_iter().take(12).collect();
+            if flows.is_empty() && top_defs.len() >= 2 {
                 let short_opts = FlowOptions {
                     max_hops: 3,
                     max_paths: 2,
@@ -3909,9 +3949,22 @@ impl QueryEngine {
             let compact: String = low.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
             project_tokens.contains(&low) || project_tokens.contains(&compact)
         };
+        let is_pure_proj_tok = |t: &str| -> bool {
+            if !is_proj_tok(t) {
+                return false;
+            }
+            // Only hyphenated/underscored compound names (`talotrace-connect`, `mytool_cli`)
+            // carry a non-project subcommand word; single PascalCase/plain tokens like
+            // `FastAPI` or `termctl` that equal the repo name are pure project tokens.
+            if !t.contains('-') && !t.contains('_') {
+                return true;
+            }
+            let ws = split_identifier_words_ordered(t);
+            ws.len() <= 1 || !ws.iter().any(|w| w.len() >= 3 && !is_proj_tok(w))
+        };
         let non_proj_count = tokens
             .iter()
-            .filter(|t| !is_proj_tok(t) && !is_file_like_token(t))
+            .filter(|t| !is_pure_proj_tok(t) && !is_file_like_token(t))
             .count();
 
         let pascal_tokens: Vec<String> = tokens
@@ -3925,6 +3978,9 @@ impl QueryEngine {
             base_score: i32,
             /// Distinct `(tok_idx, per_token_best_score)` matched by this candidate.
             matched_tokens: Vec<(usize, i32)>,
+            /// Query tokens matched directly on this symbol's own name/qualified name
+            /// (distinct from file-path or body-BM25 credits).
+            symbol_matched_tokens: HashSet<usize>,
             reasons: Vec<String>,
             matched_lines: Vec<u32>,
         }
@@ -3990,6 +4046,25 @@ impl QueryEngine {
             // 1. Exact symbol name match (+120)
             for nid in self.lookup_exact_only(&lower) {
                 record_tok(&mut tok_best, nid, 120, "exact");
+            }
+            // 1b. Morphological singular / stem exact match (`layers` -> `layer`, `routes` -> `route`,
+            // `dialogs` -> `dialog`, `extraction` -> `extract`)
+            let tok_singular = crate::rank_signals::depluralize(&lower);
+            let tok_stem = light_stem(&lower);
+            if !file_like && !is_identifier_shaped_token(tok) {
+                if let Some(ref sing) = tok_singular {
+                    for nid in self.lookup_exact_only(sing) {
+                        record_tok(&mut tok_best, nid, 105, "stem-exact");
+                    }
+                }
+                if tok_stem.len() >= 3
+                    && tok_stem != lower
+                    && tok_singular.as_deref() != Some(tok_stem.as_str())
+                {
+                    for nid in self.lookup_exact_only(&tok_stem) {
+                        record_tok(&mut tok_best, nid, 100, "stem-exact");
+                    }
+                }
             }
 
             // 2. Exact qualified `Class.method` or `Mod::sym` direct match (+115)
@@ -4093,6 +4168,21 @@ impl QueryEngine {
             if words.len() <= 1 {
                 for nid in self.lookup_segment_only(&lower).into_iter().take(300) {
                     record_tok(&mut tok_best, nid, 55, "segment");
+                }
+                if !file_like && !is_identifier_shaped_token(tok) {
+                    if let Some(ref sing) = tok_singular {
+                        for nid in self.lookup_segment_only(sing).into_iter().take(250) {
+                            record_tok(&mut tok_best, nid, 50, "stem-segment");
+                        }
+                    }
+                    if tok_stem.len() >= 3
+                        && tok_stem != lower
+                        && tok_singular.as_deref() != Some(tok_stem.as_str())
+                    {
+                        for nid in self.lookup_segment_only(&tok_stem).into_iter().take(250) {
+                            record_tok(&mut tok_best, nid, 48, "stem-segment");
+                        }
+                    }
                 }
             } else {
                 for variant in [&lower, &compact] {
@@ -4309,6 +4399,21 @@ impl QueryEngine {
                 let acc = cand_map.entry(nid).or_default();
                 acc.base_score += pts;
                 acc.matched_tokens.push((tok_idx, pts));
+                if !(non_proj_count >= 2 && is_pure_proj_tok(tok))
+                    && matches!(
+                        tag,
+                        "exact"
+                            | "stem-exact"
+                            | "qualified"
+                            | "cross-case"
+                            | "compound-subword"
+                            | "segment"
+                            | "segment-all"
+                            | "stem-segment"
+                    )
+                {
+                    acc.symbol_matched_tokens.insert(tok_idx);
+                }
                 acc.reasons.push(format!("{tag}:{tok}"));
             }
         }
@@ -4345,6 +4450,7 @@ impl QueryEngine {
                         let acc = cand_map.entry(nid).or_default();
                         for ti in start..start + n {
                             acc.credit(ti, 110);
+                            acc.symbol_matched_tokens.insert(ti);
                         }
                         acc.reasons.push(format!("phrase:{snake}"));
                     }
@@ -4360,7 +4466,13 @@ impl QueryEngine {
         let path_tok: Vec<Vec<(String, String)>> = tokens
             .iter()
             .map(|t| {
-                if is_file_like_token(t) || t.starts_with('/') || t.len() < 3 {
+                if is_file_like_token(t)
+                    || t.starts_with('/')
+                    || t.len() < 2
+                    || (t.len() == 2
+                        && (crate::selector::is_nl_stopword(t)
+                            || !t.bytes().all(|b| b.is_ascii_alphanumeric())))
+                {
                     return Vec::new();
                 }
                 let words = split_identifier_words_ordered(t);
@@ -4448,7 +4560,7 @@ impl QueryEngine {
                     .get(&fid)
                     .map(|p| p.stem_raw.clone())
                     .unwrap_or_default();
-                let mut principals: Vec<(bool, u32, NodeId)> = Vec::new();
+                let mut principals: Vec<(bool, bool, u32, NodeId)> = Vec::new();
                 for nid in self.nodes_in_file_fast(fid, 400) {
                     let Some(rec) = self.get_node(nid) else {
                         continue;
@@ -4465,11 +4577,11 @@ impl QueryEngine {
                     {
                         continue;
                     }
-                    principals.push((!head, rec.start_line, nid));
+                    principals.push((!head, !is_container_kind(rec.kind), rec.start_line, nid));
                 }
-                // Module heads first, then definitions in source order.
+                // Module heads first, then container types/traits, then definitions in source order.
                 principals.sort_unstable();
-                for (_, _, nid) in principals.into_iter().take(12) {
+                for (_, _, _, nid) in principals.into_iter().take(12) {
                     cand_map.entry(nid).or_default();
                 }
             }
@@ -4601,13 +4713,19 @@ impl QueryEngine {
                     file_prior.insert(fid, top_weight - (rank as i32 * top_weight / 40));
                 }
                 for (rank_idx, &fid) in ranked_files.iter().take(8).enumerate() {
+                    let allow_topfile_seed = rank_idx < 3
+                        || (rank_idx < 6
+                            && path_hits
+                                .get(&fid)
+                                .is_some_and(|v| v.iter().any(|(_, m)| *m >= PathMatch::BasenameWord)));
                     let mut seeded = 0usize;
                     let mut top_defs: Vec<(bool, u32, NodeId)> = Vec::new();
                     for nid in self.nodes_in_file_fast(fid, 400) {
                         let Some(rec) = self.get_node(nid) else {
                             continue;
                         };
-                        if !is_definition_kind(rec.kind)
+                        if !(is_definition_kind(rec.kind)
+                            || (allow_topfile_seed && rec.kind == NodeKind::Constant))
                             || (!include_tests && is_inline_test_symbol(&rec.qualified_name))
                         {
                             continue;
@@ -4632,7 +4750,7 @@ impl QueryEngine {
                             if seeded >= 8 {
                                 break;
                             }
-                        } else if rank_idx < 3
+                        } else if allow_topfile_seed
                             && !matches!(rec.kind, NodeKind::Route)
                             && !rec.name.starts_with('_')
                         {
@@ -4640,13 +4758,13 @@ impl QueryEngine {
                             top_defs.push((!exp, rec.start_line, nid));
                         }
                     }
-                    // For top-3 body-BM25 files where concepts live in comments/bodies,
+                    // For top body-BM25 files where concepts live in comments/bodies,
                     // also seed up to 4 principal definitions so key symbols surface.
-                    if rank_idx < 3 && seeded < 4 && !top_defs.is_empty() {
+                    if allow_topfile_seed && seeded < 4 && !top_defs.is_empty() {
                         top_defs.sort_unstable();
                         for (_, _, nid) in top_defs.into_iter().take(4) {
                             let acc = cand_map.entry(nid).or_default();
-                            acc.base_score += 24 - (rank_idx as i32 * 4);
+                            acc.base_score += (24 - (rank_idx as i32 * 3)).max(12);
                             acc.reasons.push("body-bm25-topfile".to_string());
                         }
                     }
@@ -4910,8 +5028,15 @@ impl QueryEngine {
             let mut reasons = acc.reasons;
 
             // Multi-token co-occurrence boost (+40 per additional distinct matched token).
-            // Weak credits (directory-only path hits) do not count as coverage.
-            let distinct_toks = acc.matched_tokens.iter().filter(|(_, p)| *p >= 20).count();
+            // Weak credits (directory-only path hits) and pure project-name tokens on
+            // conceptual queries (`non_proj_count >= 2`) do not count as concept coverage.
+            let distinct_toks = acc
+                .matched_tokens
+                .iter()
+                .filter(|&&(ti, p)| {
+                    p >= 20 && !(non_proj_count >= 2 && is_pure_proj_tok(tokens[ti]))
+                })
+                .count();
             if distinct_toks > 1 {
                 score += 40.0 * ((distinct_toks - 1) as f64);
                 reasons.push(format!("co-occur:{distinct_toks}"));
@@ -4924,15 +5049,26 @@ impl QueryEngine {
             }
 
             // Exact / case-sensitive / cross-case name precision bonus.
-            // On multi-word queries, dampen generic high-DF exact matches (`start`, `keys`, `get`,
-            // `open`) so a common method in an unrelated file doesn't outscore a high-IDF stem+symbol
-            // match (e.g. `embeddedMCPStart` in `cmd/gortex/mcp.go` vs `healthBroadcaster::start`).
+            // On multi-word queries, dampen generic high-DF plain-word exact matches (`start`,
+            // `keys`, `get`, `open`) so a common helper in an unrelated file doesn't outscore
+            // a high-IDF stem+symbol match (`embeddedMCPStart` in `cmd/gortex/mcp.go`).
+            // Conversely, an exact case-sensitive definition match on an identifier-shaped query
+            // token (`AppContext` in `AppContext globals`) is never treated as a generic word
+            // and decisively outweighs a compound-prefix + secondary-filename match.
             let mut exact_name_hit = false;
             for (ti, (raw_tok, tl, snake, compact)) in tok_forms.iter().enumerate() {
-                let is_generic_df = tokens.len() >= 2 && tok_candidate_df[ti] >= 12;
+                let is_ident_tok = is_identifier_shaped_token(raw_tok)
+                    && !(non_proj_count >= 2 && is_pure_proj_tok(raw_tok));
+                let is_generic_df =
+                    tokens.len() >= 2 && !is_ident_tok && tok_candidate_df[ti] >= 12;
                 let generic_df_scale = if is_generic_df { 0.5 } else { 1.0 };
+                let is_ident_exact_target = is_ident_tok && is_definition_kind(rec.kind);
                 let matched_here = if rec.name == *raw_tok {
-                    score += 35.0 * generic_df_scale;
+                    score += if is_ident_exact_target {
+                        95.0
+                    } else {
+                        35.0 * generic_df_scale
+                    };
                     true
                 } else if name_low == *tl {
                     score += 22.0 * generic_df_scale;
@@ -4951,22 +5087,43 @@ impl QueryEngine {
                 if matched_here {
                     exact_name_hit = true;
                     if is_generic_df {
-                        score -= 24.0;
+                        score -= if is_exported { 24.0 } else { 38.0 };
                     }
                 }
             }
 
             // Stem+symbol synergy: a file whose exact basename stem matches a query word
-            // (`mcp.go`, `savings.go`) AND whose symbol also matches another query word
-            // (`embeddedMCPStart`, `renderSavings`) is a strong primary entrypoint.
-            if tokens.len() >= 2
-                && distinct_toks >= 2
-                && path_hits
-                    .get(&rec.file_id)
-                    .is_some_and(|v| v.iter().any(|(_, m)| *m == PathMatch::Stem))
-            {
-                score += 24.0;
-                reasons.push("stem-symbol-synergy".to_string());
+            // (`mcp.go`, `savings.go`) AND whose symbol name itself matches a *different* query
+            // word (`embeddedMCPStart`, `renderSavings`) is a strong primary entrypoint.
+            if tokens.len() >= 2 {
+                if let Some(pv) = path_hits.get(&rec.file_id) {
+                    let has_stem_with_other_sym = pv.iter().any(|&(ti_stem, m)| {
+                        m == PathMatch::Stem
+                            && acc
+                                .symbol_matched_tokens
+                                .iter()
+                                .any(|&ti_sym| ti_sym != ti_stem)
+                    });
+                    if has_stem_with_other_sym {
+                        score += 24.0;
+                        reasons.push("stem-symbol-synergy".to_string());
+                    }
+                    // Name+stem alignment: symbol name and file basename stem corroborate the
+                    // same query token (`embeddedMCPStart` in `mcp.go`, `Graph` in `graph.go`).
+                    let has_name_stem_align = pv.iter().any(|&(ti_stem, m)| {
+                        m == PathMatch::Stem && acc.symbol_matched_tokens.contains(&ti_stem)
+                    });
+                    if has_name_stem_align {
+                        score += 18.0;
+                        reasons.push("name-stem-align".to_string());
+                    }
+                }
+                // Multi-token symbol name: a single identifier directly names 2+ query concepts
+                // (`embeddedMCPStart`, `MCPServer`, `OAuth2PasswordBearer`, `FormatCommentResult`).
+                if acc.symbol_matched_tokens.len() >= 2 {
+                    score += 28.0;
+                    reasons.push("multi-tok-name".to_string());
+                }
             }
 
             // Private/internal leading-underscore filename demotion (`_api.py`, `_asgi.py`),
@@ -5091,7 +5248,7 @@ impl QueryEngine {
                     }
                 }
                 if same_tok_dir_and_stem && is_def && !is_test && !is_non_core {
-                    score += 32.0;
+                    score += if is_head { 56.0 } else { 44.0 };
                     reasons.push("canonical-pkg-file".to_string());
                 }
             }
@@ -5361,7 +5518,10 @@ impl QueryEngine {
                     .or_insert((pts, tag));
             };
 
-            for &(seed_nid, seed_fid, seed_kind, seed_score) in &seeds {
+            let mut base_containers: Vec<(NodeId, i32)> = Vec::new();
+            for (seed_idx, &(seed_nid, seed_fid, seed_kind, seed_score)) in
+                seeds.iter().enumerate()
+            {
                 // 1. Direct 1-hop callees & type relations
                 for edge in self.forward_neighbors(seed_nid) {
                     if !matches!(
@@ -5376,6 +5536,13 @@ impl QueryEngine {
                     }
                     let base = (seed_score * 50 / 100).min(max_expanded_score);
                     add_exp(edge.peer, base, "1hop-callee");
+                    if seed_idx < 4
+                        && is_container_kind(seed_kind)
+                        && matches!(edge.kind, EdgeKind::Extends | EdgeKind::Implements)
+                        && !base_containers.iter().any(|(b, _)| *b == edge.peer)
+                    {
+                        base_containers.push((edge.peer, seed_score));
+                    }
                 }
                 // 1b. High-relevance 1-hop callers/implementors (e.g. `Binding` <- `ShouldBind`,
                 // `Layer` <- `route_layer`, `FromRequest` <- `Handler`) and exported subtypes of a
@@ -5475,6 +5642,84 @@ impl QueryEngine {
                 }
             }
 
+            // 4. Bounded 2-hop inheritance/trait sibling expansion: when a top container seed
+            // extends/implements an in-repo base class/trait `B` (`OAuth2 -> SecurityBase`),
+            // surface `B`'s other exported subtypes (`HTTPBase`) and their concrete subtypes
+            // (`HTTPBearer`), bounded by fanout so giant root traits never explode.
+            let is_prod_exported_container = |nid: NodeId| -> bool {
+                let Some(r) = self.get_node(nid) else {
+                    return false;
+                };
+                if !is_container_kind(r.kind) || r.name.starts_with('_') {
+                    return false;
+                }
+                if (r.flags & NODE_FLAG_EXPORTED) == 0 && r.qualified_name != r.name {
+                    return false;
+                }
+                let fe = self.files.get(&r.file_id);
+                let is_t = (r.flags & NODE_FLAG_TEST) != 0
+                    || fe.is_some_and(|f| f.is_test)
+                    || is_inline_test_symbol(&r.qualified_name);
+                !((!include_tests && is_t)
+                    || (!wants_non_core && fe.is_some_and(|f| path_is_non_core(&f.path))))
+            };
+            for (base_nid, seed_score) in base_containers.into_iter().take(3) {
+                let mut direct_subs: Vec<NodeId> = Vec::new();
+                for edge in self.reverse_neighbors(base_nid) {
+                    if matches!(edge.kind, EdgeKind::Extends | EdgeKind::Implements)
+                        && is_prod_exported_container(edge.peer)
+                        && !direct_subs.contains(&edge.peer)
+                    {
+                        direct_subs.push(edge.peer);
+                    }
+                }
+                if direct_subs.is_empty() || direct_subs.len() > 16 {
+                    continue;
+                }
+                for s1 in direct_subs.into_iter().take(6) {
+                    let s1_pts = (seed_score * 50 / 100).min(max_expanded_score);
+                    add_exp(s1, s1_pts, "1hop-sibling-subtype");
+                    let mut sub_subs: Vec<NodeId> = Vec::new();
+                    for e2 in self.reverse_neighbors(s1) {
+                        if matches!(e2.kind, EdgeKind::Extends | EdgeKind::Implements)
+                            && is_prod_exported_container(e2.peer)
+                            && !sub_subs.contains(&e2.peer)
+                        {
+                            sub_subs.push(e2.peer);
+                        }
+                    }
+                    // Also check same-file containers extending a homonymous base name
+                    // (when static name resolution pointed `Extends` to a same-named model
+                    // class in another module instead of the local base class `s1`).
+                    if let Some(s1_rec) = self.get_node(s1) {
+                        for cand_nid in self.nodes_in_file_fast(s1_rec.file_id, 80) {
+                            if cand_nid == s1
+                                || sub_subs.contains(&cand_nid)
+                                || !is_prod_exported_container(cand_nid)
+                            {
+                                continue;
+                            }
+                            let extends_s1_name = self.forward_neighbors(cand_nid).iter().any(|fe| {
+                                matches!(fe.kind, EdgeKind::Extends | EdgeKind::Implements)
+                                    && (fe.peer == s1
+                                        || self
+                                            .get_node(fe.peer)
+                                            .is_some_and(|t| t.name == s1_rec.name))
+                            });
+                            if extends_s1_name {
+                                sub_subs.push(cand_nid);
+                            }
+                        }
+                    }
+                    if !sub_subs.is_empty() && sub_subs.len() <= 8 {
+                        let s2_pts = (seed_score * 48 / 100).min(max_expanded_score);
+                        for s2 in sub_subs.into_iter().take(4) {
+                            add_exp(s2, s2_pts, "2hop-subtype");
+                        }
+                    }
+                }
+            }
+
             let mut expanded_items: Vec<PreScored> = Vec::new();
             for (nid, (base_pts, tag)) in expanded_scores {
                 if scope.is_some_and(|bm| !bm.contains(nid.raw())) {
@@ -5526,6 +5771,10 @@ impl QueryEngine {
                 let exp_bonus = if (rec.flags & NODE_FLAG_EXPORTED) != 0 { 10 } else { 0 };
                 let final_score = if stem_hits > 0 {
                     (base_pts + (stem_hits as i32) * 26 + cent + exp_bonus).min(max_expanded_score)
+                } else if matches!(tag, "1hop-sibling-subtype" | "2hop-subtype") {
+                    ((base_pts * 80 / 100) + cent + exp_bonus)
+                        .min(265)
+                        .min(max_expanded_score)
                 } else {
                     // Unrelated 1-hop neighbors never outrank direct matches.
                     ((base_pts * 55 / 100) + cent + exp_bonus).min(155).min(max_expanded_score)
@@ -5588,6 +5837,9 @@ impl QueryEngine {
                     continue;
                 }
                 for &(ti, pts) in &item.matched_tokens {
+                    if non_proj_count >= 2 && is_pure_proj_tok(tokens[ti]) {
+                        continue;
+                    }
                     let is_rare_or_ident = is_identifier_shaped_token(tokens[ti])
                         || (tok_candidate_df[ti] > 0 && tok_candidate_df[ti] <= 16);
                     let min_pts = if is_rare_or_ident { 30 } else { 35 };
@@ -6830,6 +7082,7 @@ fn is_flow_traversable_edge(edge: &AdjacentEdge, opts: &FlowOptions) -> bool {
             | EdgeKind::Instantiates
             | EdgeKind::Overrides
             | EdgeKind::Implements
+            | EdgeKind::Extends
             | EdgeKind::Decorates
     )
 }

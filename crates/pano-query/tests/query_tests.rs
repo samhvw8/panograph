@@ -2493,3 +2493,218 @@ fn v31_scoped_flow_dynamic_dispatch_suffix_glob_idf_and_missing_symbols() {
     let expr_pos = parse_selector("test: & (login)").unwrap();
     assert!(expr_pos.mentions_positive_test());
 }
+
+#[test]
+fn p4_principled_ir_ranking_2hop_subtype_scoped_stopwords_doc_comments_and_extends_flow() {
+    use rusqlite::Connection;
+
+    // 1. Scoped-bag stopword parity helper: NL stopwords and framing words are dropped cleanly.
+    let filtered = pano_query::selector::filter_bag_stopwords(&[
+        "How",
+        "does",
+        "Acme",
+        "implement",
+        "its",
+        "handler",
+        "extraction",
+        "system",
+    ]);
+    assert_eq!(filtered, vec!["Acme", "handler", "extraction"]);
+    let short_keep = pano_query::selector::filter_bag_stopwords(&["AppContext", "globals"]);
+    assert_eq!(short_keep, vec!["AppContext", "globals"]);
+
+    // 2. Build a compact synthetic LegacyV18 fixture covering exact-ident vs proxy+stem,
+    //    eponymous pkg file, stem+multi-tok-name vs unexported verb, stemmed FST lookup,
+    //    2-hop subtype expansion, leading doc comments, and Extends FLOW:.
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let cg_dir = root.join(".codegraph");
+    std::fs::create_dir_all(&cg_dir).unwrap();
+
+    write_file(root, "src/pkg/ctx.py", "class AppContext:\n    pass\n");
+    write_file(root, "src/pkg/globals.py", "class AppContextProxy:\n    pass\n");
+    write_file(
+        root,
+        "internal/graph/graph.go",
+        "package graph\ntype Graph struct{}\nfunc (g *Graph) GetOutEdges() {}\n",
+    );
+    write_file(root, "internal/graph/edge.go", "package graph\ntype Edge struct{}\n");
+    write_file(
+        root,
+        "internal/mcp/server.go",
+        "package mcp\ntype Server struct{}\n",
+    );
+    write_file(
+        root,
+        "internal/mcp/health.go",
+        "package mcp\ntype healthBroadcaster struct{}\nfunc (h *healthBroadcaster) start() {}\n",
+    );
+    write_file(
+        root,
+        "cmd/tool/mcp.go",
+        "package main\ntype embeddedMCPStart struct{}\n",
+    );
+    write_file(
+        root,
+        "src/security/base.py",
+        "class SecurityBase:\n    pass\n",
+    );
+    write_file(
+        root,
+        "src/security/oauth2.py",
+        "class OAuth2(SecurityBase):\n    pass\n",
+    );
+    write_file(
+        root,
+        "src/security/http.py",
+        "class HTTPBase(SecurityBase):\n    pass\nclass HTTPBearer(HTTPBase):\n    pass\n",
+    );
+    write_file(
+        root,
+        "src/routing/mod.rs",
+        "pub fn route_layer() {}\npub fn layer() {}\n",
+    );
+    write_file(
+        root,
+        "src/markdown.ts",
+        "// shared by get_comments and social_thread\nexport type FocusInfo = { kept: number };\n",
+    );
+    write_file(
+        root,
+        "contracts/report.py",
+        "class WireContract:\n    pass\nclass Report(WireContract):\n    pass\n",
+    );
+
+    let db_path = cg_dir.join("codegraph.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
+             INSERT INTO schema_versions VALUES (18, 1000, 'p4 test');
+             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, language TEXT, size INTEGER, modified_at INTEGER, indexed_at INTEGER);
+             CREATE TABLE nodes (
+                id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT,
+                language TEXT, start_line INTEGER, end_line INTEGER, start_column INTEGER, end_column INTEGER,
+                docstring TEXT, signature TEXT, is_exported INTEGER, is_async INTEGER, is_static INTEGER
+             );
+             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
+             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
+             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
+             CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, line INTEGER, metadata TEXT);
+             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
+             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
+             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
+             CREATE VIRTUAL TABLE file_content_fts USING fts5(file_path UNINDEXED, imports, split_names, body_tokens);
+             INSERT INTO files VALUES ('src/pkg/ctx.py', 'h1', 'python', 50, 1, 1);
+             INSERT INTO files VALUES ('src/pkg/globals.py', 'h2', 'python', 50, 1, 1);
+             INSERT INTO files VALUES ('internal/graph/graph.go', 'h3', 'go', 80, 1, 1);
+             INSERT INTO files VALUES ('internal/graph/edge.go', 'h4', 'go', 50, 1, 1);
+             INSERT INTO files VALUES ('internal/mcp/server.go', 'h5', 'go', 50, 1, 1);
+             INSERT INTO files VALUES ('internal/mcp/health.go', 'h6', 'go', 80, 1, 1);
+             INSERT INTO files VALUES ('cmd/tool/mcp.go', 'h7', 'go', 60, 1, 1);
+             INSERT INTO files VALUES ('src/security/base.py', 'h8', 'python', 40, 1, 1);
+             INSERT INTO files VALUES ('src/security/oauth2.py', 'h9', 'python', 50, 1, 1);
+             INSERT INTO files VALUES ('src/security/http.py', 'h10', 'python', 80, 1, 1);
+             INSERT INTO files VALUES ('src/routing/mod.rs', 'h11', 'rust', 60, 1, 1);
+             INSERT INTO files VALUES ('src/markdown.ts', 'h12', 'typescript', 80, 1, 1);
+             INSERT INTO files VALUES ('contracts/report.py', 'h13', 'python', 80, 1, 1);
+             INSERT INTO nodes VALUES ('n_ctx', 'class', 'AppContext', 'AppContext', 'src/pkg/ctx.py', 'python', 1, 2, 0, 0, NULL, 'class AppContext', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_proxy', 'class', 'AppContextProxy', 'AppContextProxy', 'src/pkg/globals.py', 'python', 1, 2, 0, 0, NULL, 'class AppContextProxy', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_graph', 'struct', 'Graph', 'Graph', 'internal/graph/graph.go', 'go', 2, 2, 0, 0, NULL, 'type Graph struct{}', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_gedge', 'method', 'GetOutEdges', 'Graph::GetOutEdges', 'internal/graph/graph.go', 'go', 3, 3, 0, 0, NULL, 'func (g *Graph) GetOutEdges()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_edge', 'struct', 'Edge', 'Edge', 'internal/graph/edge.go', 'go', 2, 2, 0, 0, NULL, 'type Edge struct{}', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_srv', 'struct', 'Server', 'Server', 'internal/mcp/server.go', 'go', 2, 2, 0, 0, NULL, 'type Server struct{}', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_hstart', 'method', 'start', 'healthBroadcaster::start', 'internal/mcp/health.go', 'go', 3, 3, 0, 0, NULL, 'func (h *healthBroadcaster) start()', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_emcp', 'struct', 'embeddedMCPStart', 'embeddedMCPStart', 'cmd/tool/mcp.go', 'go', 2, 2, 0, 0, NULL, 'type embeddedMCPStart struct{}', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_sbase', 'class', 'SecurityBase', 'SecurityBase', 'src/security/base.py', 'python', 1, 2, 0, 0, NULL, 'class SecurityBase', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_oauth', 'class', 'OAuth2', 'OAuth2', 'src/security/oauth2.py', 'python', 1, 2, 0, 0, NULL, 'class OAuth2(SecurityBase)', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_hbase', 'class', 'HTTPBase', 'HTTPBase', 'src/security/http.py', 'python', 1, 2, 0, 0, NULL, 'class HTTPBase(SecurityBase)', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_hbear', 'class', 'HTTPBearer', 'HTTPBearer', 'src/security/http.py', 'python', 3, 4, 0, 0, NULL, 'class HTTPBearer(HTTPBase)', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_rlayer', 'function', 'route_layer', 'route_layer', 'src/routing/mod.rs', 'rust', 1, 1, 0, 0, NULL, 'pub fn route_layer()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_layer', 'function', 'layer', 'layer', 'src/routing/mod.rs', 'rust', 2, 2, 0, 0, NULL, 'pub fn layer()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_focus', 'type_alias', 'FocusInfo', 'FocusInfo', 'src/markdown.ts', 'typescript', 2, 2, 0, 0, 'shared by get_comments and social_thread', 'export type FocusInfo', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_wire', 'class', 'WireContract', 'WireContract', 'contracts/report.py', 'python', 1, 2, 0, 0, NULL, 'class WireContract', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_rep', 'class', 'Report', 'Report', 'contracts/report.py', 'python', 3, 4, 0, 0, NULL, 'class Report(WireContract)', 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s01', 'method', 'start', 'W1::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s02', 'method', 'start', 'W2::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s03', 'method', 'start', 'W3::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s04', 'method', 'start', 'W4::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s05', 'method', 'start', 'W5::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s06', 'method', 'start', 'W6::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s07', 'method', 'start', 'W7::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s08', 'method', 'start', 'W8::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s09', 'method', 'start', 'W9::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s10', 'method', 'start', 'W10::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s11', 'method', 'start', 'W11::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('n_s12', 'method', 'start', 'W12::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO edges VALUES ('n_oauth', 'n_sbase', 'extends', 1, NULL);
+             INSERT INTO edges VALUES ('n_hbase', 'n_sbase', 'extends', 1, NULL);
+             INSERT INTO edges VALUES ('n_hbear', 'n_hbase', 'extends', 3, NULL);
+             INSERT INTO edges VALUES ('n_rep', 'n_wire', 'extends', 3, NULL);
+             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;
+             INSERT INTO file_content_fts(file_path, imports, split_names, body_tokens) VALUES
+                ('src/pkg/ctx.py', '', 'app context', 'app context'),
+                ('src/pkg/globals.py', '', 'app context proxy', 'app context globals'),
+                ('internal/graph/graph.go', '', 'graph get out edges', 'graph build edges'),
+                ('internal/graph/edge.go', '', 'edge', 'graph edge'),
+                ('internal/mcp/server.go', '', 'server', 'mcp server start'),
+                ('internal/mcp/health.go', '', 'start', 'mcp health start'),
+                ('cmd/tool/mcp.go', '', 'embedded mcp start', 'mcp server start'),
+                ('src/security/oauth2.py', '', 'oauth2', 'security schemes oauth2'),
+                ('src/markdown.ts', '', 'focus info', 'social_thread comment markdown');",
+        )
+        .unwrap();
+    }
+
+    let engine = QueryEngine::open(root).unwrap();
+
+    // A. Exact identifier beats compound-prefix + secondary filename (`AppContext` > `AppContextProxy`)
+    let s08 = engine.find("AppContext globals", &FindOptions::default()).unwrap();
+    assert_eq!(s08.matches[0].detail.name, "AppContext");
+    assert_eq!(s08.matches[0].detail.file_path, "src/pkg/ctx.py");
+
+    // B. Eponymous package file (`graph/graph.go`) beats secondary file (`graph/edge.go`)
+    let q08 = engine.find("graph build edges", &FindOptions::default()).unwrap();
+    assert_eq!(q08.matches[0].detail.file_path, "internal/graph/graph.go");
+
+    // C. Multi-token name + stem alignment (`cmd/tool/mcp.go::embeddedMCPStart`) beats unexported `health.go::start`
+    let q09 = engine.find("MCP server start", &FindOptions::default()).unwrap();
+    let q09_files: Vec<&str> = q09.matches.iter().map(|m| m.detail.file_path.as_str()).collect();
+    let pos_mcp = q09_files.iter().position(|&p| p == "cmd/tool/mcp.go").unwrap();
+    let pos_health = q09_files.iter().position(|&p| p == "internal/mcp/health.go").unwrap_or(usize::MAX);
+    assert!(pos_mcp < pos_health, "expected cmd/tool/mcp.go ahead of health.go, got {q09_files:?}");
+
+    // D. Bounded 2-hop inheritance sibling expansion surfaces `HTTPBearer` via `OAuth2 -> SecurityBase <- HTTPBase <- HTTPBearer`
+    let sec = engine
+        .find("How does app implement security schemes OAuth2?", &FindOptions::default())
+        .unwrap();
+    assert!(
+        sec.matches.iter().any(|m| m.detail.name == "HTTPBearer"),
+        "expected 2-hop subtype HTTPBearer in matches, got: {:?}",
+        sec.matches.iter().map(|m| &m.detail.name).collect::<Vec<_>>()
+    );
+
+    // E. Morphological stem exact/segment lookup matches plural `layers` -> `layer` & `route_layer`
+    let lay = engine.find("middleware layers", &FindOptions::default()).unwrap();
+    assert!(lay.matches.iter().any(|m| m.detail.name == "layer"));
+    assert!(lay.matches.iter().any(|m| m.detail.name == "route_layer"));
+
+    // F. Leading doc-comment lines directly above a symbol are rendered in `SRC:`
+    let md = engine.find("FocusInfo social_thread", &FindOptions::default()).unwrap();
+    let md_packed = pack_find_result(&engine, &md, &KnapsackOptions::default(), None);
+    assert!(
+        md_packed.text.contains("social_thread"),
+        "expected leading doc comment containing social_thread in SRC:\n{}",
+        md_packed.text
+    );
+
+    // G. Scoped contracts query emits `Extends` `FLOW:` (`Report -[extends]-> WireContract`)
+    let c04 = engine
+        .find("file:contracts* & (Report WireContract)", &FindOptions::default())
+        .unwrap();
+    assert!(
+        !c04.flows.is_empty(),
+        "expected Extends FLOW: path on scoped contracts query"
+    );
+}

@@ -965,3 +965,53 @@ def health():
         r.edge_kind == EdgeKind::Calls && r.target_name == "get_item" && r.from_key.starts_with("route:")
     }));
 }
+
+#[test]
+fn rust_inline_cfg_test_and_pub_export_flags() {
+    let rs_src = r#"
+pub trait Extractor {
+    fn extract(&self);
+}
+
+pub fn handle_request() {}
+
+fn internal_helper() {}
+
+#[cfg(test)]
+mod tests {
+    #[crate::test]
+    async fn extracting_on_handler() {}
+
+    #[tokio::test]
+    async fn nested_handler_case() {}
+
+    struct LocalFixture {
+        value: usize,
+    }
+}
+"#;
+    let extracted = extract_file("src/extract/mod.rs", rs_src.as_bytes()).expect("extract rust");
+    let find = |name: &str| {
+        extracted
+            .nodes
+            .iter()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("missing symbol {name}"))
+    };
+
+    let extractor = find("Extractor");
+    assert!(!extractor.is_test);
+    assert!(extractor.is_exported);
+
+    let handle_req = find("handle_request");
+    assert!(!handle_req.is_test);
+    assert!(handle_req.is_exported);
+
+    let helper = find("internal_helper");
+    assert!(!helper.is_test);
+    assert!(!helper.is_exported);
+
+    assert!(find("extracting_on_handler").is_test);
+    assert!(find("nested_handler_case").is_test);
+    assert!(find("LocalFixture").is_test);
+}

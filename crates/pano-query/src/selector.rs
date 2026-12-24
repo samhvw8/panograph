@@ -1621,7 +1621,35 @@ pub fn sanitize_nl_to_bare_bag(input: &str) -> SelectorExpr {
     })
 }
 
-fn is_nl_stopword(tok: &str) -> bool {
+/// Filter English stopwords and NL framing words from a scoped bare symbol bag
+/// (`~test: & (How does X implement Y)`), matching the exact sanitization applied to bare
+/// natural-language queries by [`sanitize_nl_to_bare_bag`].
+#[must_use]
+pub fn filter_bag_stopwords<'a>(raw_tokens: &[&'a str]) -> Vec<&'a str> {
+    if raw_tokens.len() <= 2 {
+        return raw_tokens.to_vec();
+    }
+    let owned: Vec<String> = raw_tokens.iter().map(|s| (*s).to_string()).collect();
+    let joined = owned.join(" ");
+    let nl_mode = crate::rank_signals::is_natural_language_query(&joined, &owned);
+    let filtered: Vec<&'a str> = raw_tokens
+        .iter()
+        .copied()
+        .filter(|t| {
+            !is_nl_stopword(t)
+                && !(nl_mode && is_nl_framing_word(t))
+                && !(nl_mode && t.len() == 1 && t.bytes().all(|b| b.is_ascii_lowercase()))
+        })
+        .collect();
+    if filtered.is_empty() {
+        raw_tokens.to_vec()
+    } else {
+        filtered
+    }
+}
+
+#[must_use]
+pub fn is_nl_stopword(tok: &str) -> bool {
     let lower = tok.to_ascii_lowercase();
     NL_STOPWORDS.contains(&lower.as_str())
 }

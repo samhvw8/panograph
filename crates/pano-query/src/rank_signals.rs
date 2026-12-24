@@ -86,6 +86,39 @@ pub fn is_identifier_shaped_token(tok: &str) -> bool {
     false
 }
 
+/// Strip a regular English plural suffix (`layers -> layer`, `routes -> route`, `entries -> entry`,
+/// `boxes -> box`) without stripping derivational `-er`/`-e` endings. Returns `None` when the word
+/// is not plural-shaped or too short.
+#[must_use]
+pub fn depluralize(lower: &str) -> Option<String> {
+    if lower.len() <= 4 || !lower.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
+    if let Some(base) = lower.strip_suffix("ies")
+        && base.len() >= 3
+    {
+        return Some(format!("{base}y"));
+    }
+    if let Some(base) = lower.strip_suffix("sses") {
+        return Some(format!("{base}ss"));
+    }
+    if lower.ends_with("ss") || lower.ends_with("us") || lower.ends_with("is") {
+        return None;
+    }
+    if let Some(base) = lower.strip_suffix("es").filter(|b| {
+        b.len() >= 3
+            && (b.ends_with("ch") || b.ends_with("sh") || b.ends_with('x') || b.ends_with('z'))
+    }) {
+        return Some(base.to_string());
+    }
+    if let Some(base) = lower.strip_suffix('s')
+        && base.len() >= 4
+    {
+        return Some(base.to_string());
+    }
+    None
+}
+
 /// Conservative English suffix stripper for ASCII words (lowercased first).
 ///
 /// Non-alphabetic tokens and words of 3 bytes or fewer are returned lowercased and unchanged.
@@ -248,14 +281,19 @@ impl PathTerms {
     /// Strongest match of the stemmed query word `stem` (raw lowercase `raw`) on this path.
     #[must_use]
     pub fn match_word(&self, raw: &str, stem: &str) -> Option<PathMatch> {
-        if stem.len() < 3 {
+        if raw.len() < 2 {
             return None;
         }
         if self.stem_joined == stem || self.stem_raw == raw {
             return Some(PathMatch::Stem);
         }
-        if self.stem_words.len() > 1 && self.stem_words.iter().any(|w| w == stem) {
+        if self.stem_words.len() > 1
+            && self.stem_words.iter().any(|w| w == stem || w == raw)
+        {
             return Some(PathMatch::BasenameWord);
+        }
+        if stem.len() < 3 {
+            return None;
         }
         if raw.len() >= 3 && self.stem_raw.len() > raw.len() && self.stem_raw.starts_with(raw) {
             return Some(PathMatch::StemPrefix);
@@ -300,6 +338,7 @@ pub const NL_FRAMING_WORDS: &[&str] = &[
     "happens", "get", "gets", "make", "makes", "different", "various", "all", "any", "each",
     "some", "then", "than", "also", "only", "just", "so", "if", "else", "out", "up", "way",
     "ways", "after", "before", "while", "own", "inside", "within", "through", "across",
+    "system", "systems",
 ];
 
 /// True when the raw query reads like a natural-language question rather than a symbol bag.
