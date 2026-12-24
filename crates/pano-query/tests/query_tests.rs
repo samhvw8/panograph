@@ -1931,3 +1931,369 @@ fn p2_1_worktree_overlay_new_symbol_found_and_tombstone_excluded() {
         tomb.matches
     );
 }
+
+#[test]
+fn legacy_v18_lazy_indexed_lookups_file_scope_fts_and_ro_sha256() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let cg_dir = root.join(".codegraph");
+    fs::create_dir_all(&cg_dir).unwrap();
+    write_file(
+        root,
+        "pkg/report/model.ts",
+        "export class ReportWarning {\n\
+           formatViewport(code: string) { return 'VIEWPORT_WARN_' + code; }\n\
+         }\n",
+    );
+    write_file(
+        root,
+        "pkg/other/helper.ts",
+        "export function helperWarn() { return 1; }\n",
+    );
+
+    let db_path = cg_dir.join("codegraph.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
+             INSERT INTO schema_versions VALUES (18, 1000, 'v18 full indexes');
+             CREATE TABLE files (
+                path TEXT PRIMARY KEY,
+                content_hash TEXT,
+                language TEXT,
+                size INTEGER,
+                modified_at INTEGER,
+                indexed_at INTEGER
+             );
+             CREATE TABLE nodes (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                name TEXT NOT NULL,
+                qualified_name TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                language TEXT NOT NULL,
+                start_line INTEGER NOT NULL,
+                end_line INTEGER NOT NULL,
+                start_column INTEGER DEFAULT 0,
+                end_column INTEGER DEFAULT 0,
+                docstring TEXT,
+                signature TEXT,
+                is_exported INTEGER DEFAULT 0,
+                is_async INTEGER DEFAULT 0,
+                is_static INTEGER DEFAULT 0
+             );
+             CREATE INDEX idx_nodes_kind ON nodes(kind, file_path, start_line, id);
+             CREATE INDEX idx_nodes_name ON nodes(name);
+             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
+             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
+             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
+             CREATE TABLE edges (
+                source TEXT NOT NULL,
+                target TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                line INTEGER DEFAULT 0,
+                metadata TEXT
+             );
+             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
+             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
+             CREATE VIRTUAL TABLE nodes_fts USING fts5(
+                id, name, qualified_name, docstring, signature,
+                content='nodes', content_rowid='rowid'
+             );
+             CREATE TABLE name_segment_vocab (
+                segment TEXT NOT NULL,
+                name TEXT NOT NULL,
+                PRIMARY KEY (segment, name)
+             ) WITHOUT ROWID;
+             CREATE VIRTUAL TABLE file_content_fts USING fts5(
+                file_path UNINDEXED, imports, split_names, body_tokens
+             );
+             INSERT INTO files VALUES ('pkg/report/model.ts', 'h1', 'typescript', 110.0, 1000.0, 1000.0);
+             INSERT INTO files VALUES ('pkg/other/helper.ts', 'h2', 'typescript', 45.0, 1000.0, 1000.0);
+             -- Deliberately store REAL numbers in integer columns to verify CAST(COALESCE(...,0) AS INTEGER).
+             INSERT INTO nodes VALUES ('c1', 'class', 'ReportWarning', 'ReportWarning', 'pkg/report/model.ts', 'typescript', 1.0, 3.0, 0.0, 0.0, 'Warning model', 'class ReportWarning', 1.0, 0.0, 0.0);
+             INSERT INTO nodes VALUES ('m1', 'method', 'formatViewport', 'ReportWarning.formatViewport', 'pkg/report/model.ts', 'typescript', 2.0, 2.0, 2.0, 60.0, NULL, 'formatViewport(code: string)', 1.0, 0.0, 0.0);
+             INSERT INTO nodes VALUES ('f1', 'function', 'helperWarn', 'helperWarn', 'pkg/other/helper.ts', 'typescript', 1.0, 1.0, 0.0, 0.0, NULL, 'function helperWarn()', 1.0, 0.0, 0.0);
+             INSERT INTO nodes VALUES ('r1', 'route', 'GET /api/warnings', 'GET /api/warnings', 'pkg/report/model.ts', 'typescript', 1.0, 3.0, 0.0, 0.0, NULL, NULL, 1.0, 0.0, 0.0);
+             INSERT INTO edges VALUES ('f1', 'm1', 'calls', 1.0, '{\"channel\":\"http\",\"when\":\"ok\"}');
+             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;
+             INSERT INTO name_segment_vocab VALUES
+                ('report', 'ReportWarning'),
+                ('warning', 'ReportWarning'),
+                ('format', 'formatViewport'),
+                ('viewport', 'formatViewport'),
+                ('helper', 'helperWarn'),
+                ('warn', 'helperWarn');
+             INSERT INTO file_content_fts(file_path, imports, split_names, body_tokens) VALUES
+                ('pkg/report/model.ts', '', 'report warning format viewport', 'VIEWPORT_WARN_ formatViewport ReportWarning'),
+                ('pkg/other/helper.ts', '', 'helper warn', 'helperWarn');",
+        )
+        .unwrap();
+    }
+
+    let sha_before = sha256_file(&db_path);
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(&cg_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let engine = QueryEngine::open(root).expect("must open lazy legacy v18 RO");
+    assert!(engine.is_legacy_v18());
+    assert_eq!(engine.node_count(), 4);
+
+    // 1. Lazy symbol bag lookup with PascalCase + method + segment
+    let found = engine
+        .find("ReportWarning formatViewport", &FindOptions::default())
+        .unwrap();
+    let names: Vec<&str> = found.matches.iter().map(|m| m.detail.name.as_str()).collect();
+    assert!(names.contains(&"ReportWarning"), "got {names:?}");
+    assert!(names.contains(&"formatViewport"), "got {names:?}");
+
+    // 2. `file:` scoped selector pushdown
+    let scoped = engine
+        .find("file:pkg/report/model.ts", &FindOptions::default())
+        .unwrap();
+    assert!(
+        !scoped.matches.is_empty()
+            && scoped
+                .matches
+                .iter()
+                .all(|m| m.detail.file_path == "pkg/report/model.ts"),
+        "file: scope leaked other files: {:?}",
+        scoped
+            .matches
+            .iter()
+            .map(|m| &m.detail.file_path)
+            .collect::<Vec<_>>()
+    );
+
+    // 3. `file_content_bm25` + `search_literals` + SQL enclosing node resolution
+    let bm25_hits = engine.file_content_bm25("\"VIEWPORT_WARN_\"", 5);
+    assert_eq!(bm25_hits.len(), 1);
+    let model_fid = engine.file_by_path("pkg/report/model.ts").unwrap().file_id;
+    assert_eq!(bm25_hits[0].0, model_fid);
+
+    let lit_hits = engine.search_literals("VIEWPORT_WARN_", 5);
+    assert_eq!(lit_hits.len(), 1);
+    assert_eq!(lit_hits[0].file_path, "pkg/report/model.ts");
+    assert_eq!(lit_hits[0].line, 2);
+    assert_eq!(
+        lit_hits[0].symbol_name.as_deref(),
+        Some("ReportWarning.formatViewport")
+    );
+
+    // 4. Lazy edge + annotation lookup (before any full scan)
+    let helper_id = found
+        .matches
+        .iter()
+        .find(|m| m.detail.name == "formatViewport")
+        .unwrap()
+        .detail
+        .nid;
+    let rev = engine.reverse_neighbors(helper_id);
+    assert_eq!(rev.len(), 1);
+    let ann = engine
+        .edge_annotation(rev[0].peer, helper_id, EdgeKind::Calls)
+        .expect("edge annotation must load lazily");
+    assert_eq!(ann.channel.as_deref(), Some("http"));
+    assert_eq!(ann.guard.as_deref(), Some("ok"));
+
+    // 5. SQL-backed `bitmap_for_tag`
+    let routes = engine.bitmap_for_tag(
+        pano_storage::BitmapTag::NodeKind,
+        u32::from(NodeKind::Route as u8),
+    );
+    assert_eq!(routes.len(), 1);
+    let exported = engine.bitmap_for_tag(pano_storage::BitmapTag::IsExported, 0);
+    assert_eq!(exported.len(), 4);
+
+    // 6. Strict RO guarantee: SHA-256 unchanged, zero sidecars
+    assert!(!cg_dir.join("codegraph.db-wal").exists());
+    assert!(!cg_dir.join("codegraph.db-shm").exists());
+    let sha_after = sha256_file(&db_path);
+    assert_eq!(sha_before, sha_after, "legacy v18 DB SHA-256 must be unchanged");
+
+    fs::set_permissions(&cg_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+// ============================================================================
+// 11. P3 Ranking Regression Tests (Centrality, NL Body BM25 + 1-Hop, Scoped Bag)
+// ============================================================================
+
+#[test]
+fn p3_centrality_and_hierarchy_rank_canonical_definition_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cg_dir = root.join(".codegraph");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::create_dir_all(root.join("src/core")).unwrap();
+    fs::create_dir_all(root.join("src/helpers")).unwrap();
+    fs::create_dir_all(root.join("docs_src/intro")).unwrap();
+
+    fs::write(root.join("src/core/engine.py"), "class Scheduler:\n    pass\n").unwrap();
+    fs::write(
+        root.join("src/helpers/shim.py"),
+        "def scheduler():\n    return Scheduler()\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("docs_src/intro/demo.py"),
+        "class Scheduler:\n    pass\n",
+    )
+    .unwrap();
+
+    let db_path = cg_dir.join("codegraph.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
+             INSERT INTO schema_versions VALUES (18, 1000, 'v18');
+             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, language TEXT, size INTEGER, modified_at INTEGER, indexed_at INTEGER);
+             CREATE TABLE nodes (
+                id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT,
+                file_path TEXT, language TEXT, start_line INTEGER, end_line INTEGER,
+                start_column INTEGER, end_column INTEGER, docstring TEXT, signature TEXT,
+                is_exported INTEGER, is_async INTEGER, is_static INTEGER
+             );
+             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
+             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
+             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
+             CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, line INTEGER, metadata TEXT);
+             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
+             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
+             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
+             INSERT INTO files VALUES ('src/core/engine.py', 'h1', 'python', 30, 1000, 1000);
+             INSERT INTO files VALUES ('src/helpers/shim.py', 'h2', 'python', 40, 1000, 1000);
+             INSERT INTO files VALUES ('docs_src/intro/demo.py', 'h3', 'python', 30, 1000, 1000);
+             INSERT INTO nodes VALUES ('canon', 'class', 'Scheduler', 'Scheduler', 'src/core/engine.py', 'python', 1, 2, 0, 0, NULL, 'class Scheduler', 1, 0, 0);
+             INSERT INTO nodes VALUES ('shim', 'function', 'scheduler', 'scheduler', 'src/helpers/shim.py', 'python', 1, 2, 0, 0, NULL, 'def scheduler()', 0, 0, 0);
+             INSERT INTO nodes VALUES ('imp', 'import', 'Scheduler', 'Scheduler', 'src/helpers/shim.py', 'python', 1, 1, 0, 0, NULL, NULL, 0, 0, 0);
+             INSERT INTO nodes VALUES ('doc_stub', 'class', 'Scheduler', 'Scheduler', 'docs_src/intro/demo.py', 'python', 1, 2, 0, 0, NULL, 'class Scheduler', 1, 0, 0);
+             INSERT INTO nodes VALUES ('c1', 'function', 'caller_a', 'caller_a', 'src/core/engine.py', 'python', 2, 2, 0, 0, NULL, NULL, 1, 0, 0);
+             INSERT INTO nodes VALUES ('c2', 'function', 'caller_b', 'caller_b', 'src/core/engine.py', 'python', 2, 2, 0, 0, NULL, NULL, 1, 0, 0);
+             INSERT INTO nodes VALUES ('c3', 'function', 'caller_c', 'caller_c', 'src/core/engine.py', 'python', 2, 2, 0, 0, NULL, NULL, 1, 0, 0);
+             INSERT INTO edges VALUES ('c1', 'canon', 'calls', 2, NULL);
+             INSERT INTO edges VALUES ('c2', 'canon', 'calls', 2, NULL);
+             INSERT INTO edges VALUES ('c3', 'canon', 'calls', 2, NULL);
+             INSERT INTO edges VALUES ('shim', 'canon', 'instantiates', 2, NULL);
+             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;",
+        )
+        .unwrap();
+    }
+
+    let engine = QueryEngine::open(root).unwrap();
+    let res = engine.find("Scheduler", &FindOptions::default()).unwrap();
+    assert!(!res.matches.is_empty());
+    let top = &res.matches[0].detail;
+    assert_eq!(top.name, "Scheduler");
+    assert_eq!(top.kind, NodeKind::Class);
+    assert_eq!(
+        top.file_path, "src/core/engine.py",
+        "canonical high-in_degree class must beat shim/import/docs_src stub at Rank #1; got {:?}",
+        res.matches
+            .iter()
+            .take(4)
+            .map(|m| (&m.detail.name, m.detail.kind, &m.detail.file_path, m.score))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn p3_nl_file_content_fts_1hop_expansion_and_scoped_bag() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cg_dir = root.join(".codegraph");
+    fs::create_dir_all(&cg_dir).unwrap();
+    fs::create_dir_all(root.join("svc_a")).unwrap();
+    fs::create_dir_all(root.join("svc_b")).unwrap();
+
+    fs::write(
+        root.join("svc_a/metering.py"),
+        "def count_budget(text):\n    # uses bpe_tokenizer internally\n    return compute_bpe_cost(text)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("svc_a/pricing.py"),
+        "def compute_bpe_cost(text):\n    return len(text)\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("svc_b/other.py"),
+        "def count_budget(text):\n    return 0\n",
+    )
+    .unwrap();
+
+    let db_path = cg_dir.join("codegraph.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
+             INSERT INTO schema_versions VALUES (18, 1000, 'v18');
+             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, language TEXT, size INTEGER, modified_at INTEGER, indexed_at INTEGER);
+             CREATE TABLE nodes (
+                id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT,
+                file_path TEXT, language TEXT, start_line INTEGER, end_line INTEGER,
+                start_column INTEGER, end_column INTEGER, docstring TEXT, signature TEXT,
+                is_exported INTEGER, is_async INTEGER, is_static INTEGER
+             );
+             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
+             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
+             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
+             CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, line INTEGER, metadata TEXT);
+             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
+             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
+             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
+             CREATE VIRTUAL TABLE file_content_fts USING fts5(file_path UNINDEXED, imports, split_names, body_tokens);
+             INSERT INTO files VALUES ('svc_a/metering.py', 'h1', 'python', 95, 1000, 1000);
+             INSERT INTO files VALUES ('svc_a/pricing.py', 'h2', 'python', 50, 1000, 1000);
+             INSERT INTO files VALUES ('svc_b/other.py', 'h3', 'python', 40, 1000, 1000);
+             INSERT INTO nodes VALUES ('n1', 'function', 'count_budget', 'count_budget', 'svc_a/metering.py', 'python', 1, 3, 0, 0, NULL, 'def count_budget(text)', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n2', 'function', 'compute_bpe_cost', 'compute_bpe_cost', 'svc_a/pricing.py', 'python', 1, 2, 0, 0, NULL, 'def compute_bpe_cost(text)', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n3', 'function', 'count_budget', 'count_budget', 'svc_b/other.py', 'python', 1, 2, 0, 0, NULL, 'def count_budget(text)', 1, 0, 0);
+             INSERT INTO edges VALUES ('n1', 'n2', 'calls', 3, NULL);
+             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;
+             INSERT INTO file_content_fts(file_path, imports, split_names, body_tokens) VALUES
+                ('svc_a/metering.py', '', 'count budget compute bpe cost', 'uses bpe_tokenizer internally count_budget compute_bpe_cost'),
+                ('svc_a/pricing.py', '', 'compute bpe cost', 'compute_bpe_cost return len'),
+                ('svc_b/other.py', '', 'count budget', 'count_budget return');",
+        )
+        .unwrap();
+    }
+
+    let engine = QueryEngine::open(root).unwrap();
+
+    // 1. NL question mentioning a body-only concept (`bpe_tokenizer`) must surface both
+    // `count_budget` (via `file_content_fts`) and its 1-hop callee `compute_bpe_cost`.
+    let nl = engine
+        .find(
+            "How does budget counting use bpe_tokenizer?",
+            &FindOptions::default(),
+        )
+        .unwrap();
+    let names: Vec<&str> = nl.matches.iter().map(|m| m.detail.name.as_str()).collect();
+    assert!(names.contains(&"count_budget"), "expected seed in {names:?}");
+    assert!(
+        names.contains(&"compute_bpe_cost"),
+        "expected 1-hop callee in {names:?}"
+    );
+
+    // 2. Scoped bag (`file:svc_b* & (budget counting)`) keeps results strictly inside `svc_b/`.
+    let scoped = engine
+        .find("file:svc_b* & (budget counting)", &FindOptions::default())
+        .unwrap();
+    assert!(!scoped.matches.is_empty(), "scoped bag must not return 0 matches");
+    assert!(
+        scoped
+            .matches
+            .iter()
+            .all(|m| m.detail.file_path.starts_with("svc_b/")),
+        "scoped bag leaked out-of-prefix files: {:?}",
+        scoped
+            .matches
+            .iter()
+            .map(|m| &m.detail.file_path)
+            .collect::<Vec<_>>()
+    );
+}

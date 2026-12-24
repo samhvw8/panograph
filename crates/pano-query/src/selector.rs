@@ -244,6 +244,42 @@ impl SelectorExpr {
         }
     }
 
+    /// If the expression is a conjunction of *scope* predicates (`file:`, `pkg:`, `kind:`,
+    /// `test:`, `gen:`, and `~`/`|`/`&` combinations of them) with a bare symbol bag, return
+    /// the scope expression and the bag tokens. `find` ranks the bag and keeps only matches
+    /// inside the scope, instead of intersecting every bag token as a hard filter.
+    #[must_use]
+    pub fn as_scoped_bag(&self) -> Option<(&Self, Vec<&str>)> {
+        let Self::And { lhs, rhs, .. } = self else {
+            return None;
+        };
+        for (scope, bag) in [(lhs, rhs), (rhs, lhs)] {
+            if scope.is_scope_only() {
+                if let Some(tokens) = bag.as_bare_symbol_bag() {
+                    return Some((scope.as_ref(), tokens));
+                }
+            }
+        }
+        None
+    }
+
+    fn is_scope_only(&self) -> bool {
+        match self {
+            Self::Predicate(
+                Predicate::File(_)
+                | Predicate::Pkg(_)
+                | Predicate::Kind(_)
+                | Predicate::Test(_)
+                | Predicate::Gen,
+            ) => true,
+            Self::Not(inner) => inner.is_scope_only(),
+            Self::And { lhs, rhs, .. } | Self::Or { lhs, rhs } | Self::Diff { lhs, rhs } => {
+                lhs.is_scope_only() && rhs.is_scope_only()
+            }
+            _ => false,
+        }
+    }
+
     /// Return `true` if `test:` appears explicitly anywhere in this expression.
     #[must_use]
     pub fn mentions_test(&self) -> bool {
@@ -1346,6 +1382,18 @@ pub fn parse_selector_lenient(input: &str) -> Result<SelectorExpr, SelectorError
         });
     }
 
+    // `file:pkg/* & (free text question)`: rank the free text inside the scope even if the
+    // free text contains English words like `not`, `and`, or `or`. Genuine selector algebra
+    // expressions (containing `&`, `|`, `~`, `->`, `<-`, `~>`, or predicates in the body)
+    // return `None` here and go straight to strict `parse_selector`.
+    if let Some((scope, rest)) = split_scope_predicates(trimmed) {
+        return Ok(SelectorExpr::And {
+            lhs: Box::new(scope),
+            rhs: Box::new(sanitize_nl_to_bare_bag(&rest)),
+            implicit: false,
+        });
+    }
+
     if let Ok(expr) = parse_selector(trimmed)
         && is_explicit_selector_query(trimmed, &expr)
     {
@@ -1353,6 +1401,52 @@ pub fn parse_selector_lenient(input: &str) -> Result<SelectorExpr, SelectorError
     }
 
     Ok(sanitize_nl_to_bare_bag(trimmed))
+}
+
+/// Split leading/trailing scope predicates (`file:`, `pkg:`, `kind:`, `test:`, `gen:`) off a
+/// query whose remaining text uses no explicit Selector Algebra syntax. Returns the combined
+/// scope expression and the remaining free text.
+fn split_scope_predicates(input: &str) -> Option<(SelectorExpr, String)> {
+    const SCOPE_PREFIXES: &[&str] = &["file:", "pkg:", "kind:", "test:", "gen:"];
+    let mut scopes: Vec<SelectorExpr> = Vec::new();
+    let mut rest_words: Vec<&str> = Vec::new();
+    for word in input.split_whitespace() {
+        let lower = word.to_ascii_lowercase();
+        if SCOPE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+            if let Ok(e) = parse_selector(word) {
+                if e.is_scope_only() {
+                    scopes.push(e);
+                    continue;
+                }
+            }
+        }
+        rest_words.push(word);
+    }
+    if scopes.is_empty() {
+        return None;
+    }
+    let is_connector = |w: &str| w == "&" || w.eq_ignore_ascii_case("and");
+    while rest_words.first().is_some_and(|w| is_connector(w)) {
+        rest_words.remove(0);
+    }
+    while rest_words.last().is_some_and(|w| is_connector(w)) {
+        rest_words.pop();
+    }
+    let mut rest = rest_words.join(" ");
+    if rest.starts_with('(') && rest.ends_with(')') && rest.len() >= 2 {
+        rest = rest[1..rest.len() - 1].trim().to_string();
+    }
+    if rest.is_empty() || has_explicit_symbolic_op(&rest) || has_known_predicate_prefix(&rest) {
+        return None;
+    }
+    let scope = scopes
+        .into_iter()
+        .reduce(|lhs, rhs| SelectorExpr::And {
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+            implicit: false,
+        })?;
+    Some((scope, rest))
 }
 
 fn is_explicit_selector_query(input: &str, expr: &SelectorExpr) -> bool {
@@ -1445,9 +1539,10 @@ fn has_explicit_symbolic_op(input: &str) -> bool {
 #[must_use]
 pub fn sanitize_nl_to_bare_bag(input: &str) -> SelectorExpr {
     let raw_tokens = extract_sanitized_tokens(input);
+    let nl_mode = crate::rank_signals::is_natural_language_query(input, &raw_tokens);
     let content_tokens: Vec<String> = raw_tokens
         .iter()
-        .filter(|t| !is_nl_stopword(t))
+        .filter(|t| !is_nl_stopword(t) && !(nl_mode && is_nl_framing_word(t)))
         .cloned()
         .collect();
     let chosen = if content_tokens.is_empty() {
@@ -1477,6 +1572,13 @@ pub fn sanitize_nl_to_bare_bag(input: &str) -> SelectorExpr {
 fn is_nl_stopword(tok: &str) -> bool {
     let lower = tok.to_ascii_lowercase();
     NL_STOPWORDS.contains(&lower.as_str())
+}
+
+/// Question-framing words are dropped only when every character is lowercase, so a
+/// code identifier such as `Handle` or `Support` is still kept.
+fn is_nl_framing_word(tok: &str) -> bool {
+    tok.bytes().all(|b| b.is_ascii_lowercase())
+        && crate::rank_signals::NL_FRAMING_WORDS.contains(&tok)
 }
 
 fn extract_sanitized_tokens(input: &str) -> Vec<String> {

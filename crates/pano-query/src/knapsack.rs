@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
-use pano_core::NodeId;
+use pano_core::{FileId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
@@ -245,9 +245,9 @@ pub fn pack_find_result(
 
     // Tier budget shares: Tier 1 = 55% (expanding up to 70% when Tier 2/3 are small!),
     // Tier 2 = 25%, Tier 3 = 12%, Tier 4 = 8%.
-    const MAX_TIER1_MATCHED_TARGETS: usize = 12;
+    const MAX_TIER1_MATCHED_TARGETS: usize = 25;
     let t1_budget = (max_chars * 55) / 100;
-    let t1_max_budget = (max_chars * 70) / 100;
+    let t1_max_budget = (max_chars * 72) / 100;
     let t2_budget = (max_chars * 25) / 100;
     let t3_budget = (max_chars * 12) / 100;
     let t4_budget = max_chars.saturating_sub(t1_budget + t2_budget + t3_budget);
@@ -413,15 +413,131 @@ pub fn pack_find_result(
     }
 
     // ------------------------------------------------------------------------
-    // Tier 2 (25% budget): 1-line typed signatures + file:line spans of 1-hop neighbors
-    // ------------------------------------------------------------------------
+    // Tier 2 (25% budget, expanding into unused Tier-1 budget when SRC is compact):
+    // 1-line typed signatures + file:line spans of 1-hop neighbors, followed by concise
+    // structural outlines of the top matched files so sibling methods/fields/types in the
+    // matched modules are immediately visible without wasting budget.
     let mut tier2_buf = String::new();
     let mut overflow_neighbors: Vec<&ImpactedSymbol> = Vec::new();
     let used_so_far = header_block.len() + tier3_block.len() + tier1_buf.len();
     let remaining_for_t2_t4 = max_chars.saturating_sub(used_so_far);
-    let effective_t2_budget = t2_budget.min(remaining_for_t2_t4.saturating_sub(t4_budget.min(remaining_for_t2_t4 / 3)));
+    let t1_unused = t1_budget.saturating_sub(tier1_buf.len());
+    let t2_expanded = (t2_budget + t1_unused * 3 / 4).min((max_chars * 45) / 100);
+    let effective_t2_budget =
+        t2_expanded.min(remaining_for_t2_t4.saturating_sub(t4_budget.min(remaining_for_t2_t4 / 4)));
 
-    if !result.neighbors.is_empty() && effective_t2_budget > 24 {
+    // Collect concise file-outline siblings for the top 6 matched files (excluding symbols
+    // already rendered in Tier 1 or Tier 2 neighbors).
+    let mut outlined_nids: HashSet<NodeId> = queued_nids.clone();
+    let mut file_outline_items: Vec<NodeDetail> = Vec::new();
+    {
+        let mut seen_files: Vec<FileId> = Vec::new();
+        for m in &result.matches {
+            if !seen_files.contains(&m.detail.file_id) {
+                seen_files.push(m.detail.file_id);
+                if seen_files.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        let query_words: HashSet<String> = result
+            .query
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|w| w.len() >= 3)
+            .map(crate::rank_signals::light_stem)
+            .collect();
+        let nb_nids: HashSet<NodeId> = result.neighbors.iter().map(|n| n.nid).collect();
+        let mut per_file_lists: Vec<Vec<NodeDetail>> = Vec::with_capacity(seen_files.len());
+        for fid in seen_files {
+            // Rank definitions in each matched file: types/traits/aliases first, then
+            // functions/methods (query-matching then centrality), and also preserve top
+            // struct/class fields (up to 4) so key fields like `pool` aren't starved by methods.
+            let mut defs: Vec<(u8, u8, usize, u32, NodeId)> = Vec::new();
+            let mut fields: Vec<(u8, usize, u32, NodeId)> = Vec::new();
+            for nid in engine.nodes_in_file_fast(fid, 400) {
+                if outlined_nids.contains(&nid) || nb_nids.contains(&nid) {
+                    continue;
+                }
+                let Some(rec) = engine.get_node(nid) else {
+                    continue;
+                };
+                if matches!(
+                    rec.kind,
+                    pano_core::NodeKind::File
+                        | pano_core::NodeKind::Import
+                        | pano_core::NodeKind::Export
+                        | pano_core::NodeKind::Parameter
+                        | pano_core::NodeKind::Route
+                ) || rec.name.starts_with("__")
+                {
+                    continue;
+                }
+                let name_matches_q = !query_words.is_empty()
+                    && crate::engine::split_identifier_words_ordered(&rec.name)
+                        .iter()
+                        .any(|w| query_words.contains(&crate::rank_signals::light_stem(w)));
+                let in_deg = engine.reverse_neighbors(nid).len();
+                match rec.kind {
+                    pano_core::NodeKind::Class
+                    | pano_core::NodeKind::Struct
+                    | pano_core::NodeKind::Interface
+                    | pano_core::NodeKind::Trait
+                    | pano_core::NodeKind::Protocol
+                    | pano_core::NodeKind::TypeAlias
+                    | pano_core::NodeKind::Enum => {
+                        defs.push((0u8, u8::from(!name_matches_q), usize::MAX - in_deg, rec.start_line, nid));
+                    }
+                    pano_core::NodeKind::Function | pano_core::NodeKind::Method => {
+                        defs.push((1u8, u8::from(!name_matches_q), usize::MAX - in_deg, rec.start_line, nid));
+                    }
+                    _ => {
+                        fields.push((u8::from(!name_matches_q), usize::MAX - in_deg, rec.start_line, nid));
+                    }
+                }
+            }
+            defs.sort_unstable();
+            fields.sort_unstable();
+            let mut list = Vec::new();
+            let mut push_nid = |nid: NodeId, out: &mut Vec<NodeDetail>| {
+                if let Some(det) = engine.get_node_detail(nid) {
+                    if !det.is_test {
+                        outlined_nids.insert(nid);
+                        out.push(det);
+                    }
+                }
+            };
+            for (_, _, _, _, nid) in defs.iter().take(28) {
+                push_nid(*nid, &mut list);
+            }
+            for (_, _, _, nid) in fields.iter().take(6) {
+                push_nid(*nid, &mut list);
+            }
+            if !list.is_empty() {
+                per_file_lists.push(list);
+            }
+        }
+        // Round-robin across the top matched files (3 items per file per pass) so every
+        // matched module gets outline coverage before any single file consumes Tier 2.
+        let mut cursors = vec![0usize; per_file_lists.len()];
+        loop {
+            let mut progressed = false;
+            for (fi, list) in per_file_lists.iter().enumerate() {
+                let end = (cursors[fi] + 3).min(list.len());
+                if cursors[fi] < end {
+                    for det in &list[cursors[fi]..end] {
+                        file_outline_items.push(det.clone());
+                    }
+                    cursors[fi] = end;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    if (!result.neighbors.is_empty() || !file_outline_items.is_empty()) && effective_t2_budget > 24 {
         let mut section = match opts.format {
             WireFormat::Tree => String::from("OUTLINE:\n"),
             WireFormat::Raw => String::from("## Neighbors\n\n"),
@@ -441,6 +557,15 @@ pub fn pack_find_result(
                 added += 1;
             } else {
                 overflow_neighbors.push(nb);
+            }
+        }
+        for det in &file_outline_items {
+            let line = render_outline_detail_line(engine, det, &legend, opts);
+            if section.len() + line.len() <= effective_t2_budget {
+                section.push_str(&line);
+                added += 1;
+            } else {
+                break;
             }
         }
         if added > 0 {
@@ -922,9 +1047,39 @@ fn render_neighbor_line(
     opts: &KnapsackOptions,
 ) -> String {
     let loc = format_loc(repo_root, &nb.file_path, nb.start_line, legend, opts);
-    let sig = nb.signature.as_deref().unwrap_or(nb.qualified_name.as_str());
     let obs_tag = if nb.observed { " [OBS]" } else { "" };
-    format!("  {loc} {} {sig}{obs_tag}\n", nb.kind.as_str())
+    // Always name the symbol: a bare signature (`(obj any) error`) tells the reader nothing.
+    let label = match nb.signature.as_deref() {
+        Some(sig) if sig.contains(nb.name.as_str()) => sig.to_string(),
+        Some(sig) if sig.starts_with(['(', '<', '[']) => format!("{}{sig}", nb.qualified_name),
+        Some(sig) => format!("{} {sig}", nb.qualified_name),
+        None => nb.qualified_name.clone(),
+    };
+    format!("  {loc} {} {label}{obs_tag}\n", nb.kind.as_str())
+}
+
+fn render_outline_detail_line(
+    engine: &QueryEngine,
+    det: &NodeDetail,
+    legend: &PathLegend,
+    opts: &KnapsackOptions,
+) -> String {
+    let loc = format_loc(engine.repo_root(), &det.file_path, det.start_line, legend, opts);
+    let label = match det.signature.as_deref() {
+        Some(sig) if sig.contains(det.name.as_str()) => sig.to_string(),
+        Some(sig) if sig.starts_with(['(', '<', '[']) => format!("{}{sig}", det.qualified_name),
+        Some(sig) => format!("{} {sig}", det.qualified_name),
+        None if det.end_line == det.start_line => engine
+            .read_source_lines(&det.file_path, det.start_line, det.start_line)
+            .and_then(|lines| lines.into_iter().next())
+            .map(|(_, l)| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| det.qualified_name.clone()),
+        None => det.qualified_name.clone(),
+    };
+    let clean = label.replace('\n', " ");
+    let clipped: String = clean.chars().take(120).collect();
+    format!("  {loc} {} {clipped}\n", det.kind.as_str())
 }
 
 #[allow(clippy::too_many_arguments)]
