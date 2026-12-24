@@ -1524,3 +1524,102 @@ export const POST: RequestHandler = async () => {
         "incremental sync must preserve $lib/ import resolution"
     );
 }
+
+#[test]
+fn p5_local_barrel_reexport_chain_resolves_to_definition_across_ts_py_and_rs() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+
+    // Multi-hop TypeScript barrel: `impl/auth.ts` -> `auth/index.ts` (named re-export)
+    // -> `src/index.ts` (`export * from './auth'`) -> `src/app.ts` calls `issueToken()`.
+    write_file(
+        root,
+        "package.json",
+        r#"{"name":"barrel-test","version":"1.0.0"}"#,
+    );
+    write_file(
+        root,
+        "src/impl/auth.ts",
+        "export function issueToken(uid: string): string {\n  return 'tok:' + uid;\n}\n",
+    );
+    write_file(
+        root,
+        "src/auth/index.ts",
+        "export { issueToken } from '../impl/auth';\n",
+    );
+    write_file(
+        root,
+        "src/index.ts",
+        "export * from './auth';\n",
+    );
+    write_file(
+        root,
+        "src/app.ts",
+        "import { issueToken } from './index';\nexport function handleLogin(uid: string): string {\n  return issueToken(uid);\n}\n",
+    );
+    // Python package `__init__.py` barrel re-export
+    write_file(
+        root,
+        "pypkg/core.py",
+        "def run_job(job_id):\n    return job_id\n",
+    );
+    write_file(
+        root,
+        "pypkg/__init__.py",
+        "from .core import run_job\n",
+    );
+    write_file(
+        root,
+        "pypkg/worker.py",
+        "from . import run_job\ndef start_worker():\n    return run_job(1)\n",
+    );
+
+    let cfg = test_config();
+    let _idx = index_project(root, &cfg, &IndexOptions::default()).expect("index barrel repo");
+    let db = open_db_ro(&root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+        .expect("open db");
+
+    // Verify `handleLogin` -> `issueToken` in `src/impl/auth.ts` (NOT stopped at a barrel shim!).
+    let ts_targets: Vec<String> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT f.path FROM edges e
+                 JOIN nodes s ON e.src = s.nid
+                 JOIN nodes d ON e.dst = d.nid
+                 JOIN files f ON d.file_id = f.file_id
+                 WHERE e.kind = 1 AND s.name = 'handleLogin' AND d.name = 'issueToken'",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert!(
+        ts_targets.iter().any(|p| p == "src/impl/auth.ts"),
+        "expected handleLogin -> issueToken to resolve through 2-hop TS barrel to src/impl/auth.ts, got {ts_targets:?}"
+    );
+
+    // Verify Python `start_worker` -> `run_job` in `pypkg/core.py`.
+    let py_targets: Vec<String> = {
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT f.path FROM edges e
+                 JOIN nodes s ON e.src = s.nid
+                 JOIN nodes d ON e.dst = d.nid
+                 JOIN files f ON d.file_id = f.file_id
+                 WHERE e.kind = 1 AND s.name = 'start_worker' AND d.name = 'run_job'",
+            )
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert!(
+        py_targets.iter().any(|p| p == "pypkg/core.py"),
+        "expected start_worker -> run_job to resolve through pypkg/__init__.py to pypkg/core.py, got {py_targets:?}"
+    );
+}

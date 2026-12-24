@@ -3228,3 +3228,289 @@ fn p4_cross_tier_flow_scoped_contracts_inline_arrow_and_compact_paths() {
         );
     }
 }
+
+#[test]
+fn p5_waypoint_chain_hop_depth_literal_enclosing_and_primary_class_parity() {
+    // 1. Selector AST parsing for `~>N`, strict waypoint chains `A ~> B ~> C`, `literal:`, and 1-char `g`.
+    let chain = parse_selector("start ~>2 middle ~>4 finish").unwrap();
+    let (legs, hops) = chain.flatten_flow_chain().expect("must flatten 3-leg chain");
+    assert_eq!(legs.len(), 3);
+    assert_eq!(hops, vec![Some(2), Some(4)]);
+
+    let scoped_chain = parse_selector("~test: & (start ~>2 middle ~> finish)").unwrap();
+    let (scope, slegs, shops) = scoped_chain
+        .as_scoped_flow_chain()
+        .expect("must recognize scoped 3-leg flow chain");
+    assert!(scope.is_some());
+    assert_eq!(slegs.len(), 3);
+    assert_eq!(shops, vec![Some(2), None]);
+
+    // `~>0` must reject with E104; `~>15` clamps to MAX_TRAVERSAL_DEPTH (10).
+    let zero_err = parse_selector("start ~>0 finish").unwrap_err();
+    assert_eq!(zero_err.code, "E104");
+    let clamped = parse_selector("start ~>15 finish").unwrap();
+    let (_, ch) = clamped.flatten_flow_chain().unwrap();
+    assert_eq!(ch, vec![Some(pano_query::MAX_TRAVERSAL_DEPTH)]);
+
+    // `literal:"..."` alias parses identically to `lit:"..."`.
+    let lit_alias = parse_selector("literal:\"DEVICE_SLOT_UNAVAILABLE\"").unwrap();
+    assert_eq!(
+        lit_alias,
+        SelectorExpr::Predicate(pano_query::Predicate::Lit(
+            "DEVICE_SLOT_UNAVAILABLE".to_string()
+        ))
+    );
+
+    // Scoped NL stopword filter preserves genuine 1-char symbol `g` while dropping possessive `s`.
+    let kept_g = pano_query::selector::filter_bag_stopwords(&[
+        "How", "does", "Flask", "implement", "the", "g", "object",
+    ]);
+    assert!(
+        kept_g.contains(&"g"),
+        "filter_bag_stopwords must preserve 1-char identifier `g`, got {kept_g:?}"
+    );
+    let dropped_s = pano_query::selector::filter_bag_stopwords(&[
+        "How", "does", "Gin", "s", "Context", "implement", "request", "handling",
+    ]);
+    assert!(
+        !dropped_s.contains(&"s"),
+        "filter_bag_stopwords must still drop possessive artifact `s`, got {dropped_s:?}"
+    );
+
+    // 2. Build a realistic D1 fixture testing:
+    //    - Strict waypoint routing (shortcut `start -> finish` MUST NOT bypass `middle` or `detour`)
+    //    - Hop-depth cap (`h0 -> h1 -> h2 -> h3`: `~>2` fails, `~>3` succeeds)
+    //    - String-literal / error-code -> enclosing-function Tier-1 `SRC:` promotion
+    //    - Primary-class method recall beyond per-file slot 3 (`Config::from_file`)
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let pano = root.join(".panograph");
+    let snaps = pano.join("snapshots");
+    fs::create_dir_all(&snaps).unwrap();
+
+    let files_disk = [
+        (
+            "src/flow.ts",
+            "export function start() {\n  middle();\n  finish();\n}\n\nexport function middle() {\n  finish();\n}\n\nexport function detour() {\n  return 0;\n}\n\nexport function finish() {\n  return 1;\n}\n\nexport function h0() { return h1(); }\nexport function h1() { return h2(); }\nexport function h2() { return h3(); }\nexport function h3() { return 42; }\n",
+        ),
+        (
+            "src/admission.py",
+            "def unrelated_helper():\n    return 1\n\ndef admit_device_slot(turn_id):\n    # Return explicit error code when capacity is full\n    return {\"error\": \"DEVICE_SLOT_UNAVAILABLE\", \"turn\": turn_id}\n\ndef subscribe_rpc():\n    payload = '{\"jsonrpc\":\"2.0\",\"method\":\"events.subscribe\"}'\n    return payload\n",
+        ),
+        (
+            "src/config.py",
+            "class Config:\n    \"\"\"Configuration dictionary loader.\"\"\"\n    def from_envvar(self): \"\"\"Load configuration from envvar.\"\"\"\n        return True\n    def from_pyfile(self): \"\"\"Load configuration from python file.\"\"\"\n        return True\n    def from_object(self): \"\"\"Load configuration from object.\"\"\"\n        return True\n    def from_file(self): \"\"\"Load configuration from a file using a loader.\"\"\"\n        return True\n",
+        ),
+        (
+            "src/globals.py",
+            "g = LocalProxy()\n",
+        ),
+    ];
+    for (rel, body) in files_disk {
+        let abs = root.join(rel);
+        fs::create_dir_all(abs.parent().unwrap()).unwrap();
+        fs::write(&abs, body).unwrap();
+    }
+
+    let db = open_db_rw(&pano.join("panograph.db")).unwrap();
+    db.conn()
+        .execute(
+            "INSERT OR REPLACE INTO packages (pkg_id, name, root_path, ecosystem, manifest_rel, flags)
+             VALUES (0, 'root', '', 'multi', '', 0)",
+            [],
+        )
+        .unwrap();
+    let file_rows = [
+        (1u32, "src/flow.ts", 1u8),
+        (2, "src/admission.py", 2),
+        (3, "src/config.py", 2),
+        (4, "src/globals.py", 2),
+    ];
+    for (fid, path, lang) in file_rows {
+        db.conn()
+            .execute(
+                "INSERT INTO files (file_id, path, pkg_id, content_hash, language, size, modified_at, indexed_at, node_count, flags)
+                 VALUES (?1, ?2, 0, X'01020304', ?3, 500, 1, 1, 1, 0)",
+                rusqlite::params![fid, path, lang],
+            )
+            .unwrap();
+    }
+
+    let nodes = vec![
+        NodeRecord { nid: NodeId(1), file_id: FileId(1), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 1, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 1, end_line: 4, name: "start".into(), qualified_name: "start".into() },
+        NodeRecord { nid: NodeId(2), file_id: FileId(1), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 1, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 6, end_line: 8, name: "middle".into(), qualified_name: "middle".into() },
+        NodeRecord { nid: NodeId(3), file_id: FileId(1), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 1, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 10, end_line: 12, name: "detour".into(), qualified_name: "detour".into() },
+        NodeRecord { nid: NodeId(4), file_id: FileId(1), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 1, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 14, end_line: 16, name: "finish".into(), qualified_name: "finish".into() },
+        NodeRecord { nid: NodeId(5), file_id: FileId(1), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 1, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 18, end_line: 18, name: "h0".into(), qualified_name: "h0".into() },
+        NodeRecord { nid: NodeId(6), file_id: FileId(1), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 1, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 19, end_line: 19, name: "h1".into(), qualified_name: "h1".into() },
+        NodeRecord { nid: NodeId(7), file_id: FileId(1), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 1, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 20, end_line: 20, name: "h2".into(), qualified_name: "h2".into() },
+        NodeRecord { nid: NodeId(8), file_id: FileId(1), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 1, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 21, end_line: 21, name: "h3".into(), qualified_name: "h3".into() },
+        NodeRecord { nid: NodeId(9), file_id: FileId(2), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 1, end_line: 2, name: "unrelated_helper".into(), qualified_name: "unrelated_helper".into() },
+        NodeRecord { nid: NodeId(10), file_id: FileId(2), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 1, start_line: 4, end_line: 6, name: "admit_device_slot".into(), qualified_name: "admit_device_slot".into() },
+        NodeRecord { nid: NodeId(11), file_id: FileId(2), pkg_id: PackageId::ROOT, kind: NodeKind::Function, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 8, end_line: 10, name: "subscribe_rpc".into(), qualified_name: "subscribe_rpc".into() },
+        NodeRecord { nid: NodeId(12), file_id: FileId(3), pkg_id: PackageId::ROOT, kind: NodeKind::Class, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 1, end_line: 10, name: "Config".into(), qualified_name: "Config".into() },
+        NodeRecord { nid: NodeId(13), file_id: FileId(3), pkg_id: PackageId::ROOT, kind: NodeKind::Method, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 1, start_line: 3, end_line: 4, name: "from_envvar".into(), qualified_name: "Config::from_envvar".into() },
+        NodeRecord { nid: NodeId(14), file_id: FileId(3), pkg_id: PackageId::ROOT, kind: NodeKind::Method, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 1, start_line: 5, end_line: 6, name: "from_pyfile".into(), qualified_name: "Config::from_pyfile".into() },
+        NodeRecord { nid: NodeId(15), file_id: FileId(3), pkg_id: PackageId::ROOT, kind: NodeKind::Method, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 1, start_line: 7, end_line: 8, name: "from_object".into(), qualified_name: "Config::from_object".into() },
+        NodeRecord { nid: NodeId(16), file_id: FileId(3), pkg_id: PackageId::ROOT, kind: NodeKind::Method, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 1, start_line: 9, end_line: 10, name: "from_file".into(), qualified_name: "Config::from_file".into() },
+        NodeRecord { nid: NodeId(17), file_id: FileId(4), pkg_id: PackageId::ROOT, kind: NodeKind::Variable, lang: 2, flags: NODE_FLAG_EXPORTED, arity: 0, start_line: 1, end_line: 1, name: "g".into(), qualified_name: "g".into() },
+    ];
+    for n in &nodes {
+        let doc = match n.name.as_str() {
+            "Config" => Some("Configuration dictionary loader"),
+            "from_envvar" => Some("Load configuration from envvar"),
+            "from_pyfile" => Some("Load configuration from python file"),
+            "from_object" => Some("Load configuration from object"),
+            "from_file" => Some("Load configuration from a file using a loader"),
+            _ => None,
+        };
+        db.conn()
+            .execute(
+                "INSERT INTO nodes (nid, semantic_hash, file_id, pkg_id, kind, language, flags, arity, name, qualified_name, docstring, start_line, end_line)
+                 VALUES (?1, zeroblob(16), ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                rusqlite::params![n.nid.raw(), n.file_id.raw(), n.kind as u8, n.lang, n.flags, n.arity, n.name, n.qualified_name, doc, n.start_line, n.end_line],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, docstring, signature) VALUES (?1, ?2, ?3, ?4, '')",
+                rusqlite::params![n.nid.raw(), n.name, n.qualified_name, doc.unwrap_or("")],
+            )
+            .unwrap();
+    }
+    db.conn()
+        .execute(
+            "INSERT INTO file_content_fts (rowid, file_path, imports, literals, split_names, body_tokens)
+             VALUES (2, 'src/admission.py', '', 'DEVICE_SLOT_UNAVAILABLE jsonrpc events.subscribe', 'admit device slot subscribe rpc', 'DEVICE_SLOT_UNAVAILABLE jsonrpc events subscribe turn_id')",
+            [],
+        )
+        .unwrap();
+
+    let edges = vec![
+        // Direct shortcut `start -> finish` AND 2-leg `start -> middle -> finish`!
+        CsrEdgeInput { src: NodeId(1), dst: NodeId(4), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 3 },
+        CsrEdgeInput { src: NodeId(1), dst: NodeId(2), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 2 },
+        CsrEdgeInput { src: NodeId(2), dst: NodeId(4), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 7 },
+        // 3-hop chain `h0 -> h1 -> h2 -> h3`
+        CsrEdgeInput { src: NodeId(5), dst: NodeId(6), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 18 },
+        CsrEdgeInput { src: NodeId(6), dst: NodeId(7), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 19 },
+        CsrEdgeInput { src: NodeId(7), dst: NodeId(8), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 20 },
+        // Config contains methods
+        CsrEdgeInput { src: NodeId(12), dst: NodeId(13), kind: EdgeKind::Contains, flags: EdgeFlags::NONE, callsite_line: 3 },
+        CsrEdgeInput { src: NodeId(12), dst: NodeId(14), kind: EdgeKind::Contains, flags: EdgeFlags::NONE, callsite_line: 5 },
+        CsrEdgeInput { src: NodeId(12), dst: NodeId(15), kind: EdgeKind::Contains, flags: EdgeFlags::NONE, callsite_line: 7 },
+        CsrEdgeInput { src: NodeId(12), dst: NodeId(16), kind: EdgeKind::Contains, flags: EdgeFlags::NONE, callsite_line: 9 },
+    ];
+    let snap_input = SnapshotBuildInput {
+        epoch: 1,
+        nonce: 99,
+        repo_fingerprint: [0xEF; 32],
+        base_commit_oid: [0x33; 20],
+        pkg_count: 1,
+        files: file_rows
+            .iter()
+            .map(|(fid, p, _)| (FileId(*fid), (*p).to_string()))
+            .collect(),
+        nodes,
+        edges,
+        contracts: Vec::new(),
+        is_portable: false,
+    };
+    CgSnapshotBuilder::write_atomic(&snap_input, &snaps.join("graph.1.cg")).unwrap();
+    CurrentManifest {
+        version_envelope: VersionEnvelope::current(),
+        repo_fingerprint: "ef".repeat(32),
+        base_commit_oid: "33".repeat(20),
+        epoch: 1,
+        nonce: 99,
+        delta_seq: 0,
+        db_wal_gen: 1,
+    }
+    .write_atomic(&pano.join(CURRENT_MANIFEST_FILE))
+    .unwrap();
+    drop(db);
+
+    let engine = QueryEngine::open(root).unwrap();
+
+    // 2a. Strict 3-leg waypoint chaining: MUST route through `middle`, MUST NOT shortcut `start -> finish`!
+    let wp_ok = engine.find("start ~> middle ~> finish", &FindOptions::default()).unwrap();
+    assert_eq!(wp_ok.flows.len(), 1, "expected 1 stitched 3-leg flow: {:?}", wp_ok.flows);
+    assert_eq!(
+        wp_ok.flows[0].nodes,
+        vec![NodeId(1), NodeId(2), NodeId(4)],
+        "3-leg chain must pass strictly through `middle` (not shortcut start->finish)"
+    );
+    let wp_scoped = engine
+        .find("~test: & (start ~> middle ~> finish)", &FindOptions::default())
+        .unwrap();
+    assert_eq!(wp_scoped.flows[0].nodes, vec![NodeId(1), NodeId(2), NodeId(4)]);
+
+    // Unreachable waypoint `detour`: MUST return 0 flows (never shortcut around `detour`)!
+    let wp_fail = engine.find("start ~> detour ~> finish", &FindOptions::default()).unwrap();
+    assert!(
+        wp_fail.flows.is_empty(),
+        "unreachable waypoint `detour` must yield 0 flows, got: {:?}",
+        wp_fail.flows
+    );
+
+    // 2b. Hop-depth modifier `~>2` vs `~>3` on 3-hop chain `h0 -> h1 -> h2 -> h3`:
+    let hop2 = engine.find("h0 ~>2 h3", &FindOptions::default()).unwrap();
+    assert!(
+        hop2.flows.is_empty(),
+        "3-hop chain must NOT satisfy `~>2`, got: {:?}",
+        hop2.flows
+    );
+    let hop3 = engine.find("h0 ~>3 h3", &FindOptions::default()).unwrap();
+    assert_eq!(hop3.flows.len(), 1);
+    assert_eq!(hop3.flows[0].nodes, vec![NodeId(5), NodeId(6), NodeId(7), NodeId(8)]);
+
+    // 2c. String-literal / error-code -> enclosing-function Tier-1 `SRC:` promotion!
+    for q in [
+        "literal:\"DEVICE_SLOT_UNAVAILABLE\"",
+        "\"DEVICE_SLOT_UNAVAILABLE\"",
+        "root turn fails DEVICE_SLOT_UNAVAILABLE",
+    ] {
+        let res = engine.find(q, &FindOptions::default()).unwrap();
+        assert!(
+            res.matches.iter().any(|m| m.detail.name == "admit_device_slot"),
+            "query `{q}` must promote enclosing function `admit_device_slot`, got: {:?}",
+            res.matches.iter().map(|m| &m.detail.name).collect::<Vec<_>>()
+        );
+        let packed = pack_find_result(&engine, &res, &KnapsackOptions::default(), None);
+        assert!(
+            packed.text.contains("SRC:")
+                && packed.text.contains("def admit_device_slot")
+                && packed.text.contains("DEVICE_SLOT_UNAVAILABLE"),
+            "query `{q}` must emit enclosing function body in SRC:\n{}",
+            packed.text
+        );
+    }
+    let rpc_res = engine.find("How does subscribe connect with jsonrpc?", &FindOptions::default()).unwrap();
+    let rpc_packed = pack_find_result(&engine, &rpc_res, &KnapsackOptions::default(), None);
+    assert!(
+        rpc_packed.text.contains("def subscribe_rpc") && rpc_packed.text.contains("jsonrpc"),
+        "rare protocol literal `jsonrpc` must promote enclosing `subscribe_rpc` into SRC:\n{}",
+        rpc_packed.text
+    );
+
+    // 2d. Primary-class methods & `pano_op` 1-char `g` parity:
+    let cfg_res = engine
+        .find("~test: & (How does app implement configuration loading from files)", &FindOptions::default())
+        .unwrap();
+    let cfg_packed = pack_find_result(&engine, &cfg_res, &KnapsackOptions::default(), None);
+    for method in ["Config", "from_envvar", "from_pyfile", "from_object", "from_file"] {
+        assert!(
+            cfg_packed.text.contains(method),
+            "expected primary-class symbol `{method}` in output:\n{}",
+            cfg_packed.text
+        );
+    }
+    let g_op = engine
+        .find("~test: & ~file:docs_src/* & ~file:examples/* & (How does app implement the g object)", &FindOptions::default())
+        .unwrap();
+    assert!(
+        g_op.matches.iter().any(|m| m.detail.name == "g"),
+        "scoped pano_op query must retain 1-char symbol `g`, got: {:?}",
+        g_op.matches.iter().map(|m| &m.detail.name).collect::<Vec<_>>()
+    );
+}

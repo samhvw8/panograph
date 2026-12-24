@@ -518,6 +518,23 @@ pub(crate) fn resolve_workspace_with_allocator(
                     out.stats.pass1_resolved += 1;
                 }
             }
+            for &(target_nid, line) in &bindings.symbol_export_edges {
+                if target_nid != from_file_nid
+                    && insert_edge(ResolvedEdge {
+                        src: from_file_nid,
+                        dst: target_nid,
+                        kind: EdgeKind::Exports,
+                        callsite_line: line,
+                        col: 0,
+                        flags: EdgeFlags::NONE,
+                        confidence: 100,
+                        pass: 1,
+                        meta: None,
+                    })
+                {
+                    out.stats.pass1_resolved += 1;
+                }
+            }
         }
     }
 
@@ -1369,6 +1386,8 @@ struct FileImportBindings {
     file_import_edges: Vec<(FileId, u32)>,
     /// Symbol-level `Imports` edges `(target_nid, line)`.
     symbol_import_edges: Vec<(NodeId, u32)>,
+    /// Symbol-level `Exports` edges `(target_nid, line)` for barrel / local re-exports.
+    symbol_export_edges: Vec<(NodeId, u32)>,
 }
 
 fn build_import_table(
@@ -1376,22 +1395,34 @@ fn build_import_table(
     files: &[ResolvedFileInput],
 ) -> HashMap<FileId, FileImportBindings> {
     // First pass: resolve direct re-export chains ONLY for barrel files or files that have
-    // explicit `EdgeKind::Exports` refs (skips ~95% of normal files!).
+    // explicit `EdgeKind::Exports` refs or `NodeKind::Export` nodes (skips ~95% of normal files!).
     let mut reexport_targets: HashMap<FileId, Vec<FileId>> = HashMap::new();
     for file in files {
         let barrel = is_barrel_file(&file.rel_path);
-        let has_exports = file.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports);
+        let has_exports = file.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports)
+            || file.nodes.iter().any(|n| n.kind == NodeKind::Export);
         if !barrel && !has_exports {
             continue;
         }
         for imp in &file.file_facts.imports {
-            if barrel
+            let line_is_reexport = barrel
                 || file
                     .refs
                     .iter()
                     .any(|r| r.edge_kind == EdgeKind::Exports && r.line == imp.line)
-            {
+                || file
+                    .nodes
+                    .iter()
+                    .any(|n| n.kind == NodeKind::Export && n.start_line == imp.line);
+            if line_is_reexport {
                 if let Some(target_files) = resolve_import_specifier(idx, file, &imp.module_path) {
+                    reexport_targets
+                        .entry(file.file_id)
+                        .or_default()
+                        .extend(target_files);
+                } else if let Some((mod_prefix, _)) = split_last_path_symbol(&imp.module_path)
+                    && let Some(target_files) = resolve_import_specifier(idx, file, mod_prefix)
+                {
                     reexport_targets
                         .entry(file.file_id)
                         .or_default()
@@ -1401,16 +1432,27 @@ fn build_import_table(
         }
         if has_exports {
             for eref in &file.refs {
-                if eref.edge_kind == EdgeKind::Exports
-                    && let Some(targets) = resolve_import_specifier(idx, file, &eref.target_name)
-                {
-                    reexport_targets
-                        .entry(file.file_id)
-                        .or_default()
-                        .extend(targets);
+                if eref.edge_kind == EdgeKind::Exports {
+                    if let Some(targets) = resolve_import_specifier(idx, file, &eref.target_name) {
+                        reexport_targets
+                            .entry(file.file_id)
+                            .or_default()
+                            .extend(targets);
+                    } else if let Some((mod_prefix, _)) = split_last_path_symbol(&eref.target_name)
+                        && let Some(targets) = resolve_import_specifier(idx, file, mod_prefix)
+                    {
+                        reexport_targets
+                            .entry(file.file_id)
+                            .or_default()
+                            .extend(targets);
+                    }
                 }
             }
         }
+    }
+    for v in reexport_targets.values_mut() {
+        v.sort();
+        v.dedup();
     }
 
     let mut table: HashMap<FileId, FileImportBindings> = HashMap::with_capacity(files.len());
@@ -1464,22 +1506,51 @@ fn build_import_table(
             }
 
             // Named imports (`import { a, b } from './mod'`, `use crate::foo::{a, b}`)
+            let is_reexport_line = is_barrel_file(&file.rel_path)
+                || file
+                    .refs
+                    .iter()
+                    .any(|r| r.edge_kind == EdgeKind::Exports && r.line == imp.line)
+                || file
+                    .nodes
+                    .iter()
+                    .any(|n| n.kind == NodeKind::Export && n.start_line == imp.line);
             for name in &imp.imported_names {
                 let (orig_name, local_name) = split_import_alias(name);
                 if orig_name == "*" {
-                    // Wildcard import: expose all exported symbols from target files.
+                    // Wildcard import: expose all exported definitions from target files,
+                    // following local barrel re-export chains up to `MAX_REEXPORT_DEPTH`.
+                    let mut wvisited: HashSet<FileId> = HashSet::new();
+                    let mut wqueue: VecDeque<(FileId, usize)> = VecDeque::new();
                     for &tfid in &target_files {
+                        if wvisited.insert(tfid) {
+                            wqueue.push_back((tfid, 0));
+                        }
+                    }
+                    while let Some((tfid, depth)) = wqueue.pop_front() {
                         if let Some(nids) = idx.nodes_by_file.get(&tfid) {
                             for &nid in nids {
                                 if let Some(sym) = idx.node_by_id.get(&nid)
                                     && sym.is_exported
-                                    && sym.kind != NodeKind::File
+                                    && !matches!(
+                                        sym.kind,
+                                        NodeKind::File | NodeKind::Import | NodeKind::Export
+                                    )
                                 {
                                     bindings
                                         .named_bindings
                                         .entry(sym.name.clone())
                                         .or_default()
                                         .push(nid);
+                                }
+                            }
+                        }
+                        if depth < MAX_REEXPORT_DEPTH
+                            && let Some(next_files) = reexport_targets.get(&tfid)
+                        {
+                            for &nfid in next_files {
+                                if wvisited.insert(nfid) {
+                                    wqueue.push_back((nfid, depth + 1));
                                 }
                             }
                         }
@@ -1494,6 +1565,9 @@ fn build_import_table(
                 );
                 for &snid in &syms {
                     bindings.symbol_import_edges.push((snid, imp.line));
+                    if is_reexport_line {
+                        bindings.symbol_export_edges.push((snid, imp.line));
+                    }
                 }
                 if !syms.is_empty() {
                     bindings
@@ -1590,6 +1664,8 @@ fn build_import_table(
         bindings.file_import_edges.dedup();
         bindings.symbol_import_edges.sort();
         bindings.symbol_import_edges.dedup();
+        bindings.symbol_export_edges.sort();
+        bindings.symbol_export_edges.dedup();
 
         table.insert(file.file_id, bindings);
     }
@@ -1611,15 +1687,36 @@ fn lookup_exported_with_reexports(
         }
     }
 
+    let is_real_def = |nid: NodeId| -> bool {
+        idx.node_by_id.get(&nid).is_some_and(|s| {
+            !matches!(s.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
+        })
+    };
+
     let mut found = Vec::new();
+    let mut shim_fallback = Vec::new();
     while let Some((fid, depth)) = queue.pop_front() {
-        if let Some(nids) = idx.exported_by_file_and_name.get(&(fid, symbol_name.to_owned())) {
-            found.extend(nids.iter().copied());
-        } else if let Some(nids) = idx.by_file_and_name.get(&(fid, symbol_name.to_owned())) {
-            found.extend(nids.iter().copied());
+        let mut local_real = Vec::new();
+        let mut local_shim = Vec::new();
+        let candidates = idx
+            .exported_by_file_and_name
+            .get(&(fid, symbol_name.to_owned()))
+            .or_else(|| idx.by_file_and_name.get(&(fid, symbol_name.to_owned())));
+        if let Some(nids) = candidates {
+            for &nid in nids {
+                if is_real_def(nid) {
+                    local_real.push(nid);
+                } else {
+                    local_shim.push(nid);
+                }
+            }
         }
-        if !found.is_empty() {
+        if !local_real.is_empty() {
+            found.extend(local_real);
             break;
+        }
+        if !local_shim.is_empty() {
+            shim_fallback.extend(local_shim);
         }
         if depth < MAX_REEXPORT_DEPTH
             && let Some(next_files) = reexport_targets.get(&fid)
@@ -1630,6 +1727,9 @@ fn lookup_exported_with_reexports(
                 }
             }
         }
+    }
+    if found.is_empty() {
+        found = shim_fallback;
     }
     found.sort();
     found.dedup();

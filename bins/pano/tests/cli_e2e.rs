@@ -2547,3 +2547,127 @@ def handle_notification_read(event: dict):
         }
     }
 }
+
+#[test]
+fn p5_e2e_3leg_cross_tier_waypoint_hop_depth_and_literal_enclosing() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("frontend")).unwrap();
+    fs::create_dir_all(repo.join("backend")).unwrap();
+    fs::create_dir_all(repo.join("worker")).unwrap();
+
+    fs::write(
+        repo.join("frontend/package.json"),
+        r#"{"name":"web","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("frontend/ui.ts"),
+        "export async function submitOrder(id: string) {\n  return fetch('/api/orders/create', { method: 'POST', body: id });\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("backend/requirements.txt"),
+        "fastapi==0.115.0\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("backend/orders.py"),
+        "from fastapi import FastAPI\napp = FastAPI()\n\n@app.post(\"/api/orders/create\")\ndef create_order(payload: dict):\n    if not payload:\n        return {\"error\": \"DEVICE_SLOT_UNAVAILABLE\"}\n    publish(\"orders.created\", payload)\n    return {\"ok\": True}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("worker/go.mod"),
+        "module example.com/worker\n\ngo 1.22\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("worker/consumer.go"),
+        "package worker\n\nfunc consumeOrderEvents() {\n\tsubscribe(\"orders.created\", processOrder)\n}\n\nfunc processOrder() int {\n\treturn 1\n}\n",
+    )
+    .unwrap();
+
+    let idx = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .args(["-C", repo.to_str().unwrap(), "--no-daemon", "index", "--force"])
+        .output()
+        .unwrap();
+    assert!(
+        idx.status.success(),
+        "index failed: {}",
+        String::from_utf8_lossy(&idx.stderr)
+    );
+
+    let run_find = |q: &str| -> String {
+        let out = pano_bin()
+            .env("HOME", &fake_home)
+            .env_remove("XDG_CONFIG_HOME")
+            .env("NO_COLOR", "1")
+            .args([
+                "-C",
+                repo.to_str().unwrap(),
+                "--no-daemon",
+                "find",
+                "--no-sync",
+                "--",
+                q,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "pano find `{q}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // 1. Strict 3-leg cross-language waypoint chain: TS -> HTTP -> Python -> Topic -> Go!
+    for q in [
+        "submitOrder ~> create_order ~> consumeOrderEvents",
+        "file:frontend/* & ~test: & (submitOrder ~> create_order ~> consumeOrderEvents)",
+    ] {
+        let out = run_find(q);
+        assert!(
+            out.contains("FLOW:")
+                && out.contains("cross-tier HTTP POST /api/orders/create")
+                && out.contains("cross-tier Topic orders.created")
+                && out.contains("export async function submitOrder")
+                && out.contains("def create_order")
+                && out.contains("func consumeOrderEvents"),
+            "3-leg cross-language chain `{q}` must stitch TS -> HTTP -> Py -> Topic -> Go + SRC:\n{out}"
+        );
+    }
+
+    // 2. Hop-depth modifier: 2-hop TS -> Py -> Go fails `~>1` and succeeds `~>2`!
+    let hop1 = run_find("submitOrder ~>1 consumeOrderEvents");
+    assert!(
+        !hop1.contains("FLOW:"),
+        "2-hop cross-tier chain must NOT satisfy `~>1`:\n{hop1}"
+    );
+    let hop2 = run_find("submitOrder ~>2 consumeOrderEvents");
+    assert!(
+        hop2.contains("FLOW:")
+            && hop2.contains("cross-tier HTTP POST /api/orders/create")
+            && hop2.contains("cross-tier Topic orders.created"),
+        "2-hop cross-tier chain must satisfy `~>2`:\n{hop2}"
+    );
+
+    // 3. String-literal / error-code -> enclosing-function Tier-1 SRC promotion!
+    for q in [
+        "literal:\"DEVICE_SLOT_UNAVAILABLE\"",
+        "\"DEVICE_SLOT_UNAVAILABLE\"",
+        "DEVICE_SLOT_UNAVAILABLE",
+    ] {
+        let out = run_find(q);
+        assert!(
+            out.contains("SRC:")
+                && out.contains("def create_order")
+                && out.contains("DEVICE_SLOT_UNAVAILABLE"),
+            "literal query `{q}` must promote enclosing `create_order` into Tier-1 SRC:\n{out}"
+        );
+    }
+}

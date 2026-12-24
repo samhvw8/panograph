@@ -588,11 +588,34 @@ pub fn pack_find_result(
                 }
             }
         }
-        let query_words: HashSet<String> = result
+        let mut query_words: HashSet<String> = HashSet::new();
+        for raw in result
             .query
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
             .filter(|w| w.len() >= 3)
-            .map(crate::rank_signals::light_stem)
+        {
+            query_words.insert(raw.to_ascii_lowercase());
+            query_words.insert(crate::rank_signals::light_stem(raw));
+            for sub in crate::rank_signals::split_identifier_words_ordered(raw) {
+                if sub.len() >= 3 {
+                    query_words.insert(crate::rank_signals::light_stem(&sub));
+                }
+            }
+        }
+        let matched_containers: HashSet<String> = result
+            .matches
+            .iter()
+            .take(12)
+            .filter(|m| {
+                matches!(
+                    m.detail.kind,
+                    pano_core::NodeKind::Class
+                        | pano_core::NodeKind::Struct
+                        | pano_core::NodeKind::Interface
+                        | pano_core::NodeKind::Trait
+                )
+            })
+            .map(|m| m.detail.name.to_ascii_lowercase())
             .collect();
         let nb_nids: HashSet<NodeId> = result.neighbors.iter().map(|n| n.nid).collect();
         let mut per_file_lists: Vec<Vec<NodeDetail>> = Vec::with_capacity(seen_files.len());
@@ -602,9 +625,9 @@ pub fn pack_find_result(
                 .file_entry(fid)
                 .is_some_and(|f| f.path.ends_with(".go"));
             // Rank definitions in each matched file: public/exported before private,
-            // query-matching (name or docstring) first, active types & functions before
-            // zero-centrality helper classes, then inbound centrality. Preserve up to 6
-            // struct/class fields so key fields aren't starved by methods.
+            // query-matching (name or docstring) or methods of a primary matched class first,
+            // active types & functions before zero-centrality helper classes, then inbound
+            // centrality. Preserve up to 6 struct/class fields so key fields aren't starved.
             let mut defs: Vec<(u8, u8, u8, usize, u32, NodeId)> = Vec::new();
             let mut fields: Vec<(u8, usize, u32, NodeId)> = Vec::new();
             for nid in engine.nodes_in_file_fast(fid, 400) {
@@ -626,9 +649,10 @@ pub fn pack_find_result(
                     continue;
                 }
                 let name_matches_q = !query_words.is_empty()
-                    && crate::rank_signals::split_identifier_words_ordered(&rec.name)
-                        .iter()
-                        .any(|w| query_words.contains(&crate::rank_signals::light_stem(w)));
+                    && (query_words.contains(&rec.name.to_ascii_lowercase())
+                        || crate::rank_signals::split_identifier_words_ordered(&rec.name)
+                            .iter()
+                            .any(|w| query_words.contains(&crate::rank_signals::light_stem(w))));
                 let doc_matches_q = !name_matches_q
                     && !query_words.is_empty()
                     && engine
@@ -637,8 +661,22 @@ pub fn pack_find_result(
                         .is_some_and(|doc| {
                             doc.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                                 .filter(|w| w.len() >= 3)
-                                .any(|w| query_words.contains(&crate::rank_signals::light_stem(w)))
+                                .any(|w| {
+                                    query_words.contains(&w.to_ascii_lowercase())
+                                        || query_words.contains(&crate::rank_signals::light_stem(w))
+                                })
                         });
+                let owned_by_primary_class = matches!(
+                    rec.kind,
+                    pano_core::NodeKind::Method | pano_core::NodeKind::Function
+                ) && rec
+                    .qualified_name
+                    .rsplit_once("::")
+                    .or_else(|| rec.qualified_name.rsplit_once('.'))
+                    .is_some_and(|(owner, _)| {
+                        let leaf = owner.rsplit("::").next().unwrap_or(owner);
+                        matched_containers.contains(&leaf.to_ascii_lowercase())
+                    });
                 let is_private = rec.name.starts_with('_')
                     || (is_go_file
                         && (rec.flags & pano_storage::cg_format::NODE_FLAG_EXPORTED) == 0
@@ -649,8 +687,10 @@ pub fn pack_find_result(
                     0u8
                 } else if doc_matches_q {
                     1u8
-                } else {
+                } else if owned_by_primary_class {
                     2u8
+                } else {
+                    3u8
                 };
                 match rec.kind {
                     pano_core::NodeKind::Class
@@ -720,8 +760,7 @@ pub fn pack_find_result(
             let mut progressed = false;
             for (fi, list) in per_file_lists.iter().enumerate() {
                 let step = match fi {
-                    0 => 6,
-                    1 => 4,
+                    0..=2 => 4,
                     _ => 2,
                 };
                 let end = (cursors[fi] + step).min(list.len());

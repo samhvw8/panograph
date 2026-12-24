@@ -15,7 +15,7 @@ pub const MAX_TRAVERSAL_DEPTH: u8 = 10;
 /// Valid predicate names supported by the Selector Algebra.
 pub const VALID_PREDICATES: &[&str] = &[
     "sym", "pkg", "file", "kind", "diff", "dead", "orphans", "contract", "test", "observed",
-    "cycles", "impl", "lit", "gen", "in", "out",
+    "cycles", "impl", "lit", "literal", "gen", "in", "out",
 ];
 
 /// Source byte span `[start, end)` within the selector input string.
@@ -190,10 +190,14 @@ pub enum SelectorExpr {
         dir: TraversalDir,
         depth: u8,
     },
-    /// Shortest guarded flow path (`from ~> to` or `from flow: to`).
+    /// Shortest guarded flow path (`from ~> to`, `from ~>N to`, or `from flow: to`).
+    /// Chained flows (`A ~> B ~> C`) associate left as nested `Flow` nodes and can be
+    /// unrolled into ordered waypoint legs via [`Self::flatten_flow_chain`].
     Flow {
         from: Box<SelectorExpr>,
         to: Box<SelectorExpr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_hops: Option<u8>,
     },
     /// Set intersection (`A & B`, `A and B`, or implicit whitespace juxtaposition).
     And {
@@ -263,22 +267,65 @@ impl SelectorExpr {
         None
     }
 
-    /// If the expression is a bare flow (`A ~> B`) or a conjunction of scope predicates
-    /// (`~test:`, `file:...`, `pkg:...`, etc.) with a flow (`scope & (A ~> B)`), return
-    /// `(optional_scope, from, to)` so `find` can trace guarded cross-tier shortest paths
-    /// directly without evaluating a full-repo universe bitmap.
+    /// Unroll a flow expression (`A ~> B`, `A ~>4 B`, or chained `A ~> B ~> C`) into its
+    /// ordered waypoint legs `[A, B, ...]` and per-leg optional hop caps `[max_hops_0, ...]`.
+    #[must_use]
+    pub fn flatten_flow_chain(&self) -> Option<(Vec<&Self>, Vec<Option<u8>>)> {
+        if !matches!(self, Self::Flow { .. }) {
+            return None;
+        }
+        let mut rev_legs: Vec<&Self> = Vec::new();
+        let mut rev_hops: Vec<Option<u8>> = Vec::new();
+        let mut cur = self;
+        while let Self::Flow { from, to, max_hops } = cur {
+            rev_legs.push(to.as_ref());
+            rev_hops.push(*max_hops);
+            cur = from.as_ref();
+        }
+        rev_legs.push(cur);
+        rev_legs.reverse();
+        rev_hops.reverse();
+        Some((rev_legs, rev_hops))
+    }
+
+    /// If the expression is a bare flow / waypoint chain (`A ~> B`, `A ~> B ~> C`) or a
+    /// conjunction of scope predicates (`~test:`, `file:...`, `pkg:...`, etc.) with a flow
+    /// (`scope & (A ~> B ~> C)`), return `(optional_scope, ordered_legs, per_leg_max_hops)`.
+    #[allow(clippy::type_complexity)]
+    #[must_use]
+    pub fn as_scoped_flow_chain(&self) -> Option<(Option<&Self>, Vec<&Self>, Vec<Option<u8>>)> {
+        if let Some((legs, hops)) = self.flatten_flow_chain() {
+            return Some((None, legs, hops));
+        }
+        if let Self::And { lhs, rhs, .. } = self {
+            if lhs.is_scope_only()
+                && let Some((legs, hops)) = rhs.flatten_flow_chain()
+            {
+                return Some((Some(lhs.as_ref()), legs, hops));
+            }
+            if rhs.is_scope_only()
+                && let Some((legs, hops)) = lhs.flatten_flow_chain()
+            {
+                return Some((Some(rhs.as_ref()), legs, hops));
+            }
+        }
+        None
+    }
+
+    /// If the expression is a bare 2-leg flow (`A ~> B`) or a scoped 2-leg flow
+    /// (`scope & (A ~> B)`), return `(optional_scope, from, to)`.
     #[must_use]
     pub fn as_scoped_flow(&self) -> Option<(Option<&Self>, &Self, &Self)> {
         match self {
-            Self::Flow { from, to } => Some((None, from.as_ref(), to.as_ref())),
+            Self::Flow { from, to, .. } => Some((None, from.as_ref(), to.as_ref())),
             Self::And { lhs, rhs, .. } => {
                 if lhs.is_scope_only()
-                    && let Self::Flow { from, to } = rhs.as_ref()
+                    && let Self::Flow { from, to, .. } = rhs.as_ref()
                 {
                     return Some((Some(lhs.as_ref()), from.as_ref(), to.as_ref()));
                 }
                 if rhs.is_scope_only()
-                    && let Self::Flow { from, to } = lhs.as_ref()
+                    && let Self::Flow { from, to, .. } = lhs.as_ref()
                 {
                     return Some((Some(rhs.as_ref()), from.as_ref(), to.as_ref()));
                 }
@@ -312,7 +359,7 @@ impl SelectorExpr {
             Self::Predicate(Predicate::Test(_)) => true,
             Self::Predicate(_) => false,
             Self::Not(inner) | Self::Traverse { expr: inner, .. } => inner.mentions_test(),
-            Self::Flow { from: a, to: b }
+            Self::Flow { from: a, to: b, .. }
             | Self::And { lhs: a, rhs: b, .. }
             | Self::Diff { lhs: a, rhs: b }
             | Self::Or { lhs: a, rhs: b } => a.mentions_test() || b.mentions_test(),
@@ -338,7 +385,7 @@ impl SelectorExpr {
                 a.mentions_test_with_polarity(positive)
                     || b.mentions_test_with_polarity(!positive)
             }
-            Self::Flow { from: a, to: b }
+            Self::Flow { from: a, to: b, .. }
             | Self::And { lhs: a, rhs: b, .. }
             | Self::Or { lhs: a, rhs: b } => {
                 a.mentions_test_with_polarity(positive)
@@ -354,7 +401,7 @@ impl SelectorExpr {
             Self::Predicate(Predicate::Gen) => true,
             Self::Predicate(_) => false,
             Self::Not(inner) | Self::Traverse { expr: inner, .. } => inner.mentions_gen(),
-            Self::Flow { from: a, to: b }
+            Self::Flow { from: a, to: b, .. }
             | Self::And { lhs: a, rhs: b, .. }
             | Self::Diff { lhs: a, rhs: b }
             | Self::Or { lhs: a, rhs: b } => a.mentions_gen() || b.mentions_gen(),
@@ -377,7 +424,7 @@ impl SelectorExpr {
                 a.mentions_gen_with_polarity(positive)
                     || b.mentions_gen_with_polarity(!positive)
             }
-            Self::Flow { from: a, to: b }
+            Self::Flow { from: a, to: b, .. }
             | Self::And { lhs: a, rhs: b, .. }
             | Self::Or { lhs: a, rhs: b } => {
                 a.mentions_gen_with_polarity(positive) || b.mentions_gen_with_polarity(positive)
@@ -425,6 +472,7 @@ impl SelectorExpr {
             self = Self::Flow {
                 from: Box::new(self),
                 to: Box::new(rhs),
+                max_hops: None,
             };
         }
         for extra in and_exprs {
@@ -468,7 +516,7 @@ enum TokenKind {
     Backslash,
     MinusOp, // whitespace-delimited ` - `
     Tilde,
-    FlowArrow,               // `~>`
+    FlowArrow(Option<u8>),    // `~>` or `~>N` (optional hop depth 1..=MAX_TRAVERSAL_DEPTH)
     TravOp(TraversalDir, u8), // `<-N`, `->N`, `<->N` (depth parsed inline)
     Quoted(String),
     Predicate {
@@ -587,8 +635,9 @@ impl<'a> Lexer<'a> {
                 b'~' => {
                     if self.peek_at(1) == Some(b'>') {
                         self.pos += 2;
+                        let max_hops = self.lex_optional_flow_depth(start)?;
                         tokens.push(Token {
-                            kind: TokenKind::FlowArrow,
+                            kind: TokenKind::FlowArrow(max_hops),
                             span: ByteSpan::new(start, self.pos),
                         });
                     } else {
@@ -711,6 +760,35 @@ impl<'a> Lexer<'a> {
             ));
         }
         Ok(parsed as u8)
+    }
+
+    /// Parse optional hop-depth modifier immediately after `~>` (`~>4`, `~>10`, `~>*`).
+    /// Returns `None` when omitted (default 8 hops); clamps depths above
+    /// `MAX_TRAVERSAL_DEPTH` to `MAX_TRAVERSAL_DEPTH` and rejects `0` with `E104`.
+    fn lex_optional_flow_depth(&mut self, op_start: usize) -> Result<Option<u8>, SelectorError> {
+        if self.peek() == Some(b'*') {
+            self.pos += 1;
+            return Ok(Some(MAX_TRAVERSAL_DEPTH));
+        }
+        if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let num_start = self.pos;
+        while self.peek().is_some_and(|b| b.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        let raw = &self.input[num_start..self.pos];
+        let parsed = raw.parse::<u32>().unwrap_or(u32::MAX);
+        if parsed == 0 {
+            return Err(self.err(
+                "E104",
+                op_start,
+                self.pos,
+                format!("flow hop depth `{raw}` must be at least 1 (allowed 1..={MAX_TRAVERSAL_DEPTH})"),
+                format!("use `~>1`..`~>{MAX_TRAVERSAL_DEPTH}` or bare `~>` (default 8 hops)"),
+            ));
+        }
+        Ok(Some(parsed.min(u32::from(MAX_TRAVERSAL_DEPTH)) as u8))
     }
 
     fn lex_quoted(&mut self) -> Result<String, SelectorError> {
@@ -1010,7 +1088,7 @@ impl<'a> Parser<'a> {
     fn parse_flow(&mut self) -> Result<SelectorExpr, SelectorError> {
         let mut lhs = self.parse_trav()?;
         while let Some(tok) = self.peek() {
-            let is_flow_arrow = matches!(tok.kind, TokenKind::FlowArrow);
+            let is_flow_arrow = matches!(tok.kind, TokenKind::FlowArrow(_));
             let is_flow_pred = matches!(
                 &tok.kind,
                 TokenKind::Predicate { name, .. } if name == "flow"
@@ -1019,17 +1097,29 @@ impl<'a> Parser<'a> {
                 break;
             }
             let op_tok = self.advance().unwrap();
-            let rhs = match op_tok.kind {
+            let (max_hops, rhs) = match op_tok.kind {
+                TokenKind::FlowArrow(max_hops) => {
+                    if self.peek().is_none() {
+                        return Err(self.err(
+                            "E106",
+                            op_tok.span,
+                            "missing target expression after `~>` flow operator",
+                            "provide both source and target: `AuthService.login ~> issueJwt`",
+                        ));
+                    }
+                    (max_hops, self.parse_trav()?)
+                }
                 TokenKind::Predicate {
                     arg: Some(target),
                     arg_quoted,
                     ..
                 } => {
-                    if arg_quoted {
+                    let expr = if arg_quoted {
                         SelectorExpr::Predicate(Predicate::Lit(target))
                     } else {
                         classify_bare_token(&target)
-                    }
+                    };
+                    (None, expr)
                 }
                 _ => {
                     if self.peek().is_none() {
@@ -1040,12 +1130,13 @@ impl<'a> Parser<'a> {
                             "provide both source and target: `AuthService.login ~> issueJwt`",
                         ));
                     }
-                    self.parse_trav()?
+                    (None, self.parse_trav()?)
                 }
             };
             lhs = SelectorExpr::Flow {
                 from: Box::new(lhs),
                 to: Box::new(rhs),
+                max_hops,
             };
         }
         Ok(lhs)
@@ -1326,8 +1417,8 @@ impl<'a> Parser<'a> {
                 let val = require_arg(self, "impl", arg, span, "impl:StorageEngine")?;
                 Predicate::Impl(val.to_string())
             }
-            "lit" => {
-                let val = require_arg(self, "lit", arg, span, "lit:\"RATE_LIMIT_EXCEEDED\"")?;
+            "lit" | "literal" => {
+                let val = require_arg(self, name, arg, span, "literal:\"RATE_LIMIT_EXCEEDED\"")?;
                 Predicate::Lit(val.to_string())
             }
             "gen" => {
@@ -1663,7 +1754,7 @@ pub fn filter_bag_stopwords<'a>(raw_tokens: &[&'a str]) -> Vec<&'a str> {
         .filter(|t| {
             !is_nl_stopword(t)
                 && !(nl_mode && is_nl_framing_word(t))
-                && !(nl_mode && t.len() == 1 && t.bytes().all(|b| b.is_ascii_lowercase()))
+                && !(nl_mode && matches!(*t, "a" | "i" | "s"))
         })
         .collect();
     if filtered.is_empty() {
