@@ -7,9 +7,12 @@
 
 pub(crate) mod aliases;
 pub mod incremental;
+pub(crate) mod lexer;
 pub mod passes;
 pub mod pipeline;
+pub mod receiver;
 pub mod slicer;
+pub mod source_facts;
 
 use pano_contracts::ContractError;
 use pano_core::{PanoError, PathValidationError};
