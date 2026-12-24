@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use pano_contracts::ContractRole;
 use pano_core::{EdgeFlags, EdgeKind, FileId, NodeId, NodeKind};
+use pano_resolve::rust_source::{RustFileFacts, is_in_module_of, scan_rust_files};
 use pano_storage::cg_format::NODE_FLAG_SYNTHETIC;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{QueryEngine, file_looks_like_entrypoint};
+use crate::engine::{NodeDetail, QueryEngine, file_looks_like_entrypoint};
 use crate::selector::{DeadMode, OrphanMode};
 
 /// The 18 explicit non-claim exclusion buckets for honest dead-code accounting.
@@ -186,6 +187,7 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
         observed_nids.insert(obs.dst_nid);
     }
 
+    let rust = RustSources::of(engine);
     let all_nids = engine.all_live_node_ids();
     let mut dead_symbols = Vec::new();
     let mut referenced_count = 0usize;
@@ -268,7 +270,7 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
             }
         }
 
-        if has_static_ref {
+        if has_static_ref || rust.uses(&detail) {
             referenced_count += 1;
             continue;
         }
@@ -351,7 +353,10 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
                 EdgeKind::Overrides | EdgeKind::Implements | EdgeKind::Extends
             )
         });
-        if has_override_or_impl || is_standard_trait_or_protocol_method(&detail.name) {
+        if has_override_or_impl
+            || rust.is_trait_fn(&detail)
+            || is_standard_trait_or_protocol_method(&detail.name)
+        {
             *exclusions.get_mut(&ExclusionBucket::OverridesAndTraitImpls).unwrap() += 1;
             exclusion_total += 1;
             continue;
@@ -506,6 +511,20 @@ pub fn find_unreachable_files(engine: &QueryEngine, mode: OrphanMode) -> Unreach
         }
     }
 
+    // Rust `mod name;` declarations make a file part of the crate, used by name or not.
+    let by_path: HashMap<&str, FileId> =
+        files.iter().map(|f| (f.path.as_str(), f.file_id)).collect();
+    for (path, facts) in &RustSources::of(engine).files {
+        let Some(&from) = by_path.get(path.as_str()) else {
+            continue;
+        };
+        for candidates in &facts.modules {
+            if let Some(&to) = candidates.iter().find_map(|c| by_path.get(c.as_str())) {
+                adj.entry(from).or_default().insert(to);
+            }
+        }
+    }
+
     // BFS from all root files.
     let mut reachable: HashSet<FileId> = roots.clone();
     let mut queue: VecDeque<FileId> = roots.iter().copied().collect();
@@ -551,6 +570,83 @@ pub fn find_unreachable_files(engine: &QueryEngine, mode: OrphanMode) -> Unreach
         reachable_files_count: reachable.len(),
         excluded_test_files,
         excluded_generated_files,
+    }
+}
+
+/// Uses of Rust code that leave no edge in the graph, read from the indexed Rust files.
+struct RustSources {
+    files: BTreeMap<String, RustFileFacts>,
+}
+
+impl RustSources {
+    fn of(engine: &QueryEngine) -> Self {
+        let paths: Vec<&str> = engine
+            .all_files()
+            .into_iter()
+            .map(|f| f.path.as_str())
+            .filter(|p| p.ends_with(".rs"))
+            .collect();
+        Self { files: scan_rust_files(engine.repo_root(), &paths) }
+    }
+
+    /// `true` when a `self` call or a serde attribute names the function `detail`.
+    fn uses(&self, detail: &NodeDetail) -> bool {
+        matches!(detail.kind, NodeKind::Function | NodeKind::Method)
+            && self.files.contains_key(&detail.file_path)
+            && (self.is_called_on_self(detail) || self.is_serde_hook(detail))
+    }
+
+    /// `self.name(..)` or `Self::name` in an `impl` of the same type, in the module of the type.
+    fn is_called_on_self(&self, detail: &NodeDetail) -> bool {
+        let Some((owner, _)) = detail.qualified_name.rsplit_once("::") else {
+            return false;
+        };
+        let owner = owner.rsplit("::").next().unwrap_or(owner);
+        let call = (owner.to_owned(), detail.name.clone());
+        self.files.iter().any(|(path, facts)| {
+            facts.self_calls.contains(&call) && is_in_module_of(path, &detail.file_path)
+        })
+    }
+
+    fn is_serde_hook(&self, detail: &NodeDetail) -> bool {
+        self.files.iter().any(|(path, facts)| {
+            facts
+                .serde_fns
+                .iter()
+                .any(|hook| hook_names(hook, path, facts, detail))
+        })
+    }
+
+    /// A function that a trait asks for: the trait decides who calls it.
+    fn is_trait_fn(&self, detail: &NodeDetail) -> bool {
+        self.files.get(&detail.file_path).is_some_and(|facts| {
+            facts
+                .trait_fns
+                .range((detail.name.clone(), detail.start_line)..=(detail.name.clone(), detail.end_line))
+                .next()
+                .is_some()
+        })
+    }
+}
+
+/// `true` when the serde path `hook` in the file `path` can mean the function `detail`.
+fn hook_names(hook: &str, path: &str, facts: &RustFileFacts, detail: &NodeDetail) -> bool {
+    let (scope, name) = hook.rsplit_once("::").unwrap_or(("", hook));
+    if name != detail.name {
+        return false;
+    }
+    if path == detail.file_path {
+        return true;
+    }
+    match scope.rsplit("::").next().unwrap_or(scope) {
+        // Imported with `use`, unless the file has its own function of that name.
+        "" | "self" | "Self" => !facts.fns.contains(name),
+        "crate" | "super" => true,
+        owner => {
+            detail.qualified_name.rsplit("::").nth(1) == Some(owner)
+                || detail.file_path.ends_with(&format!("/{owner}.rs"))
+                || detail.file_path.ends_with(&format!("/{owner}/mod.rs"))
+        }
     }
 }
 
@@ -714,6 +810,18 @@ fn is_standard_trait_or_protocol_method(name: &str) -> bool {
             | "deref_mut"
             | "as_ref"
             | "as_mut"
+            | "bitor"
+            | "bitand"
+            | "bitxor"
+            | "bitor_assign"
+            | "bitand_assign"
+            | "bitxor_assign"
+            | "add_assign"
+            | "sub_assign"
+            | "mul_assign"
+            | "div_assign"
+            | "rem_assign"
+            | "index_mut"
             | "serialize"
             | "deserialize"
             | "toString"
@@ -736,4 +844,184 @@ fn is_standard_trait_or_protocol_method(name: &str) -> bool {
             | "__enter__"
             | "__exit__"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    use pano_core::{CliOverrides, EffectiveConfig, EnvOverrides, UserConfig};
+    use pano_resolve::{IndexOptions, index_project};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn engine(files: &[(&str, &str)]) -> (TempDir, QueryEngine) {
+        let dir = TempDir::new().expect("tempdir");
+        for (path, text) in files {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().expect("parent")).expect("create dirs");
+            fs::write(full, text).expect("write fixture file");
+        }
+        let mut user = UserConfig::default();
+        // Isolate tests from the machine-global ignore file.
+        user.ignore.global_file = String::new();
+        let config = EffectiveConfig::resolve(
+            &user,
+            None,
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .expect("resolve config");
+        index_project(dir.path(), &config, &IndexOptions::default()).expect("index fixture");
+        let engine = QueryEngine::open(dir.path()).expect("open engine");
+        (dir, engine)
+    }
+
+    fn dead(engine: &QueryEngine) -> BTreeSet<String> {
+        analyze_dead_code(engine, DeadMode::Private)
+            .dead_symbols
+            .into_iter()
+            .map(|s| s.qualified_name)
+            .collect()
+    }
+
+    fn orphans(engine: &QueryEngine) -> Vec<String> {
+        find_unreachable_files(engine, OrphanMode::Src)
+            .orphans
+            .into_iter()
+            .map(|o| o.path)
+            .collect()
+    }
+
+    fn names(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    const CARGO: (&str, &str) = ("Cargo.toml", "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n");
+
+    #[test]
+    fn self_calls_keep_a_method_alive_also_in_macros_and_split_impls() {
+        let (_dir, e) = engine(&[
+            CARGO,
+            ("src/lib.rs", "pub mod walk;\n"),
+            (
+                "src/walk/mod.rs",
+                "mod more;
+pub struct Walker;
+impl Walker {
+    pub fn run(&self) { wrap!(self, self.n.get(self.offset_of(1))); Self::helper(); }
+    fn offset_of(&self, n: u8) {}
+    fn helper() {}
+    fn from_child(&self) {}
+    fn only_itself(&self) { self.only_itself(); }
+    fn never(&self) {}
+}
+",
+            ),
+            (
+                "src/walk/more.rs",
+                "use super::Walker;\nimpl Walker { pub fn go(&self) { self.from_child(); } }\n",
+            ),
+            (
+                "src/other.rs",
+                "pub struct Walker;\nimpl Walker { pub fn go(&self) { wrap!(self.never()); } }\n",
+            ),
+        ]);
+        assert_eq!(dead(&e), names(&["Walker::never", "Walker::only_itself"]));
+    }
+
+    #[test]
+    fn functions_that_a_trait_asks_for_are_not_dead() {
+        let (_dir, e) = engine(&[
+            CARGO,
+            (
+                "src/lib.rs",
+                "pub struct Flags(u32);
+impl std::ops::BitOr for Flags {
+    type Output = Self;
+    fn bitor(self, o: Self) -> Self { Flags(self.0 | o.0) }
+}
+impl std::ops::Add for Flags {
+    type Output = Self;
+    fn add(self, o: Self) -> Self { Flags(self.0 + o.0) }
+}
+trait Unit { fn code(&self) -> u32; }
+impl Unit for u8 { fn code(&self) -> u32 { 1 } }
+impl Flags { fn sub(self) {} }
+fn div() {}
+",
+            ),
+        ]);
+        assert_eq!(dead(&e), names(&["Flags::sub", "div"]));
+        let report = analyze_dead_code(&e, DeadMode::Private);
+        assert_eq!(report.exclusions[&ExclusionBucket::OverridesAndTraitImpls], 4);
+    }
+
+    #[test]
+    fn functions_named_in_serde_attributes_are_used() {
+        let (_dir, e) = engine(&[
+            CARGO,
+            (
+                "src/lib.rs",
+                "mod defaults;
+use defaults::default_port;
+#[derive(serde::Deserialize)]
+pub struct Config {
+    #[serde(default = \"default_true\")] on: bool,
+    #[serde(default = \"default_port\")] port: u16,
+    #[serde(serialize_with = \"defaults::put\")] raw: u16,
+    // #[serde(default = \"commented_out\")]
+    #[serde(rename = \"renamed\")] other: u16,
+}
+fn default_true() -> bool { true }
+fn commented_out() -> bool { true }
+fn renamed() -> bool { true }
+",
+            ),
+            (
+                "src/defaults.rs",
+                "pub(super) fn default_port() -> u16 { 1 }
+fn put() {}
+fn default_true() -> bool { false }
+",
+            ),
+        ]);
+        let report = analyze_dead_code(&e, DeadMode::Private);
+        let dead: Vec<(&str, &str)> = report
+            .dead_symbols
+            .iter()
+            .map(|s| (s.file_path.as_str(), s.name.as_str()))
+            .collect();
+        assert_eq!(
+            dead,
+            [
+                ("src/defaults.rs", "default_true"),
+                ("src/lib.rs", "commented_out"),
+                ("src/lib.rs", "renamed"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declared_module_is_never_an_orphan() {
+        let (_dir, e) = engine(&[
+            CARGO,
+            (
+                "src/lib.rs",
+                "mod lua;\n#[path = \"odd_name.rs\"]\nmod nix;\nmod doc;\n// mod gone;\n",
+            ),
+            ("src/lua.rs", "fn a() {}\n"),
+            ("src/odd_name.rs", "fn b() {}\n"),
+            ("src/doc/mod.rs", "pub(crate) mod vue;\nmod inner { mod deep; }\n"),
+            ("src/doc/vue.rs", "mod part;\n"),
+            ("src/doc/vue/part.rs", "fn c() {}\n"),
+            ("src/doc/inner/deep.rs", "fn d() {}\n"),
+            ("src/gone.rs", "mod child;\n"),
+            ("src/gone/child.rs", "fn e() {}\n"),
+            ("src/nix.rs", "fn f() {}\n"),
+        ]);
+        assert_eq!(orphans(&e), ["src/gone.rs", "src/gone/child.rs", "src/nix.rs"]);
+    }
 }

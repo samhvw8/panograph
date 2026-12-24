@@ -43,20 +43,32 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::impact::WorkspaceFiles;
 use crate::incremental::{
     FileInterfaceHash, build_cumulative_delta, compute_dirty_plan, compute_interface_hash,
 };
 use crate::passes::{
     AllocatedSymbol, MAX_REEXPORT_DEPTH, PathOnlyIndex, ResolutionOutput, ResolutionStats,
-    ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
-    is_barrel_file, is_hard_negative_ref, is_test_rel_path, is_type_node_kind,
-    resolve_workspace_with_allocator,
+    ResolveScope, ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
+    is_barrel_file, is_hard_negative_ref, is_test_file, is_test_rel_path, is_type_node_kind,
+    owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
     split_last_path_symbol,
 };
-use crate::{ResolveError, Result, hex_decode, hex_encode, language_to_u8};
+use crate::receiver::{names_type, receiver_tail};
+use crate::source_facts::SourceFacts;
+use crate::synthesizers::keys::{self, ChangedSource};
+use crate::synthesizers::{Anchors, add_uses, add_uses_to_files};
+use crate::{ResolveError, Result, hex_decode, hex_encode, language_name, language_to_u8};
 
 /// Maximum number of dirty files before `sync_project` compacts into `graph.<epoch+1>.cg`.
 pub const MAX_INCREMENTAL_DIRTY_FILES: usize = 32;
+
+/// Candidates of one class that a snapshot slice keeps for a name with many definitions. An
+/// ambiguous reference reports at most 8 candidates, and the caller itself never counts.
+const MAX_HITS_PER_CLASS: usize = 9;
+
+/// Largest add/modify set that is resolved against a snapshot slice when interfaces changed.
+pub const MAX_SCOPED_CHANGED_FILES: usize = 16;
 
 /// Maximum serialized `delta.cg` payload size (`512 KiB`) before `sync_project` compacts.
 pub const MAX_DELTA_BYTES: usize = 512 * 1024;
@@ -337,22 +349,38 @@ pub fn index_project(
 
     // 4. Deterministic semantic-hash `NodeId` allocation (`NodeIdAllocator::new_base()`).
     let mut allocator = NodeIdAllocator::new_base();
-    let resolved_inputs: Vec<ResolvedFileInput> = allocate_files_symbols(
+    let mut resolved_inputs: Vec<ResolvedFileInput> = allocate_files_symbols(
         &mut allocator,
         &indexed_files
             .iter()
-            .map(|f| (f.file_id, f.pkg_id, &f.extracted))
+            .map(|f| AllocInput {
+                file_id: f.file_id,
+                pkg_id: f.pkg_id,
+                extracted: &f.extracted,
+                source: &f.source_bytes,
+            })
             .collect::<Vec<_>>(),
+        &Anchors::default(),
     );
+    let mut anchors = Anchors::default();
+    for file in &resolved_inputs {
+        anchors.add_definitions(&file.source.synth);
+    }
+    let source_by_fid: HashMap<FileId, &[u8]> = indexed_files
+        .iter()
+        .map(|f| (f.file_id, f.source_bytes.as_slice()))
+        .collect();
+    add_uses_to_files(&mut resolved_inputs, &anchors, |f| {
+        source_by_fid.get(&f.file_id).copied()
+    });
 
     // 5. Run the 5-pass typed resolver + Pass 4 `ContractEngine`.
     let resolution = resolve_workspace_with_allocator(
         &canonical_root,
         &packages,
         &resolved_inputs,
-        None,
         &opts.extra_deps,
-        None,
+        &ResolveScope::default(),
         &mut allocator,
     )?;
 
@@ -455,6 +483,10 @@ pub fn index_project(
         db.set_metadata("base_commit_oid", &commit_oid_str)?;
         db.set_metadata(META_INTERFACE_HASHES, &serde_json::to_string(&iface_map)?)?;
         db.set_metadata(META_DELTA_TOUCHED_FILES, "[]")?;
+        keys::persist(
+            &db,
+            resolved_inputs.iter().map(|f| (f.file_id, f.source.synth.as_slice())),
+        )?;
 
         tx.commit()?;
     }
@@ -888,13 +920,47 @@ pub fn sync_project(
         .map(|f| (f.file_id, &f.extracted, f.interface_hash))
         .collect();
 
-    let dirty_plan = compute_dirty_plan(
+    let deleted_set: HashSet<FileId> = deleted_fids.iter().copied().collect();
+    let workspace = WorkspaceFiles {
+        repo_root: &canonical_root,
+        packages: &packages,
+        files: tracked_by_path
+            .values()
+            .filter(|t| !deleted_set.contains(&t.file_id))
+            .map(|t| (t.file_id, (t.path.as_str(), t.pkg_id, t.language)))
+            .chain(added_extracted.iter().chain(&modified_extracted).map(|f| {
+                let lang = language_to_u8(&f.extracted.language);
+                (f.file_id, (f.extracted.rel_path.as_str(), f.pkg_id, lang))
+            }))
+            .collect(),
+    };
+    let mut dirty_plan = compute_dirty_plan(
         &db,
+        &workspace,
         &added_refs,
         &mod_refs,
         &deleted_fids,
         &interface_hashes,
     )?;
+
+    let changed_sources: Vec<ChangedSource<'_>> = added_extracted
+        .iter()
+        .chain(&modified_extracted)
+        .map(|f| ChangedSource {
+            file: f.file_id,
+            extracted: &f.extracted,
+            source: &f.source_bytes,
+        })
+        .collect();
+    let synth_plan = keys::plan(
+        &db,
+        &workspace,
+        &changed_sources,
+        &deleted_fids,
+        &dirty_plan.re_resolve_files,
+        &dirty_plan.early_cutoff_files,
+    )?;
+    dirty_plan.re_resolve_files.extend(&synth_plan.dirty);
 
     // If any modified file's interface actually changed on the subset fast path, load the full
     // interface hash map so we can persist the updated map cleanly.
@@ -921,11 +987,13 @@ pub fn sync_project(
 
     let snapshots_dir = panograph_dir.join("snapshots");
     let base_graph_path = snapshots_dir.join(manifest.base_graph_filename());
-    let can_use_fast_early_cutoff = !should_compact_early
+    let interfaces_unchanged = dirty_plan.interface_changed_files.is_empty();
+    // Resolve against a slice of the mmap snapshot instead of loading every node from SQLite:
+    // always for body-only edits, and for small add/modify sets with their direct dependents.
+    let can_use_snapshot_slice = !should_compact_early
         && base_graph_path.exists()
-        && dirty_plan.interface_changed_files.is_empty()
         && deleted_files.is_empty()
-        && added_extracted.is_empty();
+        && (interfaces_unchanged || step_dirty_count <= MAX_SCOPED_CHANGED_FILES);
 
     let re_extracted_fids: HashSet<FileId> = added_extracted
         .iter()
@@ -939,19 +1007,37 @@ pub fn sync_project(
         .collect();
 
     let mut changed_meta_by_fid: HashMap<FileId, &ChangedFileData> = HashMap::new();
-    let mut alloc_inputs: Vec<(FileId, PackageId, &ExtractedFile)> = Vec::new();
+    let mut alloc_inputs: Vec<AllocInput<'_>> = Vec::new();
     for f in added_extracted.iter().chain(modified_extracted.iter()) {
         changed_meta_by_fid.insert(f.file_id, f);
-        alloc_inputs.push((f.file_id, f.pkg_id, &f.extracted));
+        alloc_inputs.push(AllocInput {
+            file_id: f.file_id,
+            pkg_id: f.pkg_id,
+            extracted: &f.extracted,
+            source: &f.source_bytes,
+        });
     }
 
     let re_resolve_set: HashSet<FileId> = dirty_plan.re_resolve_files.iter().copied().collect();
 
-    // Open `base_snap` up front when taking the true O(dirty) Salsa early-cutoff fast path so
-    // we resolve against mmap `graph.cg` (zero full-repo SQLite scan!) AND reuse it for `delta.cg`.
+    // Unchanged files that must be resolved again (importers, callers, contract peers), and the
+    // ones that only lend their facts to the synthesizers.
+    let dependents = read_dependent_files(
+        &canonical_root,
+        tracked_by_path.values().filter_map(|t| {
+            let context_only = synth_plan.context.contains(&t.file_id);
+            ((context_only || re_resolve_set.contains(&t.file_id))
+                && !removed_or_reextracted.contains(&t.file_id))
+            .then_some((t.file_id, t.pkg_id, t.language, t.path.as_str(), context_only))
+        }),
+        &synth_plan.anchors,
+    );
+
+    // Open `base_snap` up front when taking the O(dirty) path so we resolve against mmap
+    // `graph.cg` (zero full-repo SQLite scan!) AND reuse it for `delta.cg`.
     let mut opened_base_snap: Option<CgSnapshot> = None;
 
-    let (allocator, changed_resolved_by_fid, resolution) = if can_use_fast_early_cutoff {
+    let (allocator, changed_resolved_by_fid, resolution) = if can_use_snapshot_slice {
         let base_snap = CgSnapshot::open_fast(&base_graph_path)?;
         let prior_delta = if manifest.delta_seq > 0 {
             let prior_path =
@@ -976,7 +1062,7 @@ pub fn sync_project(
         )?;
         let mut allocator =
             NodeIdAllocator::with_state(IdNamespace::Base, seed_occupied, existing_collisions);
-        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs);
+        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs, &synth_plan.anchors);
         let changed_resolved_by_fid: HashMap<FileId, ResolvedFileInput> = changed_resolved
             .into_iter()
             .map(|r| (r.file_id, r))
@@ -986,8 +1072,15 @@ pub fn sync_project(
             .values()
             .map(|tf| (tf.file_id, (tf.path.as_str(), tf.pkg_id, tf.language)))
             .collect();
-        let dirty_slice: Vec<ResolvedFileInput> =
+        let mut dirty_slice: Vec<ResolvedFileInput> =
             changed_resolved_by_fid.values().cloned().collect();
+        dirty_slice.extend(load_dependent_files(&db, &dependents)?);
+        dirty_slice.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        let sliced_out: HashSet<FileId> = removed_or_reextracted
+            .iter()
+            .chain(dependents.keys())
+            .copied()
+            .collect();
 
         let (mut slice_inputs, targeted_contracts) = load_snapshot_slice_for_dirty_files(
             &canonical_root,
@@ -997,7 +1090,7 @@ pub fn sync_project(
             &packages,
             &tracked_meta,
             &dirty_slice,
-            &removed_or_reextracted,
+            &sliced_out,
             &opts.extra_deps,
         )?;
         slice_inputs.extend(dirty_slice);
@@ -1007,63 +1100,32 @@ pub fn sync_project(
             &canonical_root,
             &packages,
             &slice_inputs,
-            Some(&re_resolve_set),
             &opts.extra_deps,
-            Some(&targeted_contracts),
+            &ResolveScope {
+                target_files: Some(&re_resolve_set),
+                preserved_contracts: Some(&targeted_contracts),
+                oversized_keys: Some(&synth_plan.oversized),
+            },
             &mut allocator,
         )?;
 
         opened_base_snap = Some(base_snap);
         (allocator, changed_resolved_by_fid, resolution)
     } else {
-        // Full 1-hop expansion path (interface changed, files added/deleted, or compaction).
-        let already_extracted: HashSet<FileId> = added_extracted
-            .iter()
-            .chain(modified_extracted.iter())
-            .map(|f| f.file_id)
-            .collect();
-        let dep_paths_to_extract: Vec<(FileId, PackageId, String)> = dirty_plan
-            .re_resolve_files
-            .iter()
-            .filter(|fid| !already_extracted.contains(fid))
-            .filter_map(|&fid| {
-                tracked_by_path
-                    .values()
-                    .find(|t| t.file_id == fid)
-                    .map(|t| (t.file_id, t.pkg_id, t.path.clone()))
-            })
-            .collect();
-
-        let mut dep_read_inputs: Vec<(String, Vec<u8>)> =
-            Vec::with_capacity(dep_paths_to_extract.len());
-        let mut dep_meta: Vec<(FileId, PackageId)> = Vec::with_capacity(dep_paths_to_extract.len());
-        for (fid, pkg_id, rel_path) in dep_paths_to_extract {
-            if let Ok(bytes) = fs::read(canonical_root.join(&rel_path)) {
-                dep_read_inputs.push((rel_path, bytes));
-                dep_meta.push((fid, pkg_id));
-            }
-        }
-        let dep_extracted_results = extract_batch_parallel(&dep_read_inputs);
-        let mut dep_extracted: HashMap<FileId, (PackageId, ExtractedFile)> = HashMap::new();
-        for ((fid, pkg_id), res) in dep_meta.into_iter().zip(dep_extracted_results) {
-            if let Ok(ext) = res {
-                dep_extracted.insert(fid, (pkg_id, ext));
-            }
-        }
-
+        // Full-workspace path (files deleted, a large change set, or compaction).
         let (untouched_occupied, existing_collisions) =
-            load_allocator_state_excluding(&db, &removed_or_reextracted)?;
+            load_allocator_state_excluding(&db, &removed_or_reextracted, &dependents)?;
         let mut allocator =
             NodeIdAllocator::with_state(IdNamespace::Base, untouched_occupied, existing_collisions);
 
-        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs);
+        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs, &synth_plan.anchors);
         let changed_resolved_by_fid: HashMap<FileId, ResolvedFileInput> = changed_resolved
             .into_iter()
             .map(|r| (r.file_id, r))
             .collect();
 
         let mut all_resolved_inputs: Vec<ResolvedFileInput> =
-            load_untouched_files_from_db(&db, &removed_or_reextracted, &dep_extracted)?;
+            load_untouched_files_from_db(&db, &removed_or_reextracted, &dependents)?;
         for resolved in changed_resolved_by_fid.values() {
             all_resolved_inputs.push(resolved.clone());
         }
@@ -1080,16 +1142,19 @@ pub fn sync_project(
             &canonical_root,
             &packages,
             &all_resolved_inputs,
-            Some(&re_resolve_set),
             &opts.extra_deps,
-            Some(&preserved_contracts),
+            &ResolveScope {
+                target_files: Some(&re_resolve_set),
+                preserved_contracts: Some(&preserved_contracts),
+                oversized_keys: Some(&synth_plan.oversized),
+            },
             &mut allocator,
         )?;
         (allocator, changed_resolved_by_fid, resolution)
     };
 
     // Update persisted interface hash map only when interfaces changed or files were added/deleted.
-    let iface_json_to_persist = if can_use_fast_early_cutoff {
+    let iface_json_to_persist = if interfaces_unchanged {
         None
     } else {
         for &fid in &deleted_fids {
@@ -1116,7 +1181,7 @@ pub fn sync_project(
         let tx = DbTxGuard::begin(&db)?;
 
         // Upsert current package table only when packages may have changed.
-        if !can_use_fast_early_cutoff {
+        if !interfaces_unchanged {
             for pkg in &packages {
                 db.upsert_package(&PackageRecord {
                     pkg_id: pkg.id,
@@ -1136,6 +1201,7 @@ pub fn sync_project(
                 .conn()
                 .prepare_cached("DELETE FROM files WHERE file_id = ?1")?;
             dstmt.execute(params![i64::from(tf.file_id.raw())])?;
+            keys::forget(&db, tf.file_id)?;
         }
 
         // 2. Update added & modified files and upsert their nodes WITHOUT deleting surviving
@@ -1245,6 +1311,13 @@ pub fn sync_project(
         }
 
         persist_resolution_outputs(&db, &resolution)?;
+        keys::persist(
+            &db,
+            changed_resolved_by_fid
+                .values()
+                .map(|f| (f.file_id, f.source.synth.as_slice()))
+                .chain(dependents.iter().map(|(&fid, d)| (fid, d.facts.synth.as_slice()))),
+        )?;
 
         if ignore_fp_changed {
             db.set_metadata("ignore_fingerprint", &new_ignore_fp_hex)?;
@@ -1522,34 +1595,69 @@ pub fn sync_worktree_overlay(
     }
 
     // Extract ONLY changed/added worktree files in parallel!
-    let wt_extracted: Vec<(FileId, PackageId, ExtractedFile)> = wt_changed_raw
+    let wt_extracted: Vec<(FileId, PackageId, ExtractedFile, Vec<u8>)> = wt_changed_raw
         .into_par_iter()
         .filter_map(|(rel_path, fid, bytes)| {
             let ext = extract_file(&rel_path, &bytes).ok()?;
             let pkg_id = assign_package_id(&packages, &ext.rel_path);
-            Some((fid, pkg_id, ext))
+            Some((fid, pkg_id, ext, bytes))
         })
         .collect();
 
     // Allocate Bit-31 overlay `NodeId`s via `NodeIdAllocator::new_overlay()`.
     let mut overlay_alloc = NodeIdAllocator::new_overlay();
-    let alloc_slices: Vec<(FileId, PackageId, &ExtractedFile)> = wt_extracted
+    let alloc_slices: Vec<AllocInput<'_>> = wt_extracted
         .iter()
-        .map(|(fid, pkg, ext)| (*fid, *pkg, ext))
+        .map(|(fid, pkg, ext, bytes)| AllocInput {
+            file_id: *fid,
+            pkg_id: *pkg,
+            extracted: ext,
+            source: bytes,
+        })
         .collect();
-    let overlay_files = allocate_files_symbols(&mut overlay_alloc, &alloc_slices);
-
-    let overlay_fids: HashSet<FileId> = overlay_files.iter().map(|f| f.file_id).collect();
     let tombstoned_file_ids: HashSet<FileId> = wt_deleted_fids
         .union(&wt_modified_fids)
         .copied()
         .collect();
+    let changed_sources: Vec<ChangedSource<'_>> = wt_extracted
+        .iter()
+        .map(|(fid, _, ext, bytes)| ChangedSource {
+            file: *fid,
+            extracted: ext,
+            source: bytes,
+        })
+        .collect();
+    let synth_plan = keys::overlay_context(&main_db, &changed_sources, &tombstoned_file_ids)?;
+    let overlay_files =
+        allocate_files_symbols(&mut overlay_alloc, &alloc_slices, &synth_plan.anchors);
+    let overlay_fids: HashSet<FileId> = overlay_files.iter().map(|f| f.file_id).collect();
 
     // O(dirty) resolution of worktree-changed files against mmap `base_snap` + targeted
     // `main_db` lookups (zero full-repo SQLite scan!).
     let tracked_meta: HashMap<FileId, (&str, PackageId, u8)> = main_files
         .iter()
         .map(|(path, info)| (info.file_id, (path.as_str(), info.pkg_id, info.language)))
+        .collect();
+    let context = read_dependent_files(
+        &canonical_wt,
+        main_files.iter().filter_map(|(path, info)| {
+            synth_plan.context.contains(&info.file_id).then_some((
+                info.file_id,
+                info.pkg_id,
+                info.language,
+                path.as_str(),
+                true,
+            ))
+        }),
+        &synth_plan.anchors,
+    );
+    let mut linked_files = overlay_files.clone();
+    linked_files.extend(load_dependent_files(&main_db, &context)?);
+    linked_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let sliced_out: HashSet<FileId> = tombstoned_file_ids
+        .iter()
+        .chain(context.keys())
+        .copied()
         .collect();
     let (mut combined_files, preserved_contracts) = load_snapshot_slice_for_dirty_files(
         &canonical_wt,
@@ -1558,20 +1666,23 @@ pub fn sync_worktree_overlay(
         None,
         &packages,
         &tracked_meta,
-        &overlay_files,
-        &tombstoned_file_ids,
+        &linked_files,
+        &sliced_out,
         &[],
     )?;
-    combined_files.extend(overlay_files.iter().cloned());
+    combined_files.extend(linked_files);
     combined_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let resolution = resolve_workspace_with_allocator(
         &canonical_wt,
         &packages,
         &combined_files,
-        Some(&overlay_fids),
         &[],
-        Some(&preserved_contracts),
+        &ResolveScope {
+            target_files: Some(&overlay_fids),
+            preserved_contracts: Some(&preserved_contracts),
+            oversized_keys: Some(&synth_plan.oversized),
+        },
         &mut overlay_alloc,
     )?;
 
@@ -1815,15 +1926,25 @@ fn assign_package_id(packages: &[DiscoveredPackage], rel_path: &str) -> PackageI
     best_id
 }
 
+/// One extracted file waiting for `NodeId` allocation, with the source bytes it came from.
+#[derive(Clone, Copy)]
+struct AllocInput<'a> {
+    file_id: FileId,
+    pkg_id: PackageId,
+    extracted: &'a ExtractedFile,
+    source: &'a [u8],
+}
+
 fn allocate_files_symbols(
     allocator: &mut NodeIdAllocator,
-    files: &[(FileId, PackageId, &ExtractedFile)],
+    files: &[AllocInput<'_>],
+    anchors: &Anchors,
 ) -> Vec<ResolvedFileInput> {
     // Prepare flattened `BatchNodeInput` so collision resolution order is 100% deterministic.
     let mut flat_inputs: Vec<BatchNodeInput<'_>> = Vec::new();
     let mut file_ranges: Vec<(usize, usize)> = Vec::with_capacity(files.len());
 
-    for &(fid, _, ext) in files {
+    for &AllocInput { file_id: fid, extracted: ext, .. } in files {
         let start = flat_inputs.len();
         for node in &ext.nodes {
             flat_inputs.push(BatchNodeInput {
@@ -1841,7 +1962,9 @@ fn allocate_files_symbols(
     let allocated = allocator.allocate_batch(&flat_inputs);
     let mut out = Vec::with_capacity(files.len());
 
-    for (&(fid, pkg_id, ext), (start, end)) in files.iter().zip(file_ranges) {
+    for (&AllocInput { file_id: fid, pkg_id, extracted: ext, .. }, (start, end)) in
+        files.iter().zip(file_ranges)
+    {
         let lang_code = language_to_u8(&ext.language);
         let mut local_key_map: HashMap<String, NodeId> = HashMap::with_capacity(ext.nodes.len());
         let mut dedup_by_nid: BTreeMap<NodeId, AllocatedSymbol> = BTreeMap::new();
@@ -1876,7 +1999,10 @@ fn allocate_files_symbols(
         ));
     }
 
-    out
+    out.into_par_iter()
+        .zip(files.par_iter())
+        .map(|(resolved, input)| resolved.with_source(input.source, anchors))
+        .collect()
 }
 
 fn symbol_to_node_row(sym: &AllocatedSymbol) -> NodeRow {
@@ -2077,7 +2203,7 @@ fn load_allocator_state_fast(
     db: &PanoDb,
     base_snap: &CgSnapshot,
     prior_delta: Option<&DeltaGraph>,
-    alloc_inputs: &[(FileId, PackageId, &ExtractedFile)],
+    alloc_inputs: &[AllocInput<'_>],
     excluded_fids: &HashSet<FileId>,
 ) -> Result<AllocatorSeedState> {
     let mut collisions = HashMap::new();
@@ -2122,8 +2248,8 @@ fn load_allocator_state_fast(
     };
 
     let mut occupied = HashSet::new();
-    for &(fid, _pkg_id, ext) in alloc_inputs {
-        for node in &ext.nodes {
+    for &AllocInput { file_id: fid, extracted, .. } in alloc_inputs {
+        for node in &extracted.nodes {
             let arity = u8::try_from(node.arity).unwrap_or(255);
             let h = semantic_hash_128(fid, node.kind, &node.qualified_name, arity);
             let mut cand = candidate_node_id(&h, IdNamespace::Base).raw();
@@ -2416,14 +2542,25 @@ fn load_snapshot_slice_for_dirty_files(
     let dirty_pkgs: HashSet<PackageId> = dirty_files.iter().map(|f| f.pkg_id).collect();
     let mut type_query_names: HashSet<String> = HashSet::new();
     let mut plain_query_names: HashSet<String> = HashSet::new();
+    // Names of receivers and their types: evidence that Pass 3/5 accept for a common
+    // method name, so such owners must survive the high-fanout cut below.
+    let mut receiver_names: HashSet<String> = HashSet::new();
     for file in dirty_files {
+        for name in file.source.synth.iter().flat_map(|f| [&f.receiver, &f.target, &f.key]) {
+            type_query_names.extend(name.split('.').map(str::to_owned));
+        }
         let hints = extract_file_receiver_type_hints(file);
         for ty in hints.scoped.values().chain(hints.file_wide.values()) {
             type_query_names.insert(ty.clone());
+            receiver_names.insert(ty.clone());
         }
         for sym in &file.nodes {
             if sym.kind == NodeKind::Method {
                 plain_query_names.insert(sym.name.clone());
+                if let Some(owner) = owner_name_from_qname(&sym.qualified_name, &sym.name) {
+                    type_query_names.insert(owner.to_owned());
+                    receiver_names.insert(owner.to_owned());
+                }
             }
         }
         for eref in &file.refs {
@@ -2455,6 +2592,10 @@ fn load_snapshot_slice_for_dirty_files(
                 type_query_names.insert(clean.to_owned());
                 if let Some(head) = clean.split(['.', ':']).next() {
                     type_query_names.insert(head.to_owned());
+                }
+                if let Some(tail) = receiver_tail(recv) {
+                    type_query_names.insert(tail.to_owned());
+                    receiver_names.insert(tail.to_owned());
                 }
             }
         }
@@ -2488,9 +2629,11 @@ fn load_snapshot_slice_for_dirty_files(
         if type_query_names.contains(name) {
             continue;
         }
-        let hits = base_snap.lookup_exact(name);
+        let mut hits = base_snap.lookup_exact(name);
+        hits.sort_unstable();
         let high_fanout = hits.len() > 32;
-        let mut global_kept = 0usize;
+        // Hits kept per class of candidates that Pass 5 filters alike.
+        let mut kept: HashMap<(bool, u8, NodeKind, bool, bool), usize> = HashMap::new();
         for nid in hits {
             if materialized_nodes.contains_key(&nid) {
                 continue;
@@ -2499,24 +2642,36 @@ fn load_snapshot_slice_for_dirty_files(
                 continue;
             };
             if high_fanout {
-                // Keep all same-package hits (for exact Pass 3 resolution) plus up to 16 global
-                // hits (more than enough to preserve Pass 5 ambiguity & candidate_qnames).
-                let in_dirty_pkg = dirty_pkgs.contains(&rec.pkg_id);
-                if !in_dirty_pkg {
-                    if global_kept >= 16 {
+                // Keep all same-package hits (for exact Pass 3 resolution), all hits that a
+                // receiver names, and the first few of every class that Pass 5 tells apart:
+                // dropping a whole class would make an ambiguous name look unique.
+                let path = tracked_meta.get(&rec.file_id).map(|&(p, _, _)| p);
+                let is_named_receiver = owner_name_from_qname(&rec.qualified_name, &rec.name)
+                    .is_some_and(|o| receiver_names.iter().any(|r| names_type(r, o)))
+                    || path.is_some_and(|p| {
+                        path_container_names(p).any(|c| receiver_names.contains(c))
+                    });
+                if !dirty_pkgs.contains(&rec.pkg_id) && !is_named_receiver {
+                    let class = (
+                        rec.name == *name,
+                        rec.lang,
+                        rec.kind,
+                        rec.flags & NODE_FLAG_EXPORTED != 0,
+                        rec.flags & NODE_FLAG_TEST != 0 || path.is_some_and(is_test_rel_path),
+                    );
+                    let n = kept.entry(class).or_default();
+                    if *n >= MAX_HITS_PER_CLASS {
                         continue;
                     }
-                    global_kept += 1;
+                    *n += 1;
                 }
-                materialized_nodes.insert(nid, (rec, None));
-            } else {
-                let parent = if rec.kind == NodeKind::File {
-                    None
-                } else {
-                    reverse_contains_parent(nid)
-                };
-                materialized_nodes.insert(nid, (rec, parent));
             }
+            let parent = if rec.kind == NodeKind::File {
+                None
+            } else {
+                reverse_contains_parent(nid)
+            };
+            materialized_nodes.insert(nid, (rec, parent));
         }
     }
 
@@ -2772,9 +2927,9 @@ fn load_snapshot_slice_for_dirty_files(
             .iter()
             .map(|s| (s.local_key.clone(), s.nid))
             .collect();
-        let is_test_file = is_test_rel_path(rel_path) || syms.iter().any(|s| s.is_test);
+        let is_test_file = is_test_file(rel_path, &syms);
         let refs = extra_refs_by_file.remove(&fid).unwrap_or_default();
-        let lang_str = language_from_u8(lang_code);
+        let lang_str = language_name(lang_code);
         out.push(ResolvedFileInput {
             file_id: fid,
             pkg_id,
@@ -2786,23 +2941,182 @@ fn load_snapshot_slice_for_dirty_files(
             local_key_map,
             refs,
             file_facts: FileFacts::new(fid, rel_path.to_owned(), lang_str),
+            source: SourceFacts::default(),
         });
     }
 
     Ok((out, targeted_contracts))
 }
 
+/// An unchanged file that is read again because a change elsewhere can alter its edges.
+struct DependentFile {
+    pkg_id: PackageId,
+    lang_code: u8,
+    extracted: ExtractedFile,
+    facts: SourceFacts,
+    /// Needed as input of the synthesizers only; its own edges stay as they are.
+    context_only: bool,
+}
+
+fn read_dependent_files<'a>(
+    repo_root: &Path,
+    files: impl Iterator<Item = (FileId, PackageId, u8, &'a str, bool)>,
+    anchors: &Anchors,
+) -> HashMap<FileId, DependentFile> {
+    let files: Vec<_> = files.collect();
+    files
+        .into_par_iter()
+        .filter_map(|(file_id, pkg_id, lang_code, rel_path, context_only)| {
+            let source = fs::read(repo_root.join(rel_path)).ok()?;
+            let extracted = extract_file(rel_path, &source).ok()?;
+            let mut facts = SourceFacts::collect(&extracted.language, &source);
+            add_uses(&extracted.language, &source, anchors, &mut facts.synth);
+            Some((
+                file_id,
+                DependentFile {
+                    pkg_id,
+                    lang_code,
+                    extracted,
+                    facts,
+                    context_only,
+                },
+            ))
+        })
+        .collect()
+}
+
+const SYMBOL_COLUMNS: &str = "nid, semantic_hash, file_id, pkg_id, kind, language, flags, arity,
+    start_line, end_line, start_col, end_col, sig_hash,
+    name, qualified_name, docstring, signature, decorators";
+
+/// Read one [`SYMBOL_COLUMNS`] row. `parent_key` stays empty: containment lives in `edges`.
+fn symbol_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AllocatedSymbol> {
+    let nid = NodeId(r.get::<_, u32>(0)?);
+    let raw_hash: Vec<u8> = r.get(1)?;
+    let mut semantic_hash = [0u8; 16];
+    if raw_hash.len() == 16 {
+        semantic_hash.copy_from_slice(&raw_hash);
+    }
+    let flags = r.get::<_, u32>(6)?;
+    let decorators = r
+        .get::<_, Option<String>>(17)?
+        .map(|s| {
+            s.split('\0')
+                .filter(|d| !d.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(AllocatedSymbol {
+        nid,
+        semantic_hash,
+        file_id: FileId(r.get::<_, u32>(2)?),
+        pkg_id: PackageId(r.get::<_, u32>(3)?),
+        lang_code: r.get::<_, u8>(5)?,
+        flags,
+        arity: r.get::<_, u8>(7)?,
+        sig_hash: r.get::<_, i64>(12)? as u64,
+        local_key: nid.raw().to_string(),
+        kind: NodeKind::from_u8(r.get::<_, u8>(4)?).unwrap_or(NodeKind::Function),
+        name: r.get::<_, String>(13)?,
+        qualified_name: r.get::<_, String>(14)?,
+        docstring: r.get(15)?,
+        signature: r.get(16)?,
+        start_line: r.get::<_, u32>(8)?,
+        end_line: r.get::<_, u32>(9)?,
+        start_col: r.get::<_, u16>(10)?,
+        end_col: r.get::<_, u16>(11)?,
+        is_exported: (flags & NODE_FLAG_EXPORTED) != 0,
+        is_test: (flags & NODE_FLAG_TEST) != 0,
+        parent_key: None,
+        decorators,
+    })
+}
+
+/// Load the persisted symbols of `dependents` and pair them with their fresh extraction.
+fn load_dependent_files(
+    db: &PanoDb,
+    dependents: &HashMap<FileId, DependentFile>,
+) -> Result<Vec<ResolvedFileInput>> {
+    let mut stmt = db.conn().prepare_cached(&format!(
+        "SELECT {SYMBOL_COLUMNS} FROM nodes WHERE file_id = ?1 ORDER BY nid ASC"
+    ))?;
+    let mut out = Vec::with_capacity(dependents.len());
+    for (&fid, dep) in dependents {
+        let syms = stmt
+            .query_map(params![i64::from(fid.raw())], symbol_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out.push(dependent_file_input(fid, dep, syms));
+    }
+    Ok(out)
+}
+
+/// Map a dependent's freshly extracted `local_key`s onto its persisted `NodeId`s.
+///
+/// Nodes that extraction does not produce (routes that Pass 4 materialized) are dropped here.
+/// Pass 4 skips a route that already exists, so keeping them would lose the route's edges.
+fn dependent_file_input(
+    fid: FileId,
+    dep: &DependentFile,
+    mut syms: Vec<AllocatedSymbol>,
+) -> ResolvedFileInput {
+    let ext = &dep.extracted;
+    let position: HashMap<(NodeKind, String, u8), usize> = syms
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((s.kind, s.qualified_name.clone(), s.arity), i))
+        .collect();
+    let mut local_key_map: HashMap<String, NodeId> = HashMap::with_capacity(ext.nodes.len());
+    let mut live: HashSet<NodeId> = HashSet::with_capacity(syms.len());
+    for enode in &ext.nodes {
+        let arity = u8::try_from(enode.arity).unwrap_or(255);
+        if let Some(&i) = position.get(&(enode.kind, enode.qualified_name.clone(), arity)) {
+            local_key_map.insert(enode.local_key.clone(), syms[i].nid);
+            live.insert(syms[i].nid);
+            syms[i].parent_key.clone_from(&enode.parent_key);
+        }
+    }
+    syms.retain(|s| {
+        live.contains(&s.nid) || (dep.context_only && s.kind == NodeKind::Route)
+    });
+    let mut file_facts = ext.file_facts.clone();
+    file_facts.file_id = fid;
+    ResolvedFileInput {
+        file_id: fid,
+        pkg_id: dep.pkg_id,
+        rel_path: ext.rel_path.clone(),
+        language: ext.language.clone(),
+        lang_code: dep.lang_code,
+        is_test_file: is_test_file(&ext.rel_path, &syms),
+        nodes: syms,
+        local_key_map,
+        refs: ext.refs.clone(),
+        file_facts,
+        source: dep.facts.clone(),
+    }
+}
+
 fn load_allocator_state_excluding(
     db: &PanoDb,
     excluded_fids: &HashSet<FileId>,
+    dependents: &HashMap<FileId, DependentFile>,
 ) -> Result<AllocatorSeedState> {
     let mut occupied = HashSet::new();
     {
-        let mut stmt = db.conn().prepare("SELECT nid, file_id FROM nodes")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, FileId(r.get::<_, u32>(1)?))))?;
+        let mut stmt = db.conn().prepare("SELECT nid, file_id, kind FROM nodes")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, u32>(0)?,
+                FileId(r.get::<_, u32>(1)?),
+                r.get::<_, u8>(2)?,
+            ))
+        })?;
         for row in rows {
-            let (nid, fid) = row?;
-            if !excluded_fids.contains(&fid) {
+            let (nid, fid, kind) = row?;
+            // Pass 4 materializes the routes of a dependent again and must get the same id back.
+            let is_rebuilt_route = kind == NodeKind::Route as u8
+                && dependents.get(&fid).is_some_and(|d| !d.context_only);
+            if !excluded_fids.contains(&fid) && !is_rebuilt_route {
                 occupied.insert(nid);
             }
         }
@@ -2836,7 +3150,7 @@ fn load_allocator_state_excluding(
 fn load_untouched_files_from_db(
     db: &PanoDb,
     excluded_fids: &HashSet<FileId>,
-    dep_reextracted: &HashMap<FileId, (PackageId, ExtractedFile)>,
+    dependents: &HashMap<FileId, DependentFile>,
 ) -> Result<Vec<ResolvedFileInput>> {
     let conn = db.conn();
 
@@ -2918,53 +3232,12 @@ fn load_untouched_files_from_db(
     // Group nodes by `FileId`.
     let mut nodes_by_file: HashMap<FileId, Vec<AllocatedSymbol>> = HashMap::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT nid, semantic_hash, file_id, pkg_id, kind, language, flags, arity,
-                    start_line, end_line, start_col, end_col, sig_hash,
-                    name, qualified_name, docstring, signature, decorators
-             FROM nodes",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let fid = FileId(r.get::<_, u32>(2)?);
-            let nid = NodeId(r.get::<_, u32>(0)?);
-            let raw_hash: Vec<u8> = r.get(1)?;
-            let mut sem_hash = [0u8; 16];
-            if raw_hash.len() == 16 {
-                sem_hash.copy_from_slice(&raw_hash);
-            }
-            let flags = r.get::<_, u32>(6)?;
-            let decorators_raw: Option<String> = r.get(17)?;
-            let decorators = decorators_raw
-                .map(|s| s.split('\0').filter(|d| !d.is_empty()).map(str::to_owned).collect())
-                .unwrap_or_default();
-            Ok(AllocatedSymbol {
-                nid,
-                semantic_hash: sem_hash,
-                file_id: fid,
-                pkg_id: PackageId(r.get::<_, u32>(3)?),
-                lang_code: r.get::<_, u8>(5)?,
-                flags,
-                arity: r.get::<_, u8>(7)?,
-                sig_hash: r.get::<_, i64>(12)? as u64,
-                local_key: nid.raw().to_string(),
-                kind: NodeKind::from_u8(r.get::<_, u8>(4)?).unwrap_or(NodeKind::Function),
-                name: r.get::<_, String>(13)?,
-                qualified_name: r.get::<_, String>(14)?,
-                docstring: r.get(15)?,
-                signature: r.get(16)?,
-                start_line: r.get::<_, u32>(8)?,
-                end_line: r.get::<_, u32>(9)?,
-                start_col: r.get::<_, u16>(10)?,
-                end_col: r.get::<_, u16>(11)?,
-                is_exported: (flags & NODE_FLAG_EXPORTED) != 0,
-                is_test: (flags & NODE_FLAG_TEST) != 0,
-                parent_key: parent_by_child.get(&nid).map(|p| p.raw().to_string()),
-                decorators,
-            })
-        })?;
+        let mut stmt = conn.prepare(&format!("SELECT {SYMBOL_COLUMNS} FROM nodes"))?;
+        let rows = stmt.query_map([], symbol_from_row)?;
         for row in rows {
-            let sym = row?;
+            let mut sym = row?;
             if !excluded_fids.contains(&sym.file_id) {
+                sym.parent_key = parent_by_child.get(&sym.nid).map(|p| p.raw().to_string());
                 nodes_by_file.entry(sym.file_id).or_default().push(sym);
             }
         }
@@ -2975,57 +3248,16 @@ fn load_untouched_files_from_db(
         let mut syms = nodes_by_file.remove(&fid).unwrap_or_default();
         syms.sort_by_key(|s| s.nid);
 
-        if let Some((_, ext)) = dep_reextracted.get(&fid) {
-            // Re-extracted 1-hop dependent file: match its fresh `ExtractedNode.local_key`s to
-            // its existing persisted `NodeId`s so outgoing refs map cleanly!
-            let mut by_identity: HashMap<(NodeKind, String, u8), NodeId> = HashMap::new();
-            let mut local_key_map: HashMap<String, NodeId> = HashMap::new();
-            for s in &syms {
-                by_identity.insert((s.kind, s.qualified_name.clone(), s.arity), s.nid);
-                local_key_map.insert(s.local_key.clone(), s.nid);
-            }
-            for enode in &ext.nodes {
-                let arity = u8::try_from(enode.arity).unwrap_or(255);
-                if let Some(&nid) =
-                    by_identity.get(&(enode.kind, enode.qualified_name.clone(), arity))
-                {
-                    local_key_map.insert(enode.local_key.clone(), nid);
-                }
-            }
-            // Refresh `parent_key` to match the freshly extracted `local_key`s too.
-            for enode in &ext.nodes {
-                let arity = u8::try_from(enode.arity).unwrap_or(255);
-                if let Some(&nid) =
-                    by_identity.get(&(enode.kind, enode.qualified_name.clone(), arity))
-                    && let Some(pk) = enode.parent_key.as_deref()
-                    && let Some(sym) = syms.iter_mut().find(|s| s.nid == nid)
-                {
-                    sym.parent_key = Some(pk.to_owned());
-                }
-            }
-            let mut facts = ext.file_facts.clone();
-            facts.file_id = fid;
-            let is_test_file = syms.iter().any(|s| s.is_test);
-            out.push(ResolvedFileInput {
-                file_id: fid,
-                pkg_id,
-                rel_path,
-                language: ext.language.clone(),
-                lang_code,
-                is_test_file,
-                nodes: syms,
-                local_key_map,
-                refs: ext.refs.clone(),
-                file_facts: facts,
-            });
+        if let Some(dep) = dependents.get(&fid) {
+            out.push(dependent_file_input(fid, dep, syms));
         } else {
             let local_key_map: HashMap<String, NodeId> = syms
                 .iter()
                 .map(|s| (s.local_key.clone(), s.nid))
                 .collect();
-            let is_test_file = syms.iter().any(|s| s.is_test);
+            let is_test_file = is_test_file(&rel_path, &syms);
             let refs = hierarchy_refs_by_file.remove(&fid).unwrap_or_default();
-            let lang_str = language_from_u8(lang_code);
+            let lang_str = language_name(lang_code);
             out.push(ResolvedFileInput {
                 file_id: fid,
                 pkg_id,
@@ -3037,6 +3269,7 @@ fn load_untouched_files_from_db(
                 local_key_map,
                 refs,
                 file_facts: FileFacts::new(fid, rel_path, lang_str),
+                source: SourceFacts::default(),
             });
         }
     }
@@ -3084,27 +3317,6 @@ fn load_preserved_contracts_from_db(
         }
     }
     Ok(out)
-}
-
-fn language_from_u8(code: u8) -> &'static str {
-    if (1..=31).contains(&code)
-        && let Some(lang) = pano_grammars::ALL_LANGUAGES.get((code - 1) as usize)
-    {
-        return lang.as_str();
-    }
-    if (64..=72).contains(&code)
-        && let Some(doc) = pano_grammars::ALL_DOC_FORMATS.get((code - 64) as usize)
-    {
-        return doc.as_str();
-    }
-    match code {
-        128 => "sql",
-        129 => "dotenv",
-        130 => "proto",
-        131 => "graphql",
-        132 => "xml",
-        _ => "unknown",
-    }
 }
 
 fn metadata_mtime_ns(meta: &fs::Metadata) -> i64 {
