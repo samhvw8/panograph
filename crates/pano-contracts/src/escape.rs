@@ -2,9 +2,8 @@
 //! grammars that exceed declarative TOML rules.
 //!
 //! Includes full working implementations for:
-//! - [`ExpressMountPack`] — multi-level `app.use('/prefix', router)` cross-file & local mount composition
+//! - [`RouterMountPack`] — cross-file router prefixes and mounts for every framework, and client base URLs
 //! - [`SqlMigrationTimelinePack`] — ordered SQL `CREATE TABLE` + `ALTER TABLE` + `DROP TABLE` timelines
-//! - [`ElysiaPluginPack`] — Elysia `.use(plugin)` / `prefix` mount composition
 //! - [`NextProxyMatcherPack`] — Next.js `middleware.ts` / `proxy.ts` `config.matcher` route consumers
 //! - [`CicsPack`], [`CFnPtrPack`], [`LiquidPack`] — stateful mainframe, C callback, and Liquid template packs
 
@@ -13,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use pano_core::{ContractKind, FileId};
 use serde::{Deserialize, Serialize};
 
-use crate::facts::{FileFacts, SchemaFactKind, strip_matching_quotes};
+use crate::facts::{
+    FileFacts, ImportBinding, RouterMount, SchemaFactKind, strip_matching_quotes,
+};
 use crate::matcher::{
     EmittedContract, extract_migration_seq, http_contract_key, join_route_path,
     parse_http_contract_key, table_contract_key, topic_contract_key,
@@ -96,9 +97,8 @@ pub trait CustomFrameworkPack: Send + Sync {
 #[must_use]
 pub fn default_escape_hatches() -> Vec<Box<dyn CustomFrameworkPack>> {
     vec![
-        Box::new(ExpressMountPack),
+        Box::new(RouterMountPack),
         Box::new(SqlMigrationTimelinePack),
-        Box::new(ElysiaPluginPack),
         Box::new(NextProxyMatcherPack),
         Box::new(CicsPack),
         Box::new(CFnPtrPack),
@@ -107,25 +107,473 @@ pub fn default_escape_hatches() -> Vec<Box<dyn CustomFrameworkPack>> {
 }
 
 // ============================================================================
-// 1. ExpressMountPack — Stateful `app.use('/prefix', router)` mount composition
+// 1. RouterMountPack — one router-mount linker for every framework
 // ============================================================================
 
-/// Composes Express `app.use('/prefix', router)` and nested `router.use('/sub', child)` mounts
-/// across imported files and same-file local router variables (with cycle protection).
+/// Composes router prefixes across files for every framework that mounts one router on another:
+/// Express `app.use('/p', router)`, FastAPI `include_router`, Flask `register_blueprint`, Gin and
+/// Vapor groups, Axum `.nest`, Elysia `.use(plugin)`, Django `include`.
+///
+/// The same graph resolves HTTP clients that carry a base URL (`axios.create({ baseURL })`) and
+/// are imported by other files.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct ExpressMountPack;
+pub struct RouterMountPack;
 
-impl CustomFrameworkPack for ExpressMountPack {
+/// A router variable: index of its file and its name. The empty name is the file itself.
+type RouterNode = (usize, String);
+
+/// Longest mount chain that is followed.
+const MAX_MOUNT_DEPTH: usize = 8;
+
+struct MountGraph<'a> {
+    files: &'a [FileFacts],
+    /// Normalized path of each file.
+    paths: Vec<String>,
+    path_to_index: BTreeMap<String, usize>,
+    /// Module name (file stem, or directory of an index file) -> files.
+    modules: BTreeMap<String, Vec<usize>>,
+    routers: Vec<BTreeSet<String>>,
+    clients: Vec<BTreeSet<String>>,
+    own_prefix: BTreeMap<RouterNode, String>,
+    parents: BTreeMap<RouterNode, BTreeSet<(RouterNode, String)>>,
+    /// Flask: `register_blueprint(bp, url_prefix=...)` replaces the blueprint's own prefix.
+    replaces_own: BTreeSet<RouterNode>,
+}
+
+impl<'a> MountGraph<'a> {
+    fn new(files: &'a [FileFacts]) -> Self {
+        let paths: Vec<String> = files.iter().map(|f| normalize_rel_path(&f.rel_path)).collect();
+        let mut path_to_index = BTreeMap::new();
+        let mut modules: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, path) in paths.iter().enumerate() {
+            path_to_index.insert(path.clone(), i);
+            if let Some(name) = module_segments(path).last() {
+                modules.entry((*name).to_owned()).or_default().push(i);
+            }
+        }
+        Self {
+            files,
+            paths,
+            path_to_index,
+            modules,
+            routers: vec![BTreeSet::new(); files.len()],
+            clients: vec![BTreeSet::new(); files.len()],
+            own_prefix: BTreeMap::new(),
+            parents: BTreeMap::new(),
+            replaces_own: BTreeSet::new(),
+        }
+    }
+
+    /// Record every mount. Mounts inside one file come first, because a cross-file mount of a
+    /// whole module attaches only to the routers which that module does not mount itself.
+    fn link(&mut self, mounts: &[Vec<RouterMount>]) {
+        for (fi, list) in mounts.iter().enumerate() {
+            for m in list {
+                if m.owner.is_none() && m.owner_scope.is_none() && !m.target_is_module {
+                    let node = (fi, m.target.clone());
+                    if m.pack_id == HTTP_CLIENT_PACK_ID {
+                        self.clients[fi].insert(m.target.clone());
+                    } else {
+                        self.routers[fi].insert(m.target.clone());
+                    }
+                    self.own_prefix.insert(node, m.prefix.clone());
+                } else {
+                    self.routers[fi].insert(owner_name(m.owner.as_deref(), m.owner_scope.as_deref()));
+                }
+            }
+        }
+        let mut cross_file = Vec::new();
+        for (fi, list) in mounts.iter().enumerate() {
+            for m in list {
+                if m.owner.is_none() && m.owner_scope.is_none() && !m.target_is_module {
+                    continue;
+                }
+                let owner = (fi, owner_name(m.owner.as_deref(), m.owner_scope.as_deref()));
+                let is_local = !m.target_is_module && self.binding(fi, head_of(&m.target)).is_none();
+                if is_local && !m.target.contains("::") {
+                    let node = (fi, m.target.clone());
+                    if m.pack_id == FLASK_PACK_ID {
+                        self.replaces_own.insert(node.clone());
+                    }
+                    self.add_edge(owner, node, &m.prefix);
+                } else {
+                    cross_file.push((fi, owner, m));
+                }
+            }
+        }
+        let resolved: Vec<_> = cross_file
+            .into_iter()
+            .flat_map(|(fi, owner, m)| {
+                self.resolve(fi, &m.target, m.target_is_module, &self.routers, 0)
+                    .into_iter()
+                    .map(move |node| (owner.clone(), node, m))
+            })
+            .map(|(owner, node, m)| (owner, node, m.prefix.clone(), m.pack_id == FLASK_PACK_ID))
+            .collect();
+        for (owner, node, prefix, replaces_own) in resolved {
+            if replaces_own {
+                self.replaces_own.insert(node.clone());
+            }
+            self.add_edge(owner, node, &prefix);
+        }
+    }
+
+    fn add_edge(&mut self, owner: RouterNode, target: RouterNode, prefix: &str) {
+        if owner != target {
+            self.parents
+                .entry(target)
+                .or_default()
+                .insert((owner, prefix.to_owned()));
+        }
+    }
+
+    /// A router built in a function is mounted through that function:
+    /// `fn users() -> Router { let r = Router::new(); r }` with `.nest("/users", users())`.
+    fn link_scope(&mut self, fi: usize, owner: Option<&str>, scope: Option<&str>) {
+        if let (Some(owner), Some(scope)) = (owner, scope)
+            && owner != scope
+        {
+            let node = (fi, owner.to_owned());
+            let function = (fi, scope.to_owned());
+            let function_is_mounted =
+                self.parents.contains_key(&function) || self.own_prefix.contains_key(&function);
+            if !self.parents.contains_key(&node) && function_is_mounted {
+                self.add_edge(function, node, "");
+            }
+        }
+    }
+
+    fn binding(&self, fi: usize, local: &str) -> Option<ImportBinding> {
+        let file = &self.files[fi];
+        if let Some(b) = file.import_bindings.iter().find(|b| b.local == local) {
+            return Some(b.clone());
+        }
+        if !file.import_bindings.is_empty() {
+            return None;
+        }
+        file.imports.iter().find_map(|imp| {
+            let exported = imp.imported_names.iter().find(|n| *n == local);
+            (exported.is_some() || imp.alias.as_deref() == Some(local)).then(|| ImportBinding {
+                local: local.to_owned(),
+                module: imp.module_path.clone(),
+                exported: exported.cloned(),
+            })
+        })
+    }
+
+    /// Router (or client) nodes that `target`, as written in file `fi`, refers to.
+    fn resolve(
+        &self,
+        fi: usize,
+        target: &str,
+        is_module: bool,
+        known: &[BTreeSet<String>],
+        hops: usize,
+    ) -> Vec<RouterNode> {
+        if is_module {
+            return self
+                .module_file(fi, target)
+                .map(|m| self.exported(m, None, known, hops))
+                .unwrap_or_default();
+        }
+        let head = head_of(target);
+        let tail = target[head.len()..].trim_start_matches(['.', ':']);
+        if let Some(b) = self.binding(fi, head) {
+            // `from app.routers import orders` may name a module: try `app/routers/orders` first.
+            if let Some(name) = &b.exported
+                && let Some(m) = self.module_file(fi, &join_module(&b.module, name))
+            {
+                return self.exported(m, (!tail.is_empty()).then_some(tail), known, hops);
+            }
+            let name = if tail.is_empty() {
+                b.exported.as_deref()
+            } else {
+                Some(tail)
+            };
+            return self
+                .module_file(fi, &b.module)
+                .map(|m| self.exported(m, name, known, hops))
+                .unwrap_or_default();
+        }
+        if let Some((module, name)) = target.rsplit_once("::") {
+            return self
+                .module_file(fi, module)
+                .map(|m| self.exported(m, Some(name), known, hops))
+                .unwrap_or_default();
+        }
+        vec![(fi, target.to_owned())]
+    }
+
+    /// The node exported as `name`, or every top-level node of the module when the import does
+    /// not say which one it is (default export, `include('app.urls')`).
+    fn exported(
+        &self,
+        m: usize,
+        name: Option<&str>,
+        known: &[BTreeSet<String>],
+        hops: usize,
+    ) -> Vec<RouterNode> {
+        if let Some(name) = name {
+            if known[m].contains(name) {
+                return vec![(m, name.to_owned())];
+            }
+            // A package file that only passes on the router of another module.
+            if hops < MAX_MOUNT_DEPTH && self.binding(m, head_of(name)).is_some() {
+                return self.resolve(m, name, false, known, hops + 1);
+            }
+        }
+        known[m]
+            .iter()
+            .map(|n| (m, n.clone()))
+            .filter(|node| {
+                !self
+                    .parents
+                    .get(node)
+                    .is_some_and(|ps| ps.iter().any(|((file, _), _)| *file == m))
+            })
+            .collect()
+    }
+
+    fn module_file(&self, fi: usize, module: &str) -> Option<usize> {
+        let from = &self.paths[fi];
+        if is_js_ts_language(&self.files[fi].language) {
+            if let Some(i) = resolve_relative_js_import(from, module, &self.path_to_index) {
+                return Some(i);
+            }
+            let aliased = module.strip_prefix("@/").or_else(|| module.strip_prefix("~/"))?;
+            return self.nearest_module(fi, &aliased.split('/').collect::<Vec<_>>());
+        }
+        let dots = module.bytes().take_while(|b| *b == b'.').count();
+        if dots > 0 {
+            // Python relative import: one dot is the package of the importing file.
+            let mut base: Vec<&str> = from.split('/').collect();
+            base.truncate(base.len().saturating_sub(dots));
+            base.extend(module[dots..].split('.').filter(|s| !s.is_empty()));
+            return self
+                .nearest_module(fi, &base)
+                .filter(|&i| module_segments(&self.paths[i]) == base);
+        }
+        let segments: Vec<&str> = module
+            .split(['.', ':', '/'])
+            .filter(|s| !matches!(*s, "" | "crate" | "self" | "super"))
+            .collect();
+        self.nearest_module(fi, &segments)
+    }
+
+    /// The file whose module path ends with `segments` and is closest to file `fi`.
+    fn nearest_module(&self, fi: usize, segments: &[&str]) -> Option<usize> {
+        let from: Vec<&str> = self.paths[fi].split('/').collect();
+        let shared = |i: usize| {
+            self.paths[i]
+                .split('/')
+                .zip(&from)
+                .take_while(|(a, b)| a == *b)
+                .count()
+        };
+        self.modules
+            .get(*segments.last()?)?
+            .iter()
+            .copied()
+            .filter(|&i| i != fi && module_segments(&self.paths[i]).ends_with(segments))
+            .max_by(|&a, &b| {
+                (shared(a), std::cmp::Reverse(self.paths[a].len()), std::cmp::Reverse(&self.paths[a]))
+                    .cmp(&(shared(b), std::cmp::Reverse(self.paths[b].len()), std::cmp::Reverse(&self.paths[b])))
+            })
+    }
+
+    /// Every full prefix under which `node` is reachable. A router that nothing mounts has
+    /// exactly its own prefix.
+    fn prefixes(&self, node: &RouterNode, trail: &mut Vec<RouterNode>) -> Vec<String> {
+        let own = self.own_prefix.get(node).map_or("", String::as_str);
+        let mut out = Vec::new();
+        if trail.len() < MAX_MOUNT_DEPTH {
+            trail.push(node.clone());
+            for (parent, prefix) in self.parents.get(node).into_iter().flatten() {
+                if trail.contains(parent) {
+                    continue;
+                }
+                let own = if self.replaces_own.contains(node) && !prefix.is_empty() { "" } else { own };
+                for base in self.prefixes(parent, trail) {
+                    out.push(join_prefix(&join_prefix(&base, prefix), own));
+                }
+            }
+            trail.pop();
+        }
+        if out.is_empty() {
+            out.push(own.to_owned());
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// Id of the built-in pack whose mounts declare HTTP clients, not routers.
+pub(crate) const HTTP_CLIENT_PACK_ID: &str = "http-clients";
+
+const FLASK_PACK_ID: &str = "flask";
+const NEST_PACK_ID: &str = "nestjs";
+
+/// Target of a mount that applies to every router of its framework (`setGlobalPrefix`).
+pub const GLOBAL_MOUNT_TARGET: &str = "*";
+
+/// Variable names that hold an HTTP client by convention (`api`, `apiClient`, `http`).
+fn is_client_name(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+    ["api", "client", "http", "axios", "request", "fetcher"]
+        .iter()
+        .any(|suffix| last.ends_with(suffix))
+}
+
+fn owner_name(owner: Option<&str>, scope: Option<&str>) -> String {
+    owner.or(scope).unwrap_or("").to_owned()
+}
+
+fn head_of(target: &str) -> &str {
+    target.split(['.', ':']).next().unwrap_or(target)
+}
+
+fn join_module(module: &str, name: &str) -> String {
+    if module.contains("::") || module == "crate" {
+        format!("{module}::{name}")
+    } else if module.contains('/') {
+        format!("{module}/{name}")
+    } else if module.ends_with('.') {
+        format!("{module}{name}")
+    } else {
+        format!("{module}.{name}")
+    }
+}
+
+/// Path segments of the module a file defines: `app/users/__init__.py` is `[app, users]`.
+fn module_segments(path: &str) -> Vec<&str> {
+    let mut segments: Vec<&str> = path.split('/').collect();
+    if let Some(last) = segments.pop() {
+        let stem = last.rsplit_once('.').map_or(last, |(s, _)| s);
+        if segments.is_empty() || !matches!(stem, "index" | "mod" | "__init__") {
+            segments.push(stem);
+        }
+    }
+    segments
+}
+
+fn join_prefix(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.to_owned(),
+        (_, true) => a.to_owned(),
+        _ => join_route_path(a, b),
+    }
+}
+
+/// Mounts stated by plain call facts, for files whose facts hold no `ts_query` output.
+fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
+    let is_js = is_js_ts_language(&file.language);
+    let is_elysia = file
+        .imports
+        .iter()
+        .any(|i| i.module_path.eq_ignore_ascii_case("elysia"));
+    let mut out = Vec::new();
+    for call in &file.calls {
+        let mut push = |owner: Option<&str>, target: &str, prefix: &str| {
+            out.push(RouterMount {
+                pack_id: if call.callee == "register_blueprint" {
+                    FLASK_PACK_ID.to_owned()
+                } else {
+                    String::new()
+                },
+                rule_id: String::new(),
+                owner: owner.map(str::to_owned),
+                owner_scope: None,
+                target: target.trim().trim_end_matches("()").to_owned(),
+                target_is_module: false,
+                prefix: prefix.to_owned(),
+                line: call.line,
+            });
+        };
+        let named = |names: &[&str]| {
+            call.args.iter().find_map(|a| {
+                let (k, v) = a.split_once('=')?;
+                names
+                    .contains(&k.trim())
+                    .then(|| strip_matching_quotes(v.trim()).to_owned())
+            })
+        };
+        let receiver = Some(call.receiver.as_deref().unwrap_or(""));
+        match call.callee.as_str() {
+            "use" if is_js && is_elysia => {
+                if let Some(plugin) = call.args.first() {
+                    push(receiver, plugin, "");
+                }
+            }
+            "use" if is_js && call.args.len() >= 2 => {
+                let prefix = strip_matching_quotes(call.args[0].trim());
+                if prefix.starts_with('/') {
+                    for target in &call.args[1..] {
+                        push(receiver, target, prefix);
+                    }
+                }
+            }
+            "Elysia" if is_js => {
+                let var = call.assigned_to.as_deref().unwrap_or("");
+                for arg in &call.args {
+                    let prefix = strip_matching_quotes(arg.trim());
+                    if prefix.starts_with('/') {
+                        push(None, var, prefix);
+                    }
+                }
+            }
+            "include_router" | "register_blueprint" => {
+                if let Some(router) = call.args.first() {
+                    let prefix = named(&["prefix", "url_prefix"]).unwrap_or_default();
+                    push(receiver, router, &prefix);
+                }
+            }
+            "APIRouter" | "Blueprint" => {
+                let var = call.assigned_to.as_ref().or(call.enclosing_symbol.as_ref());
+                if let (Some(var), Some(prefix)) = (var, named(&["prefix", "url_prefix"])) {
+                    push(None, var, &prefix);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Router variable that a contract was registered on, from the fact it came from.
+fn contract_owner(file: &FileFacts, c: &EmittedContract) -> (Option<String>, Option<String>) {
+    if let Some(r) = file
+        .routes
+        .iter()
+        .find(|r| r.line == c.line && http_contract_key(&r.method, &r.path) == c.key)
+    {
+        return (r.owner.clone(), r.owner_scope.clone());
+    }
+    let from_call = file
+        .calls
+        .iter()
+        .filter(|call| call.line == c.line)
+        .find_map(|call| call.receiver.clone());
+    let from_attr = || {
+        file.attrs
+            .iter()
+            .filter(|a| a.line == c.line)
+            .find_map(|a| a.name.rsplit_once('.').map(|(owner, _)| owner.to_owned()))
+    };
+    (from_call.or_else(from_attr), None)
+}
+
+impl CustomFrameworkPack for RouterMountPack {
     fn id(&self) -> &str {
-        "express-mount"
+        "router-mount"
     }
 
     fn name(&self) -> &str {
-        "Express Mount Prefix Composition"
+        "Router Mount & Client Base URL Composition"
     }
 
-    fn is_active(&self, deps: &DependencySet) -> bool {
-        deps.is_escape_active(self.id(), &["express", "express-promise-router"])
+    fn is_active(&self, _deps: &DependencySet) -> bool {
+        true
     }
 
     fn evaluate(
@@ -134,231 +582,139 @@ impl CustomFrameworkPack for ExpressMountPack {
         existing_contracts: &[EmittedContract],
     ) -> EscapeHatchOutput {
         let mut out = EscapeHatchOutput::default();
-        if files.is_empty() {
+        let mounts: Vec<Vec<RouterMount>> = files
+            .iter()
+            .map(|f| {
+                if f.mounts.is_empty() && f.routes.is_empty() && f.client_calls.is_empty() {
+                    mounts_from_calls(f)
+                } else {
+                    f.mounts.clone()
+                }
+            })
+            .collect();
+        if mounts.iter().all(Vec::is_empty) && files.iter().all(|f| f.client_calls.is_empty()) {
             return out;
         }
 
-        // Index files by normalized path and by FileId.
-        let mut path_to_id: BTreeMap<String, FileId> = BTreeMap::new();
-        let mut id_to_file: BTreeMap<FileId, &FileFacts> = BTreeMap::new();
-        for f in files {
-            path_to_id.insert(normalize_rel_path(&f.rel_path), f.file_id);
-            id_to_file.insert(f.file_id, f);
+        let index_of: BTreeMap<FileId, usize> =
+            files.iter().enumerate().map(|(i, f)| (f.file_id, i)).collect();
+        let mut graph = MountGraph::new(files);
+        let mut producers = Vec::new();
+        for c in existing_contracts {
+            if c.contract_type != ContractKind::Http || c.role != ContractRole::Producer {
+                continue;
+            }
+            if let Some(&fi) = index_of.get(&c.file_id) {
+                let (owner, scope) = contract_owner(&files[fi], c);
+                graph.routers[fi].insert(owner_name(owner.as_deref(), scope.as_deref()));
+                producers.push((fi, c, owner, scope));
+            }
         }
-
-        // Collect cross-file mount edges: parent_file -> Vec<(prefix, child_file)>
-        // and same-file receiver mounts: (file_id, receiver_ident) -> Vec<prefix>
-        let mut cross_file_edges: BTreeMap<FileId, Vec<(String, FileId)>> = BTreeMap::new();
-        let mut local_receiver_prefixes: BTreeMap<(FileId, String), Vec<String>> = BTreeMap::new();
-
-        for f in files {
-            if !is_js_ts_language(&f.language) {
-                continue;
-            }
-            // Skip files explicitly importing Elysia (matching codegraph invariant).
-            if f.imports
-                .iter()
-                .any(|imp| imp.module_path.eq_ignore_ascii_case("elysia"))
-            {
-                continue;
-            }
-
-            // Map local binding name -> resolved target FileId from imports.
-            let mut imported_target: BTreeMap<String, FileId> = BTreeMap::new();
-            for imp in &f.imports {
-                if let Some(target_id) = resolve_relative_js_import(&f.rel_path, &imp.module_path, &path_to_id) {
-                    if let Some(alias) = &imp.alias {
-                        imported_target.insert(alias.clone(), target_id);
-                    }
-                    for name in &imp.imported_names {
-                        imported_target.insert(name.clone(), target_id);
-                    }
-                }
-            }
-
-            for call in &f.calls {
-                if !call.callee.eq_ignore_ascii_case("use") || call.args.len() < 2 {
-                    continue;
-                }
-                let raw_prefix = strip_matching_quotes(call.args[0].trim());
-                if !raw_prefix.starts_with('/') {
-                    continue;
-                }
-                for target_arg in &call.args[1..] {
-                    let ident = target_arg.trim();
-                    if ident.is_empty() {
-                        continue;
-                    }
-                    if let Some(&child_id) = imported_target.get(ident) {
-                        cross_file_edges
-                            .entry(f.file_id)
-                            .or_default()
-                            .push((raw_prefix.to_owned(), child_id));
-                    } else {
-                        // Local same-file sub-router variable (e.g., `const usersRouter = Router()`).
-                        local_receiver_prefixes
-                            .entry((f.file_id, ident.to_owned()))
-                            .or_default()
-                            .push(raw_prefix.to_owned());
-                    }
-                }
+        graph.link(&mounts);
+        for (fi, _, owner, scope) in &producers {
+            graph.link_scope(*fi, owner.as_deref(), scope.as_deref());
+        }
+        for (fi, list) in mounts.iter().enumerate() {
+            for m in list {
+                graph.link_scope(fi, m.owner.as_deref(), m.owner_scope.as_deref());
             }
         }
 
-        // Compute transitive composed prefixes for every mounted file (cycle-safe, max depth 8).
-        let file_prefixes = resolve_transitive_mount_prefixes(&cross_file_edges);
-
-        // Apply cross-file mount prefixes to existing Express producer HTTP contracts.
-        for contract in existing_contracts {
-            if contract.contract_type != ContractKind::Http
-                || contract.role != ContractRole::Producer
-            {
-                continue;
-            }
+        let mut compose = |contract: &EmittedContract, prefixes: Vec<String>| {
             let Some((method, raw_path)) = parse_http_contract_key(&contract.key) else {
-                continue;
+                return;
             };
-
-            let mut applied_prefixes: Vec<String> = Vec::new();
-
-            // Check cross-file mounts on this contract's file.
-            if let Some(prefixes) = file_prefixes.get(&contract.file_id) {
-                applied_prefixes.extend(prefixes.iter().cloned());
-            }
-
-            // Check local same-file router mounts matching the call receiver at (file_id, line).
-            if let Some(file) = id_to_file.get(&contract.file_id) {
-                if let Some(call) = file.calls.iter().find(|c| c.line == contract.line) {
-                    if let Some(recv) = &call.receiver {
-                        if let Some(local_pfxs) =
-                            local_receiver_prefixes.get(&(contract.file_id, recv.clone()))
-                        {
-                            if applied_prefixes.is_empty() {
-                                applied_prefixes.extend(local_pfxs.iter().cloned());
-                            } else {
-                                let base = std::mem::take(&mut applied_prefixes);
-                                for outer in &base {
-                                    for inner in local_pfxs {
-                                        applied_prefixes.push(join_route_path(outer, inner));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Deduplicate prefixes deterministically.
-            applied_prefixes.sort();
-            applied_prefixes.dedup();
-            if applied_prefixes.is_empty() {
-                continue;
-            }
-
-            // First prefix rewrites the mounted contract in place; additional prefixes emit
-            // extra mounted route contracts (e.g. a router mounted at both /v1 and /v2).
-            let mut first = true;
-            for prefix in applied_prefixes {
-                let composed_path = join_route_path(&prefix, raw_path);
-                let new_key = http_contract_key(method, &composed_path);
-                if new_key == contract.key {
-                    continue;
-                }
-                if first {
-                    out.key_rewrites.push(ContractKeyRewrite {
-                        file_id: contract.file_id,
-                        line: contract.line,
-                        old_key: contract.key.clone(),
-                        new_key,
-                        framework_id: self.id().to_owned(),
-                    });
-                    first = false;
+            // The first prefix rewrites the contract in place. A router mounted more than once
+            // (`/v1` and `/v2`) adds one contract per further prefix.
+            for (n, prefix) in prefixes.iter().enumerate() {
+                let new_key = if prefix.is_empty() {
+                    contract.key.clone()
                 } else {
-                    let mut cloned = contract.clone();
-                    cloned.key = new_key;
-                    cloned.framework_id = self.id().to_owned();
-                    out.emitted.push(cloned);
+                    http_contract_key(method, &join_route_path(prefix, raw_path))
+                };
+                if n == 0 {
+                    if new_key != contract.key {
+                        out.key_rewrites.push(ContractKeyRewrite {
+                            file_id: contract.file_id,
+                            line: contract.line,
+                            old_key: contract.key.clone(),
+                            new_key,
+                            framework_id: contract.framework_id.clone(),
+                        });
+                    }
+                } else {
+                    out.emitted.push(EmittedContract {
+                        key: new_key,
+                        ..contract.clone()
+                    });
+                }
+            }
+        };
+
+        // Two applications of one repository may set different global prefixes; then neither is
+        // known to apply.
+        let mut global_prefixes: Vec<&str> = mounts
+            .iter()
+            .flatten()
+            .filter(|m| m.target == GLOBAL_MOUNT_TARGET)
+            .map(|m| m.prefix.as_str())
+            .collect();
+        global_prefixes.sort_unstable();
+        global_prefixes.dedup();
+        for (fi, contract, owner, scope) in &producers {
+            let node = (*fi, owner_name(owner.as_deref(), scope.as_deref()));
+            let mut prefixes = graph.prefixes(&node, &mut Vec::new());
+            if let ([global], NEST_PACK_ID) = (&global_prefixes[..], contract.framework_id.as_str()) {
+                for prefix in &mut prefixes {
+                    *prefix = join_prefix(global, prefix);
+                }
+            }
+            compose(contract, prefixes);
+        }
+        let producer_lines: BTreeSet<(usize, u32)> =
+            producers.iter().map(|(fi, c, _, _)| (*fi, c.line)).collect();
+
+        // Client calls: add the base URL of the client they are made on.
+        let mut from_imported_clients = Vec::new();
+        for (fi, file) in files.iter().enumerate() {
+            for call in &file.client_calls {
+                let Some(receiver) = &call.receiver else {
+                    continue;
+                };
+                let client = graph
+                    .resolve(fi, receiver, false, &graph.clients, 0)
+                    .into_iter()
+                    .find(|(f, name)| graph.clients[*f].contains(name));
+                let base = client.map(|node| graph.own_prefix.get(&node).cloned().unwrap_or_default());
+                let contract = EmittedContract {
+                    file_id: file.file_id,
+                    contract_type: ContractKind::Http,
+                    key: http_contract_key(&call.method, &call.url),
+                    role: ContractRole::Consumer,
+                    seq_order: None,
+                    line: call.line,
+                    symbol_name: call.enclosing_symbol.clone(),
+                    framework_id: call.pack_id.clone(),
+                };
+                match base {
+                    Some(base) if call.confirmed => compose(&contract, vec![base]),
+                    Some(base) => {
+                        let key = http_contract_key(&call.method, &join_prefix(&base, &call.url));
+                        from_imported_clients.push(EmittedContract { key, ..contract });
+                    }
+                    // A client that is built elsewhere: its base URL is unknown, its paths are not.
+                    None if !call.confirmed
+                        && is_client_name(receiver)
+                        && !producer_lines.contains(&(fi, call.line)) =>
+                    {
+                        from_imported_clients.push(contract);
+                    }
+                    None => {}
                 }
             }
         }
-
+        out.emitted.extend(from_imported_clients);
         out
-    }
-}
-
-fn resolve_transitive_mount_prefixes(
-    edges: &BTreeMap<FileId, Vec<(String, FileId)>>,
-) -> BTreeMap<FileId, Vec<String>> {
-    let mut all_children: BTreeSet<FileId> = BTreeSet::new();
-    for targets in edges.values() {
-        for (_, child) in targets {
-            all_children.insert(*child);
-        }
-    }
-
-    // Roots are files that mount other files and are not mounted themselves (or all parents if cyclic).
-    let mut roots: Vec<FileId> = edges
-        .keys()
-        .copied()
-        .filter(|id| !all_children.contains(id))
-        .collect();
-    if roots.is_empty() {
-        roots = edges.keys().copied().collect();
-    }
-
-    let mut result: BTreeMap<FileId, Vec<String>> = BTreeMap::new();
-    let mut reached: BTreeSet<FileId> = BTreeSet::new();
-    for root in roots {
-        reached.insert(root);
-        let mut visited = BTreeSet::new();
-        visited.insert(root);
-        dfs_mounts(root, "", edges, &mut visited, &mut reached, 0, &mut result);
-    }
-    // Also traverse any disconnected pure-cycle components deterministically.
-    for &node in edges.keys() {
-        if !reached.contains(&node) {
-            reached.insert(node);
-            let mut visited = BTreeSet::new();
-            visited.insert(node);
-            dfs_mounts(node, "", edges, &mut visited, &mut reached, 0, &mut result);
-        }
-    }
-
-    for prefixes in result.values_mut() {
-        prefixes.sort();
-        prefixes.dedup();
-    }
-    result
-}
-
-fn dfs_mounts(
-    current: FileId,
-    acc_prefix: &str,
-    edges: &BTreeMap<FileId, Vec<(String, FileId)>>,
-    visited: &mut BTreeSet<FileId>,
-    reached: &mut BTreeSet<FileId>,
-    depth: usize,
-    out: &mut BTreeMap<FileId, Vec<String>>,
-) {
-    if depth >= 8 {
-        return;
-    }
-    let Some(children) = edges.get(&current) else {
-        return;
-    };
-    for (seg, child) in children {
-        if !visited.insert(*child) {
-            continue;
-        }
-        reached.insert(*child);
-        let next_prefix = if acc_prefix.is_empty() {
-            seg.clone()
-        } else {
-            join_route_path(acc_prefix, seg)
-        };
-        out.entry(*child).or_default().push(next_prefix.clone());
-        dfs_mounts(*child, &next_prefix, edges, visited, reached, depth + 1, out);
-        visited.remove(child);
     }
 }
 
@@ -497,77 +853,6 @@ impl CustomFrameworkPack for SqlMigrationTimelinePack {
             });
         }
 
-        out
-    }
-}
-
-// ============================================================================
-// 3. ElysiaPluginPack — Elysia `.use(plugin)` / `new Elysia({ prefix })`
-// ============================================================================
-
-/// Composes Elysia plugin mounts (`new Elysia({ prefix: '/v1' })` + `.use(plugin)`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ElysiaPluginPack;
-
-impl CustomFrameworkPack for ElysiaPluginPack {
-    fn id(&self) -> &str {
-        "elysia-plugin"
-    }
-
-    fn name(&self) -> &str {
-        "Elysia Plugin & Prefix Composition"
-    }
-
-    fn is_active(&self, deps: &DependencySet) -> bool {
-        deps.is_escape_active(self.id(), &["elysia"])
-    }
-
-    fn evaluate(
-        &self,
-        files: &[FileFacts],
-        existing_contracts: &[EmittedContract],
-    ) -> EscapeHatchOutput {
-        let mut out = EscapeHatchOutput::default();
-        let mut file_prefixes: BTreeMap<FileId, String> = BTreeMap::new();
-
-        for f in files {
-            if !is_js_ts_language(&f.language) {
-                continue;
-            }
-            for call in &f.calls {
-                if call.callee.eq_ignore_ascii_case("Elysia") {
-                    for arg in &call.args {
-                        let cleaned = strip_matching_quotes(arg.trim());
-                        if cleaned.starts_with('/') {
-                            file_prefixes.insert(f.file_id, cleaned.to_owned());
-                        }
-                    }
-                }
-            }
-        }
-
-        for contract in existing_contracts {
-            if contract.contract_type != ContractKind::Http
-                || contract.role != ContractRole::Producer
-            {
-                continue;
-            }
-            if let Some(prefix) = file_prefixes.get(&contract.file_id) {
-                if let Some((method, raw_path)) = parse_http_contract_key(&contract.key) {
-                    let composed = join_route_path(prefix, raw_path);
-                    let new_key = http_contract_key(method, &composed);
-                    if new_key != contract.key {
-                        out.key_rewrites.push(ContractKeyRewrite {
-                            file_id: contract.file_id,
-                            line: contract.line,
-                            old_key: contract.key.clone(),
-                            new_key,
-                            framework_id: self.id().to_owned(),
-                        });
-                    }
-                }
-            }
-        }
         out
     }
 }
@@ -838,8 +1123,8 @@ fn normalize_rel_path(path: &str) -> String {
 fn resolve_relative_js_import(
     from_rel_path: &str,
     specifier: &str,
-    path_to_id: &BTreeMap<String, FileId>,
-) -> Option<FileId> {
+    path_to_id: &BTreeMap<String, usize>,
+) -> Option<usize> {
     if !specifier.starts_with("./") && !specifier.starts_with("../") {
         return None;
     }

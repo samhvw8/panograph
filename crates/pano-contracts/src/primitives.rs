@@ -1,4 +1,4 @@
-//! The 6 declarative framework rule primitives (`RulePrimitive`) for `.panograph/frameworks/*.toml`.
+//! The 7 declarative framework rule primitives (`RulePrimitive`) for `.panograph/frameworks/*.toml`.
 //!
 //! Each primitive encodes a reusable structural pattern evaluated over single-pass [`FileFacts`]:
 //! 1. [`RulePrimitive::AttributeRoute`] — decorator / attribute HTTP routes
@@ -7,7 +7,11 @@
 //! 4. [`RulePrimitive::DiBinding`] — dependency injection providers and consumers
 //! 5. [`RulePrimitive::OrmAndSqlTable`] — SQL DDL/migrations and ORM table bindings
 //! 6. [`RulePrimitive::AsyncTopicAndRpc`] — pub/sub topics, gRPC, GraphQL, WebSocket, and env channels
+//! 7. [`RulePrimitive::TsQuery`] — tree-sitter `.scm` queries run by `pano-extract` on the live tree
 
+use std::collections::BTreeMap;
+
+use pano_core::ContractKind;
 use serde::{Deserialize, Serialize};
 
 use crate::facts::SchemaFactKind;
@@ -98,7 +102,61 @@ fn default_get_method() -> String {
     "GET".to_owned()
 }
 
-/// The 6 declarative rule primitives supported by `.panograph/frameworks/*.toml`.
+/// What the matches of a [`RulePrimitive::TsQuery`] rule become.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TsQueryEmitKind {
+    /// `@route.path` becomes an `ExtractedRoute`; `@route.resource` expands to the REST actions.
+    /// Without a path capture the route has the path of its scope or router (`@Get()`).
+    #[default]
+    Route,
+    /// `@scope.prefix` applies to every route of the same pack inside `@scope.body`
+    /// (controller class, Rails `namespace`, Laravel `group`, chi `Route`, Vapor `group`).
+    Scope,
+    /// `@client.url` becomes an `HttpClientCall`.
+    Client,
+    /// `@mount.prefix` and/or `@mount.target` become a `RouterMount`.
+    Mount,
+    /// `@topic.name` becomes a `TopicEvent`.
+    Topic,
+    /// `@edge.to` becomes a `SynthesizedCallHint` (JSX render, template handler, ...).
+    Edge,
+    /// `@di.target` becomes a `TopicEvent` keyed `di::<target>`.
+    Di,
+    /// `@table.name` becomes a `TopicEvent` keyed `table::<name>`.
+    Table,
+}
+
+impl TsQueryEmitKind {
+    /// Captures of which a query must bind at least one for this emit kind.
+    #[must_use]
+    pub const fn required_captures(self) -> &'static [&'static str] {
+        match self {
+            Self::Route => &["route.path", "route.resource", "route.method", "route.owner"],
+            Self::Scope => &["scope.body"],
+            Self::Client => &["client.url"],
+            Self::Mount => &["mount.prefix", "mount.target"],
+            Self::Topic => &["topic.name"],
+            Self::Edge => &["edge.to"],
+            Self::Di => &["di.target"],
+            Self::Table => &["table.name"],
+        }
+    }
+}
+
+/// Every capture name a `ts_query` rule may bind, directly or through `capture_map`.
+///
+/// Captures that start with `_` are private to the query (predicates) and are ignored.
+pub const TS_QUERY_CAPTURES: &[&str] = &[
+    "route.path", "route.method", "route.handler", "route.prefix", "route.owner",
+    "route.chain", "route.resource", "route.only", "route.except",
+    "scope.prefix", "scope.body", "scope.name", "scope.resource", "scope.collection",
+    "mount.target", "mount.module", "mount.prefix", "mount.owner", "mount.handlers",
+    "client.url", "client.method", "client.options", "client.receiver",
+    "topic.name", "edge.from", "edge.to", "edge.label", "di.target", "table.name",
+];
+
+/// The 7 declarative rule primitives supported by `.panograph/frameworks/*.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "primitive", rename_all = "snake_case")]
 pub enum RulePrimitive {
@@ -251,6 +309,41 @@ pub enum RulePrimitive {
         #[serde(default)]
         match_literals: bool,
     },
+
+    /// Primitive 7: a tree-sitter query (`.scm` S-expression) run on the live syntax tree in the
+    /// single extraction pass. This crate stores the query as text only; `pano-extract` compiles
+    /// it once per language and reports a query that does not compile.
+    TsQuery {
+        /// Query source. Several patterns may share one rule.
+        query: String,
+        /// Kind of fact each match becomes (default `route`).
+        #[serde(default)]
+        emit: TsQueryEmitKind,
+        /// Contract kind override for `topic`, `di` and `table` emits.
+        #[serde(default)]
+        contract_kind: Option<ContractKind>,
+        /// Contract role override (defaults: route = producer, client = consumer, topic/di = consumer).
+        #[serde(default)]
+        role: Option<ContractRole>,
+        /// HTTP verb when the match binds none (route default `ANY`, client default `GET`).
+        #[serde(default)]
+        default_method: Option<String>,
+        /// Prefix put before the captured key of a `topic`, `di` or `table` emit.
+        #[serde(default)]
+        key_prefix: Option<String>,
+        /// Edge label when the match binds no `@edge.label`. `render` and `call` become call edges.
+        #[serde(default)]
+        label: Option<String>,
+        /// Query capture name -> standard capture name (see [`TS_QUERY_CAPTURES`]).
+        #[serde(default)]
+        capture_map: BTreeMap<String, String>,
+        /// Run only on files whose text contains one of these strings; empty means every file.
+        #[serde(default)]
+        requires: Vec<String>,
+        /// Run only on files whose path contains one of these strings; empty means every path.
+        #[serde(default)]
+        paths: Vec<String>,
+    },
 }
 
 impl RulePrimitive {
@@ -264,6 +357,7 @@ impl RulePrimitive {
             Self::DiBinding { .. } => "di_binding",
             Self::OrmAndSqlTable { .. } => "orm_and_sql_table",
             Self::AsyncTopicAndRpc { .. } => "async_topic_and_rpc",
+            Self::TsQuery { .. } => "ts_query",
         }
     }
 }

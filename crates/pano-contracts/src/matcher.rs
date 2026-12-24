@@ -69,6 +69,8 @@ pub struct ContractLink {
 pub enum DriftKind {
     UnmatchedConsumer,
     UnmatchedProducer,
+    /// The path has a producer, but none that serves the consumer's HTTP method.
+    MethodDrift,
     MigrationWithoutCreateTable,
     MigrationAfterDropTable,
 }
@@ -482,10 +484,13 @@ pub fn extract_migration_seq(rel_path: &str) -> Option<u32> {
 /// Evaluate a single [`FrameworkPack`] over one [`FileFacts`] record.
 #[must_use]
 pub fn evaluate_pack_on_file(pack: &FrameworkPack, file: &FileFacts) -> Vec<EmittedContract> {
-    if !pack.matches_language(&file.language) {
-        return Vec::new();
-    }
+    // Query facts carry their pack id, and a Vue or Astro file holds TypeScript parts, so the
+    // file-language gate below does not apply to them.
     let mut emitted = Vec::new();
+    eval_ts_query_facts(pack, file, &mut emitted);
+    if !pack.matches_language(&file.language) {
+        return emitted;
+    }
     for rule in &pack.rules {
         if !rule.languages.is_empty()
             && !rule
@@ -498,6 +503,49 @@ pub fn evaluate_pack_on_file(pack: &FrameworkPack, file: &FileFacts) -> Vec<Emit
         evaluate_rule_on_file(pack, rule, file, &mut emitted);
     }
     emitted
+}
+
+/// Turn the facts that this pack's `ts_query` rules produced into contracts.
+fn eval_ts_query_facts(pack: &FrameworkPack, file: &FileFacts, out: &mut Vec<EmittedContract>) {
+    let mut push = |contract_type, key, role, line, symbol_name| {
+        out.push(EmittedContract {
+            file_id: file.file_id,
+            contract_type,
+            key,
+            role,
+            seq_order: None,
+            line,
+            symbol_name,
+            framework_id: pack.id.clone(),
+        });
+    };
+    for r in file.routes.iter().filter(|r| r.pack_id == pack.id) {
+        push(
+            ContractKind::Http,
+            http_contract_key(&r.method, &r.path),
+            r.role,
+            r.line,
+            r.handler.clone().or_else(|| r.owner_scope.clone()),
+        );
+    }
+    // Calls on an unconfirmed receiver wait for `RouterMountPack`, which can see the module
+    // that declares the client.
+    for c in file
+        .client_calls
+        .iter()
+        .filter(|c| c.confirmed && c.pack_id == pack.id)
+    {
+        push(
+            ContractKind::Http,
+            http_contract_key(&c.method, &c.url),
+            ContractRole::Consumer,
+            c.line,
+            c.enclosing_symbol.clone(),
+        );
+    }
+    for t in file.topic_events.iter().filter(|t| t.pack_id == pack.id) {
+        push(t.contract_kind, t.key.clone(), t.role, t.line, t.symbol.clone());
+    }
 }
 
 fn evaluate_rule_on_file(
@@ -642,6 +690,9 @@ fn evaluate_rule_on_file(
                 out,
             );
         }
+
+        // Evaluated by `eval_ts_query_facts`: the query ran during extraction.
+        RulePrimitive::TsQuery { .. } => {}
     }
 }
 
@@ -695,6 +746,10 @@ fn eval_attribute_route(
             .arg_named_or_pos(path_named_arg, path_arg_index)
             .map(|s| strip_matching_quotes(s.trim()))
             .unwrap_or("/");
+        // `@mock.patch("app.x")` ends in a verb too; a dotted decorator route starts with `/`.
+        if attr.name.contains('.') && !raw_path.is_empty() && !raw_path.starts_with('/') {
+            continue;
+        }
 
         let full_path = match attr
             .enclosing_symbol
@@ -788,7 +843,13 @@ fn eval_builder_call_route(
 
         let http_method = http_method_override
             .map(|m| m.to_ascii_uppercase())
-            .unwrap_or_else(|| infer_http_method_from_callee(&call.callee));
+            .unwrap_or_else(|| {
+                if call.callee.eq_ignore_ascii_case("fetch") {
+                    fetch_method_from_options(call.args.get(path_arg_index + 1).map(String::as_str))
+                } else {
+                    infer_http_method_from_callee(&call.callee)
+                }
+            });
 
         let symbol_name = handler_arg_index
             .and_then(|idx| call.args.get(idx))
@@ -871,9 +932,15 @@ fn eval_fs_convention_router(
         None => ("", tail),
     };
 
-    if !file_names.is_empty() && !file_names.iter().any(|f| f == file_name) {
+    // `*.vue` and `*+api.ts` match by suffix and, like an empty list, name the route by file.
+    let suffix = file_names
+        .iter()
+        .filter_map(|f| f.strip_prefix('*'))
+        .find(|s| file_name.ends_with(*s));
+    if !file_names.is_empty() && suffix.is_none() && !file_names.iter().any(|f| f == file_name) {
         return;
     }
+    let named_by_file = file_names.is_empty() || suffix.is_some();
 
     // Build URL segments from directory + optional filename stem.
     let mut segments: Vec<&str> = Vec::new();
@@ -891,12 +958,16 @@ fn eval_fs_convention_router(
     // For filename-based routers (`file_names` empty: Pages Router / Nuxt `server/api/`),
     // derive route segment and optional `.get`/`.post` method suffix from the filename stem.
     let mut nuxt_method: Option<String> = None;
-    if file_names.is_empty() {
-        // Ignore special Next.js Pages files like `_app.tsx`, `_document.tsx`.
-        if file_name.starts_with('_') {
+    if named_by_file {
+        // Ignore special files: Next.js `_app.tsx`, Expo `_layout.tsx` and `+not-found.tsx`.
+        if file_name.starts_with(['_', '+']) {
             return;
         }
         let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
+        let stem = stem.strip_suffix("+api").unwrap_or(stem);
+        if stem.ends_with(".test") || stem.ends_with(".spec") || stem.ends_with(".d") {
+            return;
+        }
         let stem = if let Some((base, verb)) = stem.rsplit_once('.') {
             if is_http_verb(verb) {
                 nuxt_method = Some(verb.to_ascii_uppercase());
@@ -1134,7 +1205,7 @@ fn eval_orm_and_sql(
         let table = attr
             .arg_named_or_pos(Some("name"), 0)
             .map(|s| strip_matching_quotes(s.trim()).to_owned())
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_sql_identifier(s))
             .or_else(|| attr.target_symbol.clone());
         if let Some(table_name) = table {
             out.push(EmittedContract {
@@ -1151,7 +1222,11 @@ fn eval_orm_and_sql(
     }
 
     // ORM builder definitions (`pgTable("users", ...)`) and table consumers (`from("users")`).
-    for call in &file.calls {
+    let uses_drizzle = file
+        .imports
+        .iter()
+        .any(|i| i.module_path.starts_with("drizzle-orm"));
+    for (idx, call) in file.calls.iter().enumerate() {
         let call_role = if define_calls.iter().any(|c| c.eq_ignore_ascii_case(&call.callee)) {
             Some(role)
         } else if query_calls.iter().any(|c| c.eq_ignore_ascii_case(&call.callee)) {
@@ -1164,7 +1239,11 @@ fn eval_orm_and_sql(
             continue;
         };
         let cleaned = strip_matching_quotes(raw_table.trim());
-        if cleaned.is_empty() {
+        if !is_sql_identifier(cleaned) || is_conversion_call(&file.language, call) {
+            continue;
+        }
+        // A table is named by a string. Only Drizzle passes the table object: `from(users)`.
+        if file.call_arg_is_literal(idx, table_arg_index) == Some(false) && !uses_drizzle {
             continue;
         }
         out.push(EmittedContract {
@@ -1181,7 +1260,7 @@ fn eval_orm_and_sql(
 
     // High-signal `LiteralKind::TableName` consumers.
     for lit in &file.literals {
-        if lit.kind == LiteralKind::TableName && !lit.value.trim().is_empty() {
+        if lit.kind == LiteralKind::TableName && is_sql_identifier(lit.value.trim()) {
             out.push(EmittedContract {
                 file_id: file.file_id,
                 contract_type: ContractKind::Table,
@@ -1268,11 +1347,12 @@ fn eval_async_topic_and_rpc(
         }
     }
 
-    // 2. Call-site producers and consumers.
-    for call in &file.calls {
-        if !matches_receiver(call.receiver.as_deref(), receivers) {
-            continue;
-        }
+    // 2. Call-site producers and consumers. `line_roles` records what each line already is, so
+    // that the literal scan below never adds the opposite role to the same call site.
+    let named_channel = matches!(channel, AsyncChannelKind::Topic | AsyncChannelKind::WebSocket);
+    let mut line_roles: BTreeMap<u32, ContractRole> = BTreeMap::new();
+    let mut emitted_lines: BTreeSet<u32> = BTreeSet::new();
+    for (idx, call) in file.calls.iter().enumerate() {
         let call_role = if produce_calls.iter().any(|c| c.eq_ignore_ascii_case(&call.callee)) {
             Some(ContractRole::Producer)
         } else if consume_calls.iter().any(|c| c.eq_ignore_ascii_case(&call.callee)) {
@@ -1281,9 +1361,19 @@ fn eval_async_topic_and_rpc(
             None
         };
         let Some(call_role) = call_role else { continue };
-        let Some(raw_key) = call.args.get(key_arg_index) else {
+        line_roles.entry(call.line).or_insert(call_role);
+        if !matches_receiver(call.receiver.as_deref(), receivers) {
+            continue;
+        }
+        let raw_key = if named_channel {
+            channel_name_arg(file, idx, key_arg_index)
+        } else {
+            call.args.get(key_arg_index).map(String::as_str)
+        };
+        let Some(raw_key) = raw_key else {
             continue;
         };
+        emitted_lines.insert(call.line);
 
         emit_channel_contract(
             pack,
@@ -1300,6 +1390,13 @@ fn eval_async_topic_and_rpc(
     // 3. Matching high-signal literals (including sanitized `EnvKey`).
     if match_literals {
         for lit in &file.literals {
+            if named_channel && (emitted_lines.contains(&lit.line) || is_context_arg(&lit.value)) {
+                continue;
+            }
+            let named_role = line_roles
+                .get(&lit.line)
+                .copied()
+                .unwrap_or(ContractRole::Consumer);
             match (channel, lit.kind) {
                 (AsyncChannelKind::Env, LiteralKind::EnvKey(env_role)) => {
                     let role = match env_role {
@@ -1329,7 +1426,7 @@ fn eval_async_topic_and_rpc(
                         file.file_id,
                         channel,
                         &lit.value,
-                        ContractRole::Consumer,
+                        named_role,
                         lit.line,
                         lit.enclosing_symbol.clone(),
                         out,
@@ -1365,7 +1462,7 @@ fn eval_async_topic_and_rpc(
                         file.file_id,
                         channel,
                         &lit.value,
-                        ContractRole::Consumer,
+                        named_role,
                         lit.line,
                         lit.enclosing_symbol.clone(),
                         out,
@@ -1480,6 +1577,112 @@ fn emit_channel_contract(
             });
         }
     }
+}
+
+/// The argument that names the topic of `calls[idx]`: the one at `key_index`, or the next one
+/// when that is a Go `context.Context`. `None` when the name is not a string.
+fn channel_name_arg(file: &FileFacts, idx: usize, key_index: usize) -> Option<&str> {
+    let args = &file.calls.get(idx)?.args;
+    let literal = |i| file.call_arg_is_literal(idx, i);
+    let mut i = key_index;
+    if literal(i) != Some(true) && args.get(i)?.trim() != "topic" && is_context_arg(&args[i]) {
+        i += 1;
+    }
+    let raw = args.get(i)?;
+    (literal(i) != Some(false) && !is_context_arg(raw)).then_some(raw.as_str())
+}
+
+/// Arguments that stand for a request context or an unresolved variable, never a topic name.
+fn is_context_arg(raw: &str) -> bool {
+    let s = raw.trim();
+    matches!(s, "ctx" | "context" | "topic")
+        || s.starts_with("context.")
+        || s.ends_with(".Context()")
+        || s.ends_with(".ctx")
+}
+
+/// `name` or `schema.name`, with optional identifier quotes.
+fn is_sql_identifier(raw: &str) -> bool {
+    raw.split('.').all(|part| {
+        let p = part.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
+        p.bytes().next().is_some_and(is_ident_start) && p.bytes().all(is_ident_continue)
+    })
+}
+
+/// `String::from(x)`, `Array.from(x)` and Rust/Go `query(x)` share a name with query builders.
+fn is_conversion_call(language: &str, call: &crate::facts::CallFact) -> bool {
+    let systems = matches!(language, "rust" | "go");
+    match call.callee.as_str() {
+        "from" => {
+            systems
+                || call.receiver.as_deref().is_some_and(|r| {
+                    let last = r.rsplit(['.', ':']).next().unwrap_or(r);
+                    last.starts_with(|c: char| c.is_ascii_uppercase())
+                })
+        }
+        "query" => systems,
+        _ => false,
+    }
+}
+
+/// HTTP verb of `fetch(url, options)` from the text of `options`.
+///
+/// No options, or an object literal without `method`, is `GET`. A value the text does not
+/// decide (a variable, a spread, a computed method) is `ANY`.
+fn fetch_method_from_options(options: Option<&str>) -> String {
+    const DYNAMIC: &str = "ANY";
+    let Some(raw) = options.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "GET".to_owned();
+    };
+    let Some(body) = raw.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return DYNAMIC.to_owned();
+    };
+    let mut method = "GET".to_owned();
+    for field in split_top_level(body) {
+        let field = field.trim();
+        if field.starts_with("...") || field == "method" {
+            method = DYNAMIC.to_owned();
+        } else if let Some((key, value)) = field.split_once(':')
+            && strip_matching_quotes(key.trim()) == "method"
+        {
+            let value = value.trim();
+            let verb = strip_matching_quotes(value);
+            method = if verb.len() < value.len() && is_http_verb(verb) {
+                verb.to_ascii_uppercase()
+            } else {
+                DYNAMIC.to_owned()
+            };
+        }
+    }
+    method
+}
+
+/// Split at commas outside brackets and quotes.
+fn split_top_level(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut depth, mut start, mut quote) = (0usize, 0usize, None);
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (Some(_), '\\') => escaped = true,
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
 }
 
 fn split_grpc_service_method(raw: &str) -> (&str, &str) {
@@ -1652,9 +1855,27 @@ pub fn analyze_contracts(contracts: &[EmittedContract]) -> LinkReport {
     }
 
     // 1. HTTP normalized route linking (supports `ANY` wildcard method matching).
+    //    Indexed by path: a repository has thousands of routes and thousands of client calls.
+    let by_path = |indices: &[usize]| -> BTreeMap<String, Vec<usize>> {
+        let mut map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for &idx in indices {
+            if let Some((_, path)) = parse_http_contract_key(&normalized[idx].0) {
+                map.entry(path.to_owned()).or_default().push(idx);
+            }
+        }
+        map
+    };
+    let consumers_by_path = by_path(&http_consumers);
+    let producers_by_path = by_path(&http_producers);
+    let same_path = |key: &str, map: &BTreeMap<String, Vec<usize>>| -> Vec<usize> {
+        parse_http_contract_key(key)
+            .and_then(|(_, path)| map.get(path))
+            .cloned()
+            .unwrap_or_default()
+    };
     for &p_idx in &http_producers {
         let (p_key, p_contract) = &normalized[p_idx];
-        for &c_idx in &http_consumers {
+        for c_idx in same_path(p_key, &consumers_by_path) {
             let (c_key, c_contract) = &normalized[c_idx];
             if http_keys_match(p_key, c_key) {
                 matched_indices.insert(p_idx);
@@ -1800,6 +2021,50 @@ pub fn analyze_contracts(contracts: &[EmittedContract]) -> LinkReport {
     let mut unmatched_consumers: BTreeMap<(ContractKind, String), Vec<EmittedContract>> =
         BTreeMap::new();
 
+    // An unmatched consumer whose path is served under other methods is a method drift. The
+    // producers it names are part of that finding, not separate unmatched producers.
+    let mut method_drift: BTreeMap<String, (Vec<EmittedContract>, Vec<usize>)> = BTreeMap::new();
+    for &c_idx in &http_consumers {
+        if matched_indices.contains(&c_idx) {
+            continue;
+        }
+        let (c_key, c) = &normalized[c_idx];
+        let producers = same_path(c_key, &producers_by_path);
+        if !producers.is_empty() {
+            let entry = method_drift.entry(c_key.clone()).or_default();
+            entry.0.push(c.clone());
+            entry.1 = producers;
+        }
+    }
+    for (key, (consumers, producers)) in method_drift {
+        let mut served: Vec<&str> = producers
+            .iter()
+            .filter_map(|&p| parse_http_contract_key(&normalized[p].0).map(|(m, _)| m))
+            .collect();
+        served.sort_unstable();
+        served.dedup();
+        let message = format!(
+            "consumer `{key}` calls a path that is served only as {}",
+            served.join(", ")
+        );
+        let mut contracts = consumers;
+        contracts.extend(producers.iter().map(|&p| normalized[p].1.clone()));
+        drift_warnings.push(DriftWarning {
+            kind: DriftKind::MethodDrift,
+            contract_type: ContractKind::Http,
+            key: key.clone(),
+            contracts,
+            message,
+        });
+        matched_indices.extend(producers);
+        matched_indices.extend(
+            http_consumers
+                .iter()
+                .copied()
+                .filter(|&c| normalized[c].0 == key),
+        );
+    }
+
     for (idx, (key, c)) in normalized.iter().enumerate() {
         if matched_indices.contains(&idx) {
             continue;
@@ -1879,6 +2144,20 @@ fn canonical_match_key(contract: &EmittedContract) -> String {
     }
 }
 
+/// Remove `ANY` contracts where another rule read the exact method of the same call site.
+fn drop_wildcards_with_known_method(contracts: &mut Vec<EmittedContract>) {
+    let site = |c: &EmittedContract| {
+        let (method, path) = parse_http_contract_key(&c.key)?;
+        Some((method == "ANY", (c.file_id, c.line, c.role, path.to_owned())))
+    };
+    let known: BTreeSet<_> = contracts
+        .iter()
+        .filter_map(site)
+        .filter_map(|(any, at)| (!any).then_some(at))
+        .collect();
+    contracts.retain(|c| !matches!(site(c), Some((true, at)) if known.contains(&at)));
+}
+
 fn http_keys_match(p_key: &str, c_key: &str) -> bool {
     if p_key == c_key {
         return true;
@@ -1921,7 +2200,7 @@ pub struct ContractEngine {
 }
 
 impl ContractEngine {
-    /// Create an engine pre-loaded with all 9 built-in TOML packs and default stateful escape hatches.
+    /// Create an engine pre-loaded with all built-in TOML packs and default stateful escape hatches.
     pub fn with_defaults() -> Result<Self, ContractError> {
         Ok(Self {
             registry: PackRegistry::with_builtins()?,
@@ -1990,15 +2269,22 @@ impl ContractEngine {
         }
 
         // Apply key rewrites (e.g. Express `/api/v1` mount prefixing).
+        // Each contract is rewritten at most once, so a rewritten key never matches again.
+        let mut rewrite_map: BTreeMap<(FileId, u32, &str), &ContractKeyRewrite> = BTreeMap::new();
         for rw in &all_rewrites {
-            for c in &mut contracts {
-                if c.file_id == rw.file_id && c.line == rw.line && c.key == rw.old_key {
-                    c.key = rw.new_key.clone();
-                    c.framework_id = rw.framework_id.clone();
-                }
+            rewrite_map
+                .entry((rw.file_id, rw.line, rw.old_key.as_str()))
+                .or_insert(rw);
+        }
+        for c in &mut contracts {
+            let rewrite = rewrite_map.get(&(c.file_id, c.line, c.key.as_str())).copied();
+            if let Some(rw) = rewrite {
+                c.key = rw.new_key.clone();
+                c.framework_id = rw.framework_id.clone();
             }
         }
         contracts.extend(extra_emitted);
+        drop_wildcards_with_known_method(&mut contracts);
 
         // 3. Deterministic sort + deduplication.
         contracts.sort_by(|a, b| {

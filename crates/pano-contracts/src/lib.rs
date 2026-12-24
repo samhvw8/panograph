@@ -2,11 +2,11 @@
 //!
 //! Architecture:
 //! - [`facts`]: Single-pass typed [`FileFacts`] IR and structural [`EnvKeyOnly`] secret sanitizer.
-//! - [`primitives`]: All 6 declarative [`RulePrimitive`] variants for `.panograph/frameworks/*.toml`.
+//! - [`primitives`]: All 7 declarative [`RulePrimitive`] variants for `.panograph/frameworks/*.toml`.
 //! - [`toml_pack`]: `schema_version = 1` TOML pack loader, [`DependencySet`] gating (`O(active_packs)`),
-//!   and 9 embedded built-in framework packs.
-//! - [`escape`]: [`CustomFrameworkPack`] escape-hatch trait plus stateful Express mount composition,
-//!   ordered SQL migration timelines, Elysia plugins, Next proxy matchers, CICS, C fn-ptr, and Liquid packs.
+//!   and the embedded built-in framework packs.
+//! - [`escape`]: [`CustomFrameworkPack`] escape-hatch trait plus the router-mount linker,
+//!   ordered SQL migration timelines, Next proxy matchers, CICS, C fn-ptr, and Liquid packs.
 //! - [`matcher`]: [`ContractEngine`], cross-tier [`link_contracts`], [`analyze_contracts`],
 //!   HTTP/gRPC/SQL/topic/env normalizers, and drift detection.
 
@@ -20,14 +20,15 @@ pub mod toml_pack;
 pub const FRAMEWORK_DSL_VERSION: u32 = pano_core::CURRENT_FRAMEWORK_DSL_VER;
 
 pub use escape::{
-    CFnPtrPack, CicsPack, ContractKeyRewrite, CustomFrameworkPack, ElysiaPluginPack,
-    EscapeHatchOutput, ExpressMountPack, LiquidPack, MigrationStep, MigrationStepKind,
-    NextProxyMatcherPack, SqlMigrationTimelinePack, TableMigrationTimeline,
+    CFnPtrPack, CicsPack, ContractKeyRewrite, CustomFrameworkPack, EscapeHatchOutput,
+    LiquidPack, MigrationStep, MigrationStepKind,
+    NextProxyMatcherPack, RouterMountPack, SqlMigrationTimelinePack, TableMigrationTimeline,
     default_escape_hatches,
 };
 pub use facts::{
-    AttrFact, CallFact, EnvAccessRole, EnvKeyOnly, EnvSanitizeError, FileFacts, ImportFact,
-    JsxOrTemplateTagFact, LiteralFact, LiteralKind, SchemaFact, SchemaFactKind,
+    AttrFact, CallFact, EnvAccessRole, EnvKeyOnly, EnvSanitizeError, ExtractedRoute, FileFacts,
+    HttpClientCall, ImportBinding, ImportFact, JsxOrTemplateTagFact, LiteralFact, LiteralKind,
+    RouterMount, SchemaFact, SchemaFactKind, SynthesizedCallHint, TopicEvent,
 };
 pub use matcher::{
     ContractEngine, ContractLink, ContractLinkKind, DriftKind, DriftWarning, EmittedContract,
@@ -37,7 +38,10 @@ pub use matcher::{
     link_contracts, normalize_http_path, parse_http_contract_key, table_contract_key,
     temporal_contract_key, topic_contract_key, ws_contract_key,
 };
-pub use primitives::{AsyncChannelKind, ContractRole, MethodMapping, RulePrimitive, TagRoutePattern};
+pub use primitives::{
+    AsyncChannelKind, ContractRole, MethodMapping, RulePrimitive, TS_QUERY_CAPTURES,
+    TagRoutePattern, TsQueryEmitKind,
+};
 pub use toml_pack::{
     BUILTIN_AXUM_TOML, BUILTIN_ENV_CONFIG_TOML, BUILTIN_EXPRESS_TOML, BUILTIN_FASTAPI_TOML,
     BUILTIN_GIN_TOML, BUILTIN_GRPC_ASYNC_TOML, BUILTIN_NEXTJS_TOML, BUILTIN_SPRING_TOML,
