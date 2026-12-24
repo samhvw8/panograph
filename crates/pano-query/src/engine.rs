@@ -2627,7 +2627,7 @@ impl QueryEngine {
             hits
     }
 
-    fn find_enclosing_node(&self, fid: FileId, line: u32) -> Option<NodeRecord> {
+    pub(crate) fn find_enclosing_node(&self, fid: FileId, line: u32) -> Option<NodeRecord> {
         if let EngineBackend::Legacy(leg) = &self.backend {
             let fe = self.files.get(&fid)?;
             if let Some(row) = leg.store.enclosing_node(&fe.path, line).ok().flatten() {
@@ -8311,7 +8311,7 @@ pub(crate) fn format_contract_hop_label(ctype: ContractKind, key: &str) -> Strin
     }
 }
 
-fn split_http_method_and_path(key: &str) -> Option<(String, String)> {
+pub(crate) fn split_http_method_and_path(key: &str) -> Option<(String, String)> {
     let trimmed = key.trim();
     if let Some(rest) = trimmed.strip_prefix("http::") {
         let (verb, path) = rest.split_once("::")?;

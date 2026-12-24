@@ -5,15 +5,16 @@
 //! computing exact broken callers, drifted cross-tier contracts, name collisions,
 //! and minimal affected tests (`[OBS]` + static).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fs;
 use std::time::Instant;
 
 use pano_core::{ContractKind, EdgeKind, NodeId, NodeKind};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    ContractQuery, ImpactedSymbol, NodeDetail, QueryEngine, estimate_arity_from_signature,
-    normalize_contract_key,
+    ContractGroup, ContractQuery, ImpactedSymbol, NodeDetail, QueryEngine,
+    estimate_arity_from_signature, normalize_contract_key, split_http_method_and_path,
 };
 use crate::observed::{AffectedTest, tia_for_symbols};
 use crate::Result;
@@ -78,18 +79,60 @@ pub struct NameCollision {
 }
 
 /// Complete virtual pre-edit impact report returned by [`simulate_edit`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SimulationReport {
     pub edit: VirtualEdit,
+    /// False when the edit names a symbol, route, table or column that is not in the index.
+    /// Nothing was simulated in that case, so `breaking` is `None`.
+    pub target_resolved: bool,
+    /// Why the target did not resolve, with the closest known names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unresolved_reason: Option<String>,
     pub resolved_targets: Vec<NodeDetail>,
     pub broken_callers: Vec<BrokenCaller>,
     pub transitive_impact: Vec<ImpactedSymbol>,
     pub drifted_contracts: Vec<DriftedContract>,
     pub name_collisions: Vec<NameCollision>,
     pub affected_tests: Vec<AffectedTest>,
+    /// Verdict: `None` (JSON `null`) means unknown, because the target did not resolve.
+    #[serde(rename = "is_breaking")]
+    pub breaking: Option<bool>,
+    /// In-process shorthand for `breaking == Some(true)`. Not serialized: `false` here also
+    /// covers "unknown", which a caller must not read as "safe".
+    #[serde(skip)]
     pub is_breaking: bool,
     pub elapsed_us: u64,
     pub summary: String,
+}
+
+impl SimulationReport {
+    /// Verdict as text: `true`, `false` or `unknown`.
+    #[must_use]
+    pub const fn breaking_label(&self) -> &'static str {
+        match self.breaking {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        }
+    }
+
+    fn unresolved(edit: VirtualEdit, reason: String, start: Instant) -> Self {
+        Self {
+            edit,
+            target_resolved: false,
+            summary: format!("target not resolved: {reason}"),
+            unresolved_reason: Some(reason),
+            resolved_targets: Vec::new(),
+            broken_callers: Vec::new(),
+            transitive_impact: Vec::new(),
+            drifted_contracts: Vec::new(),
+            name_collisions: Vec::new(),
+            affected_tests: Vec::new(),
+            breaking: None,
+            is_breaking: false,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        }
+    }
 }
 
 /// Simulate a [`VirtualEdit`] purely in memory without modifying disk.
@@ -103,7 +146,10 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
 
     match &edit {
         VirtualEdit::Rename { symbol, new_name } => {
-            seed_nids = engine.lookup_symbol_nodes(symbol);
+            seed_nids = match resolve_symbol_targets(engine, symbol) {
+                Ok(nids) => nids,
+                Err(reason) => return Ok(SimulationReport::unresolved(edit, reason, start)),
+            };
             resolved_targets = seed_nids
                 .iter()
                 .filter_map(|&n| engine.get_node_detail(n))
@@ -168,7 +214,10 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
         }
 
         VirtualEdit::Remove { symbol } => {
-            seed_nids = engine.lookup_symbol_nodes(symbol);
+            seed_nids = match resolve_symbol_targets(engine, symbol) {
+                Ok(nids) => nids,
+                Err(reason) => return Ok(SimulationReport::unresolved(edit, reason, start)),
+            };
             resolved_targets = seed_nids
                 .iter()
                 .filter_map(|&n| engine.get_node_detail(n))
@@ -215,7 +264,10 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
         }
 
         VirtualEdit::ChangeSig { symbol, new_sig } => {
-            seed_nids = engine.lookup_symbol_nodes(symbol);
+            seed_nids = match resolve_symbol_targets(engine, symbol) {
+                Ok(nids) => nids,
+                Err(reason) => return Ok(SimulationReport::unresolved(edit, reason, start)),
+            };
             resolved_targets = seed_nids
                 .iter()
                 .filter_map(|&n| engine.get_node_detail(n))
@@ -287,95 +339,17 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
         }
 
         VirtualEdit::DropColumn { table, column } => {
-            let table_low = table.to_ascii_lowercase();
-            let col_low = column.to_ascii_lowercase();
-            let report = engine.contracts(&ContractQuery {
-                types: vec![ContractKind::Table, ContractKind::Migration],
-                ..ContractQuery::default()
-            })?;
-
-            let mut touched_nids = HashSet::new();
-            for group in &report.groups {
-                let gkey = group.key.to_ascii_lowercase();
-                let matches_table = gkey == table_low
-                    || gkey.starts_with(&format!("{table_low}."))
-                    || gkey.ends_with(&format!(".{table_low}"))
-                    || gkey.contains(&format!("{table_low}.{col_low}"));
-                if !matches_table {
-                    continue;
-                }
-                for cons in &group.consumers {
-                    let meta_low = cons
-                        .meta_json
-                        .as_deref()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    let explicit_col_key = gkey.contains(&col_low) || meta_low.contains(&col_low);
-                    // Also check source line on disk if meta_json didn't enumerate columns.
-                    let source_mentions_col = explicit_col_key
-                        || engine
-                            .read_source_lines(&cons.file_path, cons.line.saturating_sub(2), cons.line + 4)
-                            .is_some_and(|lines| {
-                                lines
-                                    .iter()
-                                    .any(|(_, txt)| txt.to_ascii_lowercase().contains(&col_low))
-                            })
-                        || meta_low.is_empty();
-
-                    if source_mentions_col {
-                        drifted_contracts.push(DriftedContract {
-                            contract_type: group.contract_type,
-                            key: format!("{table}.{column}"),
-                            consumer_file: cons.file_path.clone(),
-                            consumer_line: cons.line,
-                            consumer_nid: cons.nid,
-                            consumer_symbol: cons.symbol_name.clone(),
-                            severity: BreakSeverity::Breaking,
-                            reason: format!(
-                                "SQL consumer on `{}` references dropped column `{table}.{column}`",
-                                group.key
-                            ),
-                        });
-                        if let Some(cnid) = cons.nid {
-                            touched_nids.insert(cnid);
-                            if let Some(cd) = engine.get_node_detail(cnid) {
-                                broken_callers.push(BrokenCaller {
-                                    nid: cd.nid,
-                                    name: cd.name,
-                                    qualified_name: cd.qualified_name,
-                                    file_path: cd.file_path,
-                                    line: cons.line,
-                                    edge_kind: EdgeKind::References,
-                                    severity: BreakSeverity::Breaking,
-                                    reason: format!("reads dropped column `{table}.{column}`"),
-                                });
-                            }
-                        }
-                    }
-                }
+            let mut touched_nids = BTreeSet::new();
+            if let Err(reason) = simulate_drop_column(
+                engine,
+                table,
+                column,
+                &mut drifted_contracts,
+                &mut broken_callers,
+                &mut touched_nids,
+            )? {
+                return Ok(SimulationReport::unresolved(edit, reason, start));
             }
-
-            // Also catch literal SQL references via `search_literals` when no consumer contract row existed.
-            if drifted_contracts.is_empty() {
-                for hit in engine.search_literals(column, 20) {
-                    if hit.snippet.to_ascii_lowercase().contains(&table_low) {
-                        drifted_contracts.push(DriftedContract {
-                            contract_type: ContractKind::Table,
-                            key: format!("{table}.{column}"),
-                            consumer_file: hit.file_path,
-                            consumer_line: hit.line,
-                            consumer_nid: hit.nid,
-                            consumer_symbol: hit.symbol_name,
-                            severity: BreakSeverity::Breaking,
-                            reason: format!("query literal references dropped column `{table}.{column}`"),
-                        });
-                        if let Some(nid) = hit.nid {
-                            touched_nids.insert(nid);
-                        }
-                    }
-                }
-            }
-
             seed_nids = touched_nids.into_iter().collect();
             resolved_targets = seed_nids
                 .iter()
@@ -387,28 +361,22 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             old_route,
             new_route,
         } => {
-            let norm_old = normalize_contract_key(ContractKind::Http, old_route).to_ascii_lowercase();
-            let norm_new = normalize_contract_key(ContractKind::Http, new_route).to_ascii_lowercase();
-
             let report = engine.contracts(&ContractQuery {
                 types: vec![ContractKind::Http, ContractKind::Grpc, ContractKind::Ws],
                 ..ContractQuery::default()
             })?;
+            let groups = match resolve_route_groups(engine, &report.groups, old_route) {
+                Ok(groups) => groups,
+                Err(reason) => return Ok(SimulationReport::unresolved(edit, reason, start)),
+            };
 
-            let mut touched_nids = HashSet::new();
-            for group in &report.groups {
-                let gkey = normalize_contract_key(group.contract_type, &group.key).to_ascii_lowercase();
-                if gkey != norm_old && !gkey.ends_with(&norm_old) {
+            let mut touched_nids = BTreeSet::new();
+            for group in groups {
+                touched_nids.extend(group.producers.iter().filter_map(|prod| prod.nid));
+                if route_matches(group, new_route) {
                     continue;
                 }
-                for prod in &group.producers {
-                    if let Some(pnid) = prod.nid {
-                        touched_nids.insert(pnid);
-                    }
-                }
-                if norm_old == norm_new {
-                    continue;
-                }
+                let old_label = route_label(group);
                 for cons in &group.consumers {
                     drifted_contracts.push(DriftedContract {
                         contract_type: group.contract_type,
@@ -419,7 +387,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                         consumer_symbol: cons.symbol_name.clone(),
                         severity: BreakSeverity::Breaking,
                         reason: format!(
-                            "consumer still calls `{old_route}` after route change to `{new_route}`"
+                            "consumer still calls `{old_label}` after route change to `{new_route}`"
                         ),
                     });
                     if let Some(cnid) = cons.nid {
@@ -434,7 +402,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                                 edge_kind: EdgeKind::Calls,
                                 severity: BreakSeverity::Breaking,
                                 reason: format!(
-                                    "calls old route `{old_route}` (changed to `{new_route}`)"
+                                    "calls old route `{old_label}` (changed to `{new_route}`)"
                                 ),
                             });
                         }
@@ -488,12 +456,15 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
 
     Ok(SimulationReport {
         edit,
+        target_resolved: true,
+        unresolved_reason: None,
         resolved_targets,
         broken_callers,
         transitive_impact,
         drifted_contracts,
         name_collisions,
         affected_tests: tia.affected_tests,
+        breaking: Some(is_breaking),
         is_breaking,
         elapsed_us,
         summary,
@@ -584,4 +555,641 @@ fn collect_transitive_impact(
             .then_with(|| a.start_line.cmp(&b.start_line))
     });
     out
+}
+
+// ============================================================================
+// Target Resolution
+// ============================================================================
+
+/// Case-, separator- and underscore-insensitive form of a symbol name, so `issueJwt`,
+/// `issue_jwt` and `Auth::issue_jwt` / `Auth.issue_jwt` compare equal.
+fn fold_symbol(name: &str) -> String {
+    name.trim()
+        .to_ascii_lowercase()
+        .replace("::", ".")
+        .replace('_', "")
+}
+
+/// Resolve the symbol an edit names. The index lookup falls back to full-text hits; an edit
+/// must not run against those, so only a name or qualified-suffix match counts.
+fn resolve_symbol_targets(
+    engine: &QueryEngine,
+    symbol: &str,
+) -> std::result::Result<Vec<NodeId>, String> {
+    let candidates = engine.lookup_symbol_nodes(symbol);
+    let is_glob = symbol.contains('*') || symbol.contains('?');
+    let want = fold_symbol(symbol);
+    let suffix = format!(".{want}");
+    let mut near: Vec<String> = Vec::new();
+    let mut exact: Vec<NodeId> = Vec::new();
+    for nid in candidates {
+        let Some(rec) = engine.get_node(nid) else {
+            continue;
+        };
+        let qualified = fold_symbol(&rec.qualified_name);
+        if is_glob
+            || fold_symbol(&rec.name) == want
+            || qualified == want
+            || qualified.ends_with(&suffix)
+        {
+            exact.push(nid);
+        } else if near.len() < 3 && !near.contains(&rec.qualified_name) {
+            near.push(rec.qualified_name);
+        }
+    }
+    if !exact.is_empty() {
+        return Ok(exact);
+    }
+    let mut reason = format!("no symbol named `{}` in the index", symbol.trim());
+    if !near.is_empty() {
+        reason.push_str(&format!(" (closest: `{}`)", near.join("`, `")));
+    }
+    Err(reason)
+}
+
+/// Human-readable route of a contract group (`POST /api/orders`, or the raw gRPC/WS key).
+fn route_label(group: &ContractGroup) -> String {
+    split_http_method_and_path(&group.key)
+        .map_or_else(|| group.key.clone(), |(verb, path)| format!("{verb} {path}"))
+}
+
+/// True when `route` (`/api/orders`, `POST /api/orders`, `http::POST::/api/orders` or a
+/// gRPC/WS key) names this contract group. Compares whole paths, never path suffixes.
+fn route_matches(group: &ContractGroup, route: &str) -> bool {
+    let norm = |raw: &str| {
+        normalize_contract_key(group.contract_type, raw)
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let key = norm(&group.key);
+    let want = norm(route);
+    if want.is_empty() {
+        return false;
+    }
+    if key == want {
+        return true;
+    }
+    if group.contract_type == ContractKind::Http {
+        let Some((key_verb, key_path)) = split_http_method_and_path(&key) else {
+            return false;
+        };
+        return match split_http_method_and_path(&want) {
+            Some((verb, path)) => {
+                path == key_path && (verb == key_verb || verb == "ANY" || key_verb == "ANY")
+            }
+            None => key_path.trim_start_matches('/') == want.trim_start_matches('/'),
+        };
+    }
+    key.strip_suffix(&want)
+        .is_some_and(|head| head.ends_with([':', '/', '.', ' ']))
+}
+
+/// Find the contract groups an edit's `old_route` names: a route path or key first, then the
+/// route(s) served by a handler symbol of that name.
+fn resolve_route_groups<'a>(
+    engine: &QueryEngine,
+    groups: &'a [ContractGroup],
+    old_route: &str,
+) -> std::result::Result<Vec<&'a ContractGroup>, String> {
+    let direct: Vec<&ContractGroup> = groups
+        .iter()
+        .filter(|g| route_matches(g, old_route))
+        .collect();
+    if !direct.is_empty() {
+        return Ok(direct);
+    }
+
+    let handlers = resolve_symbol_targets(engine, old_route).unwrap_or_default();
+    let mut owner_nids: HashSet<NodeId> = handlers.iter().copied().collect();
+    let mut route_sites: HashSet<(String, u32)> = HashSet::new();
+    for &handler in &handlers {
+        for edge in engine.reverse_neighbors(handler) {
+            if let Some(route) = engine
+                .get_node_detail(edge.peer)
+                .filter(|d| d.kind == NodeKind::Route)
+            {
+                owner_nids.insert(route.nid);
+                route_sites.insert((route.file_path, route.start_line));
+            }
+        }
+    }
+    let served: Vec<&ContractGroup> = groups
+        .iter()
+        .filter(|g| {
+            g.producers.iter().any(|p| {
+                p.nid.is_some_and(|n| owner_nids.contains(&n))
+                    || route_sites.contains(&(p.file_path.clone(), p.line))
+            })
+        })
+        .collect();
+    if !served.is_empty() {
+        return Ok(served);
+    }
+
+    let target = old_route.trim();
+    let mut reason = if handlers.is_empty() {
+        format!("`{target}` is not a known route or route handler")
+    } else {
+        format!("symbol `{target}` exists, but no known route points to it")
+    };
+    let leaf = target.rsplit('/').next().unwrap_or(target).to_ascii_lowercase();
+    if !leaf.is_empty() {
+        let near: Vec<String> = groups
+            .iter()
+            .filter(|g| g.key.to_ascii_lowercase().contains(&leaf))
+            .take(3)
+            .map(route_label)
+            .collect();
+        if !near.is_empty() {
+            reason.push_str(&format!(" (closest: `{}`)", near.join("`, `")));
+        }
+    }
+    Err(reason)
+}
+
+// ============================================================================
+// Drop-Column Simulation
+// ============================================================================
+
+/// Upper bound on files whose SQL is scanned for the dropped column.
+const SQL_SCAN_FILE_LIMIT: usize = 2_000;
+/// Longest gap searched backwards from a table reference to its SQL verb.
+const SQL_VERB_WINDOW: usize = 4_000;
+/// Files larger than this are generated or vendored; the scan skips them.
+const SQL_SCAN_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// Strip a `table::` contract prefix and identifier quotes, lowercased.
+fn normalize_table_name(raw: &str) -> String {
+    raw.trim()
+        .rsplit("::")
+        .next()
+        .unwrap_or(raw)
+        .replace(['"', '`', '[', ']'], "")
+        .to_ascii_lowercase()
+}
+
+/// True when two table names match, treating a missing schema (`orders` / `public.orders`)
+/// as a wildcard.
+fn same_table(a: &str, b: &str) -> bool {
+    match (a.rsplit_once('.'), b.rsplit_once('.')) {
+        (Some((_, leaf)), None) => leaf == b,
+        (None, Some((_, leaf))) => leaf == a,
+        _ => a == b,
+    }
+}
+
+/// One SQL statement that references the target table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SqlSite {
+    /// First line of the SQL text (the callsite line).
+    line: u32,
+    end_line: u32,
+    names_column: bool,
+}
+
+/// Collect every SQL and contract site hit by dropping `table.column`. The inner `Err` holds
+/// the reason when the table or column is unknown.
+fn simulate_drop_column(
+    engine: &QueryEngine,
+    table: &str,
+    column: &str,
+    drifted: &mut Vec<DriftedContract>,
+    broken: &mut Vec<BrokenCaller>,
+    touched: &mut BTreeSet<NodeId>,
+) -> Result<std::result::Result<(), String>> {
+    let table_name = normalize_table_name(table);
+    let col_low = column.trim().to_ascii_lowercase();
+    let key = format!("{table_name}.{}", column.trim());
+    let report = engine.contracts(&ContractQuery {
+        types: vec![ContractKind::Table, ContractKind::Migration],
+        ..ContractQuery::default()
+    })?;
+    let groups: Vec<&ContractGroup> = report
+        .groups
+        .iter()
+        .filter(|g| {
+            let gkey = normalize_table_name(&g.key);
+            same_table(&gkey, &table_name) || gkey == format!("{table_name}.{col_low}")
+        })
+        .collect();
+
+    // Scan each file that names the column, plus each file with a persisted consumer.
+    let mut scan_files: BTreeSet<String> = groups
+        .iter()
+        .flat_map(|g| &g.consumers)
+        .map(|c| c.file_path.clone())
+        .collect();
+    for hit in engine.search_literals(column, SQL_SCAN_FILE_LIMIT) {
+        if engine.file_entry(hit.file_id).is_some_and(|f| !f.is_test) && !is_doc_path(&hit.file_path)
+        {
+            scan_files.insert(hit.file_path);
+        }
+    }
+    let mut sites: BTreeMap<String, Vec<SqlSite>> = BTreeMap::new();
+    for path in scan_files {
+        let Ok(text) = fs::read_to_string(engine.repo_root().join(&path)) else {
+            continue;
+        };
+        if text.len() <= SQL_SCAN_MAX_BYTES {
+            let found = scan_sql_sites(&text, path.ends_with(".sql"), &table_name, &col_low);
+            sites.insert(path, found);
+        }
+    }
+
+    let mut column_known = sites.values().flatten().any(|s| s.names_column);
+    let table_known = !groups.is_empty() || sites.values().any(|s| !s.is_empty());
+
+    // 1. Persisted contract consumers.
+    let mut covered: HashSet<(String, u32)> = HashSet::new();
+    let mut hits: Vec<DriftedContract> = Vec::new();
+    for group in &groups {
+        for cons in &group.consumers {
+            if !covered.insert((cons.file_path.clone(), cons.line)) {
+                continue;
+            }
+            let statements: Vec<&SqlSite> = sites
+                .get(&cons.file_path)
+                .into_iter()
+                .flatten()
+                .filter(|s| s.line <= cons.line && cons.line <= s.end_line)
+                .collect();
+            let names_column = if statements.is_empty() {
+                // Not a SQL literal (ORM call, query builder): use metadata, then nearby source.
+                let meta = cons.meta_json.as_deref().unwrap_or("").to_ascii_lowercase();
+                let explicit = contains_word(&meta, &col_low)
+                    || contains_word(&group.key.to_ascii_lowercase(), &col_low)
+                    || engine
+                        .read_source_lines(
+                            &cons.file_path,
+                            cons.line.saturating_sub(2),
+                            cons.line + 4,
+                        )
+                        .is_some_and(|lines| {
+                            lines
+                                .iter()
+                                .any(|(_, txt)| contains_word(&txt.to_ascii_lowercase(), &col_low))
+                        });
+                column_known |= explicit;
+                explicit || meta.is_empty()
+            } else {
+                statements.iter().any(|s| s.names_column)
+            };
+            for s in statements {
+                covered.insert((cons.file_path.clone(), s.line));
+            }
+            let (severity, reason) = if names_column {
+                (
+                    BreakSeverity::Breaking,
+                    format!("SQL consumer references dropped column `{key}`"),
+                )
+            } else {
+                (
+                    BreakSeverity::Warning,
+                    format!(
+                        "SQL consumer uses table `{table_name}` but does not name `{}`; check `SELECT *` and positional inserts",
+                        column.trim()
+                    ),
+                )
+            };
+            hits.push(DriftedContract {
+                contract_type: group.contract_type,
+                key: key.clone(),
+                consumer_file: cons.file_path.clone(),
+                consumer_line: cons.line,
+                consumer_nid: cons.nid,
+                consumer_symbol: cons.symbol_name.clone(),
+                severity,
+                reason,
+            });
+        }
+    }
+
+    // 2. SQL statements that name the column but have no persisted consumer row.
+    for (path, file_sites) in &sites {
+        for site in file_sites.iter().filter(|s| s.names_column) {
+            if !covered.insert((path.clone(), site.line)) {
+                continue;
+            }
+            let enclosing = engine
+                .file_by_path(path)
+                .and_then(|fe| engine.find_enclosing_node(fe.file_id, site.line));
+            hits.push(DriftedContract {
+                contract_type: ContractKind::Table,
+                key: key.clone(),
+                consumer_file: path.clone(),
+                consumer_line: site.line,
+                consumer_nid: enclosing.as_ref().map(|r| r.nid),
+                consumer_symbol: enclosing.map(|r| r.qualified_name),
+                severity: BreakSeverity::Breaking,
+                reason: format!("SQL query references dropped column `{key}`"),
+            });
+        }
+    }
+
+    if !table_known {
+        return Ok(Err(format!(
+            "no table `{table_name}` in schemas, migrations or SQL queries"
+        )));
+    }
+    if !column_known {
+        column_known = groups
+            .iter()
+            .flat_map(|g| g.schemas.iter().chain(&g.migrations).chain(&g.producers))
+            .any(|def| {
+                def.meta_json
+                    .as_deref()
+                    .is_some_and(|m| contains_word(&m.to_ascii_lowercase(), &col_low))
+                    || definition_names_column(engine, &def.file_path, def.line, &col_low)
+            });
+    }
+    if !column_known {
+        return Ok(Err(format!(
+            "table `{table_name}` is known, but no schema, migration or query names column `{}`",
+            column.trim()
+        )));
+    }
+
+    hits.sort_by(|a, b| {
+        (&a.consumer_file, a.consumer_line).cmp(&(&b.consumer_file, b.consumer_line))
+    });
+    for hit in hits {
+        if let Some(cd) = hit.consumer_nid.and_then(|n| engine.get_node_detail(n)) {
+            touched.insert(cd.nid);
+            if hit.severity == BreakSeverity::Breaking {
+                broken.push(BrokenCaller {
+                    nid: cd.nid,
+                    name: cd.name,
+                    qualified_name: cd.qualified_name,
+                    file_path: cd.file_path,
+                    line: hit.consumer_line,
+                    edge_kind: EdgeKind::References,
+                    severity: BreakSeverity::Breaking,
+                    reason: format!("uses dropped column `{key}`"),
+                });
+            }
+        }
+        drifted.push(hit);
+    }
+    Ok(Ok(()))
+}
+
+fn is_doc_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [".md", ".mdx", ".rst", ".txt", ".adoc"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// True when the table definition starting at `line` names `column` before its closing `;`
+/// (or within 200 lines for an ORM model, which has none).
+fn definition_names_column(engine: &QueryEngine, path: &str, line: u32, column: &str) -> bool {
+    for (_, text) in engine
+        .read_source_lines(path, line, line.saturating_add(200))
+        .unwrap_or_default()
+    {
+        if contains_word(&text.to_ascii_lowercase(), column) {
+            return true;
+        }
+        if path.ends_with(".sql") && text.contains(';') {
+            return false;
+        }
+    }
+    false
+}
+
+const fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+/// Byte offsets of whole-identifier occurrences of `word` in `text` (both lowercase).
+fn word_offsets<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let bytes = text.as_bytes();
+    text.match_indices(word)
+        .map(|(at, _)| at)
+        .filter(move |&at| {
+            !word.is_empty()
+                && (at == 0 || !is_ident_byte(bytes[at - 1]))
+                && bytes
+                    .get(at + word.len())
+                    .is_none_or(|&b| !is_ident_byte(b))
+        })
+}
+
+fn contains_word(text: &str, word: &str) -> bool {
+    word_offsets(text, word).next().is_some()
+}
+
+/// Find every SQL statement in `text` that reads or writes `table`.
+///
+/// The scan is lexical: a table reference counts only after `FROM`, `JOIN`, `INTO` or
+/// `UPDATE`, inside the same string literal (or `;`-terminated `.sql` statement) as its
+/// `SELECT`/`INSERT`/`UPDATE`/`DELETE` verb. The bounds keep a neighbouring query on another
+/// table from lending its columns to this one.
+fn scan_sql_sites(text: &str, is_sql_file: bool, table: &str, column: &str) -> Vec<SqlSite> {
+    let low = text.to_ascii_lowercase();
+    let (schema, leaf) = match table.rsplit_once('.') {
+        Some((schema, leaf)) => (Some(schema), leaf),
+        None => (None, table),
+    };
+    let mut spans: BTreeMap<usize, usize> = BTreeMap::new();
+    for at in word_offsets(&low, leaf) {
+        if !is_table_position(&low[..at], schema) {
+            continue;
+        }
+        let Some((start, end)) = enclosing_statement(&low, at, is_sql_file) else {
+            continue;
+        };
+        spans.insert(start, end);
+    }
+    let line_of = |offset: usize| {
+        low.as_bytes()[..offset]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count() as u32
+            + 1
+    };
+    spans
+        .into_iter()
+        .map(|(start, end)| SqlSite {
+            line: line_of(start),
+            end_line: line_of(end),
+            names_column: contains_word(&low[start..end], column),
+        })
+        .collect()
+}
+
+/// True when the text before a name puts that name in table position.
+fn is_table_position(before: &str, schema: Option<&str>) -> bool {
+    let quotes: &[char] = &['"', '`', '[', ']', '\\'];
+    let mut head = before.trim_end_matches(quotes);
+    if let Some(rest) = head.strip_suffix('.') {
+        let rest = rest.trim_end_matches(quotes);
+        let name_len = rest.bytes().rev().take_while(|&b| is_ident_byte(b)).count();
+        let (prefix, name) = rest.split_at(rest.len() - name_len);
+        if name.is_empty() || schema.is_some_and(|s| s != name) {
+            return false;
+        }
+        head = prefix.trim_end_matches(quotes);
+    }
+    let keyword_follows = |s: &str| {
+        let word_len = s.bytes().rev().take_while(|&b| is_ident_byte(b)).count();
+        matches!(
+            &s[s.len() - word_len..],
+            "from" | "join" | "into" | "update" | "only"
+        )
+    };
+    let trimmed = head.trim_end();
+    if trimmed.len() < head.len() && keyword_follows(trimmed) {
+        return true;
+    }
+    // Comma list: `FROM customers c, orders o`.
+    let Some(list) = trimmed.strip_suffix(',') else {
+        return false;
+    };
+    let names = list.trim_end_matches(|c: char| {
+        c.is_ascii_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '.' | ',' | '"' | '`')
+    });
+    let tail = &list[names.len()..];
+    word_offsets(tail, "from").last().is_some_and(|from| {
+        !["where", "select", "set", "on", "group", "order"]
+            .iter()
+            .any(|kw| contains_word(&tail[from..], kw))
+    })
+}
+
+/// Byte span of the SQL statement holding offset `at`, or `None` when `at` is not in one.
+fn enclosing_statement(low: &str, at: usize, is_sql_file: bool) -> Option<(usize, usize)> {
+    let mut floor = at.saturating_sub(SQL_VERB_WINDOW);
+    while !low.is_char_boundary(floor) {
+        floor += 1;
+    }
+    let window = &low[floor..at];
+    let verb = ["select", "insert", "update", "delete", "merge", "replace"]
+        .iter()
+        .filter_map(|v| word_offsets(window, v).last())
+        .max()?
+        + floor;
+
+    if is_sql_file {
+        if low[verb..at].contains(';') {
+            return None;
+        }
+        let end = low[at..].find(';').map_or(low.len(), |i| at + i);
+        return Some((verb, end));
+    }
+
+    // The nearest quote before the verb opens the literal (`"`, `'`, `` ` `` or a triple quote).
+    let open = low[floor..verb].rfind(['"', '\'', '`'])? + floor;
+    let quote = low.as_bytes()[open];
+    let run = low.as_bytes()[..=open]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == quote)
+        .count();
+    let width = if run >= 3 { 3 } else { 1 };
+    let mut end = close_literal(low, open + 1, quote, width)?;
+    // Follow adjacent and concatenated literals (`"SELECT a " "FROM t"`, `"..." + "..."`).
+    if width == 1 {
+        loop {
+            let rest = &low[end + 1..];
+            let gap = rest.len()
+                - rest
+                    .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '+' | '\\' | '&'))
+                    .len();
+            let next = end + 1 + gap;
+            if low.as_bytes().get(next) != Some(&quote) {
+                break;
+            }
+            end = close_literal(low, next + 1, quote, width)?;
+        }
+    }
+    (end >= at).then_some((open, end))
+}
+
+/// Offset of the unescaped closing delimiter of a literal whose content starts at `from`.
+fn close_literal(low: &str, from: usize, quote: u8, width: usize) -> Option<usize> {
+    let bytes = low.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote && (width == 1 || bytes[i..].starts_with(&[quote; 3])) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines_naming(text: &str, sql_file: bool, table: &str, column: &str) -> Vec<u32> {
+        scan_sql_sites(text, sql_file, table, column)
+            .into_iter()
+            .filter(|s| s.names_column)
+            .map(|s| s.line)
+            .collect()
+    }
+
+    #[test]
+    fn sql_scan_finds_all_four_verbs_and_ignores_other_tables() {
+        let src = r#"
+db.run("SELECT id, total_cents FROM orders");
+db.run("INSERT INTO orders (id, total_cents) VALUES (1, 2)");
+db.run("UPDATE orders SET total_cents = 1");
+db.run("DELETE FROM orders WHERE total_cents < 1");
+db.run("SELECT total_cents FROM customers");
+db.run("DELETE FROM orders WHERE id = 1");
+db.run("SELECT total_cents FROM orders_archive");
+"#;
+        assert_eq!(lines_naming(src, false, "orders", "total_cents"), [2, 3, 4, 5]);
+        assert_eq!(scan_sql_sites(src, false, "orders", "total_cents").len(), 5);
+    }
+
+    #[test]
+    fn sql_scan_handles_multiline_concatenated_quoted_and_joined_statements() {
+        let src = r#"
+cur.execute("""
+    SELECT o.id,
+           o.total_cents
+    FROM public.orders o
+""")
+cur.execute("SELECT id, total_cents "
+            "FROM orders")
+q = 'SELECT c.id, total_cents FROM customers c, orders o'
+j = `SELECT total_cents FROM customers JOIN "orders" ON 1=1`
+from orders import total_cents
+"#;
+        assert_eq!(lines_naming(src, false, "orders", "total_cents"), [2, 7, 9, 10]);
+        assert_eq!(lines_naming(src, false, "public.orders", "total_cents"), [2, 7, 9, 10]);
+        assert_eq!(lines_naming(src, false, "audit.orders", "total_cents"), [7, 9, 10]);
+    }
+
+    #[test]
+    fn sql_file_statements_end_at_semicolons() {
+        let src = "SELECT id FROM orders;\nSELECT total_cents FROM customers;\nUPDATE orders\nSET total_cents = 1;\n";
+        assert_eq!(lines_naming(src, true, "orders", "total_cents"), [3]);
+    }
+
+    #[test]
+    fn sql_scan_never_panics_on_multibyte_or_unterminated_input() {
+        for text in ["é\"select é from orders", "```select x from orders", "'\\", "update orders", ""] {
+            for sql in [true, false] {
+                let _ = scan_sql_sites(text, sql, "orders", "é");
+            }
+        }
+    }
+
+    #[test]
+    fn table_names_match_with_and_without_contract_prefix_or_schema() {
+        assert_eq!(normalize_table_name("table::Orders"), "orders");
+        assert!(same_table("orders", "public.orders"));
+        assert!(same_table("public.orders", "orders"));
+        assert!(!same_table("audit.orders", "public.orders"));
+        assert!(!same_table("orders", "orders_archive"));
+    }
 }
