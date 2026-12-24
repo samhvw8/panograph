@@ -1,0 +1,1538 @@
+//! Runs the `ts_query` rules of the framework packs on the live syntax tree.
+//!
+//! Every walker parses through [`crate::tree::parse`]. While an extraction is active on this thread,
+//! that function hands each finished tree to [`observe`], so queries run in the single extraction
+//! pass and the tree is dropped as before. Queries compile once per rule and language.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use pano_contracts::{
+    ContractRole, DependencySet, ExtractedRoute, FileFacts, HttpClientCall, PackRegistry,
+    RouterMount, RulePrimitive, SynthesizedCallHint, TS_QUERY_CAPTURES, TopicEvent,
+    TsQueryEmitKind, di_contract_key, join_route_path, table_contract_key, topic_contract_key,
+};
+use pano_core::ContractKind;
+use thiserror::Error;
+use tree_sitter::{
+    Node, Query, QueryCursor, QueryCursorOptions, QueryCursorState, StreamingIterator,
+};
+
+use crate::tree::{Tree, Utf16Map};
+
+/// Most in-progress matches one query may hold; beyond it tree-sitter drops the earliest ones.
+pub const QUERY_MATCH_LIMIT: u32 = 10_000;
+
+/// Longest time one query may take on one file. Built-in queries need a few milliseconds; the limit
+/// stops a project query that makes tree-sitter track thousands of partial matches.
+const QUERY_TIME_LIMIT: Duration = Duration::from_secs(2);
+
+/// Longest text kept for a handler, router or edge name.
+const MAX_NAME_LEN: usize = 160;
+
+/// A `ts_query` rule that cannot run.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("ts_query rule '{pack_id}/{rule_id}' is invalid for {language}: {message}")]
+pub struct TsQueryError {
+    pub pack_id: String,
+    pub rule_id: String,
+    pub language: String,
+    pub message: String,
+}
+
+/// One rule, with a compiled query per language it has met.
+#[derive(Debug)]
+struct QueryRule {
+    pack_id: String,
+    rule_id: String,
+    languages: Vec<String>,
+    spec: Spec,
+    compiled: Mutex<HashMap<String, Arc<Result<CompiledQuery, TsQueryError>>>>,
+}
+
+#[derive(Debug)]
+struct Spec {
+    query: String,
+    emit: TsQueryEmitKind,
+    contract_kind: Option<ContractKind>,
+    role: Option<ContractRole>,
+    default_method: Option<String>,
+    key_prefix: String,
+    label: Option<String>,
+    capture_map: BTreeMap<String, String>,
+    requires: Vec<String>,
+    paths: Vec<String>,
+}
+
+#[derive(Debug)]
+struct CompiledQuery {
+    query: Query,
+    /// Standard capture name of each capture index; `None` for private `_name` captures.
+    captures: Vec<Option<&'static str>>,
+}
+
+/// The `ts_query` rules of a set of packs, ready to run during extraction.
+#[derive(Debug, Default)]
+pub struct TsQuerySet {
+    rules: Vec<QueryRule>,
+}
+
+impl TsQuerySet {
+    /// Rules of the packs that `deps` activates, compiled now for every language they name.
+    ///
+    /// # Errors
+    /// The first query that tree-sitter or the capture check rejects.
+    pub fn from_registry(
+        registry: &PackRegistry,
+        deps: &DependencySet,
+    ) -> Result<Self, TsQueryError> {
+        let set = Self::collect(registry, Some(deps));
+        for rule in &set.rules {
+            for language in &rule.languages {
+                if let Err(e) = &*rule.compiled(language) {
+                    return Err(e.clone());
+                }
+            }
+        }
+        Ok(set)
+    }
+
+    /// Rules of every built-in pack. Extraction runs before dependencies are known, so each rule
+    /// is limited by its text and path hints here, and `ContractEngine` drops the facts of packs
+    /// that turn out to be inactive.
+    #[must_use]
+    pub fn builtin() -> &'static Arc<Self> {
+        static BUILTIN: LazyLock<Arc<TsQuerySet>> = LazyLock::new(|| {
+            // A built-in pack that does not parse fails ContractEngine::with_defaults as well.
+            Arc::new(
+                PackRegistry::with_builtins()
+                    .map(|r| TsQuerySet::collect(&r, None))
+                    .unwrap_or_default(),
+            )
+        });
+        &BUILTIN
+    }
+
+    /// Number of rules in the set.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// True when the set holds no rule.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty()
+    }
+
+    fn collect(registry: &PackRegistry, deps: Option<&DependencySet>) -> Self {
+        let packs = match deps {
+            Some(deps) => registry.active_packs(deps),
+            None => registry.all_packs(),
+        };
+        let mut rules = Vec::new();
+        for pack in packs {
+            for rule in &pack.rules {
+                let RulePrimitive::TsQuery {
+                    query,
+                    emit,
+                    contract_kind,
+                    role,
+                    default_method,
+                    key_prefix,
+                    label,
+                    capture_map,
+                    requires,
+                    paths,
+                } = &rule.primitive
+                else {
+                    continue;
+                };
+                let languages = if rule.languages.is_empty() {
+                    &pack.languages
+                } else {
+                    &rule.languages
+                };
+                rules.push(QueryRule {
+                    pack_id: pack.id.clone(),
+                    rule_id: rule.id.clone(),
+                    languages: languages.iter().map(|l| l.to_ascii_lowercase()).collect(),
+                    spec: Spec {
+                        query: query.clone(),
+                        emit: *emit,
+                        contract_kind: *contract_kind,
+                        role: *role,
+                        default_method: default_method.clone(),
+                        key_prefix: key_prefix.clone().unwrap_or_default(),
+                        label: label.clone(),
+                        capture_map: capture_map.clone(),
+                        requires: requires.clone(),
+                        paths: paths.clone(),
+                    },
+                    compiled: Mutex::default(),
+                });
+            }
+        }
+        Self { rules }
+    }
+}
+
+impl QueryRule {
+    fn compiled(&self, language: &str) -> Arc<Result<CompiledQuery, TsQueryError>> {
+        let mut cache = self.compiled.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = cache.get(language) {
+            return Arc::clone(hit);
+        }
+        let built = Arc::new(self.compile(language).map_err(|message| TsQueryError {
+            pack_id: self.pack_id.clone(),
+            rule_id: self.rule_id.clone(),
+            language: language.to_owned(),
+            message,
+        }));
+        cache.insert(language.to_owned(), Arc::clone(&built));
+        built
+    }
+
+    fn compile(&self, language: &str) -> Result<CompiledQuery, String> {
+        let grammar = crate::langs::grammar_for(language)
+            .ok_or_else(|| "no tree-sitter grammar".to_owned())?;
+        let query = Query::new(&grammar, &self.spec.query).map_err(|e| {
+            format!(
+                "{:?} error at {}:{}: {}",
+                e.kind,
+                e.row + 1,
+                e.column + 1,
+                e.message
+            )
+        })?;
+        let mut captures = Vec::new();
+        for name in query.capture_names() {
+            if name.starts_with('_') {
+                captures.push(None);
+                continue;
+            }
+            let mapped = self
+                .spec
+                .capture_map
+                .get(*name)
+                .map_or(*name, String::as_str);
+            let standard = TS_QUERY_CAPTURES
+                .iter()
+                .copied()
+                .find(|c| *c == mapped)
+                .ok_or_else(|| format!("unknown capture '@{name}'"))?;
+            captures.push(Some(standard));
+        }
+        let required = self.spec.emit.required_captures();
+        if !captures.iter().flatten().any(|c| required.contains(c)) {
+            return Err(format!("the query binds none of @{}", required.join(", @")));
+        }
+        Ok(CompiledQuery { query, captures })
+    }
+
+    fn applies_to(&self, language: &str, rel_path: &str, source: &str) -> bool {
+        let hit = |needles: &[String], text: &str| {
+            needles.is_empty() || needles.iter().any(|n| text.contains(n.as_str()))
+        };
+        self.languages.iter().any(|l| l == language)
+            && hit(&self.spec.paths, rel_path)
+            && hit(&self.spec.requires, source)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Collection during the parse
+// ----------------------------------------------------------------------------
+
+/// Facts that the queries found in one file.
+#[derive(Debug, Default)]
+pub(crate) struct Collected {
+    routes: Vec<ExtractedRoute>,
+    client_calls: Vec<HttpClientCall>,
+    mounts: Vec<RouterMount>,
+    topic_events: Vec<TopicEvent>,
+    call_hints: Vec<SynthesizedCallHint>,
+    pub(crate) warnings: Vec<String>,
+}
+
+impl Collected {
+    /// Move the facts into `facts`, sorted and without repeats.
+    pub(crate) fn append_to(self, facts: &mut FileFacts) {
+        facts.routes.extend(self.routes);
+        facts.client_calls.extend(self.client_calls);
+        facts.mounts.extend(self.mounts);
+        facts.topic_events.extend(self.topic_events);
+        facts.call_hints.extend(self.call_hints);
+        facts.routes.sort_by(|a, b| {
+            (a.line, &a.path, &a.method, &a.rule_id).cmp(&(b.line, &b.path, &b.method, &b.rule_id))
+        });
+        facts.routes.dedup();
+        facts
+            .client_calls
+            .sort_by(|a, b| (a.line, &a.url, &a.method).cmp(&(b.line, &b.url, &b.method)));
+        facts.client_calls.dedup();
+        facts
+            .mounts
+            .sort_by(|a, b| (a.line, &a.target, &a.prefix).cmp(&(b.line, &b.target, &b.prefix)));
+        facts.mounts.dedup();
+        facts
+            .topic_events
+            .sort_by(|a, b| (a.line, &a.key, a.role).cmp(&(b.line, &b.key, b.role)));
+        facts.topic_events.dedup();
+        facts
+            .call_hints
+            .sort_by(|a, b| (a.line, &a.to, &a.label).cmp(&(b.line, &b.to, &b.label)));
+        facts.call_hints.dedup();
+    }
+}
+
+struct Active {
+    set: Arc<TsQuerySet>,
+    rel_path: String,
+    /// Text of the whole document when its parts are parsed one by one (Vue, Svelte, Astro).
+    document: Option<String>,
+    out: Collected,
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+}
+
+/// Clears the collector when an extraction ends, also when it panics.
+struct ClearOnDrop;
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        ACTIVE.with(|a| a.borrow_mut().take());
+    }
+}
+
+/// Run `extract` and collect query facts from every tree it parses.
+pub(crate) fn collecting<T>(
+    set: &Arc<TsQuerySet>,
+    rel_path: &str,
+    document: Option<&str>,
+    extract: impl FnOnce() -> T,
+) -> (T, Collected) {
+    ACTIVE.with(|a| {
+        *a.borrow_mut() = Some(Active {
+            set: Arc::clone(set),
+            rel_path: rel_path.to_owned(),
+            document: document.map(str::to_owned),
+            out: Collected::default(),
+        });
+    });
+    let _clear = ClearOnDrop;
+    let result = extract();
+    let out = ACTIVE.with(|a| a.borrow_mut().take()).map(|a| a.out);
+    (result, out.unwrap_or_default())
+}
+
+/// Forget what the current extraction collected, before the same text is parsed again.
+pub(crate) fn restart() {
+    ACTIVE.with(|a| {
+        if let Some(active) = a.borrow_mut().as_mut() {
+            active.out = Collected::default();
+        }
+    });
+}
+
+/// Run every applicable rule on a freshly parsed tree.
+pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
+    ACTIVE.with(|a| {
+        let mut slot = a.borrow_mut();
+        let Some(active) = slot.as_mut() else {
+            return;
+        };
+        let line_offset = match &active.document {
+            None => 0,
+            // A part whose text a pre-parse hook rewrote has no known place in the document.
+            Some(doc) => match doc.find(source) {
+                Some(at) => doc[..at].bytes().filter(|b| *b == b'\n').count(),
+                None => return,
+            },
+        };
+        let set = Arc::clone(&active.set);
+        let (raw, map) = tree.raw();
+        let doc = Doc {
+            root: raw.root_node(),
+            map,
+            source,
+            line_offset: u32::try_from(line_offset).unwrap_or(0),
+        };
+        run_rules(&set, &doc, &active.rel_path, language, &mut active.out);
+    });
+}
+
+fn run_rules(set: &TsQuerySet, doc: &Doc<'_>, rel_path: &str, language: &str, out: &mut Collected) {
+    let mut scopes: Vec<ScopeRange<'_>> = Vec::new();
+    let mut found: Vec<(&QueryRule, Vec<Bound<'_>>)> = Vec::new();
+    for rule in &set.rules {
+        if !rule.applies_to(language, rel_path, doc.source) {
+            continue;
+        }
+        let compiled = rule.compiled(language);
+        let compiled = match &*compiled {
+            Ok(c) => c,
+            Err(e) => {
+                out.warnings.push(e.to_string());
+                continue;
+            }
+        };
+        let (matches, exceeded) = doc.matches(compiled);
+        if exceeded {
+            out.warnings.push(format!(
+                "ts_query rule '{}/{}' passed the limit of {QUERY_MATCH_LIMIT} pending matches or {} s in '{rel_path}'; some matches are missing",
+                rule.pack_id, rule.rule_id, QUERY_TIME_LIMIT.as_secs()
+            ));
+        }
+        if rule.spec.emit == TsQueryEmitKind::Scope {
+            scopes.extend(
+                matches
+                    .iter()
+                    .filter_map(|m| doc.scope(&rule.pack_id, &rule.spec.key_prefix, m)),
+            );
+        } else if !matches.is_empty() {
+            found.push((rule, matches));
+        }
+    }
+    // Outermost scope first, so prefixes join in reading order.
+    scopes.sort_by_key(|s| (s.body.start, std::cmp::Reverse(s.body.end)));
+    for (rule, matches) in found {
+        for m in &matches {
+            doc.emit(rule, m, &scopes, out);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// One match -> facts
+// ----------------------------------------------------------------------------
+
+/// The captures of one match, in source order, under their standard names.
+#[derive(Debug, Clone, PartialEq)]
+struct Bound<'t>(Vec<(&'static str, Node<'t>)>);
+
+impl<'t> Bound<'t> {
+    fn all(&self, name: &str) -> impl Iterator<Item = Node<'t>> {
+        self.0
+            .iter()
+            .filter(move |(n, _)| *n == name)
+            .map(|(_, node)| *node)
+    }
+
+    fn first(&self, name: &str) -> Option<Node<'t>> {
+        self.all(name).next()
+    }
+
+    /// True when `other` binds everything this match binds, and more.
+    fn is_part_of(&self, other: &Self) -> bool {
+        self.0.len() < other.0.len() && self.0.iter().all(|c| other.0.contains(c))
+    }
+}
+
+struct ScopeRange<'r> {
+    pack_id: &'r str,
+    body: Range<usize>,
+    prefix: String,
+    name: Option<String>,
+    /// Rails `collection do`: drop the `:id` of the enclosing resource.
+    collection: bool,
+}
+
+struct Doc<'t> {
+    root: Node<'t>,
+    map: Option<&'t Utf16Map>,
+    source: &'t str,
+    line_offset: u32,
+}
+
+impl<'t> Doc<'t> {
+    fn matches(&self, compiled: &CompiledQuery) -> (Vec<Bound<'t>>, bool) {
+        let mut cursor = QueryCursor::new();
+        cursor.set_match_limit(QUERY_MATCH_LIMIT);
+        let mut bound: Vec<Bound<'t>> = Vec::new();
+        // Matches that differ only in private captures are one match.
+        let mut seen: HashSet<Vec<(&'static str, usize)>> = HashSet::new();
+        // The match limit bounds the memory of a query, not its time: each pending match is
+        // compared with the others at every node.
+        let started = Instant::now();
+        {
+            let text = |node: Node<'_>| {
+                let range = self.map.map_or(node.byte_range(), |m| {
+                    m.to8(node.start_byte())..m.to8(node.end_byte())
+                });
+                std::iter::once(self.source.as_bytes().get(range).unwrap_or_default())
+            };
+            let mut expired = |_: &QueryCursorState| started.elapsed() > QUERY_TIME_LIMIT;
+            let options = QueryCursorOptions::new().progress_callback(&mut expired);
+            let mut iter = cursor.matches_with_options(&compiled.query, self.root, text, options);
+            while let Some(m) = iter.next() {
+                let mut captures: Vec<_> = m
+                    .captures
+                    .iter()
+                    .filter_map(|c| compiled.captures[c.index as usize].map(|name| (name, c.node)))
+                    .collect();
+                captures.sort_by_key(|(name, node)| (node.start_byte(), node.end_byte(), *name));
+                captures.dedup();
+                if seen.insert(
+                    captures
+                        .iter()
+                        .map(|(name, node)| (*name, node.id()))
+                        .collect(),
+                ) {
+                    bound.push(Bound(captures));
+                }
+            }
+        }
+        // An optional capture makes tree-sitter report the match with and without it.
+        let exceeded = cursor.did_exceed_match_limit() || started.elapsed() > QUERY_TIME_LIMIT;
+        let mut by_capture: HashMap<(&str, usize), Vec<usize>> = HashMap::new();
+        for (i, m) in bound.iter().enumerate() {
+            for (name, node) in &m.0 {
+                by_capture.entry((*name, node.id())).or_default().push(i);
+            }
+        }
+        let is_partial = |m: &Bound<'t>| {
+            m.0.first().is_some_and(|(name, node)| {
+                by_capture[&(*name, node.id())]
+                    .iter()
+                    .any(|i| m.is_part_of(&bound[*i]))
+            })
+        };
+        let kept = bound.iter().filter(|m| !is_partial(m)).cloned().collect();
+        (kept, exceeded)
+    }
+
+    fn text(&self, node: Node<'t>) -> &'t str {
+        let range = self.map.map_or(node.byte_range(), |m| {
+            m.to8(node.start_byte())..m.to8(node.end_byte())
+        });
+        self.source.get(range).unwrap_or("")
+    }
+
+    fn line_of(&self, node: Node<'t>) -> u32 {
+        self.line_offset + u32::try_from(node.start_position().row + 1).unwrap_or(u32::MAX)
+    }
+
+    /// Line of the call that holds `node` as an argument, else of `node` itself. The line-based
+    /// call facts and route nodes use the same line.
+    fn call_line(&self, node: Node<'t>) -> u32 {
+        let mut cur = node;
+        for _ in 0..6 {
+            let Some(parent) = cur.parent() else { break };
+            if parent.kind().contains("argument") && !parent.kind().ends_with("argument") {
+                return self.line_of(parent);
+            }
+            if parent.kind().ends_with("statement") || parent.kind().contains("block") {
+                break;
+            }
+            cur = parent;
+        }
+        self.line_of(node)
+    }
+
+    /// Text of a node used as a name: one line, bounded.
+    fn name(&self, node: Node<'t>) -> Option<String> {
+        let text = self.text(node).trim();
+        (!text.is_empty() && text.len() <= MAX_NAME_LEN && !text.contains('\n'))
+            .then(|| text.to_owned())
+    }
+
+    /// Value of a string-like node: a literal, a template (with its `${x}` holes), a
+    /// concatenation, a Ruby symbol, or an identifier bound to a string in the same file.
+    fn literal(&self, node: Node<'t>) -> Option<String> {
+        let kind = node.kind();
+        let text = self.text(node).trim();
+        if kind.ends_with("content")
+            || kind.ends_with("fragment")
+            || matches!(kind, "line_str_text" | "template_literal")
+        {
+            return Some(text.to_owned());
+        }
+        if let Some(inner) = unquote(text) {
+            // `"a" + b + "c"` also starts and ends with a quote.
+            if !matches!(kind, "binary_expression" | "binary_operator" | "binary") {
+                return Some(inner.to_owned());
+            }
+        }
+        if kind.contains("symbol") {
+            return Some(
+                text.trim_start_matches(':')
+                    .trim_end_matches(':')
+                    .to_owned(),
+            );
+        }
+        if matches!(
+            kind,
+            "binary_expression" | "binary_operator" | "binary" | "additive_expression"
+        ) {
+            let mut joined = String::new();
+            let mut known = false;
+            let mut walk = node.walk();
+            for part in node.named_children(&mut walk) {
+                match self.literal(part) {
+                    Some(s) => {
+                        known = true;
+                        joined.push_str(&s);
+                    }
+                    None => joined.push_str("${expr}"),
+                }
+            }
+            return known.then_some(joined);
+        }
+        if kind == "identifier" && text == "root" {
+            // Rails `root 'home#index'`: the call itself is the path.
+            return Some("/".to_owned());
+        }
+        if kind.contains("identifier") || kind == "constant" || kind == "name" {
+            return string_constant(self.source, text);
+        }
+        None
+    }
+
+    /// A scope whose prefix is not a constant is dropped: its routes keep the path they state.
+    fn scope<'r>(
+        &self,
+        pack_id: &'r str,
+        key_prefix: &str,
+        m: &Bound<'t>,
+    ) -> Option<ScopeRange<'r>> {
+        let body = m.first("scope.body")?;
+        let prefix = match m.first("scope.resource") {
+            Some(r) => format!("{}/:id", self.literal(r)?),
+            None => m
+                .first("scope.prefix")
+                .map_or_else(|| Some(key_prefix.to_owned()), |p| self.literal(p))?,
+        };
+        Some(ScopeRange {
+            pack_id,
+            body: body.byte_range(),
+            prefix,
+            name: m.first("scope.name").and_then(|n| self.name(n)),
+            collection: m.first("scope.collection").is_some(),
+        })
+    }
+
+    /// `path` under every scope of the pack that encloses `at`.
+    fn scoped_path(
+        &self,
+        pack_id: &str,
+        at: Node<'t>,
+        path: &str,
+        scopes: &[ScopeRange<'_>],
+    ) -> String {
+        // `~/x` is an ASP.NET template that ignores the controller route.
+        if let Some(absolute) = path.strip_prefix("~/") {
+            return format!("/{absolute}");
+        }
+        let mut full = String::new();
+        let mut controller = None;
+        if ABSOLUTE_CHILD_PATHS.contains(&pack_id) && path.starts_with('/') {
+            return path.to_owned();
+        }
+        let position = at.start_byte();
+        for scope in scopes {
+            if scope.pack_id != pack_id || !scope.body.contains(&position) {
+                continue;
+            }
+            if scope.collection {
+                full = full.strip_suffix("/:id").unwrap_or(&full).to_owned();
+            }
+            if !scope.prefix.is_empty() {
+                full = join_route_path(&full, &scope.prefix);
+            }
+            controller = scope.name.as_deref().or(controller);
+        }
+        let joined = if full.is_empty() {
+            path.to_owned()
+        } else {
+            join_route_path(&full, path)
+        };
+        match controller {
+            Some(name) => {
+                let short = name
+                    .strip_suffix("Controller")
+                    .unwrap_or(name)
+                    .to_ascii_lowercase();
+                joined.replace("[controller]", &short)
+            }
+            None => joined,
+        }
+    }
+
+    /// The router a registration is made on: a variable, or `None` plus the enclosing function when
+    /// the receiver is a fresh builder chain that is not bound to a variable.
+    fn owner(&self, receiver: Node<'t>) -> (Option<String>, Option<String>) {
+        let scope = self.enclosing_function(receiver);
+        let mut cur = receiver;
+        loop {
+            let next = [
+                "function",
+                "receiver",
+                "object",
+                "value",
+                "operand",
+                "expression",
+                "target",
+            ]
+            .iter()
+            .find_map(|f| cur.child_by_field_name(f));
+            // Swift navigation and call expressions carry no field on the callee.
+            let next = next.or_else(|| {
+                (cur.kind().contains("call") && !cur.kind().contains("suffix"))
+                    .then(|| cur.named_child(0))
+                    .flatten()
+            });
+            let Some(next) = next else { break };
+            cur = next;
+        }
+        let chained = cur.id() != receiver.id() && self.passes_call(receiver);
+        let root = self.text(cur).trim();
+        let is_variable = is_plain_name(root)
+            && !(chained
+                && (root.starts_with(|c: char| c.is_ascii_uppercase()) || self.is_callee(cur)));
+        if is_variable {
+            let name = if chained {
+                root
+            } else {
+                self.text(receiver).trim()
+            };
+            return (Some(name.to_owned()), scope);
+        }
+        (self.bound_variable(receiver), scope)
+    }
+
+    fn passes_call(&self, node: Node<'t>) -> bool {
+        self.text(node).contains('(')
+    }
+
+    /// True when `node` is what a call expression calls (`express` in `express()`).
+    fn is_callee(&self, node: Node<'t>) -> bool {
+        node.parent().is_some_and(|p| {
+            p.kind().contains("call")
+                && p.child_by_field_name("function")
+                    .or_else(|| p.named_child(0))
+                    .is_some_and(|f| f.id() == node.id())
+        })
+    }
+
+    /// Variable that the expression around `node` initializes.
+    fn bound_variable(&self, node: Node<'t>) -> Option<String> {
+        let mut cur = node;
+        while let Some(parent) = cur.parent() {
+            let kind = parent.kind();
+            let field = match kind {
+                "variable_declarator" | "property_declaration" | "var_spec" => "name",
+                "let_declaration" => "pattern",
+                "assignment"
+                | "assignment_expression"
+                | "short_var_declaration"
+                | "assignment_statement" => "left",
+                _ if kind.contains("function")
+                    || kind.contains("method")
+                    || kind.contains("block")
+                    || kind == "program" =>
+                {
+                    return None;
+                }
+                _ => {
+                    cur = parent;
+                    continue;
+                }
+            };
+            let target = parent
+                .child_by_field_name(field)
+                .or_else(|| parent.named_child(0))?;
+            let name = self.text(target).trim().trim_start_matches("mut ").trim();
+            return is_plain_name(name).then(|| name.to_owned());
+        }
+        None
+    }
+
+    fn enclosing_function(&self, node: Node<'t>) -> Option<String> {
+        let mut cur = node;
+        while let Some(parent) = cur.parent() {
+            let kind = parent.kind();
+            if kind.contains("function")
+                || kind.contains("method")
+                || kind == "constructor_declaration"
+            {
+                if let Some(name) = parent.child_by_field_name("name") {
+                    return self.name(name);
+                }
+                if let Some(name) = self.bound_variable(parent) {
+                    return Some(name);
+                }
+            }
+            cur = parent;
+        }
+        None
+    }
+
+    fn emit(
+        &self,
+        rule: &QueryRule,
+        m: &Bound<'t>,
+        scopes: &[ScopeRange<'_>],
+        out: &mut Collected,
+    ) {
+        let ids = || (rule.pack_id.clone(), rule.rule_id.clone());
+        let spec = &rule.spec;
+        match spec.emit {
+            TsQueryEmitKind::Scope => {}
+            TsQueryEmitKind::Route => self.emit_route(rule, m, scopes, out),
+            TsQueryEmitKind::Client => {
+                let Some(at) = m.first("client.url") else {
+                    return;
+                };
+                let Some(url) = self
+                    .literal(at)
+                    .map(|u| {
+                        if rule.pack_id == "expo" {
+                            clean_route_path("expo", &u)
+                        } else {
+                            u
+                        }
+                    })
+                    .filter(|u| is_http_target(u))
+                else {
+                    return;
+                };
+                let bound = m.first("client.method").and_then(|n| {
+                    http_verb(&self.literal(n).unwrap_or_else(|| self.text(n).to_owned()))
+                });
+                let from_options = || m.first("client.options").map(|o| self.options_method(o));
+                let default = || {
+                    spec.default_method
+                        .clone()
+                        .unwrap_or_else(|| "GET".to_owned())
+                };
+                let receiver = m.first("client.receiver").and_then(|n| self.name(n));
+                let confirmed = receiver.as_deref().is_none_or(is_client_library);
+                let (pack_id, rule_id) = ids();
+                out.client_calls.push(HttpClientCall {
+                    pack_id,
+                    rule_id,
+                    method: bound.or_else(from_options).unwrap_or_else(default),
+                    url,
+                    receiver,
+                    confirmed,
+                    enclosing_symbol: self.enclosing_function(at),
+                    line: self.call_line(at),
+                });
+            }
+            TsQueryEmitKind::Mount => self.emit_mount(rule, m, scopes, out),
+            TsQueryEmitKind::Topic | TsQueryEmitKind::Di | TsQueryEmitKind::Table => {
+                let (capture, kind) = match spec.emit {
+                    TsQueryEmitKind::Topic => ("topic.name", ContractKind::Topic),
+                    TsQueryEmitKind::Table => ("table.name", ContractKind::Table),
+                    _ => ("di.target", ContractKind::Topic),
+                };
+                for at in m.all(capture) {
+                    let value = match spec.emit {
+                        // A type or function name is a valid key for DI and RPC; topics and tables
+                        // are strings.
+                        TsQueryEmitKind::Di => self.literal(at).or_else(|| self.name(at)),
+                        TsQueryEmitKind::Topic
+                            if spec.contract_kind == Some(ContractKind::Grpc) =>
+                        {
+                            self.literal(at).or_else(|| self.name(at))
+                        }
+                        _ => self.literal(at),
+                    };
+                    let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
+                        continue;
+                    };
+                    let contract_kind = spec.contract_kind.unwrap_or(kind);
+                    let named = format!("{}{value}", spec.key_prefix);
+                    let key = match (spec.emit, contract_kind) {
+                        (TsQueryEmitKind::Di, _) => di_contract_key(&named),
+                        (TsQueryEmitKind::Table, _) => table_contract_key(&named),
+                        (_, ContractKind::Topic) => topic_contract_key(&named),
+                        _ => named,
+                    };
+                    let (pack_id, rule_id) = ids();
+                    out.topic_events.push(TopicEvent {
+                        pack_id,
+                        rule_id,
+                        contract_kind,
+                        key,
+                        role: spec.role.unwrap_or(ContractRole::Consumer),
+                        symbol: m
+                            .first("route.handler")
+                            .and_then(|n| self.name(n))
+                            .or_else(|| self.enclosing_function(at)),
+                        line: self.call_line(at),
+                    });
+                }
+            }
+            TsQueryEmitKind::Edge => {
+                for to in m.all("edge.to") {
+                    let Some(name) = self.literal(to).or_else(|| self.name(to)) else {
+                        continue;
+                    };
+                    let (pack_id, rule_id) = ids();
+                    out.call_hints.push(SynthesizedCallHint {
+                        pack_id,
+                        rule_id,
+                        from: m
+                            .first("edge.from")
+                            .and_then(|n| self.name(n))
+                            .or_else(|| self.enclosing_function(to)),
+                        to: name,
+                        label: m
+                            .first("edge.label")
+                            .and_then(|n| self.name(n))
+                            .or_else(|| spec.label.clone())
+                            .unwrap_or_else(|| "reference".to_owned()),
+                        line: self.line_of(to),
+                    });
+                }
+            }
+        }
+    }
+
+    fn emit_route(
+        &self,
+        rule: &QueryRule,
+        m: &Bound<'t>,
+        scopes: &[ScopeRange<'_>],
+        out: &mut Collected,
+    ) {
+        let spec = &rule.spec;
+        let default = spec.default_method.as_deref().unwrap_or("ANY");
+        let Some(at) = [
+            "route.resource",
+            "route.path",
+            "route.method",
+            "route.owner",
+        ]
+        .iter()
+        .find_map(|name| m.first(name)) else {
+            return;
+        };
+        let mut handler = m.first("route.handler").and_then(|n| self.handler_name(n));
+        if rule.pack_id == "rails"
+            && m.first("route.handler").is_none()
+            && at.kind() == "simple_symbol"
+        {
+            // `post :cancel` inside a resource runs the action of the same name.
+            handler = m.first("route.path").and_then(|n| self.literal(n));
+        }
+        let (owner, owner_scope) = match m.first("route.owner") {
+            Some(node) => self.owner(node),
+            None => (None, None),
+        };
+        // (verb, path, handler) of every route this match declares.
+        let mut routes: Vec<(String, String, Option<String>)> = Vec::new();
+
+        if m.first("route.resource").is_some() {
+            let Some(base) = self.literal(at) else { return };
+            let actions = |capture: &str| -> Vec<String> {
+                m.all(capture)
+                    .flat_map(|n| {
+                        self.text(n)
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    })
+                    .filter(|word| !word.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            };
+            let (only, except) = (actions("route.only"), actions("route.except"));
+            // Rails `resource :profile` has one item: no index and no `:id`.
+            let singular = m
+                .first("route.method")
+                .is_some_and(|n| self.text(n) == "resource");
+            for (names, verb, suffix) in RESOURCE_ACTIONS {
+                if singular && names.contains(&"index") {
+                    continue;
+                }
+                let suffix = if singular { "" } else { suffix };
+                let listed = |list: &[String]| names.iter().any(|n| list.iter().any(|a| a == n));
+                if (only.is_empty() || listed(&only)) && !listed(&except) {
+                    let handler = match (rule.pack_id.as_str(), &handler) {
+                        ("laravel", Some(class)) => Some(format!(
+                            "{class}::{}",
+                            if names[0] == "create" {
+                                "store"
+                            } else {
+                                names[0]
+                            }
+                        )),
+                        ("rails", None) => {
+                            Some(format!("{}::{}", base.trim_matches('/'), names[0]))
+                        }
+                        _ => handler.clone(),
+                    };
+                    routes.push(((*verb).to_owned(), format!("{base}{suffix}"), handler));
+                }
+            }
+        } else {
+            let mut segments = Vec::new();
+            let mut parts: Vec<Node<'t>> = m.all("route.path").collect();
+            if let [list] = parts[..]
+                && list.kind() == "value_arguments"
+            {
+                // Vapor states each path segment as one unlabelled argument.
+                let mut walk = list.walk();
+                parts = list
+                    .named_children(&mut walk)
+                    .filter(|a| a.child_by_field_name("name").is_none())
+                    .filter_map(|a| a.child_by_field_name("value"))
+                    .collect();
+            }
+            for node in parts {
+                match self.literal(node) {
+                    Some(s) => segments.push(s),
+                    None => return,
+                }
+            }
+            let mut path = segments.join("/");
+            if rule.pack_id == "goframe"
+                && let Some(tagged) = struct_tag(&path, "path")
+            {
+                let methods = struct_tag(&path, "method").unwrap_or_default();
+                let handler = handler
+                    .as_deref()
+                    .map(|h| h.trim_end_matches("Req").to_owned());
+                let verbs: Vec<String> = methods.split(',').filter_map(http_verb).collect();
+                let line = self.call_line(at);
+                for method in if verbs.is_empty() {
+                    vec![default.to_owned()]
+                } else {
+                    verbs
+                } {
+                    out.routes.push(ExtractedRoute {
+                        pack_id: rule.pack_id.clone(),
+                        rule_id: rule.rule_id.clone(),
+                        method,
+                        path: tagged.clone(),
+                        handler: handler.clone(),
+                        owner: None,
+                        owner_scope: None,
+                        role: ContractRole::Producer,
+                        line,
+                    });
+                }
+                return;
+            }
+            let mut verbs: Vec<String> = m
+                .all("route.method")
+                .filter_map(|n| {
+                    http_verb(&self.literal(n).unwrap_or_else(|| self.text(n).to_owned()))
+                })
+                .collect();
+            // Go 1.22 and GoFrame patterns state the verb in the path: `"GET /users/{id}"`,
+            // `"POST:/users"`.
+            if let Some((verb, rest)) = path.split_once([' ', ':'])
+                && let Some(verb) = http_verb(verb)
+            {
+                verbs = vec![verb];
+                path = rest.trim().to_owned();
+            }
+            if path.contains([' ', '\n']) || path.contains("://") {
+                return;
+            }
+            path = clean_route_path(&rule.pack_id, &path);
+            if let Some(prefix) = m.first("route.prefix").and_then(|n| self.literal(n)) {
+                path = join_route_path(&prefix, &path);
+            }
+            if let Some(chain) = m.first("route.chain") {
+                for (verb, handler) in self.method_chain(chain) {
+                    routes.push((verb, path.clone(), handler));
+                }
+            }
+            if routes.is_empty() {
+                if verbs.is_empty() {
+                    verbs.push(default.to_owned());
+                }
+                for verb in verbs {
+                    routes.push((verb, path.clone(), handler.clone()));
+                }
+            }
+        }
+
+        let line = self.call_line(at);
+        for (method, mut path, handler) in routes {
+            if let Some(action) = &handler {
+                path = path.replace("[action]", &action.to_ascii_lowercase());
+            }
+            out.routes.push(ExtractedRoute {
+                pack_id: rule.pack_id.clone(),
+                rule_id: rule.rule_id.clone(),
+                method,
+                path: self.scoped_path(&rule.pack_id, at, &path, scopes),
+                handler,
+                owner: owner.clone(),
+                owner_scope: owner_scope.clone(),
+                role: spec.role.unwrap_or(ContractRole::Producer),
+                line,
+            });
+        }
+    }
+
+    fn emit_mount(
+        &self,
+        rule: &QueryRule,
+        m: &Bound<'t>,
+        scopes: &[ScopeRange<'_>],
+        out: &mut Collected,
+    ) {
+        let Some(at) = m
+            .first("mount.target")
+            .or_else(|| m.first("mount.module"))
+            .or_else(|| m.first("mount.prefix"))
+        else {
+            return;
+        };
+        let prefix = match m.first("mount.prefix") {
+            // A prefix that is not a constant is unknown, not empty: mounting without it would
+            // state a wrong path. A client base URL may be unknown; its paths still hold.
+            Some(node) => match self.literal(node) {
+                Some(p) => p,
+                None if rule.spec.emit == TsQueryEmitKind::Mount
+                    && rule.pack_id == "http-clients" =>
+                {
+                    String::new()
+                }
+                None => return,
+            },
+            None => String::new(),
+        };
+        let prefix = clean_route_path(&rule.pack_id, &prefix);
+        let prefix = self.scoped_path(&rule.pack_id, at, &prefix, scopes);
+        let (mut owner, mut owner_scope) = match m.first("mount.owner") {
+            Some(node) => self.owner(node),
+            None => (None, None),
+        };
+        let mut targets: Vec<(String, bool)> = Vec::new();
+        for node in m.all("mount.target") {
+            let text = self.text(node).trim();
+            // `users::router()` mounts what the function returns.
+            let name = text.split_once('(').map_or(text, |(head, _)| head).trim();
+            // Django REST Framework: `include(router.urls)` mounts `router`.
+            let name = name.strip_suffix(".urls").unwrap_or(name);
+            if name.len() <= MAX_NAME_LEN
+                && name
+                    .split(['.', ':'])
+                    .all(|s| s.is_empty() || is_plain_name(s))
+            {
+                targets.push((name.to_owned(), false));
+            }
+        }
+        for node in m.all("mount.module") {
+            targets.extend(self.literal(node).map(|module| (module, true)));
+        }
+        if m.first("mount.target").is_none() && m.first("mount.module").is_none() {
+            // `new Elysia({ prefix })` states the prefix of the router it creates, and
+            // `setGlobalPrefix` that of every router.
+            let target = if m.first("mount.owner").is_some() {
+                owner.take().or(owner_scope.take()).unwrap_or_default()
+            } else {
+                pano_contracts::escape::GLOBAL_MOUNT_TARGET.to_owned()
+            };
+            targets.push((target, false));
+        }
+        for (target, target_is_module) in targets {
+            out.mounts.push(RouterMount {
+                pack_id: rule.pack_id.clone(),
+                rule_id: rule.rule_id.clone(),
+                owner: owner.clone(),
+                owner_scope: owner_scope.clone(),
+                target,
+                target_is_module,
+                prefix: prefix.clone(),
+                line: self.call_line(at),
+            });
+        }
+    }
+
+    /// Name of a route handler. `'users#show'`, `'UserController@show'` and
+    /// `[UserController::class, 'show']` name the method; an inline function has no name.
+    fn handler_name(&self, node: Node<'t>) -> Option<String> {
+        let kind = node.kind();
+        if let Some(name) = lazy_import_name(self.text(node)) {
+            return Some(name);
+        }
+        if kind.contains("function")
+            || kind.contains("lambda")
+            || kind.contains("closure")
+            || kind == "func_literal"
+        {
+            return None;
+        }
+        let raw = self.literal(node).or_else(|| self.name(node))?;
+        let raw = raw.trim().trim_end_matches("::class");
+        if let Some(pair) = raw.strip_prefix('[').and_then(|r| r.strip_suffix(']')) {
+            let (class, method) = pair.split_once(',')?;
+            let class = class.trim().trim_end_matches("::class");
+            let method = method.trim().trim_matches(['\'', '"']);
+            return Some(format!(
+                "{}::{method}",
+                class.rsplit('\\').next().unwrap_or(class)
+            ));
+        }
+        // Rails `admin/users#show`, CodeIgniter `catalog/lookup/$1`.
+        let segments: Vec<&str> = raw
+            .split('/')
+            .filter(|s| !s.is_empty() && !s.starts_with('$'))
+            .collect();
+        let slashed = segments.join("::");
+        let raw = if raw.contains('/') && !raw.starts_with('<') {
+            slashed.as_str()
+        } else {
+            raw
+        };
+        let jsx = raw
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .trim_end_matches('/');
+        let name = jsx.split_whitespace().next().unwrap_or(jsx);
+        let name = name.replace(['#', '@'], "::");
+        // `views.UserView.as_view()` is served by the class.
+        let name = name
+            .split_once(".as_view")
+            .map_or(name.as_str(), |(class, _)| class)
+            .to_owned();
+        let name = name
+            .split_once('(')
+            .map_or(name.as_str(), |(head, _)| head)
+            .to_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// `get(list).post(create)` (axum) and `web::get().to(list)` (actix) as (verb, handler) pairs.
+    fn method_chain(&self, node: Node<'t>) -> Vec<(String, Option<String>)> {
+        let Some(callee) = node.child_by_field_name("function") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let name_node = match callee.child_by_field_name("value") {
+            Some(inner) => {
+                out = self.method_chain(inner);
+                callee.child_by_field_name("field").unwrap_or(callee)
+            }
+            None => callee,
+        };
+        let name = self
+            .text(name_node)
+            .rsplit("::")
+            .next()
+            .unwrap_or("")
+            .trim();
+        let argument = node
+            .child_by_field_name("arguments")
+            .and_then(|a| a.named_child(0))
+            .and_then(|a| self.handler_name(a));
+        if name == "to" {
+            if let Some(last) = out.last_mut() {
+                last.1 = argument;
+            }
+        } else if let Some(verb) = http_verb(name) {
+            out.push((verb, argument));
+        }
+        out
+    }
+
+    /// Verb of a `fetch` options argument, by the same rule as the text-based matcher.
+    fn options_method(&self, node: Node<'t>) -> String {
+        const DYNAMIC: &str = "ANY";
+        if node.kind() != "object" {
+            return DYNAMIC.to_owned();
+        }
+        let mut method = "GET".to_owned();
+        let mut walk = node.walk();
+        for field in node.named_children(&mut walk) {
+            match field.kind() {
+                "pair" => {
+                    let key = field.child_by_field_name("key").map(|k| self.text(k));
+                    if key.map(|k| unquote(k).unwrap_or(k)) == Some("method") {
+                        method = field
+                            .child_by_field_name("value")
+                            .and_then(|v| self.literal(v))
+                            .and_then(|v| http_verb(&v))
+                            .unwrap_or_else(|| DYNAMIC.to_owned());
+                    }
+                }
+                "spread_element" => method = DYNAMIC.to_owned(),
+                "shorthand_property_identifier" if self.text(field) == "method" => {
+                    method = DYNAMIC.to_owned();
+                }
+                _ => {}
+            }
+        }
+        method
+    }
+}
+
+/// Packs where a nested path that starts with `/` is the full path, not a child segment.
+const ABSOLUTE_CHILD_PATHS: &[&str] = &["aspnet", "react-router", "vue-router"];
+
+/// Router path in the form that `normalize_http_path` reads: no regular-expression anchors or
+/// groups (Django `re_path`), no CodeIgniter wildcards, no optional marks inside braces.
+fn clean_route_path(pack_id: &str, raw: &str) -> String {
+    let mut path = raw.replace("?}", "}");
+    if path.starts_with('^') || path.ends_with('$') || path.contains("(?P<") {
+        let body = path.trim_start_matches('^').trim_end_matches('$');
+        let mut out = String::new();
+        let mut rest = body;
+        while let Some(open) = rest.find('(') {
+            out.push_str(&rest[..open]);
+            let mut depth = 0usize;
+            let end = rest[open..]
+                .char_indices()
+                .find(|(_, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .map_or(rest.len(), |(i, _)| open + i + 1);
+            let group = &rest[open..end];
+            let name = group
+                .strip_prefix("(?P<")
+                .and_then(|g| g.split_once('>'))
+                .map_or("arg", |(name, _)| name);
+            out.push_str(&format!("{{{name}}}"));
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        path = out.replace('\\', "").replace("/?", "/");
+    }
+    for wildcard in [
+        "(:num)",
+        "(:any)",
+        "(:segment)",
+        "(:alphanum)",
+        "(:alpha)",
+        "(:hash)",
+    ] {
+        path = path.replace(wildcard, "{arg}");
+    }
+    if matches!(pack_id, "tanstack-router" | "expo") {
+        // `_auth` and `(tabs)` group routes without a URL segment.
+        let hidden = |s: &&str| s.starts_with('_') || (s.starts_with('(') && s.ends_with(')'));
+        let kept: Vec<&str> = path.split('/').filter(|s| !hidden(s)).collect();
+        let joined = kept.join("/");
+        path = if joined.is_empty() {
+            "/".to_owned()
+        } else {
+            joined
+        };
+    }
+    path
+}
+
+/// Value of `key:"..."` in a Go struct tag.
+fn struct_tag(tag: &str, key: &str) -> Option<String> {
+    let at = tag
+        .match_indices(key)
+        .find(|(i, _)| *i == 0 || tag[..*i].ends_with([' ', '`']))?
+        .0;
+    let value = tag[at + key.len()..].strip_prefix(":\"")?;
+    value.split('"').next().map(str::to_owned)
+}
+
+/// Component named by a lazy import: `() => import('./views/User.vue')`,
+/// `() => import('./user').then(m => m.UserPage)`.
+fn lazy_import_name(text: &str) -> Option<String> {
+    let (_, after) = text.split_once("import(")?;
+    if let Some((_, then)) = after.split_once(".then(")
+        && let Some((_, name)) = then.rsplit_once('.')
+    {
+        let name = name.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '_');
+        return is_plain_name(name).then(|| name.to_owned());
+    }
+    let path = after
+        .trim_start()
+        .get(1..)?
+        .split(['"', '\'', '`'])
+        .next()?;
+    let file = path.rsplit('/').next()?;
+    let stem = file.split('.').next()?;
+    is_plain_name(stem).then(|| stem.to_owned())
+}
+
+/// REST actions of a resource route: names (Rails and Laravel), verb, path suffix.
+const RESOURCE_ACTIONS: &[(&[&str], &str, &str)] = &[
+    (&["index", "list"], "GET", ""),
+    (&["create", "store"], "POST", ""),
+    (&["show", "retrieve"], "GET", "/:id"),
+    (&["update"], "PUT", "/:id"),
+    (&["update", "partial_update"], "PATCH", "/:id"),
+    (&["destroy"], "DELETE", "/:id"),
+];
+
+/// HTTP verb in a method name of any framework: `get`, `MapGet`, `HttpGet`, `GetMapping`,
+/// `HandleFunc`, `http.MethodGet`, `.GET`, `all`.
+fn http_verb(raw: &str) -> Option<String> {
+    let last = raw.trim().rsplit(['.', ':']).next()?.trim();
+    let lower = last.to_ascii_lowercase();
+    let core = lower
+        .strip_prefix("map")
+        .or_else(|| lower.strip_prefix("http"))
+        .or_else(|| lower.strip_prefix("method"))
+        .or_else(|| lower.strip_suffix("mapping"))
+        .or_else(|| lower.strip_suffix("json"))
+        .unwrap_or(&lower);
+    let verb = match core {
+        "get" | "post" | "put" | "patch" | "delete" | "head" | "options" => {
+            core.to_ascii_uppercase()
+        }
+        "del" | "destroy" => "DELETE".to_owned(),
+        "all" | "any" | "handle" | "handlefunc" | "request" => "ANY".to_owned(),
+        _ => return None,
+    };
+    Some(verb)
+}
+
+/// Client names that need no declaration in the file.
+fn is_client_library(name: &str) -> bool {
+    matches!(
+        name,
+        "axios"
+            | "ky"
+            | "got"
+            | "superagent"
+            | "needle"
+            | "$http"
+            | "$axios"
+            | "this.http"
+            | "this.$http"
+            | "this.$axios"
+            | "this.httpClient"
+            | "requests"
+            | "httpx"
+            | "http"
+    )
+}
+
+/// A path, an absolute URL, or a template that starts with a base URL variable.
+fn is_http_target(url: &str) -> bool {
+    pano_contracts::is_plausible_http_route_path(url)
+}
+
+fn is_plain_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+}
+
+/// Content of a quoted string in any supported language, or `None` when `text` is not one.
+fn unquote(text: &str) -> Option<&str> {
+    let body = text.trim_start_matches(['r', 'R', 'b', 'B', 'f', 'F', 'u', 'U', '@', '$']);
+    let hashes = body.len() - body.trim_start_matches('#').len();
+    let body = body.get(hashes..body.len().checked_sub(hashes)?)?;
+    for quote in ["\"\"\"", "'''", "\"", "'", "`"] {
+        if body.len() >= 2 * quote.len()
+            && let Some(inner) = body.strip_prefix(quote).and_then(|b| b.strip_suffix(quote))
+        {
+            return Some(inner);
+        }
+    }
+    None
+}
+
+/// Value of `name = "..."` (or `:=`, with or without a type) in `source`, when every such
+/// assignment gives the same string.
+pub(crate) fn string_constant(source: &str, name: &str) -> Option<String> {
+    if !is_plain_name(name) || name.contains('.') {
+        return None;
+    }
+    let mut value: Option<&str> = None;
+    for (at, _) in source.match_indices(name) {
+        let before = source[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.')) {
+            continue;
+        }
+        let rest = source[at + name.len()..].lines().next().unwrap_or("");
+        if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_' || c == '(' || c == '.') {
+            continue;
+        }
+        let Some((ty, rhs)) = rest.split_once('=') else {
+            continue;
+        };
+        // Only a type annotation may stand between the name and `=`.
+        let ty = ty
+            .trim()
+            .trim_end_matches(':')
+            .trim_start_matches(':')
+            .trim();
+        if rhs.starts_with(['=', '>', '~'])
+            || !ty
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '&' | '\'' | ' ' | '.'))
+        {
+            continue;
+        }
+        let rhs = rhs.trim();
+        let quote = rhs
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\'' | '`'))?;
+        let literal = rhs[1..].split(quote).next()?;
+        if value.is_some_and(|v| v != literal) {
+            return None;
+        }
+        value = Some(literal);
+    }
+    value.filter(|v| !v.is_empty()).map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbs_of_every_framework_style() {
+        for (raw, want) in [
+            ("get", "GET"),
+            ("MapPost", "POST"),
+            ("HttpPut", "PUT"),
+            ("GetMapping", "GET"),
+            ("http.MethodPatch", "PATCH"),
+            (".DELETE", "DELETE"),
+            ("HandleFunc", "ANY"),
+            ("del", "DELETE"),
+        ] {
+            assert_eq!(http_verb(raw).as_deref(), Some(want), "{raw}");
+        }
+        assert_eq!(http_verb("use"), None);
+        assert_eq!(http_verb("getUser"), None);
+    }
+
+    #[test]
+    fn quoted_strings_of_every_language() {
+        for (raw, want) in [
+            ("\"a\"", "a"),
+            ("'a'", "a"),
+            ("`a`", "a"),
+            ("r'^x$'", "^x$"),
+            ("r#\"a\"#", "a"),
+            ("\"\"\"a\"\"\"", "a"),
+            ("@\"a\"", "a"),
+        ] {
+            assert_eq!(unquote(raw), Some(want), "{raw}");
+        }
+        assert_eq!(unquote("name"), None);
+        assert_eq!(unquote("\""), None);
+    }
+
+    #[test]
+    fn string_constants_need_one_value() {
+        let src = "const TOPIC: &str = \"a\";\nlet other = 1;\nif TOPIC == \"b\" {}\n";
+        assert_eq!(string_constant(src, "TOPIC").as_deref(), Some("a"));
+        assert_eq!(string_constant("x = 'a'\nx = 'b'\n", "x"), None);
+        assert_eq!(
+            string_constant("t := \"orders\"", "t").as_deref(),
+            Some("orders")
+        );
+        assert_eq!(string_constant("topic = make()", "topic"), None);
+    }
+}

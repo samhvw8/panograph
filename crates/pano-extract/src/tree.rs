@@ -253,6 +253,11 @@ impl Tree {
         TreeCursor { c: self.tree.walk(), map: self.map.as_deref() }
     }
 
+    /// The wrapped tree and, for a UTF-16 tree, the table to UTF-8 offsets.
+    pub(crate) fn raw(&self) -> (&ts::Tree, Option<&Utf16Map>) {
+        (&self.tree, self.map.as_deref())
+    }
+
     /// Whether this tree was parsed as UTF-16 (its UTF-8 tree had an error, or
     /// its language parses UTF-16 only).
     pub fn is_utf16(&self) -> bool {
@@ -264,8 +269,13 @@ impl Tree {
 /// with an error defers (`DEFER_ERRORS`) or is parsed again as UTF-16, by
 /// `language`'s policy. A language on `All` whose first parse is UTF-16 only
 /// is parsed once, as UTF-16, whatever its text holds.
+///
+/// The finished tree is shown to the framework queries of the running extraction
+/// (`ts_query::observe`) before the walker reads it.
 pub fn parse(parser: &mut Parser, source: &str, language: &str) -> Result<Tree, String> {
-    parse_with(parser, source, policy_for(language), first_parse_for(language), None)
+    let tree = parse_with(parser, source, policy_for(language), first_parse_for(language), None)?;
+    crate::ts_query::observe(&tree, source, language);
+    Ok(tree)
 }
 
 /// The UTF-8 tree whatever it holds: `parse_budget::parse` and nothing else

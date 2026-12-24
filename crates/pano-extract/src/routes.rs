@@ -10,7 +10,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use pano_core::{EdgeFlags, EdgeKind, NodeKind, Span};
+use pano_contracts::{
+    ContractRole, ExtractedRoute, FileFacts, HttpClientCall, SynthesizedCallHint, TopicEvent,
+    di_contract_key,
+};
+use pano_core::{ContractKind, EdgeFlags, EdgeKind, FileId, NodeKind, Span};
 use regex::Regex;
 
 use crate::{ExtractedNode, ExtractedRef, ids};
@@ -74,6 +78,275 @@ static RE_PY_FIRST_IDENT_ARG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:(?:path|rule)\s*=\s*)?([A-Za-z_][A-Za-z0-9_.]*)\s*(?:,|\)|$)")
         .expect("valid Python ident route arg regex")
 });
+
+/// Repository files that declare routes in their own line format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteFileKind {
+    /// Play `conf/routes` and `conf/*.routes`.
+    Play,
+    /// Drupal `*.routing.yml`.
+    Drupal,
+    /// Angular `*.component.html` template.
+    AngularTemplate,
+}
+
+impl RouteFileKind {
+    pub(crate) fn of_path(rel_path: &str) -> Option<Self> {
+        let (dir, name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+        // The incremental walk asks about the bare file name first and the full path later, so a
+        // name without a directory must pass.
+        let in_conf = dir.is_empty() || dir == "conf" || dir.ends_with("/conf");
+        if in_conf && (name == "routes" || name.ends_with(".routes")) {
+            Some(Self::Play)
+        } else if name.ends_with(".routing.yml") {
+            Some(Self::Drupal)
+        } else if name.ends_with(".component.html") {
+            Some(Self::AngularTemplate)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn language(self) -> &'static str {
+        match self {
+            Self::Play => "play-routes",
+            Self::Drupal => "yaml",
+            Self::AngularTemplate => "html",
+        }
+    }
+}
+
+static RE_PLAY_ROUTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/\S*)\s+@?([A-Za-z_][A-Za-z0-9_.]*)")
+        .expect("valid Play route regex")
+});
+static RE_EVENT_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:\s@|\sv-on:|\son:|\son|\s\()([a-z][A-Za-z0-9_.:-]*)\)?\s*=\s*(?:"([^"]+)"|'([^']+)'|\{([^{}]+)\})"#)
+        .expect("valid template event regex")
+});
+static RE_HANDLER_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\(?[^()=]*\)?\s*=>\s*)?(?:this\.)?([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\(|$)")
+        .expect("valid template handler regex")
+});
+static RE_CUSTOM_ELEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"<([a-z][a-z0-9]*(?:-[a-z0-9]+)+)[\s/>]").expect("valid custom element regex")
+});
+static RE_ROUTER_LINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\[?routerLink\]?\s*=\s*"(?:\[?')?(/[^"',\]]*)"#).expect("valid routerLink regex")
+});
+static RE_INLINE_TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\btemplate\s*:\s*(?:`([^`]*)`|'([^'\n]*)'|"([^"\n]*)")"#)
+        .expect("valid inline template regex")
+});
+static RE_RAZOR_PAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^\s*@page(?:\s+"([^"]*)")?\s*$"#).expect("valid razor page regex")
+});
+
+fn route_fact(pack_id: &str, method: &str, path: &str, handler: Option<String>, line: u32) -> ExtractedRoute {
+    ExtractedRoute {
+        pack_id: pack_id.to_owned(),
+        rule_id: format!("{pack_id}-route-lines"),
+        method: method.to_owned(),
+        path: path.to_owned(),
+        handler,
+        owner: None,
+        owner_scope: None,
+        role: ContractRole::Producer,
+        line,
+    }
+}
+
+fn line_number(index: usize) -> u32 {
+    u32::try_from(index + 1).unwrap_or(u32::MAX)
+}
+
+/// Facts of a file that is all routes (or all template).
+pub(crate) fn extract_route_file_facts(rel_path: &str, content: &str, kind: RouteFileKind) -> FileFacts {
+    let mut facts = FileFacts::new(FileId::INVALID, rel_path, kind.language());
+    match kind {
+        RouteFileKind::Play => {
+            for (i, line) in content.lines().enumerate() {
+                if let Some(c) = RE_PLAY_ROUTE.captures(line.trim()) {
+                    facts.routes.push(route_fact("play", &c[1], &c[2], Some(c[3].to_owned()), line_number(i)));
+                }
+            }
+        }
+        RouteFileKind::Drupal => drupal_routes(content, &mut facts),
+        RouteFileKind::AngularTemplate => angular_template_facts(content, 0, None, &mut facts),
+    }
+    facts
+}
+
+/// `name:` blocks with an indented `path:`, `methods:` and `_controller:` / `_form:`.
+fn drupal_routes(content: &str, facts: &mut FileFacts) {
+    struct Block {
+        path: Option<(String, u32)>,
+        methods: Vec<String>,
+        handler: Option<String>,
+    }
+    let flush = |block: &mut Block, facts: &mut FileFacts| {
+        if let Some((path, line)) = block.path.take() {
+            let methods = std::mem::take(&mut block.methods);
+            let any = ["ANY".to_owned()];
+            for method in if methods.is_empty() { &any[..] } else { &methods[..] } {
+                facts.routes.push(route_fact("drupal", method, &path, block.handler.clone(), line));
+            }
+        }
+        block.handler = None;
+        block.methods.clear();
+    };
+    let mut block = Block { path: None, methods: Vec::new(), handler: None };
+    for (i, line) in content.lines().enumerate() {
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            flush(&mut block, facts);
+            continue;
+        }
+        let Some((key, value)) = line.trim().split_once(':') else {
+            continue;
+        };
+        let value = value.trim().trim_matches(['\'', '"']);
+        match key.trim() {
+            "path" if value.starts_with('/') => block.path = Some((value.to_owned(), line_number(i))),
+            "methods" => {
+                block.methods = value
+                    .trim_matches(['[', ']'])
+                    .split([',', '|'])
+                    .map(|m| m.trim().trim_matches(['\'', '"']).to_ascii_uppercase())
+                    .filter(|m| !m.is_empty())
+                    .collect();
+            }
+            "_controller" | "_form" => {
+                block.handler = value.rsplit('\\').next().map(str::to_owned);
+            }
+            _ => {}
+        }
+    }
+    flush(&mut block, facts);
+}
+
+/// Component elements, `routerLink` targets and event handlers of an Angular template.
+fn angular_template_facts(template: &str, line_offset: u32, component: Option<&str>, facts: &mut FileFacts) {
+    for (i, line) in template.lines().enumerate() {
+        let line_no = line_offset + line_number(i);
+        for c in RE_CUSTOM_ELEMENT.captures_iter(line) {
+            if matches!(&c[1], "router-outlet" | "ng-container" | "ng-content" | "ng-template") {
+                continue;
+            }
+            facts.topic_events.push(TopicEvent {
+                pack_id: "angular".to_owned(),
+                rule_id: "angular-template-components".to_owned(),
+                contract_kind: ContractKind::OpenApi,
+                key: di_contract_key(&format!("component:{}", &c[1])),
+                role: ContractRole::Consumer,
+                symbol: component.map(str::to_owned),
+                line: line_no,
+            });
+        }
+        for c in RE_ROUTER_LINK.captures_iter(line) {
+            facts.client_calls.push(navigation("angular", &c[1], component, line_no));
+        }
+        push_event_handlers("angular", line, line_no, facts);
+    }
+}
+
+fn navigation(pack_id: &str, url: &str, symbol: Option<&str>, line: u32) -> HttpClientCall {
+    HttpClientCall {
+        pack_id: pack_id.to_owned(),
+        rule_id: format!("{pack_id}-template-links"),
+        method: "GET".to_owned(),
+        url: url.to_owned(),
+        receiver: None,
+        confirmed: true,
+        enclosing_symbol: symbol.map(str::to_owned),
+        line,
+    }
+}
+
+/// `@click="save"`, `on:click={save}`, `(click)="save()"`: a reference from the component to
+/// the handler that the event names.
+fn push_event_handlers(pack_id: &str, line: &str, line_no: u32, facts: &mut FileFacts) {
+    for c in RE_EVENT_ATTR.captures_iter(line) {
+        let value = c.get(2).or_else(|| c.get(3)).or_else(|| c.get(4)).map_or("", |m| m.as_str());
+        if let Some(name) = RE_HANDLER_NAME.captures(value.trim()) {
+            facts.call_hints.push(SynthesizedCallHint {
+                pack_id: pack_id.to_owned(),
+                rule_id: format!("{pack_id}-template-handlers"),
+                from: None,
+                to: name[1].to_owned(),
+                label: "handler".to_owned(),
+                line: line_no,
+            });
+        }
+    }
+}
+
+/// Facts that live in markup rather than in a parsed script: template event handlers, Razor
+/// `@page` directives and inline Angular templates.
+pub(crate) fn append_file_route_facts(rel_path: &str, language: &str, content: &str, facts: &mut FileFacts) {
+    match language {
+        "vue" | "svelte" | "astro" | "razor" => {
+            let pack_id = if language == "razor" { "razor" } else { language };
+            let mut in_script = false;
+            for (i, line) in content.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if language == "razor" {
+                    if let Some(c) = RE_RAZOR_PAGE.captures(line) {
+                        let path = c.get(1).map(|m| m.as_str().to_owned()).filter(|p| !p.is_empty());
+                        if let Some(path) = path.or_else(|| razor_page_path(rel_path)) {
+                            let component = rel_path
+                                .rsplit('/')
+                                .next()
+                                .and_then(|n| n.split('.').next())
+                                .map(str::to_owned);
+                            facts.routes.push(route_fact(pack_id, "GET", &path, component, line_number(i)));
+                        }
+                    }
+                }
+                if trimmed.starts_with("<script") || trimmed.starts_with("<style") {
+                    in_script = !line.contains("</");
+                    continue;
+                }
+                if trimmed.starts_with("</script") || trimmed.starts_with("</style") {
+                    in_script = false;
+                    continue;
+                }
+                if !in_script && line.contains('=') {
+                    push_event_handlers(pack_id, line, line_number(i), facts);
+                }
+            }
+        }
+        "typescript" | "javascript" if content.contains("@Component") => {
+            for c in RE_INLINE_TEMPLATE.captures_iter(content) {
+                let Some(body) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)) else {
+                    continue;
+                };
+                let component = facts
+                    .attrs
+                    .iter()
+                    .filter(|a| a.name == "Component" && a.line <= line_at_offset(content, body.start()))
+                    .max_by_key(|a| a.line)
+                    .and_then(|a| a.target_symbol.clone());
+                let offset = line_at_offset(content, body.start()).saturating_sub(1);
+                angular_template_facts(body.as_str(), offset, component.as_deref(), facts);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Route of a Razor Page whose `@page` names none: its path under `Pages/`.
+fn razor_page_path(rel_path: &str) -> Option<String> {
+    let tail = match rel_path.split_once("/Pages/") {
+        Some((_, tail)) => tail,
+        None => rel_path.strip_prefix("Pages/")?,
+    };
+    let stem = tail.strip_suffix(".cshtml")?;
+    let stem = stem.strip_suffix("Index").unwrap_or(stem).trim_end_matches('/');
+    Some(format!("/{stem}"))
+}
 
 /// Append single-file framework `NodeKind::Route` nodes and `Calls` references to `nodes`/`refs`.
 pub(crate) fn append_framework_routes(
