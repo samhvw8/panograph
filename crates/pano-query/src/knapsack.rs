@@ -354,6 +354,12 @@ pub fn pack_find_result(
         };
         tier1_buf.push_str(src_header);
 
+        let total_spine = spine_order.len();
+        let single_body_cap = if total_spine >= 3 {
+            (effective_t1_budget * 40 / 100).max(1600)
+        } else {
+            effective_t1_budget
+        };
         for (idx, (detail, callsites)) in spine_order.into_iter().enumerate() {
             // Session `@seen` dedup: compress unchanged already-emitted bodies into 1-line pointer!
             if let Some(ref sess) = seen {
@@ -375,13 +381,19 @@ pub fn pack_find_result(
                 }
             }
 
-            let (rendered_body, was_sliced) = render_symbol_body(
+            let (mut rendered_body, mut was_sliced) = render_symbol_body(
                 engine,
                 &detail,
                 &callsites,
                 &legend,
                 opts,
             );
+            // Prevent one oversized container/class (e.g. a 5,000-line app class) from
+            // monopolizing all of Tier 1 and starving the remaining matched targets.
+            if rendered_body.len() > single_body_cap {
+                rendered_body = clamp_body_preserving_header(&rendered_body, single_body_cap);
+                was_sliced = true;
+            }
 
             // Invariant: NEVER drop the primary (idx == 0) target body!
             // If primary body alone exceeds effective_t1_budget, slice it tightly to fit.
@@ -448,11 +460,12 @@ pub fn pack_find_result(
             .collect();
         let nb_nids: HashSet<NodeId> = result.neighbors.iter().map(|n| n.nid).collect();
         let mut per_file_lists: Vec<Vec<NodeDetail>> = Vec::with_capacity(seen_files.len());
+        let per_file_defs_cap = if seen_files.len() <= 2 { 48 } else { 28 };
         for fid in seen_files {
             // Rank definitions in each matched file: types/traits/aliases first, then
-            // functions/methods (query-matching then centrality), and also preserve top
-            // struct/class fields (up to 4) so key fields like `pool` aren't starved by methods.
-            let mut defs: Vec<(u8, u8, usize, u32, NodeId)> = Vec::new();
+            // functions/methods (query-matching, exported, then centrality), and also preserve
+            // top struct/class fields (up to 6) so key fields aren't starved by methods.
+            let mut defs: Vec<(u8, u8, u8, usize, u32, NodeId)> = Vec::new();
             let mut fields: Vec<(u8, usize, u32, NodeId)> = Vec::new();
             for nid in engine.nodes_in_file_fast(fid, 400) {
                 if outlined_nids.contains(&nid) || nb_nids.contains(&nid) {
@@ -473,9 +486,13 @@ pub fn pack_find_result(
                     continue;
                 }
                 let name_matches_q = !query_words.is_empty()
-                    && crate::engine::split_identifier_words_ordered(&rec.name)
+                    && crate::rank_signals::split_identifier_words_ordered(&rec.name)
                         .iter()
                         .any(|w| query_words.contains(&crate::rank_signals::light_stem(w)));
+                let not_exported = u8::from(
+                    (rec.flags & pano_storage::cg_format::NODE_FLAG_EXPORTED) == 0
+                        && !rec.name.chars().next().is_some_and(|c| c.is_ascii_uppercase()),
+                );
                 let in_deg = engine.reverse_neighbors(nid).len();
                 match rec.kind {
                     pano_core::NodeKind::Class
@@ -485,13 +502,32 @@ pub fn pack_find_result(
                     | pano_core::NodeKind::Protocol
                     | pano_core::NodeKind::TypeAlias
                     | pano_core::NodeKind::Enum => {
-                        defs.push((0u8, u8::from(!name_matches_q), usize::MAX - in_deg, rec.start_line, nid));
+                        defs.push((
+                            0u8,
+                            u8::from(!name_matches_q),
+                            not_exported,
+                            usize::MAX - in_deg,
+                            rec.start_line,
+                            nid,
+                        ));
                     }
                     pano_core::NodeKind::Function | pano_core::NodeKind::Method => {
-                        defs.push((1u8, u8::from(!name_matches_q), usize::MAX - in_deg, rec.start_line, nid));
+                        defs.push((
+                            1u8,
+                            u8::from(!name_matches_q),
+                            not_exported,
+                            usize::MAX - in_deg,
+                            rec.start_line,
+                            nid,
+                        ));
                     }
                     _ => {
-                        fields.push((u8::from(!name_matches_q), usize::MAX - in_deg, rec.start_line, nid));
+                        fields.push((
+                            u8::from(!name_matches_q),
+                            usize::MAX - in_deg,
+                            rec.start_line,
+                            nid,
+                        ));
                     }
                 }
             }
@@ -506,7 +542,7 @@ pub fn pack_find_result(
                     }
                 }
             };
-            for (_, _, _, _, nid) in defs.iter().take(28) {
+            for (_, _, _, _, _, nid) in defs.iter().take(per_file_defs_cap) {
                 push_nid(*nid, &mut list);
             }
             for (_, _, _, nid) in fields.iter().take(6) {
@@ -550,9 +586,16 @@ pub fn pack_find_result(
             }
         };
         let mut added = 0usize;
+        // Reserve at least 50% of Tier-2 budget for matched-file outlines when present so
+        // 1-hop neighbors never crowd out sibling public APIs (`Context::JSON`, `HTTPBearer`).
+        let neighbor_budget = if file_outline_items.is_empty() {
+            effective_t2_budget
+        } else {
+            effective_t2_budget / 2
+        };
         for nb in &result.neighbors {
             let line = render_neighbor_line(engine.repo_root(), nb, &legend, opts);
-            if section.len() + line.len() <= effective_t2_budget {
+            if section.len() + line.len() <= neighbor_budget {
                 section.push_str(&line);
                 added += 1;
             } else {
@@ -658,6 +701,9 @@ fn render_header_and_paths(
                 epoch
             ));
             out.push_str(&legend.render_header());
+            if !result.missing_symbols.is_empty() {
+                out.push_str(&format!("MISSING: {}\n", result.missing_symbols.join(", ")));
+            }
         }
         WireFormat::Raw => {
             out.push_str(&format!(
@@ -667,6 +713,12 @@ fn render_header_and_paths(
                 unique_files.len(),
                 epoch
             ));
+            if !result.missing_symbols.is_empty() {
+                out.push_str(&format!(
+                    "**Missing symbols:** {}\n\n",
+                    result.missing_symbols.join(", ")
+                ));
+            }
         }
         WireFormat::Tty => {
             if opts.tty.color {
@@ -687,6 +739,9 @@ fn render_header_and_paths(
                     ms,
                     epoch
                 ));
+            }
+            if !result.missing_symbols.is_empty() {
+                out.push_str(&format!("MISSING: {}\n", result.missing_symbols.join(", ")));
             }
         }
     }
@@ -796,6 +851,23 @@ fn format_flow_path(
     legend: &PathLegend,
     opts: &KnapsackOptions,
 ) -> String {
+    // Concise dynamic-dispatch link format for 1-hop synthesized links (e.g.
+    // `Page -> InboxContainer   [dynamic: renders <InboxContainer> @file:line]`).
+    if fp.hops.len() == 1 {
+        let hop = &fp.hops[0];
+        if let Some(ref dyn_lbl) = hop.dynamic_label {
+            let reg = hop
+                .registered_at
+                .as_deref()
+                .map(|r| format!(" @{r}"))
+                .unwrap_or_default();
+            return format!(
+                "  {} -> {}   [dynamic: {dyn_lbl}{reg}]\n",
+                hop.from_name, hop.to_name
+            );
+        }
+    }
+
     let mut out = String::new();
     for (idx, hop) in fp.hops.iter().enumerate() {
         if idx == 0 {
@@ -806,9 +878,18 @@ fn format_flow_path(
             ));
         }
         let mut tags = Vec::new();
-        tags.push(hop.edge_kind.as_str().to_string());
-        if let Some(ref via) = hop.via {
-            tags.push(format!("via:{via}"));
+        if let Some(ref dyn_lbl) = hop.dynamic_label {
+            let reg = hop
+                .registered_at
+                .as_deref()
+                .map(|r| format!(" @{r}"))
+                .unwrap_or_default();
+            tags.push(format!("dynamic: {dyn_lbl}{reg}"));
+        } else {
+            tags.push(hop.edge_kind.as_str().to_string());
+            if let Some(ref via) = hop.via {
+                tags.push(format!("via:{via}"));
+            }
         }
         if let Some(ref when_g) = hop.when_guard {
             tags.push(format!("when:{when_g}"));

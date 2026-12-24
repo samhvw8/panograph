@@ -2284,6 +2284,15 @@ impl<'t> Walker<'t> {
         let mut callee_name = String::new();
 
         if let Some(func) = func {
+            // Dynamic ES `import('./mod')` expression: record module dependency as an `imports`
+            // ref on the file node so resolvers connect dynamically imported routes & test suites.
+            if func.kind() == "import" {
+                if let Some(spec) = self.first_string_arg_specifier(node) {
+                    let file_row = self.stack.first().map(|s| s.row).unwrap_or(0);
+                    self.push_ref(file_row, &spec, edge_kind_index("imports").unwrap(), node);
+                }
+                return;
+            }
             if func.kind() == "member_expression" {
                 let property = func
                     .child_by_field_name("property")
@@ -2395,7 +2404,49 @@ impl<'t> Walker<'t> {
         }
 
         if !callee_name.is_empty() {
+            // Test-runner module mocks (`vi.mock('./x')`, `jest.mock('./x')`, `vi.importActual('./x')`)
+            // also establish a module-level import dependency on the mocked specifier.
+            if matches!(
+                callee_name.as_str(),
+                "vi.mock"
+                    | "vi.doMock"
+                    | "vi.importActual"
+                    | "vi.importMock"
+                    | "jest.mock"
+                    | "jest.doMock"
+                    | "jest.requireActual"
+                    | "jest.requireMock"
+            ) {
+                if let Some(spec) = self.first_string_arg_specifier(node) {
+                    let file_row = self.stack.first().map(|s| s.row).unwrap_or(0);
+                    self.push_ref(file_row, &spec, edge_kind_index("imports").unwrap(), node);
+                }
+            }
             self.push_call_ref(&callee_name.clone(), at);
+        }
+    }
+
+    /// Extract the unquoted first string-literal argument of a call expression (e.g.
+    /// `import('./+server')` or `vi.mock('$lib/server/hmac', ...)`), skipping template strings
+    /// with dynamic interpolation (`${...}`).
+    fn first_string_arg_specifier(&self, call: Node<'t>) -> Option<String> {
+        let args = call.child_by_field_name("arguments")?;
+        let first = args.named_child(0)?;
+        if !matches!(first.kind(), "string" | "template_string") {
+            return None;
+        }
+        let raw = self.text(first);
+        if raw.contains("${") {
+            return None;
+        }
+        let trimmed = raw
+            .trim()
+            .trim_matches(|c| matches!(c, '\'' | '"' | '`'))
+            .trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
         }
     }
 

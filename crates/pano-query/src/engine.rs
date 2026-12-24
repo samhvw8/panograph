@@ -35,7 +35,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::hygiene::{DeadCodeReport, UnreachableFilesReport, analyze_dead_code, find_unreachable_files};
 use crate::observed::{AffectedTest, TestEvidence, tia_for_symbols};
-use crate::rank_signals::{PathMatch, PathTerms, fts_or_query, is_module_head, light_stem};
+use crate::rank_signals::{
+    PathMatch, PathTerms, fts_or_query, is_identifier_shaped_token, is_module_head, light_stem,
+    split_identifier_words_ordered,
+};
 use crate::selector::{
     ContractFilterToken, ContractStatusFilter, MAX_TRAVERSAL_DEPTH, ObservedSourceFilter,
     Predicate, SelectorExpr, TraversalDir, parse_selector, parse_selector_lenient,
@@ -197,6 +200,10 @@ pub struct FlowHop {
     pub cross_tier: bool,
     pub dynamic: bool,
     pub synthesized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_at: Option<String>,
 }
 
 /// Complete guarded flow path from a source symbol to a target symbol.
@@ -463,6 +470,8 @@ pub struct FindResult {
     pub contracts: Vec<ContractGroup>,
     pub affected_tests: Vec<AffectedTest>,
     pub dynamic_boundaries: Vec<DynamicBoundary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_symbols: Vec<String>,
     pub warnings: Vec<String>,
     pub elapsed_us: u64,
 }
@@ -1304,6 +1313,23 @@ impl QueryEngine {
     #[must_use]
     pub fn get_file(&self, fid: FileId) -> Option<&FileEntry> {
         self.files.get(&fid)
+    }
+
+    #[must_use]
+    pub fn file_entry(&self, fid: FileId) -> Option<&FileEntry> {
+        self.files.get(&fid)
+    }
+
+    #[must_use]
+    pub fn file_node_id(&self, fid: FileId) -> Option<NodeId> {
+        for nid in self.nodes_in_file_fast(fid, 8) {
+            if let Some(rec) = self.get_node(nid) {
+                if rec.kind == NodeKind::File {
+                    return Some(nid);
+                }
+            }
+        }
+        None
     }
 
     #[must_use]
@@ -2529,15 +2555,31 @@ impl QueryEngine {
     fn find_enclosing_node(&self, fid: FileId, line: u32) -> Option<NodeRecord> {
         if let EngineBackend::Legacy(leg) = &self.backend {
             let fe = self.files.get(&fid)?;
-            let row = leg.store.enclosing_node(&fe.path, line).ok().flatten()?;
-            let node = self.legacy_convert(row);
-            let nid = node.rec.nid;
-            let rec = node.rec.clone();
-            Self::legacy_cache(leg).nodes.insert(nid, Some(node));
-            return Some(rec);
+            if let Some(row) = leg.store.enclosing_node(&fe.path, line).ok().flatten() {
+                let node = self.legacy_convert(row);
+                let nid = node.rec.nid;
+                let rec = node.rec.clone();
+                Self::legacy_cache(leg).nodes.insert(nid, Some(node));
+                return Some(rec);
+            }
+            // Doc-comment lookahead: when a literal match falls on a comment immediately
+            // above a symbol declaration, attach it to that following symbol.
+            for delta in 1..=4u32 {
+                if let Some(row) = leg.store.enclosing_node(&fe.path, line + delta).ok().flatten() {
+                    let node = self.legacy_convert(row);
+                    if node.rec.kind != NodeKind::File {
+                        let nid = node.rec.nid;
+                        let rec = node.rec.clone();
+                        Self::legacy_cache(leg).nodes.insert(nid, Some(node));
+                        return Some(rec);
+                    }
+                }
+            }
+            return None;
         }
         let mut best: Option<NodeRecord> = None;
-        for nid in self.all_live_node_ids() {
+        let mut nearest_after: Option<NodeRecord> = None;
+        for nid in self.nodes_in_file_fast(fid, 400) {
             let Some(rec) = self.get_node(nid) else {
                 continue;
             };
@@ -2553,9 +2595,17 @@ impl QueryEngine {
                 if replace {
                     best = Some(rec);
                 }
+            } else if rec.start_line > line && rec.start_line <= line + 4 {
+                let replace = match &nearest_after {
+                    None => true,
+                    Some(prev) => rec.start_line < prev.start_line,
+                };
+                if replace {
+                    nearest_after = Some(rec);
+                }
             }
         }
-        best
+        best.or(nearest_after)
     }
 
     // ========================================================================
@@ -2892,11 +2942,18 @@ impl QueryEngine {
         }
 
         if out.is_empty() {
+            let anchored_root = pattern.starts_with('/') || pattern.starts_with("./");
+            let seg_glob = if !anchored_root {
+                Some(format!("*/{lower}"))
+            } else {
+                None
+            };
             for fe in self.files.values() {
                 let p_low = fe.path.to_ascii_lowercase();
                 let base_low = p_low.rsplit('/').next().unwrap_or(&p_low);
                 if glob_match(&lower, &p_low)
                     || glob_match(&lower, base_low)
+                    || seg_glob.as_deref().is_some_and(|sg| glob_match(sg, &p_low))
                     || p_low.ends_with(&format!("/{lower}"))
                     || p_low == lower
                 {
@@ -2977,11 +3034,12 @@ impl QueryEngine {
         } else {
             parse_selector_lenient(query)?
         };
-        let include_tests = opts.include_tests || expr.mentions_test();
-        let include_gen = opts.include_generated || expr.mentions_gen();
+        let include_tests = opts.include_tests || expr.mentions_positive_test();
+        let include_gen = opts.include_generated || expr.mentions_positive_gen();
 
         let mut warnings = Vec::new();
         let mut literal_hits = Vec::new();
+        let mut missing_symbols = Vec::new();
         let mut flows = Vec::new();
         let mut ranked: Vec<RankedMatch>;
 
@@ -2989,109 +3047,78 @@ impl QueryEngine {
             ranked = self.rank_symbol_bag(
                 &tokens,
                 include_tests,
+                false,
                 include_gen,
                 None,
                 None,
                 None,
+                None,
                 &mut literal_hits,
+                &mut missing_symbols,
             );
-
-            // Automatic Named-Symbol Flow when >= 2 symbol tokens appear in the bag.
-            if opts.include_flows && tokens.len() >= 2 {
-                let token_groups: Vec<Vec<NodeId>> = tokens
-                    .iter()
-                    .filter(|t| !is_file_like_token(t))
-                    .map(|t| {
-                        let mut cands = self.lookup_symbol_nodes(t);
-                        cands.sort_by_key(|&nid| {
-                            let Some(rec) = self.get_node(nid) else {
-                                return (3u8, 1u8, 1u8, nid.raw());
-                            };
-                            let kind_rank = if is_definition_kind(rec.kind) {
-                                0u8
-                            } else if matches!(
-                                rec.kind,
-                                NodeKind::Import | NodeKind::Export | NodeKind::Parameter | NodeKind::File
-                            ) {
-                                2u8
-                            } else {
-                                1u8
-                            };
-                            let fp = self.files.get(&rec.file_id).map_or("", |f| f.path.as_str());
-                            let non_core = u8::from(path_is_non_core(fp));
-                            let is_test = u8::from(
-                                (rec.flags & NODE_FLAG_TEST) != 0
-                                    || self.files.get(&rec.file_id).is_some_and(|f| f.is_test),
-                            );
-                            (kind_rank, non_core, is_test, nid.raw())
-                        });
-                        cands.truncate(12);
-                        cands
-                    })
-                    .filter(|v| !v.is_empty())
-                    .collect();
-
-                if token_groups.len() >= 2 {
-                    let flow_opts = FlowOptions {
-                        max_hops: 6,
-                        max_paths: 3,
-                        max_unnamed_bridges: Some(1),
-                        include_observed: true,
-                        include_cross_tier: true,
-                        slice_budget: opts.slice_budget,
-                    };
-                    let mut flow_seen: HashSet<Vec<NodeId>> = HashSet::new();
-                    for win in token_groups.windows(2) {
-                        let fr = self.flow_between_nodes(&win[0], &win[1], &flow_opts);
-                        for p in fr.paths {
-                            if flow_seen.insert(p.nodes.clone()) {
-                                flows.push(p);
-                            }
-                        }
-                    }
-                    // Also try first-to-last if 3+ tokens and pairwise left a gap.
-                    if flows.is_empty() && token_groups.len() >= 3 {
-                        let fr = self.flow_between_nodes(
-                            &token_groups[0],
-                            &token_groups[token_groups.len() - 1],
-                            &flow_opts,
-                        );
-                        flows.extend(fr.paths);
-                    }
-                }
+            if opts.include_flows {
+                flows = self.compute_auto_flows(
+                    &tokens,
+                    &ranked,
+                    None,
+                    None,
+                    None,
+                    include_tests,
+                    opts,
+                );
             }
         } else if let Some((scope_expr, tokens)) = expr.as_scoped_bag() {
-            // P3-3 scoped bag: when scope is a simple `file:<prefix>*` predicate, push the
-            // file set + SQL `LIKE` prefix directly into candidate retrieval (zero 40K-rowid
-            // bitmap scan on giant monorepos!). Fall back to full bitmap eval for other scopes.
-            if let SelectorExpr::Predicate(Predicate::File(pat)) = scope_expr {
-                let matched_fids: HashSet<FileId> = self
-                    .match_files_by_pattern(pat)
-                    .into_iter()
-                    .collect();
-                let clean_prefix = pat
-                    .trim_start_matches("./")
-                    .trim_start_matches('/')
-                    .trim_end_matches('*')
-                    .to_string();
-                let sql_prefix = if !clean_prefix.is_empty()
-                    && !clean_prefix.contains('*')
-                    && !clean_prefix.contains('?')
-                {
-                    Some(clean_prefix.as_str())
+            // Compound scope SQL pushdown: handle `file:<p>*`, `file:<p>* & ~test:`,
+            // `~test: & file:<p>*`, `~test:`, `~test: & ~file:...`, and `(file:a | file:b) & ~test:`
+            // directly without a slow full-monorepo universe bitmap scan.
+            if let Some(plan) = self.try_plan_fast_scope(scope_expr) {
+                let eff_include_tests = if plan.force_exclude_tests {
+                    false
                 } else {
+                    include_tests
+                };
+                let eff_include_gen = if plan.force_exclude_gen {
+                    false
+                } else {
+                    include_gen
+                };
+                let exclude_opt = if plan.exclude_files.is_empty() {
                     None
+                } else {
+                    Some(&plan.exclude_files)
                 };
                 ranked = self.rank_symbol_bag(
                     &tokens,
-                    include_tests,
-                    include_gen,
+                    eff_include_tests,
+                    plan.force_exclude_tests,
+                    eff_include_gen,
                     None,
-                    Some(&matched_fids),
-                    sql_prefix,
+                    plan.include_files.as_ref(),
+                    exclude_opt,
+                    plan.sql_prefix.as_deref(),
                     &mut literal_hits,
+                    &mut missing_symbols,
                 );
-                literal_hits.retain(|h| matched_fids.contains(&h.file_id));
+                if let Some(ref inc) = plan.include_files {
+                    literal_hits.retain(|h| inc.contains(&h.file_id));
+                }
+                if !plan.exclude_files.is_empty() {
+                    literal_hits.retain(|h| !plan.exclude_files.contains(&h.file_id));
+                }
+                if plan.force_exclude_tests {
+                    literal_hits.retain(|h| !self.files.get(&h.file_id).is_some_and(|f| f.is_test));
+                }
+                if opts.include_flows {
+                    flows = self.compute_auto_flows(
+                        &tokens,
+                        &ranked,
+                        None,
+                        plan.include_files.as_ref(),
+                        exclude_opt,
+                        eff_include_tests,
+                        opts,
+                    );
+                }
             } else {
                 let mut ctx = EvalCollector::default();
                 let scope_bm = self.eval_expr_bitmap(scope_expr, &mut ctx)?;
@@ -3099,13 +3126,27 @@ impl QueryEngine {
                 ranked = self.rank_symbol_bag(
                     &tokens,
                     include_tests,
+                    false,
                     include_gen,
                     Some(&scope_bm),
                     None,
                     None,
+                    None,
                     &mut literal_hits,
+                    &mut missing_symbols,
                 );
                 literal_hits.retain(|h| h.nid.is_none_or(|n| scope_bm.contains(n.raw())));
+                if opts.include_flows {
+                    flows = self.compute_auto_flows(
+                        &tokens,
+                        &ranked,
+                        Some(&scope_bm),
+                        None,
+                        None,
+                        include_tests,
+                        opts,
+                    );
+                }
             }
         } else {
             // Structured Selector Algebra query (predicates, operators, flows, negations).
@@ -3256,9 +3297,582 @@ impl QueryEngine {
             contracts,
             affected_tests,
             dynamic_boundaries,
+            missing_symbols,
             warnings,
             elapsed_us: start.elapsed().as_micros() as u64,
         })
+    }
+
+    /// Plan a fast file/flag scope pushdown for conjunctive scope expressions without
+    /// evaluating a full-repo universe bitmap (`file:<p>*`, `file:<p>* & ~test:`, `~test:`,
+    /// `~test: & ~file:...`, `(file:a | file:b) & ~test:`). Returns `None` for complex scopes.
+    fn try_plan_fast_scope(&self, expr: &SelectorExpr) -> Option<FastScopePlan> {
+        let mut plan = FastScopePlan::default();
+        if !self.collect_fast_scope(expr, &mut plan) {
+            return None;
+        }
+        // Only keep `sql_prefix` when EVERY matched file actually starts with that prefix
+        // (so suffix-matched `file:scraper/social/*` is never dropped by a root-anchored LIKE).
+        if let (Some(prefix), Some(inc)) = (&plan.sql_prefix, &plan.include_files) {
+            let p_low = prefix.to_ascii_lowercase();
+            let all_prefixed = !inc.is_empty()
+                && inc.iter().all(|fid| {
+                    self.files
+                        .get(fid)
+                        .is_some_and(|f| f.path.to_ascii_lowercase().starts_with(&p_low))
+                });
+            if !all_prefixed {
+                plan.sql_prefix = None;
+            }
+        }
+        Some(plan)
+    }
+
+    fn collect_fast_scope(&self, expr: &SelectorExpr, plan: &mut FastScopePlan) -> bool {
+        match expr {
+            SelectorExpr::And { lhs, rhs, .. } => {
+                self.collect_fast_scope(lhs, plan) && self.collect_fast_scope(rhs, plan)
+            }
+            SelectorExpr::Predicate(Predicate::File(pat)) => {
+                let matched: HashSet<FileId> =
+                    self.match_files_by_pattern(pat).into_iter().collect();
+                let clean_prefix = pat
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .trim_end_matches('*')
+                    .to_string();
+                if plan.include_files.is_none()
+                    && !clean_prefix.is_empty()
+                    && !clean_prefix.contains('*')
+                    && !clean_prefix.contains('?')
+                {
+                    plan.sql_prefix = Some(clean_prefix);
+                } else {
+                    plan.sql_prefix = None;
+                }
+                match &mut plan.include_files {
+                    Some(existing) => existing.retain(|fid| matched.contains(fid)),
+                    None => plan.include_files = Some(matched),
+                }
+                true
+            }
+            SelectorExpr::Or { .. } => {
+                let mut union_fids = HashSet::new();
+                if !self.collect_file_union(expr, &mut union_fids) {
+                    return false;
+                }
+                plan.sql_prefix = None;
+                match &mut plan.include_files {
+                    Some(existing) => existing.retain(|fid| union_fids.contains(fid)),
+                    None => plan.include_files = Some(union_fids),
+                }
+                true
+            }
+            SelectorExpr::Not(inner) => match inner.as_ref() {
+                SelectorExpr::Predicate(Predicate::Test(None)) => {
+                    plan.force_exclude_tests = true;
+                    true
+                }
+                SelectorExpr::Predicate(Predicate::Gen) => {
+                    plan.force_exclude_gen = true;
+                    true
+                }
+                SelectorExpr::Predicate(Predicate::File(pat)) => {
+                    for fid in self.match_files_by_pattern(pat) {
+                        plan.exclude_files.insert(fid);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn collect_file_union(&self, expr: &SelectorExpr, out: &mut HashSet<FileId>) -> bool {
+        match expr {
+            SelectorExpr::Predicate(Predicate::File(pat)) => {
+                for fid in self.match_files_by_pattern(pat) {
+                    out.insert(fid);
+                }
+                true
+            }
+            SelectorExpr::Or { lhs, rhs } => {
+                self.collect_file_union(lhs, out) && self.collect_file_union(rhs, out)
+            }
+            _ => false,
+        }
+    }
+
+    /// Compute automatic call flows AND synthesized / dynamic-dispatch links for both bare
+    /// symbol bags and scoped queries (`file:... & ~test: & (...)`).
+    #[allow(clippy::too_many_arguments)]
+    fn compute_auto_flows(
+        &self,
+        tokens: &[&str],
+        ranked: &[RankedMatch],
+        scope: Option<&RoaringBitmap>,
+        scope_files: Option<&HashSet<FileId>>,
+        exclude_files: Option<&HashSet<FileId>>,
+        include_tests: bool,
+        opts: &FindOptions,
+    ) -> Vec<FlowPath> {
+        let mut flows: Vec<FlowPath> = Vec::new();
+        let mut flow_seen: HashSet<Vec<NodeId>> = HashSet::new();
+
+        let node_in_scope = |nid: NodeId| -> bool {
+            if scope.is_some_and(|bm| !bm.contains(nid.raw())) {
+                return false;
+            }
+            let Some(rec) = self.get_node(nid) else {
+                return false;
+            };
+            if scope_files.is_some_and(|sf| !sf.contains(&rec.file_id)) {
+                return false;
+            }
+            if exclude_files.is_some_and(|ef| ef.contains(&rec.file_id)) {
+                return false;
+            }
+            if !include_tests
+                && ((rec.flags & NODE_FLAG_TEST) != 0
+                    || self.files.get(&rec.file_id).is_some_and(|f| f.is_test)
+                    || is_inline_test_symbol(&rec.qualified_name))
+            {
+                return false;
+            }
+            true
+        };
+
+        // Stage A: Pairwise & first-to-last raw-token call flows when >= 2 symbol tokens exist.
+        if tokens.len() >= 2 {
+            let token_groups: Vec<Vec<NodeId>> = tokens
+                .iter()
+                .filter(|t| !is_file_like_token(t))
+                .map(|t| {
+                    let mut cands: Vec<NodeId> = self
+                        .lookup_symbol_nodes(t)
+                        .into_iter()
+                        .filter(|&nid| node_in_scope(nid))
+                        .collect();
+                    cands.sort_by_key(|&nid| {
+                        let Some(rec) = self.get_node(nid) else {
+                            return (3u8, 1u8, 1u8, nid.raw());
+                        };
+                        let kind_rank = if is_definition_kind(rec.kind) {
+                            0u8
+                        } else if matches!(
+                            rec.kind,
+                            NodeKind::Import
+                                | NodeKind::Export
+                                | NodeKind::Parameter
+                                | NodeKind::File
+                        ) {
+                            2u8
+                        } else {
+                            1u8
+                        };
+                        let fp = self.files.get(&rec.file_id).map_or("", |f| f.path.as_str());
+                        let non_core = u8::from(path_is_non_core(fp));
+                        let is_test = u8::from(
+                            (rec.flags & NODE_FLAG_TEST) != 0
+                                || self.files.get(&rec.file_id).is_some_and(|f| f.is_test),
+                        );
+                        (kind_rank, non_core, is_test, nid.raw())
+                    });
+                    cands.truncate(12);
+                    cands
+                })
+                .filter(|v| !v.is_empty())
+                .collect();
+
+            if token_groups.len() >= 2 {
+                let flow_opts = FlowOptions {
+                    max_hops: 6,
+                    max_paths: 3,
+                    max_unnamed_bridges: Some(1),
+                    include_observed: true,
+                    include_cross_tier: true,
+                    slice_budget: opts.slice_budget,
+                };
+                for win in token_groups.windows(2) {
+                    let fr = self.flow_between_nodes(&win[0], &win[1], &flow_opts);
+                    for p in fr.paths {
+                        if flow_seen.insert(p.nodes.clone()) {
+                            flows.push(p);
+                        }
+                    }
+                }
+                // Also try first-to-last if 3+ tokens and pairwise left a gap.
+                if flows.is_empty() && token_groups.len() >= 3 {
+                    let fr = self.flow_between_nodes(
+                        &token_groups[0],
+                        &token_groups[token_groups.len() - 1],
+                        &flow_opts,
+                    );
+                    for p in fr.paths {
+                        if flow_seen.insert(p.nodes.clone()) {
+                            flows.push(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage B: NL fallback — when pairwise raw-token flow found 0 paths, search short
+        // <=3-hop call paths among the top 10 distinct ranked definition symbols.
+        if flows.is_empty() && ranked.len() >= 2 {
+            let top_defs: Vec<NodeId> = ranked
+                .iter()
+                .filter(|m| {
+                    is_definition_kind(m.detail.kind)
+                        && !matches!(
+                            m.detail.kind,
+                            NodeKind::File
+                                | NodeKind::Import
+                                | NodeKind::Export
+                                | NodeKind::Parameter
+                        )
+                        && (include_tests || !m.detail.is_test)
+                })
+                .map(|m| m.detail.nid)
+                .take(10)
+                .collect();
+            if top_defs.len() >= 2 {
+                let short_opts = FlowOptions {
+                    max_hops: 3,
+                    max_paths: 2,
+                    max_unnamed_bridges: Some(1),
+                    include_observed: true,
+                    include_cross_tier: true,
+                    slice_budget: Duration::from_millis(5),
+                };
+                let mut pairs_checked = 0usize;
+                'outer: for (i, &src) in top_defs.iter().enumerate() {
+                    let dsts: Vec<NodeId> = top_defs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(j, _)| j != i)
+                        .map(|(_, &n)| n)
+                        .collect();
+                    if dsts.is_empty() {
+                        continue;
+                    }
+                    pairs_checked += 1;
+                    let fr = self.flow_between_nodes(&[src], &dsts, &short_opts);
+                    for p in fr.paths {
+                        if p.hops.iter().all(|h| {
+                            node_in_scope(h.from_nid) && node_in_scope(h.to_nid)
+                        }) && flow_seen.insert(p.nodes.clone())
+                        {
+                            flows.push(p);
+                            if flows.len() >= 2 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                    if pairs_checked >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Stage C: Synthesized / Dynamic-Dispatch Links among top matched symbols and symbols
+        // in top matched files (renders <Component>, Next proxy matchers, route handlers,
+        // callbacks, queue jobs, event bindings, cross-tier hops).
+        let mut chain_edges: HashSet<(NodeId, NodeId)> = HashSet::new();
+        for fp in &flows {
+            for hop in &fp.hops {
+                chain_edges.insert((hop.from_nid, hop.to_nid));
+            }
+        }
+
+        let mut anchor_nids: Vec<NodeId> = Vec::new();
+        let mut anchor_seen: HashSet<NodeId> = HashSet::new();
+        let mut matched_nids: HashSet<NodeId> = HashSet::new();
+        let mut matched_files: HashSet<FileId> = HashSet::new();
+
+        for m in ranked.iter().take(12) {
+            matched_nids.insert(m.detail.nid);
+            matched_files.insert(m.detail.file_id);
+            if anchor_seen.insert(m.detail.nid) {
+                anchor_nids.push(m.detail.nid);
+            }
+        }
+        // Also collect principal / component / route definitions inside the top 6 matched files
+        // so file-level dynamic dispatch (Next.js `Page -> renders <X>`, `route -> proxy`)
+        // surfaces even when the query matched a sibling hook or helper in that file.
+        let mut top_files: Vec<FileId> = Vec::new();
+        for m in ranked {
+            if !top_files.contains(&m.detail.file_id) {
+                top_files.push(m.detail.file_id);
+                if top_files.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        for fid in &top_files {
+            for nid in self.nodes_in_file_fast(*fid, 24) {
+                if anchor_nids.len() >= 48 {
+                    break;
+                }
+                if !anchor_seen.contains(&nid) && node_in_scope(nid) {
+                    if let Some(rec) = self.get_node(nid) {
+                        if matches!(
+                            rec.kind,
+                            NodeKind::Function
+                                | NodeKind::Method
+                                | NodeKind::Component
+                                | NodeKind::Route
+                                | NodeKind::Class
+                                | NodeKind::Constant
+                                | NodeKind::Variable
+                        ) {
+                            anchor_seen.insert(nid);
+                            anchor_nids.push(nid);
+                        }
+                    }
+                }
+            }
+        }
+        // Also check route/proxy nodes in the same top directories when scoped or matched.
+        let mut top_dirs: HashSet<&str> = HashSet::new();
+        for fid in &top_files {
+            if let Some(fe) = self.files.get(fid) {
+                if let Some((dir, _)) = fe.path.rsplit_once('/') {
+                    top_dirs.insert(dir);
+                }
+            }
+        }
+        if !top_dirs.is_empty() && anchor_nids.len() < 48 {
+            for (&fid, fe) in &self.files {
+                if anchor_nids.len() >= 48 {
+                    break;
+                }
+                if matched_files.contains(&fid) {
+                    continue;
+                }
+                if scope_files.is_some_and(|sf| !sf.contains(&fid))
+                    || exclude_files.is_some_and(|ef| ef.contains(&fid))
+                    || (!include_tests && fe.is_test)
+                {
+                    continue;
+                }
+                let base_low = fe.path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+                let is_route_or_page = base_low.starts_with("page.")
+                    || base_low.starts_with("route.")
+                    || base_low.starts_with("+server.")
+                    || base_low.starts_with("+page.")
+                    || base_low.starts_with("proxy.")
+                    || base_low.starts_with("middleware.");
+                if is_route_or_page {
+                    let same_dir = fe
+                        .path
+                        .rsplit_once('/')
+                        .is_some_and(|(d, _)| top_dirs.contains(d));
+                    let dir_overlap = top_dirs.iter().any(|td| {
+                        let leaf = td.rsplit('/').next().unwrap_or(td);
+                        leaf.len() >= 4 && fe.path.to_ascii_lowercase().contains(leaf)
+                    });
+                    if same_dir || dir_overlap {
+                        for nid in self.nodes_in_file_fast(fid, 8) {
+                            if anchor_nids.len() >= 48 {
+                                break;
+                            }
+                            if anchor_seen.insert(nid) && node_in_scope(nid) {
+                                anchor_nids.push(nid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        struct SynthCandidate {
+            src: NodeId,
+            dst: NodeId,
+            edge: AdjacentEdge,
+            label: String,
+            registered_at: Option<String>,
+            low_value: bool,
+            weight: u8,
+            turn: usize,
+        }
+
+        let mut synth_links: Vec<SynthCandidate> = Vec::new();
+        let mut seen_pair: HashSet<(NodeId, NodeId)> = HashSet::new();
+        let mut turns: HashMap<(NodeId, bool, u8), usize> = HashMap::new();
+
+        for &anchor in &anchor_nids {
+            let fwd = self.forward_neighbors(anchor);
+            let rev = self.reverse_neighbors(anchor);
+            for (is_fwd, edges) in [(true, fwd), (false, rev)] {
+                for edge in edges {
+                    if edge.kind == EdgeKind::Contains {
+                        continue;
+                    }
+                    let (src, dst) = if is_fwd {
+                        (anchor, edge.peer)
+                    } else {
+                        (edge.peer, anchor)
+                    };
+                    if src == dst || chain_edges.contains(&(src, dst)) {
+                        continue;
+                    }
+                    let is_flagged_synth = edge.flags.contains(EdgeFlags::SYNTHESIZED)
+                        || edge.flags.contains(EdgeFlags::DYNAMIC)
+                        || edge.flags.contains(EdgeFlags::CROSS_TIER);
+                    let ann = if is_flagged_synth {
+                        self.edge_annotation(src, dst, edge.kind)
+                    } else {
+                        None
+                    };
+                    let has_synth = is_flagged_synth
+                        || ann.as_ref().is_some_and(|a| a.synth_by.is_some());
+                    if !has_synth {
+                        continue;
+                    }
+                    if !seen_pair.insert((src, dst)) {
+                        continue;
+                    }
+                    // Respect scope & test exclusions on the other endpoint too.
+                    let other = if is_fwd { dst } else { src };
+                    if !node_in_scope(other) {
+                        continue;
+                    }
+                    let Some(src_rec) = self.get_node(src) else {
+                        continue;
+                    };
+                    let Some(dst_rec) = self.get_node(dst) else {
+                        continue;
+                    };
+                    let other_rec = if is_fwd { &dst_rec } else { &src_rec };
+                    let other_path = self
+                        .files
+                        .get(&other_rec.file_id)
+                        .map_or("", |f| f.path.as_str());
+                    let low_value = !matched_nids.contains(&other)
+                        && (path_is_non_core(other_path)
+                            || other_path.contains(".stories.")
+                            || other_path.contains("/.storybook/"));
+                    let w = |nid: NodeId, fid: FileId| -> u8 {
+                        if matched_nids.contains(&nid) {
+                            3
+                        } else if matched_files.contains(&fid) {
+                            2
+                        } else {
+                            0
+                        }
+                    };
+                    let weight = w(src, src_rec.file_id) + w(dst, dst_rec.file_id);
+                    let (label, registered_at) = ann
+                        .as_ref()
+                        .and_then(describe_synthesized_hop)
+                        .unwrap_or_else(|| {
+                            let fallback = if edge.flags.contains(EdgeFlags::CROSS_TIER) {
+                                "cross-tier".to_string()
+                            } else if edge.flags.contains(EdgeFlags::DYNAMIC) {
+                                "dynamic dispatch".to_string()
+                            } else {
+                                "synthesized".to_string()
+                            };
+                            (fallback, ann.as_ref().and_then(|a| a.registered_at.clone()))
+                        });
+                    let turn_entry = turns.entry((anchor, low_value, weight)).or_insert(0);
+                    let turn = *turn_entry;
+                    *turn_entry += 1;
+                    synth_links.push(SynthCandidate {
+                        src,
+                        dst,
+                        edge,
+                        label,
+                        registered_at,
+                        low_value,
+                        weight,
+                        turn,
+                    });
+                }
+            }
+        }
+
+        synth_links.sort_by(|a, b| {
+            a.low_value
+                .cmp(&b.low_value)
+                .then_with(|| b.weight.cmp(&a.weight))
+                .then_with(|| a.turn.cmp(&b.turn))
+                .then_with(|| a.src.cmp(&b.src))
+                .then_with(|| a.dst.cmp(&b.dst))
+        });
+
+        let mut shown_labels: HashSet<String> = HashSet::new();
+        let mut synth_added = 0usize;
+        for cand in synth_links {
+            if synth_added >= 6 {
+                break;
+            }
+            let Some(src_rec) = self.get_node(cand.src) else {
+                continue;
+            };
+            let Some(dst_rec) = self.get_node(cand.dst) else {
+                continue;
+            };
+            let dedup_key = format!("{}->{}|{}", src_rec.name, dst_rec.name, cand.label);
+            if !shown_labels.insert(dedup_key) {
+                continue;
+            }
+            let from_file = self
+                .files
+                .get(&src_rec.file_id)
+                .map(|f| f.path.clone())
+                .unwrap_or_default();
+            let to_file = self
+                .files
+                .get(&dst_rec.file_id)
+                .map(|f| f.path.clone())
+                .unwrap_or_default();
+            let same_name = src_rec.name == dst_rec.name;
+            let hop = FlowHop {
+                from_nid: cand.src,
+                from_name: if same_name {
+                    src_rec.qualified_name
+                } else {
+                    src_rec.name
+                },
+                from_file,
+                from_line: src_rec.start_line,
+                to_nid: cand.dst,
+                to_name: if same_name {
+                    dst_rec.qualified_name
+                } else {
+                    dst_rec.name
+                },
+                to_file,
+                to_line: dst_rec.start_line,
+                edge_kind: cand.edge.kind,
+                callsite_line: cand.edge.callsite_line,
+                via: Some(cand.label.clone()),
+                when_guard: None,
+                observed: cand.edge.flags.contains(EdgeFlags::OBSERVED),
+                cross_tier: cand.edge.flags.contains(EdgeFlags::CROSS_TIER),
+                dynamic: true,
+                synthesized: true,
+                dynamic_label: Some(cand.label),
+                registered_at: cand.registered_at,
+            };
+            let nodes = vec![cand.src, cand.dst];
+            if flow_seen.insert(nodes.clone()) {
+                flows.push(FlowPath {
+                    nodes,
+                    has_observed: hop.observed,
+                    has_cross_tier: hop.cross_tier,
+                    hops: vec![hop],
+                    unnamed_bridge_count: 0,
+                });
+                synth_added += 1;
+            }
+        }
+
+        flows
     }
 
     #[allow(clippy::too_many_lines)]
@@ -3267,22 +3881,26 @@ impl QueryEngine {
         &self,
         tokens: &[&str],
         include_tests_arg: bool,
+        hard_exclude_tests: bool,
         include_gen: bool,
         scope: Option<&RoaringBitmap>,
         scope_files: Option<&HashSet<FileId>>,
+        exclude_files: Option<&HashSet<FileId>>,
         scope_prefix: Option<&str>,
         literal_hits_out: &mut Vec<LiteralHit>,
+        missing_symbols_out: &mut Vec<String>,
     ) -> Vec<RankedMatch> {
-        let include_tests = include_tests_arg
-            || tokens.iter().any(|t| {
-                let l = t.to_ascii_lowercase();
-                l == "test"
-                    || l == "tests"
-                    || l == "spec"
-                    || l.ends_with("_test.go")
-                    || l.contains(".test.")
-                    || l.contains(".spec.")
-            });
+        let include_tests = !hard_exclude_tests
+            && (include_tests_arg
+                || tokens.iter().any(|t| {
+                    let l = t.to_ascii_lowercase();
+                    l == "test"
+                        || l == "tests"
+                        || l == "spec"
+                        || l.ends_with("_test.go")
+                        || l.contains(".test.")
+                        || l.contains(".spec.")
+                }));
         let wants_non_core = tokens.iter().any(|t| is_non_core_query_token(t));
         let wants_route = tokens.iter().any(|t| t.starts_with('/') && t.len() >= 2);
         let project_tokens = self.project_name_tokens();
@@ -3331,6 +3949,11 @@ impl QueryEngine {
         let mut cand_map: HashMap<NodeId, CandAccum> = HashMap::new();
         let mut file_token_matches: Vec<(usize, &str, HashSet<FileId>)> = Vec::new();
         let mut unmatched_tokens: Vec<&str> = Vec::new();
+        // Track tokens that achieved a direct exact / cross-case / qualified / route / file match
+        // (distinct from loose `subword` fallbacks) so absent identifier-shaped query symbols can
+        // be reported honestly via `MISSING:`.
+        let mut direct_hit_tokens: HashSet<usize> = HashSet::new();
+        let mut tok_candidate_df: Vec<usize> = vec![0; tokens.len()];
 
         let record_tok = |map: &mut HashMap<NodeId, (i32, &'static str)>,
                           nid: NodeId,
@@ -3400,6 +4023,20 @@ impl QueryEngine {
                 if !variant.is_empty() && variant != &lower {
                     for nid in self.lookup_exact_only(variant) {
                         record_tok(&mut tok_best, nid, 90, "cross-case");
+                    }
+                }
+            }
+            // 3b. Compound kebab/snake project-prefixed token (`<repo>-<subcommand>`): if any
+            // sub-word names the repo/project, also look up the non-project sub-word(s) so a
+            // CLI binary name like `mytool-connect` still finds `connect` / `cmd_connect.go`.
+            let has_proj_subword =
+                words.len() >= 2 && (is_proj_tok(tok) || words.iter().any(|w| is_proj_tok(w)));
+            if has_proj_subword && !file_like {
+                for w in &words {
+                    if w.len() >= 3 && !is_proj_tok(w) {
+                        for nid in self.lookup_exact_only(w) {
+                            record_tok(&mut tok_best, nid, 95, "compound-subword");
+                        }
                     }
                 }
             }
@@ -3638,9 +4275,35 @@ impl QueryEngine {
                 }
             }
 
-            if tok_best.is_empty() {
+            let has_scoped_direct_hit = tok_best.iter().any(|(&nid, &(pts, _))| {
+                pts >= 55
+                    && scope.is_none_or(|bm| bm.contains(nid.raw()))
+                    && self.get_node(nid).is_some_and(|r| {
+                        scope_files.is_none_or(|sf| sf.contains(&r.file_id))
+                            && exclude_files.is_none_or(|ef| !ef.contains(&r.file_id))
+                    })
+            });
+            if has_scoped_direct_hit {
+                direct_hit_tokens.insert(tok_idx);
+            }
+            if tok_best.is_empty() || (!has_scoped_direct_hit && is_identifier_shaped_token(tok)) {
                 unmatched_tokens.push(tok);
             }
+
+            let scoped_df = tok_best
+                .keys()
+                .filter(|&&nid| {
+                    scope.is_none_or(|bm| bm.contains(nid.raw()))
+                        && self.get_node(nid).is_some_and(|r| {
+                            scope_files.is_none_or(|sf| sf.contains(&r.file_id))
+                                && exclude_files.is_none_or(|ef| !ef.contains(&r.file_id))
+                                && (include_tests
+                                    || ((r.flags & NODE_FLAG_TEST) == 0
+                                        && !self.files.get(&r.file_id).is_some_and(|f| f.is_test)))
+                        })
+                })
+                .count();
+            tok_candidate_df[tok_idx] = scoped_df;
 
             for (nid, (pts, tag)) in tok_best {
                 let acc = cand_map.entry(nid).or_default();
@@ -3692,30 +4355,44 @@ impl QueryEngine {
         // P3-1b: path terms. A query word that names a file (`server` -> `mcp/server.go`,
         // `routes` -> `routing.py`) or a directory credits that file's symbols. Words that
         // match more than a fifth of all files (or match the project name itself when other
-        // terms exist) carry no discriminating path information and are skipped.
-        let path_tok: Vec<Option<(String, String)>> = tokens
+        // terms exist) carry no discriminating path information and are skipped; for compound
+        // project-prefixed tokens (`<repo>-<subcommand>`), keep any non-project sub-word.
+        let path_tok: Vec<Vec<(String, String)>> = tokens
             .iter()
             .map(|t| {
-                if is_file_like_token(t)
-                    || t.starts_with('/')
-                    || t.len() < 3
-                    || (non_proj_count >= 1 && is_proj_tok(t))
-                {
-                    None
-                } else {
-                    let low = t.to_ascii_lowercase();
-                    let stem = light_stem(&low);
-                    Some((low, stem))
+                if is_file_like_token(t) || t.starts_with('/') || t.len() < 3 {
+                    return Vec::new();
                 }
+                let words = split_identifier_words_ordered(t);
+                let has_proj_part =
+                    non_proj_count >= 1 && (is_proj_tok(t) || (words.len() >= 2 && words.iter().any(|w| is_proj_tok(w))));
+                if has_proj_part {
+                    if words.len() >= 2 {
+                        return words
+                            .into_iter()
+                            .filter(|w| w.len() >= 3 && !is_proj_tok(w))
+                            .map(|w| {
+                                let st = light_stem(&w);
+                                (w, st)
+                            })
+                            .collect();
+                    }
+                    return Vec::new();
+                }
+                let low = t.to_ascii_lowercase();
+                let stem = light_stem(&low);
+                vec![(low, stem)]
             })
             .collect();
         let mut path_hits: HashMap<FileId, Vec<(usize, PathMatch)>> = HashMap::new();
         let mut path_terms_cache: HashMap<FileId, PathTerms> = HashMap::new();
-        if path_tok.iter().any(Option::is_some) {
-            let mut df = vec![0usize; tokens.len()];
-            let scoped_total = scope_files.map_or(self.files.len(), HashSet::len);
+        let mut path_df = vec![0usize; tokens.len()];
+        let scoped_total = scope_files.map_or(self.files.len(), HashSet::len);
+        if path_tok.iter().any(|v| !v.is_empty()) {
             for (&fid, fe) in &self.files {
-                if scope_files.is_some_and(|sf| !sf.contains(&fid)) {
+                if scope_files.is_some_and(|sf| !sf.contains(&fid))
+                    || exclude_files.is_some_and(|ef| ef.contains(&fid))
+                {
                     continue;
                 }
                 if !include_tests && fe.is_test {
@@ -3723,12 +4400,16 @@ impl QueryEngine {
                 }
                 let pt = PathTerms::new(&fe.path);
                 let mut v = Vec::new();
-                for (ti, pt_tok) in path_tok.iter().enumerate() {
-                    if let Some((raw, stem)) = pt_tok {
+                for (ti, variants) in path_tok.iter().enumerate() {
+                    let mut best_m: Option<PathMatch> = None;
+                    for (raw, stem) in variants {
                         if let Some(m) = pt.match_word(raw, stem) {
-                            v.push((ti, m));
-                            df[ti] += 1;
+                            best_m = Some(best_m.map_or(m, |prev| prev.max(m)));
                         }
+                    }
+                    if let Some(m) = best_m {
+                        v.push((ti, m));
+                        path_df[ti] += 1;
                     }
                 }
                 if !v.is_empty() {
@@ -3738,20 +4419,31 @@ impl QueryEngine {
             }
             let max_df = (scoped_total / 5).max(8);
             path_hits.retain(|_, v| {
-                v.retain(|(ti, _)| df[*ti] <= max_df);
+                v.retain(|(ti, _)| path_df[*ti] <= max_df);
                 !v.is_empty()
             });
 
-            // Seed the principal definitions of the best-matching files.
+            // Seed the principal definitions of the best-matching files (weighted by token IDF).
+            let path_idf = |ti: usize| -> f64 {
+                let d = path_df[ti].max(1) as f64;
+                let n = (scoped_total.max(10)) as f64;
+                (0.85 + 0.35 * ((n + 1.0) / (d + 1.0)).ln()).clamp(0.8, 1.75)
+            };
             let mut file_rank: Vec<(i32, usize, FileId)> = path_hits
                 .iter()
                 .filter(|(_, v)| {
-                    v.len() >= 2 || v.iter().any(|(_, m)| *m >= PathMatch::BasenameWord)
+                    v.len() >= 2 || v.iter().any(|(_, m)| *m >= PathMatch::ImmediateDir)
                 })
-                .map(|(&fid, v)| (v.iter().map(|(_, m)| path_match_points(*m)).sum(), v.len(), fid))
+                .map(|(&fid, v)| {
+                    let pts: i32 = v
+                        .iter()
+                        .map(|&(ti, m)| (f64::from(path_match_points(m)) * path_idf(ti)).round() as i32)
+                        .sum();
+                    (pts, v.len(), fid)
+                })
                 .collect();
             file_rank.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-            for &(_, _, fid) in file_rank.iter().take(10) {
+            for &(_, _, fid) in file_rank.iter().take(12) {
                 let stem_raw = path_terms_cache
                     .get(&fid)
                     .map(|p| p.stem_raw.clone())
@@ -3785,25 +4477,51 @@ impl QueryEngine {
 
         // P3-1c: Signal B (multi-term stemmed `nodes_fts` BM25) + Signal C (`file_content_fts`
         // BM25 over comments, string literals, and source bodies).
-        let content_words: Vec<String> = tokens
-            .iter()
-            .filter(|t| {
-                !is_file_like_token(t)
-                    && !t.starts_with('/')
-                    && (non_proj_count == 0 || !is_proj_tok(t))
-            })
-            .map(|t| (*t).to_string())
-            .collect();
+        let mut content_words: Vec<String> = Vec::new();
+        for &t in tokens {
+            if is_file_like_token(t) || t.starts_with('/') {
+                continue;
+            }
+            let words = split_identifier_words_ordered(t);
+            let has_proj_part = non_proj_count > 0
+                && (is_proj_tok(t) || (words.len() >= 2 && words.iter().any(|w| is_proj_tok(w))));
+            if has_proj_part {
+                if words.len() >= 2 {
+                    for w in words {
+                        if w.len() >= 3 && !is_proj_tok(&w) {
+                            content_words.push(w);
+                        }
+                    }
+                }
+                continue;
+            }
+            content_words.push(t.to_string());
+        }
         let query_stems: Vec<(usize, Vec<String>)> = tokens
             .iter()
             .enumerate()
-            .filter(|(_, t)| non_proj_count == 0 || !is_proj_tok(t))
             .map(|(ti, t)| {
-                let st: Vec<String> = split_identifier_words_ordered(t)
-                    .iter()
-                    .filter(|w| w.len() >= 3)
-                    .map(|w| light_stem(w))
-                    .collect();
+                let words = split_identifier_words_ordered(t);
+                let has_proj_part = non_proj_count > 0
+                    && (is_proj_tok(t)
+                        || (words.len() >= 2 && words.iter().any(|w| is_proj_tok(w))));
+                let st: Vec<String> = if has_proj_part {
+                    if words.len() >= 2 {
+                        words
+                            .iter()
+                            .filter(|w| w.len() >= 3 && !is_proj_tok(w))
+                            .map(|w| light_stem(w))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    words
+                        .iter()
+                        .filter(|w| w.len() >= 3)
+                        .map(|w| light_stem(w))
+                        .collect()
+                };
                 (ti, st)
             })
             .filter(|(_, st)| !st.is_empty())
@@ -3824,7 +4542,9 @@ impl QueryEngine {
                     let Some(rec) = self.get_node(nid) else {
                         continue;
                     };
-                    if scope_files.is_some_and(|sf| !sf.contains(&rec.file_id)) {
+                    if scope_files.is_some_and(|sf| !sf.contains(&rec.file_id))
+                        || exclude_files.is_some_and(|ef| ef.contains(&rec.file_id))
+                    {
                         continue;
                     }
                     let fe = self.files.get(&rec.file_id);
@@ -3858,7 +4578,11 @@ impl QueryEngine {
                 }
 
                 // Signal C: `file_content_fts` BM25 over source bodies.
-                let fts_file_limit = if scope_files.is_some() { 200 } else { 60 };
+                let fts_file_limit = if scope_files.is_some() || exclude_files.is_some() {
+                    200
+                } else {
+                    60
+                };
                 let ranked_files: Vec<FileId> = self
                     .file_content_bm25(&fq, fts_file_limit)
                     .into_iter()
@@ -3866,6 +4590,7 @@ impl QueryEngine {
                     .filter(|fid| {
                         let fe = self.files.get(fid);
                         scope_files.is_none_or(|sf| sf.contains(fid))
+                            && exclude_files.is_none_or(|ef| !ef.contains(fid))
                             && (include_tests || !fe.is_some_and(|f| f.is_test))
                             && (wants_non_core || !fe.is_some_and(|f| path_is_non_core(&f.path)))
                     })
@@ -3929,15 +4654,21 @@ impl QueryEngine {
             }
         }
 
-        // Path credit on every candidate (strongest credit per token wins).
+        // Path credit on every candidate (strongest credit per token wins, scaled by token IDF).
         if !path_hits.is_empty() {
+            let path_idf = |ti: usize| -> f64 {
+                let d = path_df[ti].max(1) as f64;
+                let n = (scoped_total.max(10)) as f64;
+                (0.85 + 0.35 * ((n + 1.0) / (d + 1.0)).ln()).clamp(0.8, 1.75)
+            };
             for (&nid, acc) in &mut cand_map {
                 let Some(rec) = self.get_node(nid) else {
                     continue;
                 };
                 if let Some(v) = path_hits.get(&rec.file_id) {
                     for &(ti, m) in v {
-                        if acc.credit(ti, path_match_points(m)) {
+                        let pts = (f64::from(path_match_points(m)) * path_idf(ti)).round() as i32;
+                        if acc.credit(ti, pts) {
                             acc.reasons.push(format!("path:{}", tokens[ti]));
                         }
                     }
@@ -4002,13 +4733,17 @@ impl QueryEngine {
                 .map(|t| t.to_ascii_lowercase())
                 .filter(|t| t.len() >= 3 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
                 .collect();
+            let mut lit_found_queries: HashSet<String> = HashSet::new();
             for lq in lit_queries {
                 let lit_hits = if let Some(sf) = scope_files {
                     // Never fall back to scanning all 15K monorepo files outside `sf`!
                     let mut fts_hits: Vec<LiteralHit> = self
                         .file_content_bm25(&sanitize_fts_query(&lq), 60)
                         .into_iter()
-                        .filter(|(fid, _)| sf.contains(fid))
+                        .filter(|(fid, _)| {
+                            sf.contains(fid)
+                                && exclude_files.is_none_or(|ef| !ef.contains(fid))
+                        })
                         .take(8)
                         .filter_map(|(fid, _)| {
                             let fe = self.files.get(&fid)?;
@@ -4035,7 +4770,17 @@ impl QueryEngine {
                     fts_hits
                 } else {
                     self.search_literals(&lq, 12)
+                        .into_iter()
+                        .filter(|h| {
+                            exclude_files.is_none_or(|ef| !ef.contains(&h.file_id))
+                                && (!hard_exclude_tests
+                                    || !self.files.get(&h.file_id).is_some_and(|f| f.is_test))
+                        })
+                        .collect()
                 };
+                if !lit_hits.is_empty() {
+                    lit_found_queries.insert(lq.to_ascii_lowercase());
+                }
                 for hit in lit_hits {
                     if let Some(nid) = hit.nid {
                         let acc = cand_map.entry(nid).or_default();
@@ -4044,6 +4789,18 @@ impl QueryEngine {
                         acc.matched_lines.push(hit.line);
                     }
                     literal_hits_out.push(hit);
+                }
+            }
+            // Populate `missing_symbols_out` for concrete identifier-shaped query tokens that
+            // matched neither a symbol nor a literal occurrence in the active scope.
+            for (ti, &tok) in tokens.iter().enumerate() {
+                if !direct_hit_tokens.contains(&ti)
+                    && is_identifier_shaped_token(tok)
+                    && !is_file_like_token(tok)
+                    && !lit_found_queries.contains(&tok.to_ascii_lowercase())
+                    && !missing_symbols_out.iter().any(|m| m == tok)
+                {
+                    missing_symbols_out.push(tok.to_string());
                 }
             }
         }
@@ -4124,7 +4881,9 @@ impl QueryEngine {
             let Some(rec) = self.get_node(nid) else {
                 continue;
             };
-            if scope_files.is_some_and(|sf| !sf.contains(&rec.file_id)) {
+            if scope_files.is_some_and(|sf| !sf.contains(&rec.file_id))
+                || exclude_files.is_some_and(|ef| ef.contains(&rec.file_id))
+            {
                 continue;
             }
             let file_entry = self.files.get(&rec.file_id);
@@ -4136,6 +4895,9 @@ impl QueryEngine {
             let is_test = (rec.flags & NODE_FLAG_TEST) != 0
                 || file_entry.is_some_and(|f| f.is_test)
                 || is_inline_test_symbol(&rec.qualified_name);
+            if hard_exclude_tests && is_test {
+                continue;
+            }
             let is_exported = (rec.flags & NODE_FLAG_EXPORTED) != 0
                 || matches!(&self.backend, EngineBackend::Legacy(l) if self.legacy_node(l, nid).is_some_and(|n| n.meta.is_exported));
             let file_path = file_entry.map(|f| f.path.clone()).unwrap_or_default();
@@ -4161,24 +4923,60 @@ impl QueryEngine {
                 score += 20.0 * ((file_distinct - 1).min(4) as f64);
             }
 
-            // Exact / case-sensitive / cross-case name precision bonus
+            // Exact / case-sensitive / cross-case name precision bonus.
+            // On multi-word queries, dampen generic high-DF exact matches (`start`, `keys`, `get`,
+            // `open`) so a common method in an unrelated file doesn't outscore a high-IDF stem+symbol
+            // match (e.g. `embeddedMCPStart` in `cmd/gortex/mcp.go` vs `healthBroadcaster::start`).
             let mut exact_name_hit = false;
-            for (raw_tok, tl, snake, compact) in &tok_forms {
-                if rec.name == *raw_tok {
-                    score += 35.0;
-                    exact_name_hit = true;
+            for (ti, (raw_tok, tl, snake, compact)) in tok_forms.iter().enumerate() {
+                let is_generic_df = tokens.len() >= 2 && tok_candidate_df[ti] >= 12;
+                let generic_df_scale = if is_generic_df { 0.5 } else { 1.0 };
+                let matched_here = if rec.name == *raw_tok {
+                    score += 35.0 * generic_df_scale;
+                    true
                 } else if name_low == *tl {
-                    score += 22.0;
-                    exact_name_hit = true;
+                    score += 22.0 * generic_df_scale;
+                    true
                 } else if qname_low == *tl {
-                    score += 45.0;
-                    exact_name_hit = true;
+                    score += 45.0 * generic_df_scale;
+                    true
                 } else if (!snake.is_empty() && name_low == *snake)
                     || (!compact.is_empty() && name_low == *compact)
                 {
-                    score += 18.0;
+                    score += 18.0 * generic_df_scale;
+                    true
+                } else {
+                    false
+                };
+                if matched_here {
                     exact_name_hit = true;
+                    if is_generic_df {
+                        score -= 24.0;
+                    }
                 }
+            }
+
+            // Stem+symbol synergy: a file whose exact basename stem matches a query word
+            // (`mcp.go`, `savings.go`) AND whose symbol also matches another query word
+            // (`embeddedMCPStart`, `renderSavings`) is a strong primary entrypoint.
+            if tokens.len() >= 2
+                && distinct_toks >= 2
+                && path_hits
+                    .get(&rec.file_id)
+                    .is_some_and(|v| v.iter().any(|(_, m)| *m == PathMatch::Stem))
+            {
+                score += 24.0;
+                reasons.push("stem-symbol-synergy".to_string());
+            }
+
+            // Private/internal leading-underscore filename demotion (`_api.py`, `_asgi.py`),
+            // excluding Python package markers (`__init__.py`, `__main__.py`).
+            let base_file = file_path.rsplit('/').next().unwrap_or(&file_path);
+            let is_private_module_file =
+                base_file.starts_with('_') && !base_file.starts_with("__");
+            if is_private_module_file && !tokens.iter().any(|t| t.starts_with('_')) {
+                score *= 0.55;
+                reasons.push("private-module-file".to_string());
             }
 
             // PascalCase type-token overload disambiguation:
@@ -4278,13 +5076,17 @@ impl QueryEngine {
             // where dir matches another query word), boost its definitions.
             if let Some(pt) = path_terms_cache.get(&rec.file_id) {
                 let mut same_tok_dir_and_stem = false;
-                for pt_tok in path_tok.iter().flatten() {
-                    let (_, stem) = pt_tok;
-                    if stem.len() >= 3
-                        && pt.stem_joined == *stem
-                        && pt.dir_words.iter().any(|d| d == stem)
-                    {
-                        same_tok_dir_and_stem = true;
+                for variants in &path_tok {
+                    for (_, stem) in variants {
+                        if stem.len() >= 3
+                            && pt.stem_joined == *stem
+                            && pt.dir_words.iter().any(|d| d == stem)
+                        {
+                            same_tok_dir_and_stem = true;
+                            break;
+                        }
+                    }
+                    if same_tok_dir_and_stem {
                         break;
                     }
                 }
@@ -4309,6 +5111,15 @@ impl QueryEngine {
 
             // 2. Local nested helper function (`some_fn::inner_helper`) without export flag:
             // strongly demote so local test/closure helpers don't crowd out exported APIs.
+            let local_nested_parent_underscore = rec.kind == NodeKind::Function
+                && !is_exported
+                && rec
+                    .qualified_name
+                    .rsplit_once("::")
+                    .is_some_and(|(parent, _)| {
+                        let parent_leaf = parent.rsplit("::").next().unwrap_or(parent);
+                        parent_leaf.starts_with('_')
+                    });
             let is_local_nested_fn = rec.kind == NodeKind::Function
                 && !is_exported
                 && rec
@@ -4319,12 +5130,15 @@ impl QueryEngine {
                         parent_leaf
                             .chars()
                             .next()
-                            .is_some_and(|c| c.is_ascii_lowercase())
+                            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
                     });
 
             // P1-3a kind multiplier: definitions 1.25x, fields/vars 1.0x, import/export/param 0.15x.
             // Synthetic `Route` nodes are down-weighted unless the query explicitly names a `/path`.
-            if is_local_nested_fn {
+            if local_nested_parent_underscore {
+                score *= 0.15;
+                reasons.push("local-nested-fn".to_string());
+            } else if is_local_nested_fn {
                 score *= 0.45;
                 reasons.push("local-nested-fn".to_string());
             } else if rec.kind == NodeKind::Route && !wants_route {
@@ -4564,9 +5378,10 @@ impl QueryEngine {
                     add_exp(edge.peer, base, "1hop-callee");
                 }
                 // 1b. High-relevance 1-hop callers/implementors (e.g. `Binding` <- `ShouldBind`,
-                // `Layer` <- `route_layer`, `FromRequest` <- `Handler`): keep only callers whose
-                // name overlaps a query stem so broad hubs never add noise.
+                // `Layer` <- `route_layer`, `FromRequest` <- `Handler`) and exported subtypes of a
+                // matched base class/trait (`SecurityBase` <- `HTTPBearer`, `OAuth2`, `APIKeyBase`).
                 let mut callers_checked = 0usize;
+                let mut subtypes_added = 0usize;
                 for edge in self.reverse_neighbors(seed_nid) {
                     if !matches!(
                         edge.kind,
@@ -4591,6 +5406,15 @@ impl QueryEngine {
                             if all_query_stems.iter().any(|s| cstems.contains(s)) {
                                 let base = (seed_score * 48 / 100).min(max_expanded_score);
                                 add_exp(edge.peer, base, "1hop-caller");
+                            } else if matches!(edge.kind, EdgeKind::Extends | EdgeKind::Implements)
+                                && is_container_kind(crec.kind)
+                                && ((crec.flags & NODE_FLAG_EXPORTED) != 0
+                                    || crec.qualified_name == crec.name)
+                                && subtypes_added < 6
+                            {
+                                let base = (seed_score * 52 / 100).min(max_expanded_score);
+                                add_exp(edge.peer, base, "1hop-subtype");
+                                subtypes_added += 1;
                             }
                         }
                     }
@@ -4659,7 +5483,9 @@ impl QueryEngine {
                 let Some(rec) = self.get_node(nid) else {
                     continue;
                 };
-                if scope_files.is_some_and(|sf| !sf.contains(&rec.file_id)) {
+                if scope_files.is_some_and(|sf| !sf.contains(&rec.file_id))
+                    || exclude_files.is_some_and(|ef| ef.contains(&rec.file_id))
+                {
                     continue;
                 }
                 if matches!(
@@ -4750,22 +5576,26 @@ impl QueryEngine {
                 .then_with(|| a.start_line.cmp(&b.start_line))
         });
 
-        // Multi-token diversity representation: when 2+ query tokens exist, guarantee each
-        // distinct matched query token gets its highest-scoring definition represented in the
-        // leading slots so `foo bar baz qux` surfaces ALL 4 targets with verbatim `SRC:` bodies!
+        // Multi-token & High-IDF rare-token slot reservation: when 2+ query tokens exist,
+        // guarantee each distinct matched query token (especially rare/identifier-shaped tokens)
+        // gets its highest-scoring definition represented in the leading slots so high-frequency
+        // generic tokens never crowd out rare specific targets!
         if tokens.len() >= 2 && pre_scored.len() > 1 {
             let top_score = pre_scored[0].score.max(1);
             let mut best_for_tok: HashMap<usize, usize> = HashMap::new();
             for (idx, item) in pre_scored.iter().enumerate() {
-                if item.is_low_signal_kind
-                    || item.score < 35
-                    || item.score * 10 < top_score * 4
-                    || (has_prod && item.is_test)
-                {
+                if item.is_low_signal_kind || (has_prod && item.is_test) {
                     continue;
                 }
                 for &(ti, pts) in &item.matched_tokens {
-                    if pts >= 35 {
+                    let is_rare_or_ident = is_identifier_shaped_token(tokens[ti])
+                        || (tok_candidate_df[ti] > 0 && tok_candidate_df[ti] <= 16);
+                    let min_pts = if is_rare_or_ident { 30 } else { 35 };
+                    let min_ratio_num = if is_rare_or_ident { 2 } else { 4 };
+                    if pts >= min_pts
+                        && item.score >= min_pts
+                        && item.score * 10 >= top_score * min_ratio_num
+                    {
                         best_for_tok.entry(ti).or_insert(idx);
                     }
                 }
@@ -4777,11 +5607,17 @@ impl QueryEngine {
                 promoted_indices.push(0);
                 seen_idx.insert(0);
 
-                // Sort per-token champions by their score descending (index ascending in sorted vec).
-                let mut champ_indices: Vec<usize> = best_for_tok.into_values().collect();
-                champ_indices.sort_unstable();
-                champ_indices.dedup();
-                for idx in champ_indices {
+                // Sort per-token champions: rare/identifier tokens first, then by rank index asc.
+                let mut champ_entries: Vec<(bool, usize)> = best_for_tok
+                    .into_iter()
+                    .map(|(ti, idx)| {
+                        let rare = is_identifier_shaped_token(tokens[ti])
+                            || (tok_candidate_df[ti] > 0 && tok_candidate_df[ti] <= 16);
+                        (!rare, idx)
+                    })
+                    .collect();
+                champ_entries.sort_unstable();
+                for (_, idx) in champ_entries {
                     if seen_idx.insert(idx) {
                         promoted_indices.push(idx);
                     }
@@ -5217,6 +6053,11 @@ impl QueryEngine {
             has_observed |= observed;
             has_cross_tier |= cross_tier;
 
+            let dynamic_desc = ann.as_ref().and_then(describe_synthesized_hop);
+            let (dynamic_label, registered_at) = match dynamic_desc {
+                Some((lbl, reg)) => (Some(lbl), reg),
+                None => (None, ann.as_ref().and_then(|a| a.registered_at.clone())),
+            };
             let via = ann
                 .as_ref()
                 .and_then(|a| a.synth_by.clone().or_else(|| a.channel.clone()))
@@ -5248,6 +6089,8 @@ impl QueryEngine {
                 cross_tier,
                 dynamic,
                 synthesized,
+                dynamic_label,
+                registered_at,
             });
         }
 
@@ -5821,6 +6664,15 @@ impl QueryEngine {
 // ============================================================================
 
 #[derive(Default)]
+struct FastScopePlan {
+    include_files: Option<HashSet<FileId>>,
+    exclude_files: HashSet<FileId>,
+    sql_prefix: Option<String>,
+    force_exclude_tests: bool,
+    force_exclude_gen: bool,
+}
+
+#[derive(Default)]
 struct EvalCollector {
     extra_file_ids: Vec<FileId>,
     flows: Vec<FlowPath>,
@@ -5990,6 +6842,7 @@ fn parse_edge_annotation(
     let mut guard = None;
     let mut channel = None;
     let mut effective_synth = synth_by;
+    let mut effective_reg = registered_at;
     if let Some(ref raw) = metadata_json {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
             if let Some(g) = val
@@ -6008,8 +6861,21 @@ fn parse_edge_annotation(
                 channel = Some(ch.to_string());
             }
             if effective_synth.is_none() {
-                if let Some(sb) = val.get("synthesizedBy").or_else(|| val.get("synth_by")).and_then(|v| v.as_str()) {
+                if let Some(sb) = val
+                    .get("synthesizedBy")
+                    .or_else(|| val.get("synth_by"))
+                    .and_then(|v| v.as_str())
+                {
                     effective_synth = Some(sb.to_string());
+                }
+            }
+            if effective_reg.is_none() {
+                if let Some(reg) = val
+                    .get("registeredAt")
+                    .or_else(|| val.get("registered_at"))
+                    .and_then(|v| v.as_str())
+                {
+                    effective_reg = Some(reg.to_string());
                 }
             }
         }
@@ -6018,9 +6884,91 @@ fn parse_edge_annotation(
         synth_by: effective_synth,
         guard,
         channel,
-        registered_at,
+        registered_at: effective_reg,
         metadata_json,
     }
+}
+
+/// Produce a human-readable dynamic-dispatch label (`renders <Component>`,
+/// `Next proxy, matcher ...`, `callback via ...`, `HTTP GET /...`, etc.) plus optional
+/// wiring site (`registeredAt`) from an edge's synthesis metadata.
+fn describe_synthesized_hop(ann: &EdgeAnnotation) -> Option<(String, Option<String>)> {
+    let by = ann.synth_by.as_deref()?;
+    let val: Option<serde_json::Value> = ann
+        .metadata_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    let get_str = |k: &str| -> Option<String> {
+        val.as_ref()
+            .and_then(|v| v.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let quoted = |k: &str, fallback: &str| -> String {
+        get_str(k)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| fallback.to_string(), |s| format!("`{s}`"))
+    };
+    let label = match by {
+        "callback" => format!("callback via {}", quoted("via", "a registrar")),
+        "http-client" => {
+            let method = get_str("method").unwrap_or_else(|| "GET".to_string());
+            let href = get_str("href").unwrap_or_default();
+            format!("HTTP {} {}", method, href).trim().to_string()
+        }
+        "queue-job" => format!("queue job {}", quoted("event", "a job")),
+        "event-bus" => {
+            let kind = if get_str("channel").as_deref() == Some("socket") {
+                "socket message"
+            } else {
+                "bus event"
+            };
+            format!("{kind} {}", quoted("event", "an event"))
+        }
+        "event-emitter" => format!("event {}", quoted("event", "an event")),
+        "tauri-command" => format!("Tauri command {}", quoted("command", "a command")),
+        "tauri-event" => format!("Tauri event {}", quoted("event", "an event")),
+        "react-render" => "React re-render via setState".to_string(),
+        "jsx-render" => match get_str("via") {
+            Some(v) if !v.is_empty() => format!("renders <{v}>"),
+            _ => "renders a child component".to_string(),
+        },
+        "vue-handler" => match get_str("event") {
+            Some(ev) if !ev.is_empty() => format!("Vue @{ev} handler"),
+            _ => "Vue template event handler".to_string(),
+        },
+        "interface-impl" => match get_str("promotedInto") {
+            Some(p) if !p.is_empty() => format!("interface -> method promoted into {p}"),
+            _ => "interface -> impl".to_string(),
+        },
+        "closure-collection" => format!("runs {} handlers", quoted("field", "a collection")),
+        "fn-pointer-dispatch" => match get_str("via") {
+            Some(v) if !v.is_empty() => format!("fn-pointer {v}"),
+            _ => "fn-pointer".to_string(),
+        },
+        "goframe-route" => match get_str("route") {
+            Some(r) if !r.is_empty() => format!("GoFrame route {r}"),
+            _ => "GoFrame route".to_string(),
+        },
+        "next-proxy" => match get_str("matcher") {
+            Some(m) if !m.is_empty() => format!("Next proxy, matcher `{m}`"),
+            _ => "Next proxy, on every request".to_string(),
+        },
+        "const-alias" => format!("const alias of {}", quoted("via", "a function")),
+        "cpp-template-argument" => format!(
+            "template argument {} for {}",
+            quoted("argument", "a class"),
+            quoted("via", "a parameter")
+        ),
+        "go-func-field" => match get_str("via") {
+            Some(v) if !v.is_empty() => {
+                format!("func field {} (set from `{v}`)", quoted("field", "a func field"))
+            }
+            _ => format!("func field {}", quoted("field", "a func field")),
+        },
+        other => other.replace('-', " "),
+    };
+    Some((label, ann.registered_at.clone()))
 }
 
 /// Normalize HTTP/RPC/SQL contract keys so `:id` and `{id}` templates group cleanly.
@@ -6261,34 +7209,6 @@ pub(crate) fn is_pascal_case(token: &str) -> bool {
         && !token.contains('.')
 }
 
-/// Split an identifier into lowercase words preserving source order and acronym boundaries
-/// (e.g. `DurationSeconds` -> `["duration", "seconds"]`, `HTTPGet` -> `["http", "get"]`,
-/// `is_bot` -> `["is", "bot"]`).
-#[must_use]
-pub(crate) fn split_identifier_words_ordered(ident: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let chars: Vec<char> = ident.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if !ch.is_ascii_alphanumeric() {
-            if !cur.is_empty() {
-                out.push(std::mem::take(&mut cur));
-            }
-            continue;
-        }
-        let prev_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
-        let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
-        if ch.is_ascii_uppercase() && !cur.is_empty() && (prev_lower || next_lower) {
-            out.push(std::mem::take(&mut cur));
-        }
-        cur.push(ch.to_ascii_lowercase());
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
 #[must_use]
 pub(crate) fn split_identifier_segments(ident: &str) -> Vec<String> {
     let mut segs = split_identifier_words_ordered(ident);
@@ -6391,9 +7311,10 @@ const fn is_definition_kind(kind: NodeKind) -> bool {
 /// Ranking points a candidate earns when a query word matches its file path.
 const fn path_match_points(m: PathMatch) -> i32 {
     match m {
-        PathMatch::Stem => 40,
+        PathMatch::Stem => 56,
         PathMatch::BasenameWord => 28,
-        PathMatch::StemPrefix => 22,
+        PathMatch::StemPrefix => 24,
+        PathMatch::ImmediateDir => 24,
         PathMatch::Dir => 12,
     }
 }

@@ -2297,3 +2297,199 @@ fn p3_nl_file_content_fts_1hop_expansion_and_scoped_bag() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn v31_scoped_flow_dynamic_dispatch_suffix_glob_idf_and_missing_symbols() {
+    // 1. Legacy v18 fixture verifying:
+    //    - Synthesized/dynamic-dispatch FLOW: links emitted on BOTH bare and scoped
+    //      `file:<p>* & ~test: & (...)` queries with `[dynamic: ...]` and `@registeredAt`
+    //    - Compound `file:<p>* & ~test:` SQL pushdown + `~test:` polarity exclusion
+    //    - `file:` suffix/segment globbing (`file:scraper/social/*` matching nested paths)
+    //    - File/dir exact stem boost (`savings.go` + `internal/savings/events.go`)
+    //    - `MISSING:` reporting for absent identifier-shaped query tokens
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    let cg_dir = root.join(".codegraph");
+    fs::create_dir_all(&cg_dir).unwrap();
+    write_file(
+        root,
+        "webapp/src/notifications/NotificationBell.tsx",
+        "export function NotificationBell() { return <Row />; }\nexport function Row() { return null; }\n",
+    );
+    write_file(
+        root,
+        "webapp/src/notifications/NotificationBell.test.tsx",
+        "export function testNotificationBell() { return NotificationBell(); }\n",
+    );
+    write_file(
+        root,
+        "webapp/src/proxy.ts",
+        "export function proxy() { return true; }\n",
+    );
+    write_file(
+        root,
+        "internal/scraper/social/social_thread.go",
+        "package social\nfunc FormatThread() string { return \"\" }\n",
+    );
+    write_file(
+        root,
+        "cmd/app/savings.go",
+        "package main\nfunc renderSavings() {}\n",
+    );
+    write_file(
+        root,
+        "internal/savings/events.go",
+        "package savings\nfunc RecordEvent() {}\n",
+    );
+    write_file(
+        root,
+        "internal/persistence/sidecar_savings.go",
+        "package persistence\nfunc loadSidecarSavings() {}\n",
+    );
+
+    let db_path = cg_dir.join("codegraph.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
+             INSERT INTO schema_versions VALUES (18, 1000, 'v18 v3.1 test');
+             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, language TEXT, size INTEGER, modified_at INTEGER, indexed_at INTEGER);
+             CREATE TABLE nodes (
+                id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT,
+                language TEXT, start_line INTEGER, end_line INTEGER, start_column INTEGER, end_column INTEGER,
+                docstring TEXT, signature TEXT, is_exported INTEGER, is_async INTEGER, is_static INTEGER
+             );
+             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
+             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
+             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
+             CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, line INTEGER, metadata TEXT);
+             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
+             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
+             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
+             CREATE VIRTUAL TABLE file_content_fts USING fts5(file_path UNINDEXED, imports, split_names, body_tokens);
+             INSERT INTO files VALUES ('webapp/src/notifications/NotificationBell.tsx', 'h1', 'tsx', 100, 1, 1);
+             INSERT INTO files VALUES ('webapp/src/notifications/NotificationBell.test.tsx', 'h2', 'tsx', 100, 1, 1);
+             INSERT INTO files VALUES ('webapp/src/proxy.ts', 'h3', 'typescript', 50, 1, 1);
+             INSERT INTO files VALUES ('internal/scraper/social/social_thread.go', 'h4', 'go', 80, 1, 1);
+             INSERT INTO files VALUES ('cmd/app/savings.go', 'h5', 'go', 60, 1, 1);
+             INSERT INTO files VALUES ('internal/savings/events.go', 'h6', 'go', 60, 1, 1);
+             INSERT INTO files VALUES ('internal/persistence/sidecar_savings.go', 'h7', 'go', 60, 1, 1);
+             INSERT INTO nodes VALUES ('n_bell', 'component', 'NotificationBell', 'NotificationBell', 'webapp/src/notifications/NotificationBell.tsx', 'tsx', 1, 1, 0, 0, NULL, 'export function NotificationBell()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_row', 'component', 'Row', 'Row', 'webapp/src/notifications/NotificationBell.tsx', 'tsx', 2, 2, 0, 0, NULL, 'export function Row()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_test_bell', 'function', 'testNotificationBell', 'testNotificationBell', 'webapp/src/notifications/NotificationBell.test.tsx', 'tsx', 1, 1, 0, 0, NULL, 'export function testNotificationBell()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_route', 'route', '/notifications', '/notifications', 'webapp/src/notifications/NotificationBell.tsx', 'tsx', 1, 1, 0, 0, NULL, NULL, 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_proxy', 'function', 'proxy', 'proxy', 'webapp/src/proxy.ts', 'typescript', 1, 1, 0, 0, NULL, 'export function proxy()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_thread', 'function', 'FormatThread', 'FormatThread', 'internal/scraper/social/social_thread.go', 'go', 2, 2, 0, 0, NULL, 'func FormatThread() string', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_sav_cmd', 'function', 'renderSavings', 'renderSavings', 'cmd/app/savings.go', 'go', 2, 2, 0, 0, NULL, 'func renderSavings()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_sav_ev', 'function', 'RecordEvent', 'RecordEvent', 'internal/savings/events.go', 'go', 2, 2, 0, 0, NULL, 'func RecordEvent()', 1, 0, 0);
+             INSERT INTO nodes VALUES ('n_sav_side', 'function', 'loadSidecarSavings', 'loadSidecarSavings', 'internal/persistence/sidecar_savings.go', 'go', 2, 2, 0, 0, NULL, 'func loadSidecarSavings()', 1, 0, 0);
+             INSERT INTO edges VALUES ('n_bell', 'n_row', 'calls', 1, '{\"synthesizedBy\":\"jsx-render\",\"via\":\"Row\"}');
+             INSERT INTO edges VALUES ('n_route', 'n_proxy', 'calls', 1, '{\"synthesizedBy\":\"next-proxy\",\"matcher\":\"/(.*)\",\"registeredAt\":\"webapp/src/proxy.ts:1\"}');
+             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
+                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;
+             INSERT INTO file_content_fts(file_path, imports, split_names, body_tokens) VALUES
+                ('webapp/src/notifications/NotificationBell.tsx', '', 'notification bell row', 'notification bell unread view live update'),
+                ('cmd/app/savings.go', '', 'render savings', 'savings dashboard rendering'),
+                ('internal/savings/events.go', '', 'record event', 'savings dashboard events'),
+                ('internal/persistence/sidecar_savings.go', '', 'load sidecar savings', 'sidecar savings');",
+        )
+        .unwrap();
+    }
+
+    let engine = QueryEngine::open(root).unwrap();
+
+    // A. Scoped `file:webapp* & ~test: & (...)` emits synthesized FLOW: links with [dynamic: ...]
+    //    AND excludes `NotificationBell.test.tsx`.
+    let scoped = engine
+        .find(
+            "file:webapp* & ~test: & (notification bell unread view)",
+            &FindOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        !scoped.flows.is_empty(),
+        "scoped query must emit synthesized FLOW: links"
+    );
+    assert!(
+        scoped
+            .matches
+            .iter()
+            .all(|m| !m.detail.file_path.contains(".test.")),
+        "~test: must strictly exclude test files"
+    );
+    let packed = pack_find_result(&engine, &scoped, &KnapsackOptions::default(), None);
+    assert!(
+        packed.text.contains("FLOW:")
+            && packed.text.contains("[dynamic: renders <Row>]")
+            && packed.text.contains("@webapp/src/proxy.ts:1"),
+        "expected dynamic-dispatch FLOW: links in packed output, got:\n{}",
+        packed.text
+    );
+
+    // B. Suffix/segment globbing: `file:scraper/social/*` matches `internal/scraper/social/social_thread.go`!
+    let suf = engine
+        .find(
+            "file:scraper/social/* & ~test: & (FormatThread)",
+            &FindOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(suf.matches.len(), 1);
+    assert_eq!(suf.matches[0].detail.name, "FormatThread");
+    assert_eq!(
+        suf.matches[0].detail.file_path,
+        "internal/scraper/social/social_thread.go"
+    );
+
+    // C. Exact file stem + immediate parent dir boost (`cmd/app/savings.go` ranks #1 ahead of `sidecar_savings.go`).
+    let sav = engine
+        .find("savings dashboard rendering", &FindOptions::default())
+        .unwrap();
+    assert!(
+        sav.matches
+            .first()
+            .is_some_and(|m| m.detail.file_path == "cmd/app/savings.go"),
+        "expected exact stem cmd/app/savings.go first, got: {:?}",
+        sav.matches.iter().map(|m| &m.detail.file_path).collect::<Vec<_>>()
+    );
+
+    // D. Absent identifier-shaped tokens surface in `MISSING:` header line.
+    let miss = engine
+        .find(
+            "NotificationBell NonExistentHelper run_missing_asr",
+            &FindOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        miss.missing_symbols.contains(&"NonExistentHelper".to_string())
+            && miss.missing_symbols.contains(&"run_missing_asr".to_string()),
+        "expected absent identifiers in missing_symbols, got: {:?}",
+        miss.missing_symbols
+    );
+    let miss_packed = pack_find_result(&engine, &miss, &KnapsackOptions::default(), None);
+    assert!(
+        miss_packed.text.contains("MISSING:"),
+        "expected MISSING: header line in packed output"
+    );
+
+    // E. D1 fixture also emits FLOW: on scoped `file:... & ~test: & (...)` queries!
+    let fix = build_rich_d1_fixture();
+    let d1_engine = QueryEngine::open(fix.dir.path()).unwrap();
+    let d1_scoped = d1_engine
+        .find(
+            "file:packages/auth* & ~test: & (login issueJwt)",
+            &FindOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        !d1_scoped.flows.is_empty(),
+        "D1 scoped `file:... & ~test:` query must emit FLOW: paths"
+    );
+    assert!(
+        d1_scoped.matches.iter().all(|m| !m.detail.is_test),
+        "D1 ~test: must exclude test symbols"
+    );
+    let expr = parse_selector("~test: & (login)").unwrap();
+    assert!(!expr.mentions_positive_test());
+    let expr_pos = parse_selector("test: & (login)").unwrap();
+    assert!(expr_pos.mentions_positive_test());
+}

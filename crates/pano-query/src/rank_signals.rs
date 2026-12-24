@@ -15,7 +15,76 @@
 
 use std::collections::HashSet;
 
-use crate::engine::split_identifier_words_ordered;
+/// Split an identifier into lowercase words preserving source order and ALL-CAPS acronym
+/// boundaries:
+/// - `OpenRPC` -> `["open", "rpc"]`
+/// - `HTTPBearer` -> `["http", "bearer"]`
+/// - `JSON` -> `["json"]`
+/// - `FromRequestParts` -> `["from", "request", "parts"]`
+/// - `isBuiltIn` -> `["is", "built", "in"]`
+/// - `BUILT_IN_NODES` -> `["built", "in", "nodes"]`
+/// - `OAuth2PasswordBearer` -> `["oauth2", "password", "bearer"]`
+#[must_use]
+pub fn split_identifier_words_ordered(ident: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = ident.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let prev_lower_or_digit = i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
+        let next_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+        let prev_upper = i > 0 && chars[i - 1].is_ascii_uppercase();
+        // Split on:
+        // 1. `lower/digit -> Upper` (`OpenRPC` at `R`, `OAuth2Password` at `P`, `isBuiltIn` at `B`/`I`), OR
+        // 2. End of multi-letter ALL-CAPS acronym before `Upper + lower` (`HTTPBearer` at `B`,
+        //    requiring `cur.len() >= 2` so `OAuth2` stays `oauth2` rather than `["o", "auth2"]`!).
+        let split_before = ch.is_ascii_uppercase()
+            && !cur.is_empty()
+            && (prev_lower_or_digit || (prev_upper && next_lower && cur.len() >= 2));
+        if split_before {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// True when `tok` looks like a concrete code identifier rather than plain lowercase prose
+/// (`isBuiltIn`, `BUILT_IN_NOTE`, `run_asr`, `KnowledgeEditor`, `WebhookOutcome.NOT_OURS`,
+/// `HTTPBearer`).
+#[must_use]
+pub fn is_identifier_shaped_token(tok: &str) -> bool {
+    if tok.len() < 3 || tok.starts_with('/') {
+        return false;
+    }
+    if tok.contains('_') && tok.chars().any(|c| c.is_ascii_alphabetic()) {
+        return true;
+    }
+    if (tok.contains('.') || tok.contains("::"))
+        && !tok.ends_with('.')
+        && tok.chars().any(|c| c.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    let has_upper = tok.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = tok.chars().any(|c| c.is_ascii_lowercase());
+    if has_upper && has_lower {
+        // Multi-word camelCase or PascalCase (`isBuiltIn`, `FormatThread`, `HTTPBearer`).
+        let words = split_identifier_words_ordered(tok);
+        if words.len() >= 2 {
+            return true;
+        }
+    }
+    false
+}
 
 /// Conservative English suffix stripper for ASCII words (lowercased first).
 ///
@@ -110,6 +179,8 @@ pub struct PathTerms {
     pub stem_joined: String,
     /// Stemmed identifier words of the basename (`["sidecar", "saving"]`).
     pub stem_words: Vec<String>,
+    /// Stemmed words of the immediate parent directory (`["saving"]` for `internal/savings/events.go`).
+    pub immediate_dir_words: Vec<String>,
     /// Stemmed directory segment words (`["internal", "persist"]`).
     pub dir_words: Vec<String>,
 }
@@ -117,14 +188,16 @@ pub struct PathTerms {
 /// How strongly a query word matches a file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PathMatch {
-    /// A directory segment word equals the stemmed query word.
+    /// A non-immediate ancestor directory segment word equals the stemmed query word.
     Dir = 1,
+    /// The immediate parent directory word equals the stemmed query word (`internal/savings/events.go`).
+    ImmediateDir = 2,
     /// The query word is a prefix of the basename (`app` vs `application.js`).
-    StemPrefix = 2,
+    StemPrefix = 3,
     /// One identifier word of the basename equals the stemmed query word.
-    BasenameWord = 3,
+    BasenameWord = 4,
     /// The whole basename stem equals the stemmed query word (`routing.py` vs `routes`).
-    Stem = 4,
+    Stem = 5,
 }
 
 impl PathTerms {
@@ -151,6 +224,12 @@ impl PathTerms {
             .collect();
         let stem_words: Vec<String> = words.iter().map(|w| light_stem(w)).collect();
         let stem_joined = light_stem(&words.concat());
+        let immediate_dir = eff_dir.rsplit('/').next().unwrap_or("");
+        let immediate_dir_words: Vec<String> = split_identifier_words_ordered(immediate_dir)
+            .into_iter()
+            .filter(|w| w.len() >= 2)
+            .map(|w| light_stem(&w))
+            .collect();
         let dir_words = eff_dir
             .split('/')
             .flat_map(split_identifier_words_ordered)
@@ -161,6 +240,7 @@ impl PathTerms {
             stem_raw,
             stem_joined,
             stem_words,
+            immediate_dir_words,
             dir_words,
         }
     }
@@ -179,6 +259,9 @@ impl PathTerms {
         }
         if raw.len() >= 3 && self.stem_raw.len() > raw.len() && self.stem_raw.starts_with(raw) {
             return Some(PathMatch::StemPrefix);
+        }
+        if self.immediate_dir_words.iter().any(|w| w == stem) {
+            return Some(PathMatch::ImmediateDir);
         }
         if self.dir_words.iter().any(|w| w == stem) {
             return Some(PathMatch::Dir);
@@ -300,10 +383,38 @@ mod tests {
     }
 
     #[test]
+    fn acronym_aware_identifier_splitting() {
+        assert_eq!(split_identifier_words_ordered("OpenRPC"), vec!["open", "rpc"]);
+        assert_eq!(split_identifier_words_ordered("HTTPBearer"), vec!["http", "bearer"]);
+        assert_eq!(split_identifier_words_ordered("JSON"), vec!["json"]);
+        assert_eq!(
+            split_identifier_words_ordered("FromRequestParts"),
+            vec!["from", "request", "parts"]
+        );
+        assert_eq!(split_identifier_words_ordered("isBuiltIn"), vec!["is", "built", "in"]);
+        assert_eq!(
+            split_identifier_words_ordered("BUILT_IN_NODES"),
+            vec!["built", "in", "nodes"]
+        );
+        assert_eq!(
+            split_identifier_words_ordered("OAuth2PasswordBearer"),
+            vec!["oauth2", "password", "bearer"]
+        );
+        assert!(is_identifier_shaped_token("isBuiltIn"));
+        assert!(is_identifier_shaped_token("BUILT_IN_NOTE"));
+        assert!(is_identifier_shaped_token("run_asr"));
+        assert!(is_identifier_shaped_token("HTTPBearer"));
+        assert!(is_identifier_shaped_token("WebhookOutcome.NOT_OURS"));
+        assert!(!is_identifier_shaped_token("notification"));
+        assert!(!is_identifier_shaped_token("handler"));
+    }
+
+    #[test]
     fn path_terms_match_named_files() {
         let p = PathTerms::new("internal/mcp/server.go");
         assert_eq!(p.match_word("server", &light_stem("server")), Some(PathMatch::Stem));
-        assert_eq!(p.match_word("mcp", &light_stem("mcp")), Some(PathMatch::Dir));
+        assert_eq!(p.match_word("mcp", &light_stem("mcp")), Some(PathMatch::ImmediateDir));
+        assert_eq!(p.match_word("internal", &light_stem("internal")), Some(PathMatch::Dir));
         assert_eq!(p.match_word("start", &light_stem("start")), None);
         let r = PathTerms::new("fastapi/routing.py");
         assert_eq!(r.match_word("routes", &light_stem("routes")), Some(PathMatch::Stem));

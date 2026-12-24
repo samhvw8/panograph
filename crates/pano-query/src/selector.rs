@@ -294,6 +294,34 @@ impl SelectorExpr {
         }
     }
 
+    /// Return `true` if `test:` appears in a **positive** (non-negated) position.
+    ///
+    /// A negated exclusion like `~test: & (query)` returns `false` so prod-scoped
+    /// searches never accidentally enable `include_tests`.
+    #[must_use]
+    pub fn mentions_positive_test(&self) -> bool {
+        self.mentions_test_with_polarity(true)
+    }
+
+    fn mentions_test_with_polarity(&self, positive: bool) -> bool {
+        match self {
+            Self::Predicate(Predicate::Test(_)) => positive,
+            Self::Predicate(_) => false,
+            Self::Not(inner) => inner.mentions_test_with_polarity(!positive),
+            Self::Traverse { expr: inner, .. } => inner.mentions_test_with_polarity(positive),
+            Self::Diff { lhs: a, rhs: b } => {
+                a.mentions_test_with_polarity(positive)
+                    || b.mentions_test_with_polarity(!positive)
+            }
+            Self::Flow { from: a, to: b }
+            | Self::And { lhs: a, rhs: b, .. }
+            | Self::Or { lhs: a, rhs: b } => {
+                a.mentions_test_with_polarity(positive)
+                    || b.mentions_test_with_polarity(positive)
+            }
+        }
+    }
+
     /// Return `true` if `gen:` appears explicitly anywhere in this expression.
     #[must_use]
     pub fn mentions_gen(&self) -> bool {
@@ -305,6 +333,30 @@ impl SelectorExpr {
             | Self::And { lhs: a, rhs: b, .. }
             | Self::Diff { lhs: a, rhs: b }
             | Self::Or { lhs: a, rhs: b } => a.mentions_gen() || b.mentions_gen(),
+        }
+    }
+
+    /// Return `true` if `gen:` appears in a **positive** (non-negated) position.
+    #[must_use]
+    pub fn mentions_positive_gen(&self) -> bool {
+        self.mentions_gen_with_polarity(true)
+    }
+
+    fn mentions_gen_with_polarity(&self, positive: bool) -> bool {
+        match self {
+            Self::Predicate(Predicate::Gen) => positive,
+            Self::Predicate(_) => false,
+            Self::Not(inner) => inner.mentions_gen_with_polarity(!positive),
+            Self::Traverse { expr: inner, .. } => inner.mentions_gen_with_polarity(positive),
+            Self::Diff { lhs: a, rhs: b } => {
+                a.mentions_gen_with_polarity(positive)
+                    || b.mentions_gen_with_polarity(!positive)
+            }
+            Self::Flow { from: a, to: b }
+            | Self::And { lhs: a, rhs: b, .. }
+            | Self::Or { lhs: a, rhs: b } => {
+                a.mentions_gen_with_polarity(positive) || b.mentions_gen_with_polarity(positive)
+            }
         }
     }
 

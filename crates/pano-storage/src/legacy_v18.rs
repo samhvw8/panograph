@@ -925,7 +925,7 @@ fn parse_edge_kind(kind: &str) -> EdgeKind {
 pub fn legacy_edge_flags(metadata_json: Option<&str>) -> EdgeFlags {
     let mut flags = EdgeFlags::NONE;
     if let Some(meta) = metadata_json {
-        if meta.contains("synthesized") || meta.contains("synthBy") {
+        if meta.contains("synthesized") || meta.contains("synthBy") || meta.contains("synth_by") {
             flags.insert(EdgeFlags::SYNTHESIZED);
         }
         if meta.contains("tier") || meta.contains("channel") {

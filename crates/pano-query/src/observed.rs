@@ -667,8 +667,13 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
         }
     }
 
-    // 2. Static reverse CSR traversal (up to `max_depth` hops)
+    // 2. Static reverse CSR traversal (up to `max_depth` hops).
+    // Track enclosing `File` nodes whose file-level `Imports` dependents have already been
+    // explored so tests that import a module via dynamic `import('./+server')` or barrel
+    // re-exports are reached from any impacted symbol in that module without dragging in
+    // unrelated sibling symbols.
     let mut visited: HashSet<NodeId> = changed_nids.iter().copied().collect();
+    let mut visited_import_files: HashSet<FileId> = HashSet::new();
     let mut queue: VecDeque<(NodeId, u8, String)> = VecDeque::new();
     for &nid in changed_nids {
         let tname = engine
@@ -678,54 +683,98 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
         queue.push_back((nid, 0, tname));
     }
 
+    let mut record_test = |detail: &crate::NodeDetail,
+                           next_dist: u8,
+                           is_obs_edge: bool,
+                           origin_name: &str| {
+        let key = format!("{}::{}", detail.file_path, detail.qualified_name);
+        match by_key.get_mut(&key) {
+            Some(existing) => {
+                if (!is_obs_edge && existing.evidence == TestEvidence::Observed)
+                    || (is_obs_edge && existing.evidence == TestEvidence::Static)
+                {
+                    existing.evidence = TestEvidence::Both;
+                }
+                existing.distance = existing.distance.min(next_dist);
+                if !existing.covered_targets.contains(&origin_name.to_string()) {
+                    existing.covered_targets.push(origin_name.to_string());
+                }
+            }
+            None => {
+                by_key.insert(
+                    key,
+                    AffectedTest {
+                        test_nid: Some(detail.nid),
+                        test_name: detail.qualified_name.clone(),
+                        file_path: detail.file_path.clone(),
+                        evidence: if is_obs_edge {
+                            TestEvidence::Observed
+                        } else {
+                            TestEvidence::Static
+                        },
+                        hit_count: u32::from(is_obs_edge),
+                        distance: next_dist,
+                        covered_targets: vec![origin_name.to_string()],
+                    },
+                );
+            }
+        }
+    };
+
     while let Some((curr, dist, origin_name)) = queue.pop_front() {
         if dist >= max_depth {
             continue;
         }
+        let next_dist = dist + 1;
         for edge in engine.reverse_neighbors(curr) {
             if edge.kind == EdgeKind::Contains {
                 continue;
             }
-            let next_dist = dist + 1;
             if let Some(detail) = engine.get_node_detail(edge.peer) {
                 if detail.is_test {
-                    let key = format!("{}::{}", detail.file_path, detail.qualified_name);
-                    let is_obs_edge = edge.flags.contains(EdgeFlags::OBSERVED);
-                    match by_key.get_mut(&key) {
-                        Some(existing) => {
-                            if (!is_obs_edge && existing.evidence == TestEvidence::Observed)
-                                || (is_obs_edge && existing.evidence == TestEvidence::Static)
-                            {
-                                existing.evidence = TestEvidence::Both;
-                            }
-                            existing.distance = existing.distance.min(next_dist);
-                            if !existing.covered_targets.contains(&origin_name) {
-                                existing.covered_targets.push(origin_name.clone());
-                            }
-                        }
-                        None => {
-                            by_key.insert(
-                                key,
-                                AffectedTest {
-                                    test_nid: Some(detail.nid),
-                                    test_name: detail.qualified_name,
-                                    file_path: detail.file_path,
-                                    evidence: if is_obs_edge {
-                                        TestEvidence::Observed
-                                    } else {
-                                        TestEvidence::Static
-                                    },
-                                    hit_count: u32::from(is_obs_edge),
-                                    distance: next_dist,
-                                    covered_targets: vec![origin_name.clone()],
-                                },
-                            );
-                        }
-                    }
+                    record_test(
+                        &detail,
+                        next_dist,
+                        edge.flags.contains(EdgeFlags::OBSERVED),
+                        &origin_name,
+                    );
                 }
             }
             if visited.insert(edge.peer) {
                 queue.push_back((edge.peer, next_dist, origin_name.clone()));
+            }
+        }
+
+        // File-level import bridge: when `curr` is a non-test symbol inside a file `F`,
+        // also inspect `Imports` edges targeting `F`'s File node (e.g. `await import('./+server')`
+        // or barrel re-exports) so importers of an impacted module are reached cleanly.
+        if let Some(curr_rec) = engine.get_node(curr) {
+            if curr_rec.kind != NodeKind::File
+                && !engine
+                    .file_entry(curr_rec.file_id)
+                    .is_some_and(|f| f.is_test)
+                && visited_import_files.insert(curr_rec.file_id)
+            {
+                if let Some(file_nid) = engine.file_node_id(curr_rec.file_id) {
+                    for edge in engine.reverse_neighbors(file_nid) {
+                        if edge.kind != EdgeKind::Imports {
+                            continue;
+                        }
+                        if let Some(detail) = engine.get_node_detail(edge.peer) {
+                            if detail.is_test {
+                                record_test(
+                                    &detail,
+                                    next_dist,
+                                    edge.flags.contains(EdgeFlags::OBSERVED),
+                                    &origin_name,
+                                );
+                            }
+                        }
+                        if visited.insert(edge.peer) {
+                            queue.push_back((edge.peer, next_dist, origin_name.clone()));
+                        }
+                    }
+                }
             }
         }
     }

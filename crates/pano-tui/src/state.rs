@@ -395,6 +395,7 @@ impl ContextBasket {
                 contracts,
                 affected_tests,
                 dynamic_boundaries: Vec::new(),
+                missing_symbols: Vec::new(),
                 warnings: Vec::new(),
                 elapsed_us: 0,
             };
