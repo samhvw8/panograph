@@ -732,3 +732,30 @@ fn child_guard_stops_the_server_when_a_test_panics() {
         .success();
     assert!(!alive, "server {pid} outlived its guard");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Repo-local framework packs
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn index_runs_the_ts_query_rules_of_a_repo_local_pack() {
+    let repo = Repo::new();
+    fs::write(
+        repo.root().join("web/gate.ts"),
+        "import { gate } from 'acme';\nexport function refund(id: string) {\n  return id;\n}\ngate.expose('/api/refunds', refund);\n",
+    )
+    .unwrap();
+    let pack = repo.root().join(".panograph/frameworks/custom.toml");
+    fs::create_dir_all(pack.parent().unwrap()).unwrap();
+    let rule = "schema_version = 1\nid = \"acme\"\nname = \"Acme\"\nlanguages = [\"typescript\"]\n\n[[rules]]\nid = \"expose\"\nprimitive = \"ts_query\"\nemit = \"route\"\ndefault_method = \"POST\"\nquery = '(call_expression function: (member_expression property: (property_identifier) @_e) arguments: (arguments . (string) @route.path . (identifier) @route.handler) (#eq? @_e \"expose\"))'\n";
+    fs::write(&pack, rule).unwrap();
+    repo.ok(&["index"]);
+    let flow = repo.ok(&["find", "POST /api/refunds"]);
+    assert!(flow.contains("refund") && flow.contains("web/gate.ts"), "{flow}");
+
+    // A query that cannot run stops the index and names the rule.
+    fs::write(&pack, rule.replace("(call_expression", "(call_expresion")).unwrap();
+    let out = repo.pano(&["index"]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains("acme/expose"), "{}", text(&out));
+}

@@ -90,14 +90,19 @@ impl TsQuerySet {
         deps: &DependencySet,
     ) -> Result<Self, TsQueryError> {
         let set = Self::collect(registry, Some(deps));
-        for rule in &set.rules {
+        set.compile_where(|_| true)?;
+        Ok(set)
+    }
+
+    fn compile_where(&self, wanted: impl Fn(&QueryRule) -> bool) -> Result<(), TsQueryError> {
+        for rule in self.rules.iter().filter(|r| wanted(r)) {
             for language in &rule.languages {
                 if let Err(e) = &*rule.compiled(language) {
                     return Err(e.clone());
                 }
             }
         }
-        Ok(set)
+        Ok(())
     }
 
     /// Rules of every built-in pack. Extraction runs before dependencies are known, so each rule
@@ -114,6 +119,19 @@ impl TsQuerySet {
             )
         });
         &BUILTIN
+    }
+
+    /// Rules of every pack in `registry`, limited like [`Self::builtin`]. Rules of packs that are
+    /// not built in are compiled now, so a mistake in a project pack stops the run.
+    ///
+    /// # Errors
+    /// The first project query that tree-sitter or the capture check rejects.
+    pub fn for_project(registry: &PackRegistry) -> Result<Self, TsQueryError> {
+        let builtins = PackRegistry::with_builtins().unwrap_or_default();
+        let set = Self::collect(registry, None);
+        let is_builtin = |id: &str| registry.get(id) == builtins.get(id);
+        set.compile_where(|rule| !is_builtin(&rule.pack_id))?;
+        Ok(set)
     }
 
     /// Number of rules in the set.

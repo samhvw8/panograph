@@ -14,17 +14,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use pano_contracts::{ContractEngine, ContractRole, EmittedContract, FileFacts};
+use pano_contracts::{ContractEngine, ContractRole, EmittedContract, FileFacts, PackRegistry};
 use pano_core::{
     BatchNodeInput, ContractKind, EdgeFlags, EdgeKind, EffectiveConfig, FileId, IdNamespace,
     NodeId, NodeIdAllocator, NodeKind, PackageId, VersionEnvelope, candidate_node_id,
     semantic_hash_128, validate_repo_rel_path,
 };
 use pano_extract::{
-    ExtractError, ExtractedFile, ExtractedRef, extract_batch_parallel, extract_file,
-    is_supported_path,
+    ExtractError, ExtractedFile, ExtractedRef, TsQuerySet, extract_batch_parallel_with_queries,
+    extract_file_with_queries, is_supported_path,
 };
 use pano_storage::cg_format::{NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, WORKTREE_MANIFEST_FILE};
@@ -270,6 +271,7 @@ pub fn index_project(
         IgnoreNonFile,
     }
 
+    let queries = project_queries(&canonical_root)?;
     let parallel_outcomes: Vec<ReadExtractOutcome> = supported_paths
         .par_iter()
         .map(|&rel_path| {
@@ -285,7 +287,7 @@ pub fn index_project(
             };
             let modified_at = metadata_mtime_ns(&meta);
             let size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-            match extract_file(rel_path, &bytes) {
+            match extract_file_with_queries(rel_path, &bytes, &queries) {
                 Ok(extracted) => {
                     let interface_hash = compute_interface_hash(&extracted);
                     ReadExtractOutcome::Ok {
@@ -798,6 +800,7 @@ pub fn sync_project(
 
     // Extract added + modified files (fast inline path for 1 file without cloning bytes;
     // rayon parallel batch for >1 files).
+    let queries = project_queries(&canonical_root)?;
     let total_pending = pending_added.len() + pending_modified.len();
     let split_idx = pending_added.len();
     let batch_extracted: Vec<std::result::Result<ExtractedFile, ExtractError>> =
@@ -806,7 +809,7 @@ pub fn sync_project(
                 .first()
                 .or_else(|| pending_modified.first())
                 .expect("total_pending == 1");
-            vec![extract_file(&item.rel_path, &item.bytes)]
+            vec![extract_file_with_queries(&item.rel_path, &item.bytes, &queries)]
         } else {
             let mut batch_items: Vec<(String, Vec<u8>)> = Vec::with_capacity(total_pending);
             for item in &pending_added {
@@ -815,7 +818,7 @@ pub fn sync_project(
             for item in &pending_modified {
                 batch_items.push((item.rel_path.clone(), item.bytes.clone()));
             }
-            extract_batch_parallel(&batch_items)
+            extract_batch_parallel_with_queries(&batch_items, &queries)
         };
 
     struct ChangedFileData {
@@ -1024,6 +1027,7 @@ pub fn sync_project(
     // ones that only lend their facts to the synthesizers.
     let dependents = read_dependent_files(
         &canonical_root,
+        &queries,
         tracked_by_path.values().filter_map(|t| {
             let context_only = synth_plan.context.contains(&t.file_id);
             ((context_only || re_resolve_set.contains(&t.file_id))
@@ -1595,10 +1599,11 @@ pub fn sync_worktree_overlay(
     }
 
     // Extract ONLY changed/added worktree files in parallel!
+    let queries = project_queries(&canonical_wt)?;
     let wt_extracted: Vec<(FileId, PackageId, ExtractedFile, Vec<u8>)> = wt_changed_raw
         .into_par_iter()
         .filter_map(|(rel_path, fid, bytes)| {
-            let ext = extract_file(&rel_path, &bytes).ok()?;
+            let ext = extract_file_with_queries(&rel_path, &bytes, &queries).ok()?;
             let pkg_id = assign_package_id(&packages, &ext.rel_path);
             Some((fid, pkg_id, ext, bytes))
         })
@@ -1640,6 +1645,7 @@ pub fn sync_worktree_overlay(
         .collect();
     let context = read_dependent_files(
         &canonical_wt,
+        &queries,
         main_files.iter().filter_map(|(path, info)| {
             synth_plan.context.contains(&info.file_id).then_some((
                 info.file_id,
@@ -2958,8 +2964,18 @@ struct DependentFile {
     context_only: bool,
 }
 
+/// The `ts_query` rules for `repo_root`: the built-in packs and `.panograph/frameworks/*.toml`.
+fn project_queries(repo_root: &Path) -> Result<Arc<TsQuerySet>> {
+    let mut registry = PackRegistry::with_builtins()?;
+    if registry.load_from_repo(repo_root)? == 0 {
+        return Ok(Arc::clone(TsQuerySet::builtin()));
+    }
+    Ok(Arc::new(TsQuerySet::for_project(&registry)?))
+}
+
 fn read_dependent_files<'a>(
     repo_root: &Path,
+    queries: &Arc<TsQuerySet>,
     files: impl Iterator<Item = (FileId, PackageId, u8, &'a str, bool)>,
     anchors: &Anchors,
 ) -> HashMap<FileId, DependentFile> {
@@ -2968,7 +2984,7 @@ fn read_dependent_files<'a>(
         .into_par_iter()
         .filter_map(|(file_id, pkg_id, lang_code, rel_path, context_only)| {
             let source = fs::read(repo_root.join(rel_path)).ok()?;
-            let extracted = extract_file(rel_path, &source).ok()?;
+            let extracted = extract_file_with_queries(rel_path, &source, queries).ok()?;
             let mut facts = SourceFacts::collect(&extracted.language, &source);
             add_uses(&extracted.language, &source, anchors, &mut facts.synth);
             Some((

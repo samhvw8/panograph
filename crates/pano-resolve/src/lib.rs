@@ -19,7 +19,7 @@ pub mod synthesizers;
 
 use pano_contracts::ContractError;
 use pano_core::{PanoError, PathValidationError};
-use pano_extract::{ExtractError, ExtractedNode};
+use pano_extract::{ExtractError, ExtractedNode, TsQueryError};
 use pano_grammars::{DocFormat, LanguageId};
 use pano_storage::StorageError;
 use pano_storage::cg_format::{
@@ -74,6 +74,9 @@ pub enum ResolveError {
 
     #[error(transparent)]
     Contract(#[from] ContractError),
+
+    #[error(transparent)]
+    TsQuery(#[from] TsQueryError),
 
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
