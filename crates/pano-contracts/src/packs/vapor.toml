@@ -1,0 +1,58 @@
+schema_version = 1
+id = "vapor"
+name = "Swift Vapor"
+languages = ["swift"]
+detect_deps = ["vapor"]
+
+[[rules]]
+id = "vapor-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["Vapor"]
+query = '''
+(call_expression
+  (navigation_expression target: (_) @route.owner suffix: (navigation_suffix suffix: (simple_identifier) @route.method))
+  (call_suffix (value_arguments
+    (value_argument name: (value_argument_label) @_u value: (_) @route.handler)) @route.path)
+  (#any-of? @route.method "get" "post" "put" "patch" "delete") (#eq? @_u "use"))
+(call_expression
+  (navigation_expression target: (_) @route.owner suffix: (navigation_suffix suffix: (simple_identifier) @route.method))
+  (call_suffix
+    (value_arguments) @route.path
+    (lambda_literal))
+  (#any-of? @route.method "get" "post" "put" "patch" "delete"))
+'''
+
+[[rules]]
+id = "vapor-grouped"
+primitive = "ts_query"
+emit = "mount"
+requires = ["Vapor"]
+query = '''
+(property_declaration
+  name: (pattern bound_identifier: (simple_identifier) @mount.target)
+  value: (call_expression
+    (navigation_expression target: (_) @mount.owner suffix: (navigation_suffix suffix: (simple_identifier) @_g))
+    (call_suffix (value_arguments . (value_argument value: (line_string_literal) @mount.prefix))))
+  (#eq? @_g "grouped"))
+'''
+
+[[rules]]
+id = "vapor-group-closures"
+primitive = "ts_query"
+emit = "mount"
+requires = ["Vapor"]
+query = '''
+(call_expression
+  (navigation_expression target: (_) @mount.owner suffix: (navigation_suffix suffix: (simple_identifier) @_g))
+  (call_suffix
+    (value_arguments . (value_argument value: (line_string_literal) @mount.prefix))
+    (lambda_literal type: (lambda_function_type (lambda_function_type_parameters
+      (lambda_parameter name: (simple_identifier) @mount.target)))))
+  (#eq? @_g "group"))
+(call_expression
+  (navigation_expression target: (_) @mount.owner suffix: (navigation_suffix suffix: (simple_identifier) @_g))
+  (call_suffix (lambda_literal type: (lambda_function_type (lambda_function_type_parameters
+    (lambda_parameter name: (simple_identifier) @mount.target)))))
+  (#eq? @_g "group"))
+'''

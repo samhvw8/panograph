@@ -97,6 +97,7 @@ mod textutil;
 mod timing;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod tree;
+mod ts_query;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod tsjs;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
@@ -104,8 +105,9 @@ mod vbnet;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod written;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
 
 use pano_contracts::FileFacts;
 use pano_core::{
@@ -113,6 +115,7 @@ use pano_core::{
 };
 use pano_grammars::{DocFormat, LanguageId};
 use rayon::prelude::*;
+pub use ts_query::{QUERY_MATCH_LIMIT, TsQueryError, TsQuerySet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -217,6 +220,21 @@ enum FileTarget {
     Sql,
     Proto,
     GraphQl,
+    RouteFile(routes::RouteFileKind),
+}
+
+impl FileTarget {
+    fn language_name(self) -> &'static str {
+        match self {
+            Self::Document(_, tag) => tag,
+            Self::Language(id) => id.as_str(),
+            Self::DotEnv => "dotenv",
+            Self::Sql => "sql",
+            Self::Proto => "proto",
+            Self::GraphQl => "graphql",
+            Self::RouteFile(kind) => kind.language(),
+        }
+    }
 }
 
 /// Returns `true` if `rel_path` has a supported code language, composite document
@@ -237,6 +255,10 @@ fn classify_path(rel_path: &str) -> Option<FileTarget> {
     // `.env`, `.env.local`, `.env.production`, `prod.env`
     if lower_name == ".env" || lower_name.starts_with(".env.") || lower_name.ends_with(".env") {
         return Some(FileTarget::DotEnv);
+    }
+
+    if let Some(kind) = routes::RouteFileKind::of_path(rel_path) {
+        return Some(FileTarget::RouteFile(kind));
     }
 
     let ext = Path::new(file_name)
@@ -286,7 +308,19 @@ fn classify_path(rel_path: &str) -> Option<FileTarget> {
 /// formats (`svelte`, `vue`, `astro`, `cfml`, `mybatis`, `liquid`, `dfm`,
 /// `razor`, `objcpp`), and declarative contract files (`.env`, `.sql`,
 /// `.proto`, `.graphql`/`.gql`).
+///
+/// The `ts_query` rules of the built-in framework packs run on the tree in the same pass. Use
+/// [`extract_file_with_queries`] to run the rules of custom packs.
 pub fn extract_file(rel_path: &str, source: &[u8]) -> Result<ExtractedFile, ExtractError> {
+    extract_file_with_queries(rel_path, source, TsQuerySet::builtin())
+}
+
+/// [`extract_file`] with an explicit set of `ts_query` rules.
+pub fn extract_file_with_queries(
+    rel_path: &str,
+    source: &[u8],
+    queries: &Arc<TsQuerySet>,
+) -> Result<ExtractedFile, ExtractError> {
     validate_repo_rel_path(rel_path)?;
     let text = std::str::from_utf8(source).map_err(|source| ExtractError::InvalidUtf8 {
         rel_path: rel_path.to_owned(),
@@ -300,7 +334,27 @@ pub fn extract_file(rel_path: &str, source: &[u8]) -> Result<ExtractedFile, Extr
         });
     };
 
+    if let Some(reason) = oversized_generated_file(text) {
+        let language = target.language_name();
+        let mut file = build_contract_only_file(
+            rel_path,
+            language,
+            content_hash,
+            text,
+            FileFacts::new(pano_core::FileId::INVALID, rel_path, language),
+        );
+        file.warnings.push(reason);
+        return Ok(file);
+    }
+
     match target {
+        FileTarget::RouteFile(kind) => Ok(build_contract_only_file(
+            rel_path,
+            kind.language(),
+            content_hash,
+            text,
+            routes::extract_route_file_facts(rel_path, text, kind),
+        )),
         FileTarget::DotEnv => Ok(build_contract_only_file(
             rel_path,
             "dotenv",
@@ -330,10 +384,10 @@ pub fn extract_file(rel_path: &str, source: &[u8]) -> Result<ExtractedFile, Extr
             facts_extract::extract_graphql_facts(rel_path, text),
         )),
         FileTarget::Document(doc_fmt, lang_tag) => {
-            extract_document_inner(rel_path, text, content_hash, doc_fmt, lang_tag)
+            extract_document_inner(rel_path, text, content_hash, doc_fmt, lang_tag, queries)
         }
         FileTarget::Language(lang_id) => {
-            extract_language_inner(rel_path, text, content_hash, lang_id.as_str())
+            extract_language_inner(rel_path, text, content_hash, lang_id.as_str(), queries)
         }
     }
 }
@@ -364,11 +418,24 @@ pub fn extract_file_with_language(
             DocFormat::Razor => "razor",
             DocFormat::ObjCpp => "objc",
         };
-        return extract_document_inner(rel_path, text, content_hash, doc_fmt, lang_tag);
+        return extract_document_inner(
+            rel_path,
+            text,
+            content_hash,
+            doc_fmt,
+            lang_tag,
+            TsQuerySet::builtin(),
+        );
     }
 
     if let Some(lang_id) = LanguageId::from_name(language) {
-        return extract_language_inner(rel_path, text, content_hash, lang_id.as_str());
+        return extract_language_inner(
+            rel_path,
+            text,
+            content_hash,
+            lang_id.as_str(),
+            TsQuerySet::builtin(),
+        );
     }
 
     match language {
@@ -416,10 +483,100 @@ pub fn extract_file_with_language(
 pub fn extract_batch_parallel(
     files: &[(String, Vec<u8>)],
 ) -> Vec<Result<ExtractedFile, ExtractError>> {
+    extract_batch_parallel_with_queries(files, TsQuerySet::builtin())
+}
+
+/// [`extract_batch_parallel`] with an explicit set of `ts_query` rules.
+///
+/// At most [`MAX_SOURCE_BYTES_IN_FLIGHT`] of source text is parsed at the same time. A syntax
+/// tree takes many times the memory of its text, so an unbounded batch lets one group of large
+/// files decide the peak memory of the whole index run.
+#[must_use]
+pub fn extract_batch_parallel_with_queries(
+    files: &[(String, Vec<u8>)],
+    queries: &Arc<TsQuerySet>,
+) -> Vec<Result<ExtractedFile, ExtractError>> {
+    let budget = ByteBudget::new(MAX_SOURCE_BYTES_IN_FLIGHT);
     files
         .par_iter()
-        .map(|(rel_path, bytes)| extract_file(rel_path, bytes))
+        .with_max_len(1)
+        .map(|(rel_path, bytes)| {
+            let _permit = budget.acquire(bytes.len());
+            extract_file_with_queries(rel_path, bytes, queries)
+        })
         .collect()
+}
+
+/// Source text that may be in parsing at the same time across all threads of a batch.
+pub const MAX_SOURCE_BYTES_IN_FLIGHT: usize = 6 * 1024 * 1024;
+
+/// Files above this size are parsed only when they do not carry a generated-code marker.
+const MAX_GENERATED_BYTES: usize = 1024 * 1024;
+
+/// Files above this size are never parsed.
+const MAX_PARSED_BYTES: usize = 8 * 1024 * 1024;
+
+/// Why a file is indexed as a file node only, or `None` when it is parsed.
+fn oversized_generated_file(text: &str) -> Option<String> {
+    let size = text.len();
+    if size > MAX_PARSED_BYTES {
+        return Some(format!(
+            "not parsed: {size} bytes is above the {MAX_PARSED_BYTES}-byte limit"
+        ));
+    }
+    if size <= MAX_GENERATED_BYTES {
+        return None;
+    }
+    let mut head_end = 4096;
+    while !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let head = text[..head_end].to_ascii_lowercase();
+    ["generated by", "@generated", "auto-generated", "autogenerated", "do not edit", "#define language_version"]
+        .iter()
+        .find(|marker| head.contains(*marker))
+        .map(|marker| format!("not parsed: generated file of {size} bytes (marker '{marker}')"))
+}
+
+/// Counting semaphore over source bytes. A file larger than the whole budget runs alone.
+struct ByteBudget {
+    total: usize,
+    used: Mutex<usize>,
+    freed: Condvar,
+}
+
+struct BytePermit<'b> {
+    budget: &'b ByteBudget,
+    bytes: usize,
+}
+
+impl ByteBudget {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            used: Mutex::new(0),
+            freed: Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, bytes: usize) -> BytePermit<'_> {
+        let bytes = bytes.min(self.total);
+        let mut used = self.used.lock().unwrap_or_else(|e| e.into_inner());
+        while *used + bytes > self.total {
+            used = self.freed.wait(used).unwrap_or_else(|e| e.into_inner());
+        }
+        *used += bytes;
+        BytePermit { budget: self, bytes }
+    }
+}
+
+impl Drop for BytePermit<'_> {
+    fn drop(&mut self) {
+        let mut used = self.budget.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used -= self.bytes;
+        drop(used);
+        self.budget.freed.notify_all();
+    }
 }
 
 fn build_contract_only_file(
@@ -520,6 +677,7 @@ fn extract_language_inner(
     content: &str,
     content_hash: [u8; 32],
     language: &str,
+    queries: &Arc<TsQuerySet>,
 ) -> Result<ExtractedFile, ExtractError> {
     let has_preparse = preparse::PRE_PARSE.contains(&language);
     let (prepared_text, re_exports_as_written) = if has_preparse {
@@ -548,7 +706,8 @@ fn extract_language_inner(
         parse_text
     };
 
-    let emit_result = guarded(budget, parse_text.len(), || {
+    let (emit_result, found) = ts_query::collecting(queries, rel_path, None, || {
+        let emit_result = guarded(budget, parse_text.len(), || {
         let mut out = run_walker(
             rel_path,
             parse_text,
@@ -564,15 +723,15 @@ fn extract_language_inner(
             preparse::cpp_macro_methods::append(&mut out, rel_path, content, parse_text)?;
         }
         Ok(out)
-    });
+        });
 
     // If a salvaged walker deferred on a non-ASCII syntax-error tree (wasm parity
     // guard from codegraph-kernel), re-run once under `Policy::All` so Panograph
     // extracts every symbol natively without requiring any JS/wasm fallback.
-    let emit_out = match emit_result {
-        Ok(out) => out,
+    match emit_result {
         Err(err) if err.starts_with("defer:") => {
-            let retry = guarded(budget, parse_text.len(), || {
+            ts_query::restart();
+            guarded(budget, parse_text.len(), || {
                 tree::set_policy_override(language, Some(tree::Policy::All));
                 let res = (|| {
                     let mut out = run_walker(
@@ -598,23 +757,18 @@ fn extract_language_inner(
                 })();
                 tree::set_policy_override(language, None);
                 res
-            });
-            retry.map_err(|detail| ExtractError::ExtractionFailed {
-                rel_path: rel_path.to_owned(),
-                language: language.to_owned(),
-                detail,
-            })?
+            })
         }
-        Err(detail) => {
-            return Err(ExtractError::ExtractionFailed {
-                rel_path: rel_path.to_owned(),
-                language: language.to_owned(),
-                detail,
-            });
-        }
-    };
+        done => done,
+    }
+    });
+    let emit_out = emit_result.map_err(|detail| ExtractError::ExtractionFailed {
+        rel_path: rel_path.to_owned(),
+        language: language.to_owned(),
+        detail,
+    })?;
 
-    Ok(decode_emit_out(rel_path, language, content, content_hash, &emit_out))
+    Ok(decode_emit_out(rel_path, language, content, content_hash, &emit_out, found))
 }
 
 fn run_walker(
@@ -660,6 +814,7 @@ fn extract_document_inner(
     content_hash: [u8; 32],
     doc_fmt: DocFormat,
     lang_tag: &str,
+    queries: &Arc<TsQuerySet>,
 ) -> Result<ExtractedFile, ExtractError> {
     let kind = doc_fmt.as_str();
     let budget = Some(scaled_parse_budget_ms(
@@ -667,16 +822,18 @@ fn extract_document_inner(
         content.len(),
     ));
 
-    let emit_out = guarded(budget, content.len(), || {
-        doc::extract(rel_path, content, kind, lang_tag)
-    })
-    .map_err(|detail| ExtractError::ExtractionFailed {
+    let (emit_out, found) = ts_query::collecting(queries, rel_path, Some(content), || {
+        guarded(budget, content.len(), || {
+            doc::extract(rel_path, content, kind, lang_tag)
+        })
+    });
+    let emit_out = emit_out.map_err(|detail| ExtractError::ExtractionFailed {
         rel_path: rel_path.to_owned(),
         language: kind.to_owned(),
         detail,
     })?;
 
-    Ok(decode_emit_out(rel_path, kind, content, content_hash, &emit_out))
+    Ok(decode_emit_out(rel_path, kind, content, content_hash, &emit_out, found))
 }
 
 fn decode_emit_out(
@@ -685,6 +842,7 @@ fn decode_emit_out(
     content: &str,
     content_hash: [u8; 32],
     emit_out: &buffers::EmitOut,
+    mut found: ts_query::Collected,
 ) -> ExtractedFile {
     let (vresult, errors_json) = doc::values::read(emit_out);
 
@@ -821,8 +979,13 @@ fn decode_emit_out(
         });
     }
 
-    let warnings = parse_warnings_json(errors_json.as_deref());
-    let file_facts = facts_extract::extract_code_facts(rel_path, language, content, &nodes, &refs);
+    let mut warnings = parse_warnings_json(errors_json.as_deref());
+    warnings.append(&mut found.warnings);
+    let mut file_facts =
+        facts_extract::extract_code_facts(rel_path, language, content, &nodes, &refs);
+    found.append_to(&mut file_facts);
+    routes::append_file_route_facts(rel_path, language, content, &mut file_facts);
+    append_synthesized_refs(&file_facts, &nodes, &mut refs);
     routes::append_framework_routes(
         rel_path,
         language,
@@ -840,6 +1003,47 @@ fn decode_emit_out(
         refs,
         file_facts,
         warnings,
+    }
+}
+
+/// Turn the call hints of a file into refs from the symbol that holds them. A hint repeats what
+/// the walker already recorded when both name the same target on the same line.
+fn append_synthesized_refs(facts: &FileFacts, nodes: &[ExtractedNode], refs: &mut Vec<ExtractedRef>) {
+    if facts.call_hints.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<(u32, String)> =
+        refs.iter().map(|r| (r.line, r.target_name.clone())).collect();
+    for hint in &facts.call_hints {
+        let holder = nodes
+            .iter()
+            .filter(|n| {
+                n.span.start_line <= hint.line
+                    && hint.line <= n.span.end_line
+                    && !matches!(n.kind, NodeKind::Import | NodeKind::Route)
+            })
+            .filter(|n| hint.from.as_ref().is_none_or(|f| *f == n.name) || n.kind == NodeKind::File)
+            // The innermost symbol: the latest start, then the earliest end.
+            .max_by_key(|n| (n.kind != NodeKind::File, n.span.start_line, std::cmp::Reverse(n.span.end_line)));
+        let Some(holder) = holder else { continue };
+        let edge_kind = if matches!(hint.label.as_str(), "render" | "call") {
+            EdgeKind::Calls
+        } else {
+            EdgeKind::References
+        };
+        let (receiver, target_name) = split_receiver(edge_kind, &hint.to);
+        if holder.name == target_name || !seen.insert((hint.line, target_name.clone())) {
+            continue;
+        }
+        refs.push(ExtractedRef {
+            from_key: holder.local_key.clone(),
+            target_name,
+            receiver,
+            edge_kind,
+            line: hint.line,
+            col: 0,
+            flags: EdgeFlags::SYNTHESIZED,
+        });
     }
 }
 

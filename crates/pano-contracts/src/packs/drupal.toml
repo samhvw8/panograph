@@ -1,0 +1,7 @@
+# Routes come from *.routing.yml, which pano-extract reads line by line.
+schema_version = 1
+id = "drupal"
+name = "Drupal Routes"
+languages = ["yaml"]
+detect_deps = []
+rules = []

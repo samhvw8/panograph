@@ -1,0 +1,29 @@
+schema_version = 1
+id = "nuxt"
+name = "Nuxt Pages & Server Routes"
+languages = ["vue", "typescript", "javascript"]
+detect_deps = ["nuxt","nuxt3"]
+
+[[rules]]
+id = "nuxt-pages"
+primitive = "filesystem_convention_router"
+languages = ["vue"]
+root_dirs = ["pages","app/pages"]
+file_names = ["*.vue"]
+
+[[rules]]
+id = "nuxt-server-api"
+primitive = "filesystem_convention_router"
+languages = ["typescript","javascript"]
+root_dirs = ["server/api"]
+file_names = []
+url_prefix = "/api"
+default_method = "ANY"
+
+[[rules]]
+id = "nuxt-server-routes"
+primitive = "filesystem_convention_router"
+languages = ["typescript","javascript"]
+root_dirs = ["server/routes"]
+file_names = []
+default_method = "ANY"

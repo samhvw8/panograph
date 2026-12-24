@@ -1,0 +1,17 @@
+schema_version = 1
+id = "razor"
+name = "Razor Pages & Blazor Navigation"
+languages = ["razor"]
+detect_deps = []
+
+[[rules]]
+id = "blazor-navigation"
+primitive = "builder_call_route"
+methods = ["NavigateTo", "RedirectToPage", "LocalRedirect"]
+path_arg_index = 0
+http_method_override = "GET"
+role = "consumer"
+tag_patterns = [
+  { tag_name = "a", attr_name = "href", http_method = "GET" },
+  { tag_name = "NavLink", attr_name = "href", http_method = "GET" },
+]

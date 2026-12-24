@@ -1,0 +1,84 @@
+schema_version = 1
+id = "angular"
+name = "Angular Router & Component Selectors"
+languages = ["typescript", "html"]
+detect_deps = ["@angular/core","@angular/router"]
+
+[[rules]]
+id = "angular-routes"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+languages = ["typescript"]
+requires = ["@angular/router"]
+query = '''
+(object
+  (pair key: (property_identifier) @_p value: (string) @route.path)
+  (pair key: (property_identifier) @_h value: (_) @route.handler)
+  (#eq? @_p "path") (#any-of? @_h "component" "loadComponent"))
+(object
+  (pair key: (property_identifier) @_p value: (string) @route.path)
+  (#eq? @_p "path"))
+'''
+
+[[rules]]
+id = "angular-route-children"
+primitive = "ts_query"
+emit = "scope"
+languages = ["typescript"]
+requires = ["@angular/router"]
+query = '''
+(object
+  (pair key: (property_identifier) @_p value: (string) @scope.prefix)
+  (pair key: (property_identifier) @_c value: (array) @scope.body)
+  (#eq? @_p "path") (#eq? @_c "children"))
+'''
+
+[[rules]]
+id = "angular-lazy-routes"
+primitive = "ts_query"
+emit = "mount"
+languages = ["typescript"]
+requires = ["loadChildren"]
+query = '''
+(object
+  (pair key: (property_identifier) @_p value: (string) @mount.prefix)
+  (pair key: (property_identifier) @_l value: (arrow_function body: (call_expression
+    function: (member_expression object: (call_expression function: (import) arguments: (arguments . (string) @mount.module))))))
+  (#eq? @_p "path") (#eq? @_l "loadChildren"))
+'''
+
+[[rules]]
+id = "angular-selectors"
+primitive = "ts_query"
+emit = "di"
+languages = ["typescript"]
+contract_kind = "open_api"
+role = "producer"
+key_prefix = "component:"
+requires = ["@Component"]
+query = '''
+(export_statement
+  decorator: (decorator (call_expression function: (identifier) @_c
+    arguments: (arguments . (object (pair key: (property_identifier) @_s value: (string) @di.target)))))
+  declaration: (class_declaration name: (type_identifier) @route.handler)
+  (#eq? @_c "Component") (#eq? @_s "selector"))
+(class_declaration
+  decorator: (decorator (call_expression function: (identifier) @_c
+    arguments: (arguments . (object (pair key: (property_identifier) @_s value: (string) @di.target)))))
+  name: (type_identifier) @route.handler
+  (#eq? @_c "Component") (#eq? @_s "selector"))
+'''
+
+[[rules]]
+id = "angular-navigation"
+primitive = "ts_query"
+emit = "client"
+languages = ["typescript"]
+requires = ["@angular/router"]
+query = '''
+(call_expression
+  function: (member_expression object: (_) @_o property: (property_identifier) @_m)
+  arguments: (arguments . [(string) @client.url (array . (string) @client.url)])
+  (#match? @_o "[rR]outer$") (#any-of? @_m "navigate" "navigateByUrl" "createUrlTree"))
+'''

@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use pano_contracts::{
+    ImportBinding,
     AttrFact, CallFact, EnvAccessRole, EnvKeyOnly, FileFacts, ImportFact, JsxOrTemplateTagFact,
     LiteralFact, LiteralKind, SchemaFact, SchemaFactKind,
 };
@@ -44,6 +45,21 @@ static RE_SQL_TABLE_REF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:FROM|INTO|UPDATE|JOIN)\s+(?:["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\.)?["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?"#)
         .expect("valid SQL table ref regex")
 });
+static RE_SQL_STATEMENT: LazyLock<Regex> = LazyLock::new(|| {
+    const TABLE: &str = r#"["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?(?:\.["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?)?"#;
+    Regex::new(&format!(
+        r"(?is)^\s*(?:(?:BEGIN|START\s+TRANSACTION)\s*;\s*)?(?:WITH\s.+?\)\s*)?(?:SELECT\s+(?P<columns>.+?)\s+FROM\s+(?:{TABLE}|\()|INSERT\s+(?:OR\s+\w+\s+|IGNORE\s+)?INTO\s+{TABLE}\s*(?:\(|VALUES|SELECT|DEFAULT|SET|AS\s)|(?-i:INSERT\s+INTO)\s+{TABLE}\s*$|UPDATE\s+(?:ONLY\s+)?{TABLE}(?:\s+(?:AS\s+)?\w+)?\s+SET\s+\S|DELETE\s+FROM\s+{TABLE}(?:\s+(?:AS\s+)?\w+)?(?:\s+(?:WHERE|USING|RETURNING|ORDER|LIMIT)\s|\s*;)|(?-i:DELETE\s+FROM)\s+{TABLE}\s*$|(?:CREATE\s+(?:TEMP(?:ORARY)?\s+)?|ALTER\s+|DROP\s+)TABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?(?:ONLY\s+)?{TABLE})"
+    ))
+    .expect("valid SQL statement regex")
+});
+/// `EXISTS (SELECT 1 FROM members m WHERE ...)` inside a query-builder fragment. Upper case only:
+/// this shape can stand anywhere in the text, so it needs a stronger sign than a statement head.
+static RE_SQL_SUBQUERY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?s)\(\s*SELECT\s.+?\sFROM\s+["`]?[A-Za-z_][A-Za-z0-9_.]*["`]?(?:\s+(?:AS\s+)?[A-Za-z_]\w*)?\s*(?:WHERE|JOIN|INNER|LEFT|ORDER|GROUP|LIMIT|UNION|\)|,|$)"#,
+    )
+    .expect("valid SQL subquery regex")
+});
 static RE_PROTO_SERVICE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*service\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{")
         .expect("valid proto service regex")
@@ -72,6 +88,21 @@ static RE_JS_IMPORT_FROM: LazyLock<Regex> = LazyLock::new(|| {
 static RE_JS_REQUIRE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^}]+\})\s*=\s*require\(\s*["']([^"']+)["']\s*\)"#)
         .expect("valid JS require regex")
+});
+static RE_JS_BINDINGS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*(?:import|export)\s+(?:type\s+)?([^'"`;()=]+?)\s+from\s+["']([^"']+)["']|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})\s*=\s*require\(\s*["']([^"']+)["']\s*\)"#)
+        .expect("valid JS bindings regex")
+});
+static RE_PY_BINDINGS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+(\([^()]*\)|[^\n]+)")
+        .expect("valid Python bindings regex")
+});
+static RE_PY_IMPORT_LINE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*import[ \t]+([A-Za-z0-9_.]+)(?:[ \t]+as[ \t]+([A-Za-z_][A-Za-z0-9_]*))?")
+        .expect("valid Python import line regex")
+});
+static RE_RUST_USE_TREE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);").expect("valid Rust use tree regex")
 });
 static RE_PY_FROM_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+(.+)")
@@ -114,7 +145,8 @@ static RE_GO_SHORT_ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid Go assign prefix regex")
 });
 static RE_CALL_SITE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:([A-Za-z_$][A-Za-z0-9_$.]*)(?:\.|::))?([A-Za-z_$][A-Za-z0-9_$]*)\(")
+    // The type arguments of a TypeScript call (`axios.get<User[]>(`) hold no parenthesis.
+    Regex::new(r"(?:([A-Za-z_$][A-Za-z0-9_$.]*)(?:\.|::))?([A-Za-z_$][A-Za-z0-9_$]*)(?:<[A-Za-z_{\[][^<>()=;]*(?:<[^<>()=;]*>[^<>()=;]*)?>)?\(")
         .expect("valid call site regex")
 });
 static RE_RUBY_ROUTE: LazyLock<Regex> = LazyLock::new(|| {
@@ -564,19 +596,21 @@ pub fn extract_code_facts(
 
         // --- Calls (builder routes, HTTP clients, middleware mounts, pub/sub, etc.) ---
         if !is_comment_only_line(trimmed) {
-            extract_line_calls(raw_line, line_no, &enclosing, &mut facts.calls, &mut facts.literals, &mut seen_literals);
+            let next_line = lines.get(idx + 1).copied().unwrap_or("");
+            extract_line_calls(source, raw_line, next_line, line_no, &enclosing, &mut facts, &mut seen_literals);
             if is_rb {
                 if let Some(caps) = RE_RUBY_ROUTE.captures(raw_line) {
                     let callee = caps[1].to_owned();
                     let arg0 = strip_quotes(caps[2].trim()).to_owned();
-                    facts.calls.push(CallFact {
+                    let call = CallFact {
                         receiver: None,
                         callee,
                         args: vec![arg0],
                         enclosing_symbol: enclosing.clone(),
                         assigned_to: None,
                         line: line_no,
-                    });
+                    };
+                    facts.push_call(call, 1);
                 }
             }
         }
@@ -665,6 +699,8 @@ pub fn extract_code_facts(
         }
     }
 
+    facts.import_bindings = import_bindings(source, is_js_like, is_py, is_rs);
+
     // 3. Backfill imports from AST walker refs if not already captured.
     for r in refs {
         if r.edge_kind == EdgeKind::Imports
@@ -682,6 +718,92 @@ pub fn extract_code_facts(
     }
 
     facts
+}
+
+/// Every imported name with its alias resolved, also for imports that span lines.
+fn import_bindings(source: &str, is_js_like: bool, is_py: bool, is_rs: bool) -> Vec<ImportBinding> {
+    let mut out: Vec<ImportBinding> = Vec::new();
+    let mut push = |local: &str, module: &str, exported: Option<&str>| {
+        let local = local.trim();
+        if !local.is_empty() {
+            out.push(ImportBinding {
+                local: local.to_owned(),
+                module: module.trim().to_owned(),
+                exported: exported.map(|e| e.trim().to_owned()),
+            });
+        }
+    };
+    if is_js_like {
+        for caps in RE_JS_BINDINGS.captures_iter(source) {
+            let (Some(spec), Some(module)) = (caps.get(1).or(caps.get(3)), caps.get(2).or(caps.get(4))) else {
+                continue;
+            };
+            let (default_part, named) = match spec.as_str().split_once('{') {
+                Some((d, n)) => (d, n.trim_end().trim_end_matches('}')),
+                None => (spec.as_str(), ""),
+            };
+            for name in default_part.split(',') {
+                let name = name.trim();
+                push(name.strip_prefix("* as ").unwrap_or(name), module.as_str(), None);
+            }
+            for item in named.split(',') {
+                let item = item.trim();
+                let item = item.strip_prefix("type ").unwrap_or(item);
+                let (name, local) = item.split_once(" as ").or_else(|| item.split_once(':')).unwrap_or((item, item));
+                push(local, module.as_str(), (name.trim() != "default").then_some(name));
+            }
+        }
+    } else if is_py {
+        for caps in RE_PY_BINDINGS.captures_iter(source) {
+            for item in caps[2].lines().flat_map(|l| l.split('#').next().unwrap_or("").split(',')) {
+                let item = item.trim().trim_matches(['(', ')']).trim();
+                let (name, local) = item.split_once(" as ").unwrap_or((item, item));
+                push(local, &caps[1], Some(name));
+            }
+        }
+        for caps in RE_PY_IMPORT_LINE.captures_iter(source) {
+            if let Some(alias) = caps.get(2) {
+                push(alias.as_str(), &caps[1], None);
+            } else if !caps[1].contains('.') {
+                push(&caps[1], &caps[1], None);
+            }
+        }
+    } else if is_rs {
+        for caps in RE_RUST_USE_TREE.captures_iter(source) {
+            rust_use_bindings("", &caps[1], &mut push);
+        }
+    }
+    out
+}
+
+/// Bindings of one Rust use tree: `a::{b, c as d, e::f}`.
+fn rust_use_bindings(prefix: &str, tree: &str, push: &mut impl FnMut(&str, &str, Option<&str>)) {
+    let tree = tree.trim();
+    let join = |segment: &str| {
+        if prefix.is_empty() {
+            segment.to_owned()
+        } else {
+            format!("{prefix}::{segment}")
+        }
+    };
+    if let Some((head, group)) = tree.split_once('{') {
+        let head = join(head.trim().trim_end_matches("::"));
+        let head = head.trim_end_matches("::");
+        for item in split_top_level_args(group.trim_end().trim_end_matches('}')) {
+            rust_use_bindings(head, &item, push);
+        }
+        return;
+    }
+    let (path, alias) = tree.split_once(" as ").map_or((tree, None), |(p, a)| (p, Some(a)));
+    let full = join(path);
+    if let Some((module, name)) = full.rsplit_once("::") {
+        if name == "self" {
+            let local = module.rsplit("::").next().unwrap_or(module);
+            push(alias.unwrap_or(local), module, None);
+        } else if name != "*" {
+            push(alias.unwrap_or(name), module, Some(name));
+        }
+    }
 }
 
 fn push_env_read(
@@ -762,14 +884,7 @@ fn classify_string_literal(
     }
 
     // Embedded SQL DDL / DML inside code strings
-    let upper = trimmed.to_ascii_uppercase();
-    if upper.contains("CREATE TABLE")
-        || upper.contains("ALTER TABLE")
-        || upper.contains("DROP TABLE")
-        || (upper.contains("SELECT ") && upper.contains(" FROM "))
-        || upper.contains("INSERT INTO ")
-        || upper.contains("DELETE FROM ")
-    {
+    if is_sql_statement(trimmed) || RE_SQL_SUBQUERY.is_match(trimmed) {
         scan_sql_text(
             trimmed,
             seq_order,
@@ -778,6 +893,28 @@ fn classify_string_literal(
             facts,
         );
     }
+}
+
+/// True when the text starts with a complete SQL statement head: a verb, its keyword and a table
+/// name. Prose and code fragments that only contain the words do not count.
+fn is_sql_statement(text: &str) -> bool {
+    let Some(head) = RE_SQL_STATEMENT.captures(text) else {
+        return false;
+    };
+    // `select the file from disk` has the words; a column list is names between commas.
+    head.name("columns").is_none_or(|columns| {
+        let list = columns.as_str().trim();
+        let list = list
+            .get(..9)
+            .filter(|w| w.eq_ignore_ascii_case("distinct "))
+            .map_or(list, |_| &list[9..]);
+        list.split(',').all(|column| {
+            let words: Vec<&str> = column.split_whitespace().collect();
+            words.len() == 1
+                || column.contains(['(', ')', '\'', '*', '+', '|'])
+                || words.iter().any(|w| w.eq_ignore_ascii_case("as"))
+        })
+    })
 }
 
 fn looks_like_route_path(s: &str) -> bool {
@@ -901,11 +1038,12 @@ fn is_comment_only_line(trimmed: &str) -> bool {
 }
 
 fn extract_line_calls(
+    source: &str,
     line: &str,
+    next_line: &str,
     line_no: u32,
     enclosing: &Option<String>,
-    calls: &mut Vec<CallFact>,
-    literals: &mut Vec<LiteralFact>,
+    facts: &mut FileFacts,
     seen_literals: &mut HashSet<(u32, LiteralKind, String)>,
 ) {
     let assigned_to = RE_ASSIGN_CALL
@@ -931,28 +1069,54 @@ fn extract_line_calls(
             continue;
         };
         let receiver = caps.get(1).map(|m| m.as_str().to_owned());
-        let args = split_top_level_args(arg_slice);
+        let lower_callee = callee.to_ascii_lowercase();
+        let is_topic_call = matches!(
+            lower_callee.as_str(),
+            "publish" | "subscribe" | "produce" | "consume" | "enqueue" | "send_to_queue"
+        );
+        let is_event_call = matches!(lower_callee.as_str(), "emit" | "broadcast");
+        // `publish(` with its arguments on the next line.
+        let arg_slice = if arg_slice.is_empty() && is_topic_call && line.trim_end().ends_with('(') {
+            next_line.trim().trim_end_matches(')')
+        } else {
+            arg_slice
+        };
+        let (mut args, mut literal_args) = split_args_with_literals(arg_slice);
+        if is_topic_call || is_event_call {
+            for (i, arg) in args.iter_mut().enumerate().take(2) {
+                if literal_args & (1 << i) == 0
+                    && let Some(value) = crate::ts_query::string_constant(source, arg)
+                {
+                    *arg = value;
+                    literal_args |= 1 << i;
+                }
+            }
+        }
 
-        // Emit topic / WebSocket high-signal literals on matching calls.
-        if let Some(first_arg) = args.first() {
-            let lower_callee = callee.to_ascii_lowercase();
-            if matches!(
-                lower_callee.as_str(),
-                "publish" | "subscribe" | "produce" | "consume" | "enqueue" | "send_to_queue"
-            ) && !first_arg.is_empty()
-            {
+        // Emit topic / WebSocket high-signal literals on matching calls. A name that is not a
+        // string (`ctx`, `topic`) says nothing about the channel.
+        // Go passes a `context.Context` first; any other first argument is itself the channel.
+        let name_at = usize::from(args.first().is_some_and(|a| {
+            let a = a.trim();
+            literal_args & 1 == 0
+                && (a.starts_with("context.")
+                    || a.ends_with(".Context()")
+                    || a.to_ascii_lowercase().ends_with("ctx"))
+        }));
+        let named = args.get(name_at).filter(|_| literal_args & (1 << name_at) != 0);
+        if let Some(first_arg) = named {
+            if is_topic_call && !first_arg.is_empty() {
                 push_unique_literal(
-                    literals,
+                    &mut facts.literals,
                     seen_literals,
                     LiteralKind::TopicName,
                     first_arg.clone(),
                     enclosing.clone(),
                     line_no,
                 );
-            } else if matches!(lower_callee.as_str(), "emit" | "broadcast") && !first_arg.is_empty()
-            {
+            } else if is_event_call && !first_arg.is_empty() {
                 push_unique_literal(
-                    literals,
+                    &mut facts.literals,
                     seen_literals,
                     LiteralKind::WebSocketEvent,
                     first_arg.clone(),
@@ -962,14 +1126,15 @@ fn extract_line_calls(
             }
         }
 
-        calls.push(CallFact {
+        let call = CallFact {
             receiver,
             callee,
             args,
             enclosing_symbol: enclosing.clone(),
             assigned_to: if first_call { assigned_to.clone() } else { None },
             line: line_no,
-        });
+        };
+        facts.push_call(call, literal_args);
         first_call = false;
     }
 }
@@ -1047,11 +1212,26 @@ fn balanced_paren_inner(s: &str, open_idx: usize) -> Option<&str> {
 }
 
 fn split_top_level_args(arg_str: &str) -> Vec<String> {
+    split_args_with_literals(arg_str).0
+}
+
+/// Arguments without their quotes, and a bit per argument that was a quoted string.
+fn split_args_with_literals(arg_str: &str) -> (Vec<String>, u32) {
     let trimmed = arg_str.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    let mut out = Vec::new();
+    let mut literal_args = 0u32;
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let piece = strip_quotes(raw.trim());
+        if !piece.is_empty() {
+            if piece.len() < raw.trim().len() && out.len() < 32 {
+                literal_args |= 1 << out.len();
+            }
+            out.push(piece.to_owned());
+        }
+    };
     let mut start = 0usize;
     let mut depth = 0usize;
     let mut in_quote: Option<u8> = None;
@@ -1076,20 +1256,14 @@ fn split_top_level_args(arg_str: &str) -> Vec<String> {
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.saturating_sub(1),
             b',' if depth == 0 => {
-                let piece = strip_quotes(trimmed[start..i].trim());
-                if !piece.is_empty() {
-                    out.push(piece.to_owned());
-                }
+                push(&trimmed[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
     }
-    let last = strip_quotes(trimmed[start..].trim());
-    if !last.is_empty() {
-        out.push(last.to_owned());
-    }
-    out
+    push(&trimmed[start..]);
+    (out, literal_args)
 }
 
 fn parse_attr_args(raw: &str) -> (Vec<String>, Vec<(String, String)>) {

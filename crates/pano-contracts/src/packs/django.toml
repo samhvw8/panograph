@@ -1,0 +1,49 @@
+schema_version = 1
+id = "django"
+name = "Django & Django REST Framework"
+languages = ["python"]
+detect_deps = ["django","djangorestframework","rest_framework"]
+
+[[rules]]
+id = "django-urls"
+primitive = "ts_query"
+emit = "route"
+requires = ["urlpatterns"]
+query = '''
+(call
+  function: (identifier) @_f
+  arguments: (argument_list . (string) @route.path . (_) @route.handler)
+  (#any-of? @_f "path" "re_path" "url") (#not-match? @route.handler "^include"))
+'''
+
+[[rules]]
+id = "django-include"
+primitive = "ts_query"
+emit = "mount"
+requires = ["include("]
+query = '''
+(call
+  function: (identifier) @_f
+  arguments: (argument_list . (string) @mount.prefix . (call
+    function: (identifier) @_i
+    arguments: (argument_list . [(string) @mount.module (tuple . (string) @mount.module)])))
+  (#any-of? @_f "path" "re_path" "url") (#eq? @_i "include"))
+(call
+  function: (identifier) @_f
+  arguments: (argument_list . (string) @mount.prefix . (call
+    function: (identifier) @_i
+    arguments: (argument_list . (attribute) @mount.target)))
+  (#any-of? @_f "path" "re_path" "url") (#eq? @_i "include")) @mount.owner
+'''
+
+[[rules]]
+id = "drf-viewsets"
+primitive = "ts_query"
+emit = "route"
+requires = ["rest_framework","Router("]
+query = '''
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list . (string) @route.resource . (_) @route.handler)
+  (#eq? @_r "register"))
+'''

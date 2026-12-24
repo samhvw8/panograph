@@ -1,0 +1,73 @@
+schema_version = 1
+id = "http-clients"
+name = "HTTP Clients (fetch, axios, ky, HttpClient)"
+languages = ["typescript", "tsx", "javascript", "jsx", "vue", "svelte", "astro"]
+detect_deps = []
+
+[[rules]]
+id = "axios-calls"
+primitive = "builder_call_route"
+receivers = ["axios"]
+methods = ["get", "post", "put", "patch", "delete", "head", "options"]
+path_arg_index = 0
+role = "consumer"
+
+# The grammar reads `await f<T>(x)` as a call of `await f`, hence the `await_expression` forms.
+[[rules]]
+id = "fetch-calls"
+primitive = "ts_query"
+emit = "client"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+query = '''
+(call_expression
+  function: [(identifier) @_f (await_expression (identifier) @_f)]
+  arguments: (arguments . (_) @client.url . (_)? @client.options)
+  (#any-of? @_f "fetch" "$fetch" "ofetch" "useFetch" "axios" "ky" "got"))
+(call_expression
+  function: (member_expression object: (identifier) @_w property: (property_identifier) @_f)
+  arguments: (arguments . (_) @client.url . (_)? @client.options)
+  (#any-of? @_w "window" "globalThis" "self") (#eq? @_f "fetch"))
+(call_expression
+  function: [(identifier) @_a (member_expression object: (identifier) @_a property: (property_identifier) @_r)]
+  arguments: (arguments . (object (pair key: (property_identifier) @_u value: (_) @client.url)) @client.options)
+  (#eq? @_a "axios") (#eq? @_u "url"))
+'''
+
+[[rules]]
+id = "client-verb-calls"
+primitive = "ts_query"
+emit = "client"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+query = '''
+(call_expression
+  function: [
+    (member_expression
+      object: [(identifier) (member_expression)] @client.receiver
+      property: (property_identifier) @client.method)
+    (await_expression (member_expression
+      object: [(identifier) (member_expression)] @client.receiver
+      property: (property_identifier) @client.method))]
+  arguments: (arguments . (_) @client.url)
+  (#any-of? @client.method "get" "post" "put" "patch" "delete" "head" "options"))
+'''
+
+[[rules]]
+id = "client-instances"
+primitive = "ts_query"
+emit = "mount"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["axios","ky","got","ofetch","$fetch"]
+query = '''
+(variable_declarator
+  name: (identifier) @mount.target
+  value: (call_expression
+    function: (member_expression object: (identifier) @_l property: (property_identifier) @_c)
+    arguments: (arguments (object (pair key: (property_identifier) @_k value: (_) @mount.prefix))))
+  (#any-of? @_l "axios" "ky" "got" "ofetch" "$fetch") (#any-of? @_c "create" "extend")
+  (#any-of? @_k "baseURL" "prefixUrl" "baseUrl"))
+(variable_declarator
+  name: (identifier) @mount.target
+  value: (call_expression
+    function: (member_expression object: (identifier) @_l property: (property_identifier) @_c))
+  (#any-of? @_l "axios" "ky" "got" "ofetch" "$fetch") (#any-of? @_c "create" "extend"))
+'''

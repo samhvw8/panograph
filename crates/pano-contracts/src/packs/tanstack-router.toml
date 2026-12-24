@@ -1,0 +1,90 @@
+schema_version = 1
+id = "tanstack-router"
+name = "TanStack Router"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+detect_deps = ["@tanstack/react-router","@tanstack/solid-router","@tanstack/react-start"]
+
+[[rules]]
+id = "tanstack-file-routes"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+requires = ["createFileRoute","createLazyFileRoute"]
+query = '''
+(call_expression
+  function: (call_expression function: (identifier) @_c arguments: (arguments . (string) @route.path))
+  arguments: (arguments (object (pair key: (property_identifier) @_k value: (_) @route.handler)))
+  (#any-of? @_c "createFileRoute" "createLazyFileRoute") (#eq? @_k "component"))
+(call_expression
+  function: (call_expression function: (identifier) @_c arguments: (arguments . (string) @route.path))
+  (#any-of? @_c "createFileRoute" "createLazyFileRoute"))
+'''
+
+[[rules]]
+id = "tanstack-code-routes"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+requires = ["createRoute"]
+query = '''
+(variable_declarator
+  name: (identifier) @route.owner
+  value: (call_expression function: (identifier) @_c
+    arguments: (arguments (object
+      (pair key: (property_identifier) @_p)
+      (pair key: (property_identifier) @_k value: (_) @route.handler))))
+  (#eq? @_c "createRoute") (#eq? @_p "path") (#eq? @_k "component"))
+(variable_declarator
+  name: (identifier) @route.owner
+  value: (call_expression function: (identifier) @_c
+    arguments: (arguments (object (pair key: (property_identifier) @_p))))
+  (#eq? @_c "createRoute") (#eq? @_p "path"))
+'''
+
+[[rules]]
+id = "tanstack-route-tree"
+primitive = "ts_query"
+emit = "mount"
+requires = ["getParentRoute"]
+query = '''
+(variable_declarator
+  name: (identifier) @mount.target
+  value: (call_expression function: (identifier) @_c
+    arguments: (arguments (object
+      (pair key: (property_identifier) @_g value: (arrow_function body: (identifier) @mount.owner))
+      (pair key: (property_identifier) @_p value: (string) @mount.prefix))))
+  (#eq? @_c "createRoute") (#eq? @_g "getParentRoute") (#eq? @_p "path"))
+(variable_declarator
+  name: (identifier) @mount.target
+  value: (call_expression function: (identifier) @_c
+    arguments: (arguments (object
+      (pair key: (property_identifier) @_g value: (arrow_function body: (identifier) @mount.owner)))))
+  (#eq? @_c "createRoute") (#eq? @_g "getParentRoute"))
+'''
+
+[[rules]]
+id = "tanstack-navigation"
+primitive = "ts_query"
+emit = "client"
+requires = ["@tanstack/"]
+query = '''
+(call_expression
+  function: [(identifier) @_n (member_expression property: (property_identifier) @_n)]
+  arguments: (arguments . (object (pair key: (property_identifier) @_t value: [(string) (template_string)] @client.url)))
+  (#any-of? @_n "navigate" "redirect") (#eq? @_t "to"))
+'''
+
+[[rules]]
+id = "tanstack-links"
+primitive = "ts_query"
+emit = "client"
+languages = ["tsx", "javascript", "jsx"]
+requires = ["@tanstack/"]
+query = '''
+(jsx_opening_element name: (identifier) @_l
+  attribute: (jsx_attribute (property_identifier) @_t [(string) @client.url (jsx_expression [(string) (template_string)] @client.url)])
+  (#any-of? @_l "Link" "Navigate") (#eq? @_t "to"))
+(jsx_self_closing_element name: (identifier) @_l
+  attribute: (jsx_attribute (property_identifier) @_t [(string) @client.url (jsx_expression [(string) (template_string)] @client.url)])
+  (#any-of? @_l "Link" "Navigate") (#eq? @_t "to"))
+'''

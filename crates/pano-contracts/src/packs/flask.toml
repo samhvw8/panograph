@@ -1,0 +1,85 @@
+schema_version = 1
+id = "flask"
+name = "Flask & Blueprints"
+languages = ["python"]
+detect_deps = ["flask","quart"]
+
+[[rules]]
+id = "flask-routes"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+requires = ["lask","lueprint","quart"]
+query = '''
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+    arguments: (argument_list . (string) @route.path
+      (keyword_argument name: (identifier) @_m value: [(list (string) @route.method) (tuple (string) @route.method) (set (string) @route.method)]))))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#eq? @_r "route") (#eq? @_m "methods"))
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+    arguments: (argument_list . (string) @route.path)))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#eq? @_r "route"))
+
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @route.method)
+    arguments: (argument_list . (string) @route.path)))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#any-of? @route.method "get" "post" "put" "patch" "delete" "head" "options"))
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @route.method)
+    arguments: (argument_list (keyword_argument name: (identifier) @_k value: (string) @route.path))))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#any-of? @route.method "get" "post" "put" "patch" "delete" "head" "options")
+  (#any-of? @_k "path" "rule"))
+'''
+
+[[rules]]
+id = "flask-url-rules"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+requires = ["add_url_rule"]
+query = '''
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list . (string) @route.path
+    (keyword_argument name: (identifier) @_v value: (_) @route.handler))
+  (#eq? @_r "add_url_rule") (#eq? @_v "view_func"))
+'''
+
+[[rules]]
+id = "flask-blueprints"
+primitive = "ts_query"
+emit = "mount"
+requires = ["Blueprint"]
+query = '''
+(assignment
+  left: (identifier) @mount.target
+  right: (call function: (_) @_b
+    arguments: (argument_list (keyword_argument name: (identifier) @_k value: (_) @mount.prefix)))
+  (#match? @_b "(^|\\.)Blueprint$") (#eq? @_k "url_prefix"))
+'''
+
+[[rules]]
+id = "flask-register"
+primitive = "ts_query"
+emit = "mount"
+requires = ["register_blueprint"]
+query = '''
+(call
+  function: (attribute object: (_) @mount.owner attribute: (identifier) @_r)
+  arguments: (argument_list . [(identifier) (attribute)] @mount.target
+    (keyword_argument name: (identifier) @_k value: (_) @mount.prefix))
+  (#eq? @_r "register_blueprint") (#eq? @_k "url_prefix"))
+(call
+  function: (attribute object: (_) @mount.owner attribute: (identifier) @_r)
+  arguments: (argument_list . [(identifier) (attribute)] @mount.target)
+  (#eq? @_r "register_blueprint"))
+'''

@@ -1,0 +1,47 @@
+schema_version = 1
+id = "sveltekit"
+name = "SvelteKit Pages, Endpoints & Navigation"
+languages = ["svelte", "typescript", "javascript"]
+detect_deps = ["@sveltejs/kit"]
+
+[[rules]]
+id = "sveltekit-pages"
+primitive = "filesystem_convention_router"
+languages = ["svelte"]
+root_dirs = ["src/routes","routes"]
+file_names = ["+page.svelte"]
+
+[[rules]]
+id = "sveltekit-endpoints"
+primitive = "filesystem_convention_router"
+languages = ["typescript","javascript"]
+root_dirs = ["src/routes","routes"]
+file_names = ["+server.ts","+server.js"]
+export_http_methods = true
+
+[[rules]]
+id = "sveltekit-navigation"
+primitive = "ts_query"
+emit = "client"
+languages = ["typescript", "javascript"]
+requires = ["$app/navigation","@sveltejs/kit"]
+query = '''
+(call_expression
+  function: (identifier) @_g
+  arguments: (arguments . [(string) (template_string)] @client.url)
+  (#any-of? @_g "goto" "preloadData"))
+(call_expression
+  function: (identifier) @_g
+  arguments: (arguments . (number) . [(string) (template_string)] @client.url)
+  (#eq? @_g "redirect"))
+'''
+
+[[rules]]
+id = "sveltekit-links"
+primitive = "builder_call_route"
+languages = ["svelte"]
+methods = []
+role = "consumer"
+tag_patterns = [
+  { tag_name = "a", attr_name = "href", http_method = "GET" },
+]

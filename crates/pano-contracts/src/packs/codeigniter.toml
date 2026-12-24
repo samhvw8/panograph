@@ -1,0 +1,41 @@
+schema_version = 1
+id = "codeigniter"
+name = "CodeIgniter 3 & 4 Routes"
+languages = ["php"]
+detect_deps = []
+
+[[rules]]
+id = "codeigniter3-routes"
+primitive = "ts_query"
+emit = "route"
+paths = ["config/routes.php"]
+query = '''
+(assignment_expression
+  left: (subscript_expression (variable_name) @_v (string) @route.path)
+  right: (string) @route.handler
+  (#eq? @_v "$route") (#not-match? @route.path "default_controller|404_override|translate_uri_dashes"))
+'''
+
+[[rules]]
+id = "codeigniter4-routes"
+primitive = "ts_query"
+emit = "route"
+paths = ["Config/Routes.php"]
+query = '''
+(member_call_expression
+  object: (variable_name) @_v name: (name) @route.method
+  arguments: (arguments . (argument (_) @route.path) . (argument (_) @route.handler))
+  (#eq? @_v "$routes") (#any-of? @route.method "get" "post" "put" "patch" "delete" "options" "add"))
+'''
+
+[[rules]]
+id = "codeigniter4-groups"
+primitive = "ts_query"
+emit = "scope"
+paths = ["Config/Routes.php"]
+query = '''
+(member_call_expression
+  object: (variable_name) @_v name: (name) @_g
+  arguments: (arguments . (argument (_) @scope.prefix) (argument [(anonymous_function) (arrow_function)] @scope.body))
+  (#eq? @_v "$routes") (#eq? @_g "group"))
+'''

@@ -13,9 +13,11 @@
 
 use std::fmt;
 
-use pano_core::FileId;
+use pano_core::{ContractKind, FileId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::primitives::ContractRole;
 
 /// Role of an environment variable reference in source or `.env` files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -410,6 +412,114 @@ pub struct FileFacts {
     pub schemas: Vec<SchemaFact>,
     #[serde(default)]
     pub literals: Vec<LiteralFact>,
+    /// Bit `i` of entry `n` is set when argument `i` of `calls[n]` is a string literal or a
+    /// same-file string constant. Empty when the producer of the facts did not record it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_literal_args: Vec<u32>,
+    /// Local name -> module and exported name, one row per imported binding.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub import_bindings: Vec<ImportBinding>,
+    /// Routes found by `ts_query` rules and by the line-based route files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<ExtractedRoute>,
+    /// HTTP client calls found by `ts_query` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_calls: Vec<HttpClientCall>,
+    /// Router mounts and router prefixes found by `ts_query` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<RouterMount>,
+    /// Topic, dependency-injection, RPC and table keys found by `ts_query` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub topic_events: Vec<TopicEvent>,
+    /// Edges the syntax implies but no call expression states (JSX render, template handlers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_hints: Vec<SynthesizedCallHint>,
+}
+
+/// One imported binding with its alias resolved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportBinding {
+    /// Name used in this file.
+    pub local: String,
+    /// Module path as written.
+    pub module: String,
+    /// Name in the module; `None` for a default, namespace or whole-module import.
+    pub exported: Option<String>,
+}
+
+/// A route declaration read from the syntax tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedRoute {
+    pub pack_id: String,
+    pub rule_id: String,
+    /// Upper-case HTTP verb or `ANY`.
+    pub method: String,
+    /// Path with every lexical scope prefix applied.
+    pub path: String,
+    pub handler: Option<String>,
+    /// Router variable the route is registered on.
+    pub owner: Option<String>,
+    /// Function that encloses the registration.
+    pub owner_scope: Option<String>,
+    pub role: ContractRole,
+    pub line: u32,
+}
+
+/// An HTTP client call read from the syntax tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpClientCall {
+    pub pack_id: String,
+    pub rule_id: String,
+    /// Upper-case HTTP verb; `ANY` when the options argument is dynamic.
+    pub method: String,
+    pub url: String,
+    /// Client variable the call is made on (`api` in `api.get(...)`).
+    pub receiver: Option<String>,
+    /// False when `receiver` is an import that counts as a client only if the module it comes
+    /// from declares one (`axios.create`).
+    pub confirmed: bool,
+    pub enclosing_symbol: Option<String>,
+    pub line: u32,
+}
+
+/// A router prefix or a mount of one router on another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouterMount {
+    pub pack_id: String,
+    pub rule_id: String,
+    /// Router that receives the mount; `None` when `prefix` belongs to `target` itself.
+    pub owner: Option<String>,
+    pub owner_scope: Option<String>,
+    /// Mounted router variable, function or module.
+    pub target: String,
+    /// True when `target` is a module path (`include('app.urls')`, `require('./users')`).
+    pub target_is_module: bool,
+    pub prefix: String,
+    pub line: u32,
+}
+
+/// A keyed contract endpoint read from the syntax tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicEvent {
+    pub pack_id: String,
+    pub rule_id: String,
+    pub contract_kind: ContractKind,
+    /// Full contract key (`topic::orders.created`, `di::component:app-card`).
+    pub key: String,
+    pub role: ContractRole,
+    pub symbol: Option<String>,
+    pub line: u32,
+}
+
+/// An edge implied by syntax that is not a call expression.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SynthesizedCallHint {
+    pub pack_id: String,
+    pub rule_id: String,
+    pub from: Option<String>,
+    pub to: String,
+    pub label: String,
+    pub line: u32,
 }
 
 impl Default for FileFacts {
@@ -424,6 +534,13 @@ impl Default for FileFacts {
             tags: Vec::new(),
             schemas: Vec::new(),
             literals: Vec::new(),
+            call_literal_args: Vec::new(),
+            import_bindings: Vec::new(),
+            routes: Vec::new(),
+            client_calls: Vec::new(),
+            mounts: Vec::new(),
+            topic_events: Vec::new(),
+            call_hints: Vec::new(),
         }
     }
 }
@@ -438,6 +555,24 @@ impl FileFacts {
             language: language.into(),
             ..Self::default()
         }
+    }
+
+    /// Append a call and the literal-argument mask that belongs to it.
+    pub fn push_call(&mut self, call: CallFact, literal_args: u32) {
+        self.call_literal_args.resize(self.calls.len(), 0);
+        self.calls.push(call);
+        self.call_literal_args.push(literal_args);
+    }
+
+    /// Whether argument `arg` of `calls[call]` is a string literal. `None` when unknown.
+    #[must_use]
+    pub fn call_arg_is_literal(&self, call: usize, arg: usize) -> Option<bool> {
+        if self.call_literal_args.len() != self.calls.len() {
+            return None;
+        }
+        self.call_literal_args
+            .get(call)
+            .map(|mask| arg < 32 && mask & (1 << arg) != 0)
     }
 
     /// Sanitize and append an environment variable key fact, guaranteeing no secret value is stored.

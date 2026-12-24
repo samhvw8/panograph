@@ -1,0 +1,66 @@
+schema_version = 1
+id = "vue-router"
+name = "Vue Router"
+languages = ["typescript", "tsx", "javascript", "jsx", "vue", "svelte", "astro"]
+detect_deps = ["vue-router","nuxt"]
+
+[[rules]]
+id = "vue-router-routes"
+primitive = "ts_query"
+emit = "route"
+default_method = "GET"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["vue-router","RouteRecordRaw","createRouter"]
+query = '''
+(object
+  (pair key: (property_identifier) @_p value: (string) @route.path)
+  (pair key: (property_identifier) @_h value: (_) @route.handler)
+  (#eq? @_p "path") (#any-of? @_h "component" "components" "redirect"))
+(object
+  (pair key: (property_identifier) @_p value: (string) @route.path)
+  (#eq? @_p "path"))
+'''
+
+[[rules]]
+id = "vue-router-children"
+primitive = "ts_query"
+emit = "scope"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["vue-router","RouteRecordRaw","createRouter"]
+query = '''
+(object
+  (pair key: (property_identifier) @_p value: (string) @scope.prefix)
+  (pair key: (property_identifier) @_c value: (array) @scope.body)
+  (#eq? @_p "path") (#eq? @_c "children"))
+'''
+
+[[rules]]
+id = "vue-router-navigation"
+primitive = "ts_query"
+emit = "client"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["useRouter","$router","navigateTo","vue-router"]
+query = '''
+(call_expression
+  function: (member_expression object: (_) @_o property: (property_identifier) @_m)
+  arguments: (arguments . [(string) @client.url (template_string) @client.url
+    (object (pair key: (property_identifier) @_k value: [(string) (template_string)] @client.url))])
+  (#match? @_o "(^|[.$])router$") (#any-of? @_m "push" "replace"))
+(call_expression
+  function: (identifier) @_n
+  arguments: (arguments . [(string) (template_string)] @client.url)
+  (#eq? @_n "navigateTo"))
+'''
+
+[[rules]]
+id = "vue-router-links"
+primitive = "builder_call_route"
+languages = ["vue"]
+methods = []
+role = "consumer"
+tag_patterns = [
+  { tag_name = "router-link", attr_name = "to", http_method = "GET" },
+  { tag_name = "RouterLink", attr_name = "to", http_method = "GET" },
+  { tag_name = "nuxt-link", attr_name = "to", http_method = "GET" },
+  { tag_name = "NuxtLink", attr_name = "to", http_method = "GET" },
+]

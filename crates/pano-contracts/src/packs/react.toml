@@ -1,0 +1,15 @@
+schema_version = 1
+id = "react"
+name = "React Component Rendering"
+languages = ["tsx", "javascript", "jsx"]
+detect_deps = ["react","react-native","preact"]
+
+[[rules]]
+id = "jsx-render"
+primitive = "ts_query"
+emit = "edge"
+label = "render"
+query = '''
+(jsx_opening_element name: [(identifier) (member_expression)] @edge.to (#match? @edge.to "^[A-Z]"))
+(jsx_self_closing_element name: [(identifier) (member_expression)] @edge.to (#match? @edge.to "^[A-Z]"))
+'''

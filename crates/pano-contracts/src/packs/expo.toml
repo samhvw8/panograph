@@ -1,0 +1,85 @@
+schema_version = 1
+id = "expo"
+name = "Expo Router & React Navigation"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+detect_deps = ["expo-router","@react-navigation/native"]
+
+[[rules]]
+id = "expo-screens"
+primitive = "filesystem_convention_router"
+languages = ["tsx","jsx","javascript"]
+root_dirs = ["app","src/app"]
+file_names = ["*.tsx","*.jsx","*.js"]
+strip_route_groups = true
+
+[[rules]]
+id = "expo-api-routes"
+primitive = "filesystem_convention_router"
+languages = ["typescript","javascript"]
+root_dirs = ["app","src/app"]
+file_names = ["*+api.ts","*+api.js"]
+export_http_methods = true
+strip_route_groups = true
+
+[[rules]]
+id = "expo-navigation"
+primitive = "ts_query"
+emit = "client"
+requires = ["expo-router"]
+query = '''
+(call_expression
+  function: (member_expression object: (_) @_o property: (property_identifier) @_m)
+  arguments: (arguments . [(string) @client.url (template_string) @client.url
+    (object (pair key: (property_identifier) @_k value: [(string) (template_string)] @client.url))])
+  (#match? @_o "(^|[.])router$") (#any-of? @_m "push" "replace" "navigate" "dismissTo"))
+'''
+
+[[rules]]
+id = "expo-links"
+primitive = "ts_query"
+emit = "client"
+languages = ["tsx", "javascript", "jsx"]
+requires = ["expo-router"]
+query = '''
+(jsx_opening_element name: (identifier) @_l
+  attribute: (jsx_attribute (property_identifier) @_t [(string) @client.url (jsx_expression [(string) (template_string)] @client.url)])
+  (#any-of? @_l "Link" "Redirect") (#eq? @_t "href"))
+(jsx_self_closing_element name: (identifier) @_l
+  attribute: (jsx_attribute (property_identifier) @_t [(string) @client.url (jsx_expression [(string) (template_string)] @client.url)])
+  (#any-of? @_l "Link" "Redirect") (#eq? @_t "href"))
+'''
+
+[[rules]]
+id = "react-navigation-screens"
+primitive = "ts_query"
+emit = "di"
+languages = ["tsx", "javascript", "jsx"]
+contract_kind = "open_api"
+role = "producer"
+key_prefix = "screen:"
+requires = ["@react-navigation/"]
+query = '''
+(jsx_self_closing_element name: (member_expression property: (property_identifier) @_s)
+  attribute: (jsx_attribute (property_identifier) @_n (string) @di.target)
+  attribute: (jsx_attribute (property_identifier) @_c (jsx_expression (_) @route.handler))
+  (#eq? @_s "Screen") (#eq? @_n "name") (#eq? @_c "component"))
+(jsx_opening_element name: (member_expression property: (property_identifier) @_s)
+  attribute: (jsx_attribute (property_identifier) @_n (string) @di.target)
+  attribute: (jsx_attribute (property_identifier) @_c (jsx_expression (_) @route.handler))
+  (#eq? @_s "Screen") (#eq? @_n "name") (#eq? @_c "component"))
+'''
+
+[[rules]]
+id = "react-navigation-navigate"
+primitive = "ts_query"
+emit = "di"
+contract_kind = "open_api"
+role = "consumer"
+key_prefix = "screen:"
+requires = ["@react-navigation/"]
+query = '''
+(call_expression
+  function: (member_expression object: (_) @_o property: (property_identifier) @_m)
+  arguments: (arguments . (string) @di.target)
+  (#match? @_o "[nN]avigation$") (#any-of? @_m "navigate" "push" "replace"))
+'''

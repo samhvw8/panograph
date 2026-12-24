@@ -1,0 +1,30 @@
+schema_version = 1
+id = "astro"
+name = "Astro Pages, Endpoints & Links"
+languages = ["astro", "typescript", "javascript"]
+detect_deps = ["astro"]
+
+[[rules]]
+id = "astro-pages"
+primitive = "filesystem_convention_router"
+languages = ["astro"]
+root_dirs = ["src/pages"]
+file_names = ["*.astro"]
+
+[[rules]]
+id = "astro-endpoints"
+primitive = "filesystem_convention_router"
+languages = ["typescript","javascript"]
+root_dirs = ["src/pages"]
+file_names = []
+export_http_methods = true
+
+[[rules]]
+id = "astro-links"
+primitive = "builder_call_route"
+languages = ["astro"]
+methods = []
+role = "consumer"
+tag_patterns = [
+  { tag_name = "a", attr_name = "href", http_method = "GET" },
+]

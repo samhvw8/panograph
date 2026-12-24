@@ -1,0 +1,100 @@
+schema_version = 1
+id = "laravel"
+name = "Laravel Routes"
+languages = ["php"]
+detect_deps = []
+
+[[rules]]
+id = "laravel-routes"
+primitive = "ts_query"
+emit = "route"
+requires = ["Route::"]
+paths = ["routes/"]
+query = '''
+(scoped_call_expression
+  scope: (name) @_r name: (name) @route.method
+  arguments: (arguments . (argument (_) @route.path) . (argument (_) @route.handler))
+  (#eq? @_r "Route") (#any-of? @route.method "get" "post" "put" "patch" "delete" "options" "any"))
+(member_call_expression
+  object: (_) @_r name: (name) @route.method
+  arguments: (arguments . (argument (_) @route.path) . (argument (_) @route.handler))
+  (#match? @_r "^Route::") (#any-of? @route.method "get" "post" "put" "patch" "delete" "options" "any"))
+(scoped_call_expression
+  scope: (name) @_r name: (name) @_m
+  arguments: (arguments
+    . (argument (array_creation_expression (array_element_initializer (_) @route.method)))
+    . (argument (_) @route.path) . (argument (_) @route.handler))
+  (#eq? @_r "Route") (#eq? @_m "match"))
+'''
+
+[[rules]]
+id = "laravel-resources"
+primitive = "ts_query"
+emit = "route"
+requires = ["Route::"]
+paths = ["routes/"]
+query = '''
+(scoped_call_expression
+  scope: (name) @_r name: (name) @_m
+  arguments: (arguments . (argument (_) @route.resource) . (argument (_) @route.handler))
+  (#eq? @_r "Route") (#any-of? @_m "resource" "apiResource"))
+(member_call_expression
+  object: (_) @_r name: (name) @_m
+  arguments: (arguments . (argument (_) @route.resource) . (argument (_) @route.handler))
+  (#match? @_r "^Route::") (#any-of? @_m "resource" "apiResource"))
+(member_call_expression
+  object: (scoped_call_expression
+    scope: (name) @_r name: (name) @_m
+    arguments: (arguments . (argument (_) @route.resource) . (argument (_) @route.handler)))
+  name: (name) @_o
+  arguments: (arguments) @route.only
+  (#eq? @_r "Route") (#any-of? @_m "resource" "apiResource") (#eq? @_o "only"))
+(member_call_expression
+  object: (scoped_call_expression
+    scope: (name) @_r name: (name) @_m
+    arguments: (arguments . (argument (_) @route.resource) . (argument (_) @route.handler)))
+  name: (name) @_o
+  arguments: (arguments) @route.except
+  (#eq? @_r "Route") (#any-of? @_m "resource" "apiResource") (#eq? @_o "except"))
+'''
+
+[[rules]]
+id = "laravel-groups"
+primitive = "ts_query"
+emit = "scope"
+requires = ["Route::"]
+paths = ["routes/"]
+query = '''
+(member_call_expression
+  object: [
+    (scoped_call_expression name: (name) @_p arguments: (arguments . (argument (_) @scope.prefix)))
+    (member_call_expression name: (name) @_p arguments: (arguments . (argument (_) @scope.prefix)))]
+  name: (name) @_g
+  arguments: (arguments (argument [(anonymous_function) (arrow_function)] @scope.body))
+  (#eq? @_p "prefix") (#eq? @_g "group"))
+(member_call_expression
+  object: (member_call_expression object: [
+    (scoped_call_expression name: (name) @_p arguments: (arguments . (argument (_) @scope.prefix)))
+    (member_call_expression name: (name) @_p arguments: (arguments . (argument (_) @scope.prefix)))])
+  name: (name) @_g
+  arguments: (arguments (argument [(anonymous_function) (arrow_function)] @scope.body))
+  (#eq? @_p "prefix") (#eq? @_g "group"))
+(scoped_call_expression
+  scope: (name) @_r name: (name) @_g
+  arguments: (arguments
+    . (argument (array_creation_expression (array_element_initializer . (_) @_k . (_) @scope.prefix)))
+    . (argument [(anonymous_function) (arrow_function)] @scope.body))
+  (#eq? @_r "Route") (#eq? @_g "group") (#match? @_k "^.prefix.$"))
+'''
+
+# RouteServiceProvider serves routes/api.php under /api.
+[[rules]]
+id = "laravel-api-file"
+primitive = "ts_query"
+emit = "scope"
+key_prefix = "/api"
+paths = ["routes/api.php"]
+requires = ["Route::"]
+query = '''
+(program) @scope.body
+'''

@@ -1,0 +1,7 @@
+# Routes come from conf/routes and conf/*.routes, which pano-extract reads line by line.
+schema_version = 1
+id = "play"
+name = "Play Framework Routes"
+languages = ["play-routes"]
+detect_deps = []
+rules = []
