@@ -34,6 +34,7 @@ const data=JSON.parse(document.getElementById('pano-viz-data').textContent);
 const stage=document.getElementById('stage'),svg=stage.querySelector('svg'),drawer=document.getElementById('drawer'),dBody=document.getElementById('d-body'),dTitle=document.getElementById('d-title'),qInput=document.getElementById('q'),toastEl=document.getElementById('toast');
 const syncToken=document.body.dataset.syncToken||'';
 let tx=0,ty=0,sc=1,drag=false,sx=0,sy=0,focusId=data.focus_card_id||null,diffOnly=!!data.diff_only;
+const flowIds=new Set((data.stats&&data.stats.flow_card_ids)||[]);
 const foldedPkgs=new Set((data.packages||[]).filter(p=>p.collapsed).map(p=>p.id));
 function toast(m){toastEl.textContent=m;toastEl.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toastEl.classList.remove('show'),1800);}
 function applyTransform(){svg.style.transform=`translate(${tx}px,${ty}px) scale(${sc})`;}
@@ -41,7 +42,8 @@ function fit(){const r=stage.getBoundingClientRect(),w=svg.viewBox.baseVal.width
 function postIntent(op,id){if(!syncToken)return;fetch('/intent?token='+encodeURIComponent(syncToken),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,id})}).catch(()=>{});}
 function applyFocus(id){
   focusId=id;
-  const nbr=new Set(id?[id]:[]);
+  const flow=id&&id===data.focus_card_id?flowIds:new Set();
+  const nbr=new Set(id?[id,...flow]:[]);
   if(id){for(const p of data.pills){if(p.src_card===id||p.dst_card===id){nbr.add(p.src_card);nbr.add(p.dst_card);}}}
   svg.querySelectorAll('.viz-card').forEach(el=>{
     const cid=el.dataset.cardId,hideDiff=diffOnly&&el.dataset.diff==='Unchanged'&&!nbr.has(cid);
@@ -50,7 +52,7 @@ function applyFocus(id){
   });
   svg.querySelectorAll('.viz-edge,.viz-pill').forEach(el=>{
     const s=el.dataset.srcCard,d=el.dataset.dstCard;
-    el.setAttribute('opacity',!id||s===id||d===id?'1.00':'0.08');
+    el.setAttribute('opacity',!id||s===id||d===id||(flow.has(s)&&flow.has(d))?'1.00':'0.08');
   });
 }
 function showCard(id){

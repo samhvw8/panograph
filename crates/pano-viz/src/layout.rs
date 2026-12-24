@@ -68,6 +68,7 @@ impl FocusCone {
 /// Compute Focus-Cone Dimming opacities (Rule 4).
 ///
 /// When `focus_card_id` is set, unrelated cards dim to `0.18` and unrelated edges/pills to `0.08`.
+/// Cards in `stats.flow_card_ids`, and the edges between them, stay at `1.0`.
 #[must_use]
 pub fn compute_focus_cone(graph: &VizGraph) -> FocusCone {
     let mut cone = FocusCone::default();
@@ -83,6 +84,13 @@ pub fn compute_focus_cone(graph: &VizGraph) -> FocusCone {
 
     let mut neighborhood: BTreeSet<&str> = BTreeSet::new();
     neighborhood.insert(focus_id);
+    let on_flow: BTreeSet<&str> = graph
+        .stats
+        .flow_card_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    neighborhood.extend(&on_flow);
 
     for pill in &graph.pills {
         if pill.hidden_transitive {
@@ -92,6 +100,10 @@ pub fn compute_focus_cone(graph: &VizGraph) -> FocusCone {
         if incident {
             neighborhood.insert(pill.src_card.as_str());
             neighborhood.insert(pill.dst_card.as_str());
+            cone.pill_opacity.insert(pill.id.clone(), 1.0);
+        } else if on_flow.contains(pill.src_card.as_str())
+            && on_flow.contains(pill.dst_card.as_str())
+        {
             cone.pill_opacity.insert(pill.id.clone(), 1.0);
         } else {
             cone.pill_opacity.insert(pill.id.clone(), 0.08);

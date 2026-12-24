@@ -531,6 +531,9 @@ pub struct VizStats {
     pub back_edges: usize,
     pub canvas_width: f32,
     pub canvas_height: f32,
+    /// Cards on a matched flow path. They stay at full opacity while `focus_card_id` is focused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flow_card_ids: Vec<String>,
 }
 
 /// Root typed visual graph IR driving all 4 output targets.

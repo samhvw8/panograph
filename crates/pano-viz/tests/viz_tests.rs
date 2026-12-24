@@ -878,6 +878,12 @@ fn anti_hairball_rules_budget_bundling_transitive_focus_toggle_and_diff() {
     assert!((cone.pill("pill:4") - 1.0).abs() < 1e-4);
     assert!((cone.pill("pill:1") - 0.08).abs() < 1e-4);
 
+    // 5. Cards on a matched flow path, and the edges between them, are never dimmed.
+    focus_g.stats.flow_card_ids = focus_g.cards.iter().map(|c| c.id.clone()).collect();
+    let cone = compute_focus_cone(&focus_g);
+    assert!(focus_g.cards.iter().all(|c| (cone.card(&c.id) - 1.0).abs() < 1e-4));
+    assert!((cone.pill("pill:1") - 1.0).abs() < 1e-4);
+
     // 6. Diff-first subtraction collapses untouched packages outside 1-hop blast.
     let mut diff_g = build_monorepo_fixture(VizMode::Diff);
     assert!(diff_g.diff_only);
