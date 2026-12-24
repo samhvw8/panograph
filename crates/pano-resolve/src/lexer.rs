@@ -56,16 +56,14 @@ pub(crate) struct Tok<'a> {
     pub(crate) col: u16,
     /// `true` when at least one line break separates this token from the previous one.
     pub(crate) nl_before: bool,
-    /// Byte offset of the token start.
-    pub(crate) start: usize,
-    /// Byte offset just past the token.
-    pub(crate) end: usize,
 }
 
-/// Token stream plus the matching close index of every `(`, `[` and `{`.
+/// Token stream plus the bracket structure of `(`, `[` and `{`.
 pub(crate) struct Tokens<'a> {
     pub(crate) toks: Vec<Tok<'a>>,
     close: Vec<u32>,
+    /// Innermost opener around each token; for a closer, its own opener.
+    parent: Vec<u32>,
 }
 
 const NO_CLOSE: u32 = u32::MAX;
@@ -76,8 +74,12 @@ impl<'a> Tokens<'a> {
     pub(crate) fn lex(src: &'a str, dialect: Dialect) -> Self {
         let toks = Lexer { src, bytes: src.as_bytes(), dialect }.run();
         let mut close = vec![NO_CLOSE; toks.len()];
+        let mut parent = vec![NO_CLOSE; toks.len()];
         let mut stack: Vec<(usize, &str)> = Vec::new();
         for (i, t) in toks.iter().enumerate() {
+            parent[i] = stack
+                .last()
+                .map_or(NO_CLOSE, |&(p, _)| u32::try_from(p).unwrap_or(NO_CLOSE));
             if t.kind != TokKind::Punct {
                 continue;
             }
@@ -92,13 +94,14 @@ impl<'a> Tokens<'a> {
                     // Drop unbalanced inner openers instead of mis-pairing the rest of the file.
                     if let Some(pos) = stack.iter().rposition(|(_, o)| *o == open) {
                         close[stack[pos].0] = u32::try_from(i).unwrap_or(NO_CLOSE);
+                        parent[i] = u32::try_from(stack[pos].0).unwrap_or(NO_CLOSE);
                         stack.truncate(pos);
                     }
                 }
                 _ => {}
             }
         }
-        Self { toks, close }
+        Self { toks, close, parent }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -144,6 +147,29 @@ impl<'a> Tokens<'a> {
             .copied()
             .filter(|&c| c != NO_CLOSE)
             .map(|c| c as usize)
+    }
+
+    /// Index of the innermost bracket around token `i`; for a closer, its opener.
+    pub(crate) fn open_of(&self, i: usize) -> Option<usize> {
+        self.parent
+            .get(i)
+            .copied()
+            .filter(|&p| p != NO_CLOSE)
+            .map(|p| p as usize)
+    }
+
+    /// Token range of the innermost `{` block around token `i`, or the whole file.
+    pub(crate) fn block_around(&self, i: usize) -> (usize, usize) {
+        let mut at = i;
+        while let Some(open) = self.open_of(at) {
+            if self.is(open, "{")
+                && let Some(close) = self.close_of(open)
+            {
+                return (open + 1, close);
+            }
+            at = open;
+        }
+        (0, self.len())
     }
 
     /// Token ranges of the comma-separated items strictly inside the bracket opened at `open`.
@@ -283,8 +309,6 @@ impl<'a> Lexer<'a> {
                 line,
                 col: u16::try_from(start - line_start).unwrap_or(u16::MAX),
                 nl_before: nl,
-                start,
-                end,
             });
             nl = false;
             let mut crossed = false;
@@ -514,10 +538,8 @@ mod tests {
                 Dialect::Rust, Dialect::Cpp, Dialect::Swift, Dialect::ObjC,
             ] {
                 let t = Tokens::lex(&src, d);
-                let mut last = 0usize;
-                for tok in &t.toks {
-                    prop_assert!(tok.start >= last && tok.end > tok.start);
-                    last = tok.end;
+                for pair in t.toks.windows(2) {
+                    prop_assert!((pair[0].line, pair[0].col) < (pair[1].line, pair[1].col));
                 }
             }
         }

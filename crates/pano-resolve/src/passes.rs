@@ -17,10 +17,14 @@
 //!   [`pano_contracts::ContractEngine`] gated by discovered dependencies, `.panograph/frameworks/*.toml`,
 //!   and custom escape hatches -> emits `contracts` rows and `EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED`
 //!   edges linking HTTP/gRPC/SQL/migration/topic/env/DI producers & consumers.
+//! - **Pass 4b (Dynamic Dispatch):** [`crate::synthesizers`] link event listeners, function-typed
+//!   fields, template arguments, untyped parameters, Swift/Objective-C selectors, store actions
+//!   and CommonJS mixins -> `EdgeFlags::SYNTHESIZED | EdgeFlags::DYNAMIC` edges with metadata.
 //! - **Pass 5 (Roaring Package-Scope Bitmap-Gated Global Fallback):** probes the global name table
 //!   strictly gated by `RoaringBitmap` visibility, language, kind, and test-isolation masks;
 //!   ambiguous matches (`>3` candidates or multi-package ties) stay in `unresolved_refs`.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -41,9 +45,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::aliases::WorkspaceTsAliases;
 use crate::receiver::{
-    CallShape, is_common_method_name, is_own_type_receiver, names_type, receiver_tail,
+    CallShape, is_common_method_name, is_initials_of, is_js_builtin, is_own_type_receiver, names_type, receiver_tail,
 };
 use crate::source_facts::SourceFacts;
+use crate::synthesizers::link::link_all;
+use crate::synthesizers::{Anchors, add_uses};
 use crate::{Result, compute_node_flags, compute_sig_hash, language_to_u8};
 
 /// Maximum candidate count allowed before Pass 5 refuses to emit speculative edges.
@@ -182,10 +188,12 @@ impl ResolvedFileInput {
         }
     }
 
-    /// Attach the facts that need the source text itself.
+    /// Attach the facts that need the source text itself. `anchors` holds the synthesizer keys
+    /// that are known so far.
     #[must_use]
-    pub fn with_source(mut self, source: &[u8]) -> Self {
+    pub fn with_source(mut self, source: &[u8], anchors: &Anchors) -> Self {
         self.source = SourceFacts::collect(&self.language, source);
+        add_uses(&self.language, source, anchors, &mut self.source.synth);
         self
     }
 }
@@ -252,6 +260,7 @@ pub struct ResolutionStats {
     pub pass5_resolved: usize,
     pub unresolved_count: usize,
     pub ambiguous_dropped_count: usize,
+    pub synthesized_edges: usize,
 }
 
 /// Full deterministic output of running the 5-pass resolver over a workspace (or dirty subset).
@@ -405,22 +414,41 @@ pub fn resolve_workspace(
         repo_root,
         packages,
         files,
-        target_files,
         extra_deps,
-        preserved_contracts,
+        &ResolveScope {
+            target_files,
+            preserved_contracts,
+            oversized_keys: None,
+        },
         &mut allocator,
     )
+}
+
+/// Which files a resolver run covers. The default is the whole workspace.
+#[derive(Default)]
+pub(crate) struct ResolveScope<'a> {
+    /// See [`resolve_workspace`].
+    pub(crate) target_files: Option<&'a HashSet<FileId>>,
+    /// See [`resolve_workspace`].
+    pub(crate) preserved_contracts: Option<&'a [EmittedContract]>,
+    /// Synthesizer keys that too many files share; `None` when the run sees every file and can
+    /// count them itself.
+    pub(crate) oversized_keys: Option<&'a HashSet<String>>,
 }
 
 pub(crate) fn resolve_workspace_with_allocator(
     repo_root: &Path,
     packages: &[DiscoveredPackage],
     files: &[ResolvedFileInput],
-    target_files: Option<&HashSet<FileId>>,
     extra_deps: &[String],
-    preserved_contracts: Option<&[EmittedContract]>,
+    scope: &ResolveScope<'_>,
     allocator: &mut NodeIdAllocator,
 ) -> Result<ResolutionOutput> {
+    let &ResolveScope {
+        target_files,
+        preserved_contracts,
+        oversized_keys,
+    } = scope;
     let idx = WorkspaceIndex::build(repo_root, packages, files);
     let mut out = ResolutionOutput::default();
 
@@ -658,7 +686,7 @@ pub(crate) fn resolve_workspace_with_allocator(
 
             // --- Pass 1: Exact & Import-Directed Resolution (confidence = 100) ---
             if let Some((dst_nid, flags)) =
-                resolve_pass1(&idx, file, bindings, &type_hints, eref, from_nid)
+                resolve_pass1(&idx, file, bindings, &supertypes, &type_hints, eref, from_nid)
             {
                 if dst_nid != from_nid || eref.edge_kind == EdgeKind::Calls {
                     if insert_edge(ResolvedEdge {
@@ -1144,6 +1172,22 @@ pub(crate) fn resolve_workspace_with_allocator(
         }
     }
 
+    // Pass 4b: dynamic dispatch. An import or a receiver type says more than a synthesizer; a
+    // name that merely matched (Passes 3 and 5) says less.
+    for edge in link_all(&idx, &import_table, &supertypes, files, target_files, oversized_keys) {
+        let key = (edge.src, edge.dst, edge.kind, edge.callsite_line);
+        match edge_map.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(edge);
+            }
+            Entry::Occupied(mut slot) if matches!(slot.get().pass, 3 | 5) => {
+                slot.insert(edge);
+            }
+            Entry::Occupied(_) => continue,
+        }
+        out.stats.synthesized_edges += 1;
+    }
+
     out.contract_links = contract_links;
     out.edges = edge_map.into_values().collect();
     out.unresolved_refs.sort_by(|a, b| {
@@ -1163,20 +1207,20 @@ pub(crate) fn resolve_workspace_with_allocator(
 // Workspace Symbol Index & Roaring Bitmaps
 // ============================================================================
 
-struct WorkspaceIndex<'a> {
+pub(crate) struct WorkspaceIndex<'a> {
     packages: &'a [DiscoveredPackage],
     ts_aliases: WorkspaceTsAliases,
     pkg_by_name: HashMap<String, PackageId>,
     file_by_path: HashMap<String, FileId>,
     file_by_stem: HashMap<String, FileId>,
-    path_by_file: HashMap<FileId, &'a str>,
+    pub(crate) path_by_file: HashMap<FileId, &'a str>,
     files_by_dir: HashMap<String, Vec<FileId>>,
     test_files: HashSet<FileId>,
-    file_node_by_file: HashMap<FileId, NodeId>,
+    pub(crate) file_node_by_file: HashMap<FileId, NodeId>,
     pkg_by_file: HashMap<FileId, PackageId>,
-    node_by_id: HashMap<NodeId, &'a AllocatedSymbol>,
+    pub(crate) node_by_id: HashMap<NodeId, &'a AllocatedSymbol>,
     nodes_by_file: HashMap<FileId, Vec<NodeId>>,
-    by_file_and_name: HashMap<(FileId, String), Vec<NodeId>>,
+    pub(crate) by_file_and_name: HashMap<(FileId, String), Vec<NodeId>>,
     exported_by_file_and_name: HashMap<(FileId, String), Vec<NodeId>>,
     by_pkg_and_name: HashMap<(PackageId, String), Vec<NodeId>>,
     global_by_name: HashMap<String, Vec<NodeId>>,
@@ -1407,11 +1451,11 @@ pub(crate) fn register_file_stems(
 // ============================================================================
 
 #[derive(Debug, Default)]
-struct FileImportBindings {
+pub(crate) struct FileImportBindings {
     /// Local symbol name -> exact resolved `NodeId`s (from named imports & re-exports).
-    named_bindings: HashMap<String, Vec<NodeId>>,
+    pub(crate) named_bindings: HashMap<String, Vec<NodeId>>,
     /// Local namespace/module alias -> target `FileId`s.
-    namespace_bindings: HashMap<String, Vec<FileId>>,
+    pub(crate) namespace_bindings: HashMap<String, Vec<FileId>>,
     /// Ordered list of imported `FileId`s.
     imported_files: Vec<FileId>,
     /// File-level `Imports` edges `(target_file_id, line)`.
@@ -2043,10 +2087,11 @@ fn probe_file_candidates(idx: &WorkspaceIndex<'_>, base: &str) -> Option<Vec<Fil
     None
 }
 
-fn resolve_pass1(
+pub(crate) fn resolve_pass1(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
     bindings: Option<&FileImportBindings>,
+    supertypes: &HashMap<NodeId, Vec<NodeId>>,
     type_hints: &FileTypeHints,
     eref: &ExtractedRef,
     from_nid: NodeId,
@@ -2055,7 +2100,11 @@ fn resolve_pass1(
     // Direct `Imports` reference already handled via file/symbol import resolution.
     if eref.edge_kind == EdgeKind::Imports {
         if let Some(targets) = resolve_import_specifier(idx, file, &eref.target_name)
-            && let Some(&first_fid) = targets.first()
+            && let Some(first_fid) = if file.language == "go" {
+                pick_go_package_anchor(&targets, file.file_id, |f| idx.path_by_file.get(&f).copied())
+            } else {
+                targets.first().copied()
+            }
             && let Some(&target_file_nid) = idx.file_node_by_file.get(&first_fid)
             && target_file_nid != from_nid
         {
@@ -2109,6 +2158,7 @@ fn resolve_pass1(
 
         // 1b. Direct named import binding (`import { verify } from './auth'; verify()`)
         if eref.receiver.is_none()
+            && file.source.call_shapes.of(&eref.target_name, eref.line) != Some(CallShape::OnSelf)
             && let Some(bound_nids) = bindings.named_bindings.get(&eref.target_name)
             && let Some(best) =
                 pick_best_candidate(idx, bound_nids, eref.edge_kind, file.lang_code, from_nid)
@@ -2119,7 +2169,7 @@ fn resolve_pass1(
         // 1c. Unqualified reference matching a unique exported symbol in an explicitly imported file
         if eref.receiver.is_none()
             && !bindings.imported_files.is_empty()
-            && implicit_own_member(idx, file, eref, from_nid).is_none()
+            && implicit_own_member(idx, file, supertypes, eref, from_nid).is_none()
         {
             let mut imported_cands = Vec::new();
             for &tfid in &bindings.imported_files {
@@ -2186,7 +2236,7 @@ pub(crate) struct FileTypeHints {
 impl FileTypeHints {
     /// Declared type of `recv` inside the symbol `scope`, or `None` when only another
     /// function's local variable has that name.
-    fn certain_type(&self, scope: Option<&str>, recv: &str) -> Option<&str> {
+    pub(crate) fn certain_type(&self, scope: Option<&str>, recv: &str) -> Option<&str> {
         let is_member = recv.starts_with("this.") || recv.starts_with("self.");
         let clean = recv
             .strip_prefix("this.")
@@ -2207,6 +2257,15 @@ impl FileTypeHints {
                     .flatten()
             })
             .map(String::as_str)
+    }
+
+    /// [`Self::certain_type`], or the type that another function of the file gives to a variable
+    /// of this name when the name says the same: `store` for a `GraphStore`.
+    pub(crate) fn likely_type(&self, scope: Option<&str>, recv: &str) -> Option<&str> {
+        self.certain_type(scope, recv).or_else(|| {
+            let ty = self.file_wide.get(recv)?;
+            names_type(recv, ty).then_some(ty.as_str())
+        })
     }
 }
 
@@ -2235,7 +2294,20 @@ pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> File
     for (field, ty) in &file.source.declared.fields {
         hints.fields.insert(field.clone(), ty.clone());
     }
-    for (method, var, ty) in &file.source.declared.go_receivers {
+    // `new Set()` is the built-in one, whatever classes the rest of the workspace has.
+    let is_builtin = |ty: &str| {
+        is_js_ts_family(file.lang_code)
+            && is_js_builtin(ty)
+            && !file.nodes.iter().any(|n| n.name == ty)
+            && !file.refs.iter().any(|r| r.edge_kind == EdgeKind::Imports && r.target_name == ty)
+    };
+    for (method, var, ty) in &file.source.declared.scoped {
+        if is_builtin(ty) {
+            continue;
+        }
+        if names_type(var, ty) {
+            hints.file_wide.entry(var.clone()).or_insert_with(|| ty.clone());
+        }
         hints
             .scoped
             .insert((method.clone(), var.clone()), ty.clone());
@@ -2262,7 +2334,7 @@ pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> File
             None
         };
 
-        if let Some(ty) = inferred_type {
+        if let Some(ty) = inferred_type.filter(|ty| !is_builtin(ty)) {
             if call.enclosing_symbol.as_deref().is_none_or(|enc| enc == var_name) {
                 hints.declared.insert(var_name.to_owned());
             }
@@ -2300,24 +2372,27 @@ fn has_implicit_receiver(file: &ResolvedFileInput) -> bool {
 fn implicit_own_member(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
+    supertypes: &HashMap<NodeId, Vec<NodeId>>,
     eref: &ExtractedRef,
     from_nid: NodeId,
 ) -> Option<NodeId> {
-    if eref.edge_kind != EdgeKind::Calls
-        || eref.receiver.is_some()
-        || !has_implicit_receiver(file)
-    {
+    if eref.edge_kind != EdgeKind::Calls || eref.receiver.is_some() {
         return None;
     }
     let shape = file.source.call_shapes.of(&eref.target_name, eref.line);
-    if shape == Some(CallShape::OnExpression)
+    if (!has_implicit_receiver(file) && shape != Some(CallShape::OnSelf))
+        || shape == Some(CallShape::OnExpression)
         || (is_js_ts_family(file.lang_code) && shape == Some(CallShape::Bare))
     {
         return None;
     }
     let caller = idx.node_by_id.get(&from_nid)?;
     let own_type = find_enclosing_type_for_sym(idx, file, caller)?;
-    let member = lookup_own_member(idx, own_type, &eref.target_name, from_nid)?;
+    let member = lookup_own_member(idx, own_type, &eref.target_name, from_nid).or_else(|| {
+        (shape == Some(CallShape::OnSelf))
+            .then(|| find_member_in_supertypes(idx, supertypes, own_type, &eref.target_name))
+            .flatten()
+    })?;
     if idx.node_by_id.get(&member)?.kind != NodeKind::Method {
         return None;
     }
@@ -2342,6 +2417,7 @@ fn implicit_own_member(
 /// ...) passes only when the receiver names or is typed as the candidate's owner.
 struct ReceiverGate<'a> {
     idx: &'a WorkspaceIndex<'a>,
+    file: &'a ResolvedFileInput,
     /// `false` when the reference needs no receiver evidence at all.
     active: bool,
     receiver: Option<&'a str>,
@@ -2366,11 +2442,12 @@ impl<'a> ReceiverGate<'a> {
         let receiver = eref.receiver.as_deref();
         Self {
             idx,
+            file,
             active,
             receiver,
             known_type: receiver
                 .filter(|_| active)
-                .and_then(|r| type_hints.certain_type(caller.map(|c| c.name.as_str()), r)),
+                .and_then(|r| type_hints.likely_type(caller.map(|c| c.name.as_str()), r)),
             own_type_name: caller
                 .and_then(|c| owner_name_from_qname(&c.qualified_name, &c.name)),
             implicit_receiver: has_implicit_receiver(file),
@@ -2392,7 +2469,11 @@ impl<'a> ReceiverGate<'a> {
             if self.shape == Some(CallShape::OnExpression) {
                 return false;
             }
-            return cand.kind != NodeKind::Method || (self.implicit_receiver && is_own_type());
+            let on_self = self.implicit_receiver || self.shape == Some(CallShape::OnSelf);
+            if cand.kind == NodeKind::Method {
+                return on_self && is_own_type();
+            }
+            return self.is_in_reach(cand);
         };
         if is_own_type_receiver(recv) {
             return cand.kind != NodeKind::Method || is_own_type();
@@ -2403,7 +2484,37 @@ impl<'a> ReceiverGate<'a> {
         let Some(tail) = receiver_tail(recv) else {
             return false;
         };
-        owner.is_some_and(|o| names_type(tail, o)) || self.is_container(tail, cand)
+        owner.is_some_and(|o| {
+            names_type(tail, o) || (is_initials_of(tail, o) && self.file_mentions(o))
+        }) || self.is_container(tail, cand)
+    }
+
+    fn file_mentions(&self, name: &str) -> bool {
+        self.file
+            .refs
+            .iter()
+            .any(|r| r.target_name == name || r.receiver.as_deref() == Some(name))
+    }
+
+    /// A free function of another file needs an import, which Pass 1 has looked at already. Go
+    /// functions reach their own directory instead.
+    fn is_in_reach(&self, cand: &AllocatedSymbol) -> bool {
+        let file = self.file;
+        if file.language == "go" {
+            return self
+                .idx
+                .path_by_file
+                .get(&cand.file_id)
+                .is_some_and(|p| parent_posix_dir(p) == parent_posix_dir(&file.rel_path));
+        }
+        let needs_import = is_js_ts_family(file.lang_code) || file.language == "python";
+        !needs_import
+            || cand.file_id == file.file_id
+            // An import of the name whose path could not be followed.
+            || file
+                .refs
+                .iter()
+                .any(|r| r.edge_kind == EdgeKind::Imports && r.target_name == cand.name)
     }
 
     /// `api.get()` where `get` is a member of the object literal or module called `api`.
@@ -2434,7 +2545,7 @@ impl<'a> ReceiverGate<'a> {
     }
 }
 
-fn resolve_pass2(
+pub(crate) fn resolve_pass2(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
     bindings: Option<&FileImportBindings>,
@@ -2467,7 +2578,7 @@ fn resolve_pass2(
         return Some((target_nid, conf, EdgeFlags::NONE));
     }
 
-    if let Some(member) = implicit_own_member(idx, file, eref, from_nid) {
+    if let Some(member) = implicit_own_member(idx, file, supertypes, eref, from_nid) {
         return Some((member, 92, EdgeFlags::NONE));
     }
 
@@ -2537,7 +2648,7 @@ fn resolve_pass2(
     // Resolve receiver variable -> declared TypeName via local/file hints, or directly as TypeName
     let certain_type = type_hints.certain_type(caller_sym.map(|s| s.name.as_str()), recv);
     let hint_type = if is_common_method_name(&eref.target_name) {
-        certain_type
+        type_hints.likely_type(caller_sym.map(|s| s.name.as_str()), recv)
     } else {
         certain_type.or_else(|| type_hints.file_wide.get(clean_recv).map(String::as_str))
     };
@@ -2563,6 +2674,7 @@ fn resolve_pass2(
     // 2d. Direct member-by-owner-name lookup (e.g., `UserService::create` or `UserService.create`)
     if let Some(members) = idx.members_by_owner_name.get(candidate_type_name)
         && let Some(nids) = members.get(&eref.target_name)
+        && (nids.len() == 1 || !is_common_method_name(&eref.target_name))
         && let Some(best) = pick_best_candidate(idx, nids, eref.edge_kind, file.lang_code, from_nid)
     {
         return Some((best, 91, EdgeFlags::NONE));
@@ -2571,7 +2683,7 @@ fn resolve_pass2(
     None
 }
 
-fn resolve_type_name(
+pub(crate) fn resolve_type_name(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
     bindings: Option<&FileImportBindings>,
@@ -2617,7 +2729,10 @@ fn resolve_type_name(
         return Some(t);
     }
 
-    // 3. Same package
+    // 3. Same package. A Go module is one package here, but its directories are not.
+    if file.language == "go" {
+        return go_type(idx, file, bindings, clean);
+    }
     if let Some(nids) = idx.by_pkg_and_name.get(&(file.pkg_id, clean.to_owned()))
         && let Some(t) = pick_type_candidate(idx, nids, file.lang_code)
     {
@@ -2645,7 +2760,43 @@ fn resolve_type_name(
     None
 }
 
-fn find_enclosing_type_for_sym(
+/// The Go type `name` as a file means it: from its own directory, else from the one imported
+/// package that has it, else the only one there is.
+fn go_type(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    bindings: Option<&FileImportBindings>,
+    name: &str,
+) -> Option<NodeId> {
+    let dir_of = |f: &FileId| idx.path_by_file.get(f).map(|p| parent_posix_dir(p));
+    let types: Vec<(NodeId, Option<&str>)> = idx
+        .global_by_name
+        .get(name)?
+        .iter()
+        .filter_map(|&n| {
+            let s = idx.node_by_id.get(&n)?;
+            (is_type_node_kind(s.kind)
+                && s.lang_code == file.lang_code
+                && (file.is_test_file || !s.is_test))
+                .then(|| (n, dir_of(&s.file_id)))
+        })
+        .collect();
+    if let [(only, _)] = types[..] {
+        return Some(only);
+    }
+    let own = Some(parent_posix_dir(&file.rel_path));
+    let here: Vec<NodeId> = types.iter().filter(|(_, d)| *d == own).map(|&(n, _)| n).collect();
+    if let Some(t) = pick_type_candidate(idx, &here, file.lang_code) {
+        return Some(t);
+    }
+    let imported = &bindings?.imported_files;
+    let mut reachable =
+        types.iter().filter(|(_, d)| imported.iter().any(|f| dir_of(f) == *d)).map(|&(n, _)| n);
+    let first = reachable.next()?;
+    reachable.next().is_none().then_some(first)
+}
+
+pub(crate) fn find_enclosing_type_for_sym(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
     sym: &AllocatedSymbol,
@@ -2679,7 +2830,7 @@ fn find_enclosing_type_for_sym(
     None
 }
 
-fn lookup_member_direct(
+pub(crate) fn lookup_member_direct(
     idx: &WorkspaceIndex<'_>,
     type_nid: NodeId,
     member_name: &str,
@@ -2707,7 +2858,7 @@ fn lookup_own_member(
         .copied()
 }
 
-fn find_member_in_supertypes(
+pub(crate) fn find_member_in_supertypes(
     idx: &WorkspaceIndex<'_>,
     supertypes: &HashMap<NodeId, Vec<NodeId>>,
     start_type: NodeId,
@@ -2745,7 +2896,7 @@ fn find_member_in_supertypes(
 // Pass 3: Same-File & Same-Package Exact Match
 // ============================================================================
 
-fn resolve_pass3(
+pub(crate) fn resolve_pass3(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
     type_hints: &FileTypeHints,
@@ -2835,13 +2986,13 @@ fn select_unambiguous_pass3(
 // Pass 5: Roaring Package-Scope Bitmap-Gated Global Fallback
 // ============================================================================
 
-enum Pass5Outcome {
+pub(crate) enum Pass5Outcome {
     Resolved { dst: NodeId, confidence: u8 },
     Ambiguous { candidate_qnames: Vec<String> },
     Unresolved,
 }
 
-fn resolve_pass5(
+pub(crate) fn resolve_pass5(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
     type_hints: &FileTypeHints,
@@ -3266,7 +3417,7 @@ fn pick_type_candidate(
         .filter(|&nid| {
             idx.node_by_id
                 .get(&nid)
-                .is_some_and(|s| is_type_node_kind(s.kind))
+                .is_some_and(|s| is_type_node_kind(s.kind) && shares_types(s.lang_code, caller_lang))
         })
         .collect();
     if types.is_empty() {
@@ -3326,6 +3477,22 @@ fn is_abstract_interface_kind(idx: &WorkspaceIndex<'_>, nid: NodeId) -> bool {
             NodeKind::Interface | NodeKind::Trait | NodeKind::Protocol
         )
     })
+}
+
+/// `true` when code in one language can use a type declared in the other.
+pub(crate) fn shares_types(a: u8, b: u8) -> bool {
+    let family = |code: u8| match crate::language_name(code) {
+        "java" | "kotlin" | "scala" | "mybatis" => 1,
+        "c" | "cpp" | "objc" | "objcpp" | "swift" => 2,
+        "arkts" => 3,
+        _ if is_js_ts_family(code) => 3,
+        "csharp" | "vbnet" | "razor" => 4,
+        "pascal" | "dfm" => 5,
+        "cfml" | "cfscript" | "cfquery" => 6,
+        "lua" | "luau" => 7,
+        _ => 0,
+    };
+    a == b || (family(a) != 0 && family(a) == family(b))
 }
 
 pub(crate) fn is_js_ts_family(lang_code: u8) -> bool {

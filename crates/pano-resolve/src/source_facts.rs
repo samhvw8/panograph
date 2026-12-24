@@ -2,6 +2,7 @@
 
 use crate::lexer::{Dialect, Tokens};
 use crate::receiver::{CallShapes, DeclaredTypes};
+use crate::synthesizers::{SynthFact, collect_definitions};
 
 /// Facts attached to a [`crate::ResolvedFileInput`] whose source was read in this run.
 ///
@@ -11,6 +12,9 @@ use crate::receiver::{CallShapes, DeclaredTypes};
 pub struct SourceFacts {
     pub declared: DeclaredTypes,
     pub call_shapes: CallShapes,
+    /// Input of the synthesizers. [`Self::collect`] finds what the file defines; the uses of
+    /// other files' definitions are added once those are known.
+    pub synth: Vec<SynthFact>,
 }
 
 impl SourceFacts {
@@ -26,6 +30,7 @@ impl SourceFacts {
         Self {
             declared: DeclaredTypes::collect(dialect, &toks),
             call_shapes: CallShapes::collect(dialect, &toks),
+            synth: collect_definitions(dialect, &toks),
         }
     }
 }

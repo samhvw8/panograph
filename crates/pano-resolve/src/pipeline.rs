@@ -49,13 +49,15 @@ use crate::incremental::{
 };
 use crate::passes::{
     AllocatedSymbol, MAX_REEXPORT_DEPTH, PathOnlyIndex, ResolutionOutput, ResolutionStats,
-    ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
+    ResolveScope, ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
     is_barrel_file, is_hard_negative_ref, is_test_file, is_test_rel_path, is_type_node_kind,
     owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
     split_last_path_symbol,
 };
-use crate::receiver::{is_common_method_name, names_type, receiver_tail};
+use crate::receiver::{names_type, receiver_tail};
 use crate::source_facts::SourceFacts;
+use crate::synthesizers::keys::{self, ChangedSource};
+use crate::synthesizers::{Anchors, add_uses, add_uses_to_files};
 use crate::{ResolveError, Result, hex_decode, hex_encode, language_name, language_to_u8};
 
 /// Maximum number of dirty files before `sync_project` compacts into `graph.<epoch+1>.cg`.
@@ -347,7 +349,7 @@ pub fn index_project(
 
     // 4. Deterministic semantic-hash `NodeId` allocation (`NodeIdAllocator::new_base()`).
     let mut allocator = NodeIdAllocator::new_base();
-    let resolved_inputs: Vec<ResolvedFileInput> = allocate_files_symbols(
+    let mut resolved_inputs: Vec<ResolvedFileInput> = allocate_files_symbols(
         &mut allocator,
         &indexed_files
             .iter()
@@ -358,16 +360,27 @@ pub fn index_project(
                 source: &f.source_bytes,
             })
             .collect::<Vec<_>>(),
+        &Anchors::default(),
     );
+    let mut anchors = Anchors::default();
+    for file in &resolved_inputs {
+        anchors.add_definitions(&file.source.synth);
+    }
+    let source_by_fid: HashMap<FileId, &[u8]> = indexed_files
+        .iter()
+        .map(|f| (f.file_id, f.source_bytes.as_slice()))
+        .collect();
+    add_uses_to_files(&mut resolved_inputs, &anchors, |f| {
+        source_by_fid.get(&f.file_id).copied()
+    });
 
     // 5. Run the 5-pass typed resolver + Pass 4 `ContractEngine`.
     let resolution = resolve_workspace_with_allocator(
         &canonical_root,
         &packages,
         &resolved_inputs,
-        None,
         &opts.extra_deps,
-        None,
+        &ResolveScope::default(),
         &mut allocator,
     )?;
 
@@ -470,6 +483,10 @@ pub fn index_project(
         db.set_metadata("base_commit_oid", &commit_oid_str)?;
         db.set_metadata(META_INTERFACE_HASHES, &serde_json::to_string(&iface_map)?)?;
         db.set_metadata(META_DELTA_TOUCHED_FILES, "[]")?;
+        keys::persist(
+            &db,
+            resolved_inputs.iter().map(|f| (f.file_id, f.source.synth.as_slice())),
+        )?;
 
         tx.commit()?;
     }
@@ -917,7 +934,7 @@ pub fn sync_project(
             }))
             .collect(),
     };
-    let dirty_plan = compute_dirty_plan(
+    let mut dirty_plan = compute_dirty_plan(
         &db,
         &workspace,
         &added_refs,
@@ -925,6 +942,25 @@ pub fn sync_project(
         &deleted_fids,
         &interface_hashes,
     )?;
+
+    let changed_sources: Vec<ChangedSource<'_>> = added_extracted
+        .iter()
+        .chain(&modified_extracted)
+        .map(|f| ChangedSource {
+            file: f.file_id,
+            extracted: &f.extracted,
+            source: &f.source_bytes,
+        })
+        .collect();
+    let synth_plan = keys::plan(
+        &db,
+        &workspace,
+        &changed_sources,
+        &deleted_fids,
+        &dirty_plan.re_resolve_files,
+        &dirty_plan.early_cutoff_files,
+    )?;
+    dirty_plan.re_resolve_files.extend(&synth_plan.dirty);
 
     // If any modified file's interface actually changed on the subset fast path, load the full
     // interface hash map so we can persist the updated map cleanly.
@@ -984,13 +1020,17 @@ pub fn sync_project(
 
     let re_resolve_set: HashSet<FileId> = dirty_plan.re_resolve_files.iter().copied().collect();
 
-    // Unchanged files that must be resolved again (importers, callers, contract peers).
+    // Unchanged files that must be resolved again (importers, callers, contract peers), and the
+    // ones that only lend their facts to the synthesizers.
     let dependents = read_dependent_files(
         &canonical_root,
         tracked_by_path.values().filter_map(|t| {
-            (re_resolve_set.contains(&t.file_id) && !removed_or_reextracted.contains(&t.file_id))
-                .then_some((t.file_id, t.pkg_id, t.language, t.path.as_str()))
+            let context_only = synth_plan.context.contains(&t.file_id);
+            ((context_only || re_resolve_set.contains(&t.file_id))
+                && !removed_or_reextracted.contains(&t.file_id))
+            .then_some((t.file_id, t.pkg_id, t.language, t.path.as_str(), context_only))
         }),
+        &synth_plan.anchors,
     );
 
     // Open `base_snap` up front when taking the O(dirty) path so we resolve against mmap
@@ -1022,7 +1062,7 @@ pub fn sync_project(
         )?;
         let mut allocator =
             NodeIdAllocator::with_state(IdNamespace::Base, seed_occupied, existing_collisions);
-        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs);
+        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs, &synth_plan.anchors);
         let changed_resolved_by_fid: HashMap<FileId, ResolvedFileInput> = changed_resolved
             .into_iter()
             .map(|r| (r.file_id, r))
@@ -1060,9 +1100,12 @@ pub fn sync_project(
             &canonical_root,
             &packages,
             &slice_inputs,
-            Some(&re_resolve_set),
             &opts.extra_deps,
-            Some(&targeted_contracts),
+            &ResolveScope {
+                target_files: Some(&re_resolve_set),
+                preserved_contracts: Some(&targeted_contracts),
+                oversized_keys: Some(&synth_plan.oversized),
+            },
             &mut allocator,
         )?;
 
@@ -1075,7 +1118,7 @@ pub fn sync_project(
         let mut allocator =
             NodeIdAllocator::with_state(IdNamespace::Base, untouched_occupied, existing_collisions);
 
-        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs);
+        let changed_resolved = allocate_files_symbols(&mut allocator, &alloc_inputs, &synth_plan.anchors);
         let changed_resolved_by_fid: HashMap<FileId, ResolvedFileInput> = changed_resolved
             .into_iter()
             .map(|r| (r.file_id, r))
@@ -1099,9 +1142,12 @@ pub fn sync_project(
             &canonical_root,
             &packages,
             &all_resolved_inputs,
-            Some(&re_resolve_set),
             &opts.extra_deps,
-            Some(&preserved_contracts),
+            &ResolveScope {
+                target_files: Some(&re_resolve_set),
+                preserved_contracts: Some(&preserved_contracts),
+                oversized_keys: Some(&synth_plan.oversized),
+            },
             &mut allocator,
         )?;
         (allocator, changed_resolved_by_fid, resolution)
@@ -1155,6 +1201,7 @@ pub fn sync_project(
                 .conn()
                 .prepare_cached("DELETE FROM files WHERE file_id = ?1")?;
             dstmt.execute(params![i64::from(tf.file_id.raw())])?;
+            keys::forget(&db, tf.file_id)?;
         }
 
         // 2. Update added & modified files and upsert their nodes WITHOUT deleting surviving
@@ -1264,6 +1311,13 @@ pub fn sync_project(
         }
 
         persist_resolution_outputs(&db, &resolution)?;
+        keys::persist(
+            &db,
+            changed_resolved_by_fid
+                .values()
+                .map(|f| (f.file_id, f.source.synth.as_slice()))
+                .chain(dependents.iter().map(|(&fid, d)| (fid, d.facts.synth.as_slice()))),
+        )?;
 
         if ignore_fp_changed {
             db.set_metadata("ignore_fingerprint", &new_ignore_fp_hex)?;
@@ -1561,19 +1615,49 @@ pub fn sync_worktree_overlay(
             source: bytes,
         })
         .collect();
-    let overlay_files = allocate_files_symbols(&mut overlay_alloc, &alloc_slices);
-
-    let overlay_fids: HashSet<FileId> = overlay_files.iter().map(|f| f.file_id).collect();
     let tombstoned_file_ids: HashSet<FileId> = wt_deleted_fids
         .union(&wt_modified_fids)
         .copied()
         .collect();
+    let changed_sources: Vec<ChangedSource<'_>> = wt_extracted
+        .iter()
+        .map(|(fid, _, ext, bytes)| ChangedSource {
+            file: *fid,
+            extracted: ext,
+            source: bytes,
+        })
+        .collect();
+    let synth_plan = keys::overlay_context(&main_db, &changed_sources, &tombstoned_file_ids)?;
+    let overlay_files =
+        allocate_files_symbols(&mut overlay_alloc, &alloc_slices, &synth_plan.anchors);
+    let overlay_fids: HashSet<FileId> = overlay_files.iter().map(|f| f.file_id).collect();
 
     // O(dirty) resolution of worktree-changed files against mmap `base_snap` + targeted
     // `main_db` lookups (zero full-repo SQLite scan!).
     let tracked_meta: HashMap<FileId, (&str, PackageId, u8)> = main_files
         .iter()
         .map(|(path, info)| (info.file_id, (path.as_str(), info.pkg_id, info.language)))
+        .collect();
+    let context = read_dependent_files(
+        &canonical_wt,
+        main_files.iter().filter_map(|(path, info)| {
+            synth_plan.context.contains(&info.file_id).then_some((
+                info.file_id,
+                info.pkg_id,
+                info.language,
+                path.as_str(),
+                true,
+            ))
+        }),
+        &synth_plan.anchors,
+    );
+    let mut linked_files = overlay_files.clone();
+    linked_files.extend(load_dependent_files(&main_db, &context)?);
+    linked_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let sliced_out: HashSet<FileId> = tombstoned_file_ids
+        .iter()
+        .chain(context.keys())
+        .copied()
         .collect();
     let (mut combined_files, preserved_contracts) = load_snapshot_slice_for_dirty_files(
         &canonical_wt,
@@ -1582,20 +1666,23 @@ pub fn sync_worktree_overlay(
         None,
         &packages,
         &tracked_meta,
-        &overlay_files,
-        &tombstoned_file_ids,
+        &linked_files,
+        &sliced_out,
         &[],
     )?;
-    combined_files.extend(overlay_files.iter().cloned());
+    combined_files.extend(linked_files);
     combined_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
     let resolution = resolve_workspace_with_allocator(
         &canonical_wt,
         &packages,
         &combined_files,
-        Some(&overlay_fids),
         &[],
-        Some(&preserved_contracts),
+        &ResolveScope {
+            target_files: Some(&overlay_fids),
+            preserved_contracts: Some(&preserved_contracts),
+            oversized_keys: Some(&synth_plan.oversized),
+        },
         &mut overlay_alloc,
     )?;
 
@@ -1851,6 +1938,7 @@ struct AllocInput<'a> {
 fn allocate_files_symbols(
     allocator: &mut NodeIdAllocator,
     files: &[AllocInput<'_>],
+    anchors: &Anchors,
 ) -> Vec<ResolvedFileInput> {
     // Prepare flattened `BatchNodeInput` so collision resolution order is 100% deterministic.
     let mut flat_inputs: Vec<BatchNodeInput<'_>> = Vec::new();
@@ -1913,7 +2001,7 @@ fn allocate_files_symbols(
 
     out.into_par_iter()
         .zip(files.par_iter())
-        .map(|(resolved, input)| resolved.with_source(input.source))
+        .map(|(resolved, input)| resolved.with_source(input.source, anchors))
         .collect()
 }
 
@@ -2458,6 +2546,9 @@ fn load_snapshot_slice_for_dirty_files(
     // method name, so such owners must survive the high-fanout cut below.
     let mut receiver_names: HashSet<String> = HashSet::new();
     for file in dirty_files {
+        for name in file.source.synth.iter().flat_map(|f| [&f.receiver, &f.target, &f.key]) {
+            type_query_names.extend(name.split('.').map(str::to_owned));
+        }
         let hints = extract_file_receiver_type_hints(file);
         for ty in hints.scoped.values().chain(hints.file_wide.values()) {
             type_query_names.insert(ty.clone());
@@ -2862,26 +2953,32 @@ struct DependentFile {
     pkg_id: PackageId,
     lang_code: u8,
     extracted: ExtractedFile,
-    source: Vec<u8>,
+    facts: SourceFacts,
+    /// Needed as input of the synthesizers only; its own edges stay as they are.
+    context_only: bool,
 }
 
 fn read_dependent_files<'a>(
     repo_root: &Path,
-    files: impl Iterator<Item = (FileId, PackageId, u8, &'a str)>,
+    files: impl Iterator<Item = (FileId, PackageId, u8, &'a str, bool)>,
+    anchors: &Anchors,
 ) -> HashMap<FileId, DependentFile> {
     let files: Vec<_> = files.collect();
     files
         .into_par_iter()
-        .filter_map(|(file_id, pkg_id, lang_code, rel_path)| {
+        .filter_map(|(file_id, pkg_id, lang_code, rel_path, context_only)| {
             let source = fs::read(repo_root.join(rel_path)).ok()?;
             let extracted = extract_file(rel_path, &source).ok()?;
+            let mut facts = SourceFacts::collect(&extracted.language, &source);
+            add_uses(&extracted.language, &source, anchors, &mut facts.synth);
             Some((
                 file_id,
                 DependentFile {
                     pkg_id,
                     lang_code,
                     extracted,
-                    source,
+                    facts,
+                    context_only,
                 },
             ))
         })
@@ -2979,7 +3076,9 @@ fn dependent_file_input(
             syms[i].parent_key.clone_from(&enode.parent_key);
         }
     }
-    syms.retain(|s| live.contains(&s.nid));
+    syms.retain(|s| {
+        live.contains(&s.nid) || (dep.context_only && s.kind == NodeKind::Route)
+    });
     let mut file_facts = ext.file_facts.clone();
     file_facts.file_id = fid;
     ResolvedFileInput {
@@ -2993,9 +3092,8 @@ fn dependent_file_input(
         local_key_map,
         refs: ext.refs.clone(),
         file_facts,
-        source: SourceFacts::default(),
+        source: dep.facts.clone(),
     }
-    .with_source(&dep.source)
 }
 
 fn load_allocator_state_excluding(
@@ -3016,7 +3114,8 @@ fn load_allocator_state_excluding(
         for row in rows {
             let (nid, fid, kind) = row?;
             // Pass 4 materializes the routes of a dependent again and must get the same id back.
-            let is_rebuilt_route = kind == NodeKind::Route as u8 && dependents.contains_key(&fid);
+            let is_rebuilt_route = kind == NodeKind::Route as u8
+                && dependents.get(&fid).is_some_and(|d| !d.context_only);
             if !excluded_fids.contains(&fid) && !is_rebuilt_route {
                 occupied.insert(nid);
             }

@@ -280,3 +280,148 @@ proptest! {
         prop_assert_eq!(caller_names(&graph, &format!("Engine::{method}")), want);
     }
 }
+
+#[test]
+fn python_self_calls_and_constructed_locals_keep_their_edges() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(
+        dir.path(),
+        "graph.py",
+        "class Base:
+    def flush(self):
+        pass
+
+class GraphStore(Base):
+    def __exit__(self, *exc):
+        self.close()
+        self.flush()
+
+    def close(self):
+        pass
+",
+    );
+    write_file(
+        dir.path(),
+        "other.py",
+        "class EmbeddingStore:
+    def close(self):
+        pass
+",
+    );
+    write_file(
+        dir.path(),
+        "main.py",
+        "from graph import GraphStore
+
+def assigned(db):
+    store = GraphStore(db)
+    store.close()
+
+def managed(db):
+    with GraphStore(db) as store:
+        store.close()
+
+def reopened(open_store):
+    store = open_store()
+    store.close()
+
+def unknown(store_file):
+    store_file.close()
+    write('x')
+",
+    );
+    write_file(dir.path(), "helpers.py", "def write(text):\n    pass\n");
+    let graph = index(dir.path());
+    assert_eq!(
+        caller_names(&graph, "GraphStore::close"),
+        BTreeSet::from(["GraphStore::__exit__", "assigned", "managed", "reopened"].map(str::to_owned)),
+    );
+    assert_eq!(
+        caller_names(&graph, "Base::flush"),
+        BTreeSet::from(["GraphStore::__exit__".to_owned()]),
+    );
+    assert!(caller_names(&graph, "EmbeddingStore::close").is_empty());
+    assert!(caller_names(&graph, "write").is_empty(), "`write` is not imported");
+}
+
+#[test]
+fn an_import_or_the_initials_of_a_mentioned_type_are_evidence() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(
+        dir.path(),
+        "graph.ts",
+        "export class CodeGraph { static init() { return new CodeGraph(); } close() {} }\n",
+    );
+    write_file(dir.path(), "other.ts", "export class Socket { close() {} }\n");
+    write_file(dir.path(), "kit.ts", "export function expect(x: unknown) {}\n");
+    write_file(
+        dir.path(),
+        "a.ts",
+        "import { CodeGraph } from './graph';
+import { expect } from 'unknown-kit';
+export function a() { const cg = CodeGraph.init(); cg.close(); expect(cg); }
+",
+    );
+    write_file(dir.path(), "b.ts", "export function b(cg: any) { cg.close(); expect(cg); }\n");
+    let graph = index(dir.path());
+    assert_eq!(caller_names(&graph, "CodeGraph::close"), names(&["a"]));
+    assert_eq!(caller_names(&graph, "expect"), names(&["a"]));
+}
+
+#[test]
+fn built_in_collections_are_not_workspace_classes() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(
+        dir.path(),
+        "set.ts",
+        "export class Set { add(x: number) {} }\nexport function own() { const s = new Set(); s.add(1); }\n",
+    );
+    write_file(
+        dir.path(),
+        "use.ts",
+        "export function use() { const names = new Set(); names.add('a'); }\n",
+    );
+    let graph = index(dir.path());
+    assert!(!caller_names(&graph, "Set::add").contains("use"));
+}
+
+#[test]
+fn go_types_of_one_name_belong_to_their_own_directory() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "go.mod", "module example.com/x\n\ngo 1.22\n");
+    // The line of `Close` tells the three apart.
+    let packages = ["aaa", "sqlite", "savings"];
+    for (blank, pkg) in packages.iter().enumerate() {
+        let gap = "\n".repeat(blank);
+        write_file(
+            dir.path(),
+            &format!("{pkg}/store.go"),
+            &format!("package {pkg}\n{gap}type Store struct{{}}\nfunc (s *Store) Close() {{}}\n"),
+        );
+    }
+    write_file(
+        dir.path(),
+        "sqlite/use.go",
+        "package sqlite\n\nfunc local(s *Store) { s.Close() }\n",
+    );
+    write_file(
+        dir.path(),
+        "app/use.go",
+        "package app\n\nimport \"example.com/x/savings\"\n\nfunc remote(s *savings.Store) { s.Close() }\n",
+    );
+    let graph = index(dir.path());
+    let callers = |pkg: usize| -> BTreeSet<String> {
+        find_nodes(&graph, "Store::Close")
+            .into_iter()
+            .filter(|&n| {
+                graph.get_node(n).expect("node").start_line as usize == pkg + 3
+            })
+            .flat_map(|n| graph.reverse_neighbors(n))
+            .filter(|e| e.kind == EdgeKind::Calls)
+            .map(|e| graph.get_node(e.peer).expect("caller").qualified_name)
+            .collect()
+    };
+    assert_eq!(callers(1), BTreeSet::from(["local".to_owned()]));
+    assert_eq!(callers(2), BTreeSet::from(["remote".to_owned()]));
+    assert!(callers(0).is_empty());
+}

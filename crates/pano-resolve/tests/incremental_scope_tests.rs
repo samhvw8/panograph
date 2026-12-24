@@ -124,7 +124,9 @@ fn an_added_file_reaches_the_files_that_were_waiting_for_it() {
 }
 
 /// `(path, versions)`: each step of the property test writes one version or removes the file.
-const FILES: &[(&str, &[&str])] = &[
+type Slots = &'static [(&'static str, &'static [&'static str])];
+
+const FILES: Slots = &[
     (
         "core/src/engine.rs",
         &[
@@ -214,11 +216,137 @@ const FILES: &[(&str, &[&str])] = &[
         "svc/main.go",
         &[
             "package main\n\nimport \"example.com/svc/store\"\n\nfunc main() { r := store.Open(); r.Load(); store.Other() }\n",
+            "package main\n\nimport (\n\t\"example.com/svc/other\"\n\t\"example.com/svc/store\"\n)\n\nfunc use(r *other.Repo, s *store.Repo) { r.Load(); s.Close() }\n",
+        ],
+    ),
+    (
+        "svc/other/repo.go",
+        &[
+            "package other\n\ntype Repo struct{}\n\nfunc (r *Repo) Load() int { return 3 }\n\nfunc (r *Repo) Close() {}\n\nfunc open(r *Repo) { r.Close() }\n",
+            "package other\n\nfunc open(r *Repo) { r.Close() }\n",
+        ],
+    ),
+    (
+        "py/store.py",
+        &[
+            "from base import Base\n\nclass Store(Base):\n    def close(self):\n        self.load()\n\ndef use():\n    store = Store()\n    store.close()\n",
+            "from svc import Service\n\nclass Other(Service):\n    def close(self):\n        self.run()\n        self.store()\n",
         ],
     ),
 ];
 
-fn write_workspace(root: &Path, versions: &[usize]) {
+/// Fixtures whose edges come from the synthesizers, with both ends in different files.
+const SYNTH_FILES: Slots = &[
+    (
+        "web/src/bus.ts",
+        &[
+            "import { EventEmitter } from 'events';\nexport const bus = new EventEmitter();\nexport const useCart = defineStore('cart', { actions: { addItem(x) { return x; }, wipe() {} } });\n",
+            "import { EventEmitter } from 'events';\nexport const bus = new EventEmitter();\nexport const useCart = defineStore('cart', { actions: { addItem(x) { return x; } } });\nexport function onSaved() {}\nbus.on('saved', onSaved);\n",
+            "export const useCart = create((set, get) => ({ wipe: () => set({}), addItem() { get().wipe(); } }));\n",
+        ],
+    ),
+    (
+        "web/src/listen.ts",
+        &[
+            "import { bus } from './bus';\nfunction onSaved() {}\nfunction onGone() {}\nbus.on('saved', onSaved);\nbus.on('gone', onGone);\n",
+            "import { bus } from './bus';\nexport class Listener { onSaved() {} start() { bus.on('gone', this.onSaved); } }\n",
+        ],
+    ),
+    (
+        "web/src/user.ts",
+        &[
+            "import { bus, useCart } from './bus';\nexport function save() { bus.emit('saved'); const cart = useCart(); cart.addItem(1); cart.wipe(); }\n",
+            "import { bus, useCart } from './bus';\nexport function save() { bus.emit('gone'); }\nexport function clear() { useCart.getState().wipe(); }\nexport class Other { addItem() {} wipe() {} }\n",
+        ],
+    ),
+    (
+        "web/src/proto.js",
+        &[
+            "var app = module.exports = {};\napp.init = function init() {};\napp.handle = function handle() {};\n",
+            "exports.handle = function handle() {};\nclass X { init() {} }\n",
+        ],
+    ),
+    (
+        "web/src/express.js",
+        &[
+            "var proto = require('./proto');\nfunction createApp() { var app = {}; mixin(app, proto); app.init(); app.handle(); return app; }\n",
+        ],
+    ),
+    (
+        "svc/srv/server.go",
+        &[
+            "package srv\n\ntype Server struct {\n\tHandler func(string) error\n}\n\nfunc (s *Server) Run() { s.Handler(\"x\") }\n",
+            "package srv\n\ntype Server struct {\n\tHandler string\n}\n",
+            "package srv\n\ntype Server struct {\n\tHandler func(string) error\n\tClose func()\n}\n\nfunc (s *Server) Run() { s.Handler(\"x\"); s.Close() }\n",
+        ],
+    ),
+    (
+        "svc/main.go",
+        &[
+            "package main\n\nimport \"example.com/svc/srv\"\n\nfunc hello(s string) error { return nil }\n\nfunc main() { s := &srv.Server{Handler: hello}; s.Run() }\n",
+            "package main\n\nimport \"example.com/svc/srv\"\n\nfunc bye() {}\n\nfunc other(s string) error { return nil }\n\nfunc main() { s := &srv.Server{Handler: other, Close: bye}; s.Run() }\n",
+        ],
+    ),
+    (
+        "native/box.hpp",
+        &[
+            "template <typename T> class Box { public: void go(T& t) { T::make(); t.wipe(); } };\ntemplate <typename U> void drain(U& u) { u.wipe(); }\n",
+            "template <typename A, typename T> class Box { public: void go(T& t) { t.wipe(); } };\n",
+        ],
+    ),
+    (
+        "native/foo.hpp",
+        &[
+            "class Foo { public: static void make() {} void wipe() {} };\n",
+            "class Base { public: void wipe() {} };\nclass Foo : public Base { public: static void make() {} };\n",
+        ],
+    ),
+    (
+        "native/use.cpp",
+        &[
+            "#include \"box.hpp\"\n#include \"foo.hpp\"\nvoid use() { Box<Foo> b; Foo f; drain(f); }\n",
+            "#include \"box.hpp\"\nclass Foo { public: void wipe() {} };\nvoid use() { Box<int, Foo> b; }\n",
+        ],
+    ),
+    (
+        "py/notify.py",
+        &[
+            "def notify(channel):\n    channel.deliver()\n",
+            "def notify(level, channel):\n    channel.deliver()\n    level.raise_it()\n",
+        ],
+    ),
+    (
+        "py/mailer.py",
+        &[
+            "class Mailer:\n    def deliver(self):\n        pass\n",
+            "class Mailer:\n    def raise_it(self):\n        pass\n\nclass Pager:\n    def deliver(self):\n        pass\n",
+        ],
+    ),
+    (
+        "py/send.py",
+        &[
+            "from notify import notify\nfrom mailer import Mailer\n\ndef main():\n    notify(Mailer())\n",
+            "from notify import notify\nfrom mailer import Mailer, Pager\n\ndef main():\n    notify(Mailer(), Pager())\n",
+            "from notify import notify\n\ndef main(x):\n    notify(x)\n",
+        ],
+    ),
+    (
+        "ios/Player.swift",
+        &[
+            "import Foundation\n@objc class Player: NSObject {\n  @objc func play(song: String, at time: Int) {}\n}\nfunc boot(rec: Recorder) { rec.record(withName: \"x\") }\n",
+            "import Foundation\n@objcMembers class Player: NSObject {\n  func play(song: String) {}\n  func halt() {}\n}\n",
+        ],
+    ),
+    (
+        "ios/Ctl.m",
+        &[
+            "@implementation Recorder\n- (void)recordWithName:(NSString *)name {}\n@end\n@implementation Ctl\n- (void)go { Player *p = x; [p playWithSong:@\"x\" at:3]; [p halt]; }\n@end\n",
+            "@implementation Ctl\n- (void)go { Player *p = x; [p playWithSong:@\"x\"]; [p halt]; }\n@end\n",
+        ],
+    ),
+];
+
+fn write_workspace(root: &Path, files: Slots, versions: &[usize]) {
     write_file(root, "Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n");
     write_file(root, "core/Cargo.toml", "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n");
     write_file(
@@ -229,13 +357,13 @@ fn write_workspace(root: &Path, versions: &[usize]) {
     write_file(root, "web/package.json", "{\"name\": \"web\"}\n");
     write_file(root, "svc/go.mod", "module example.com/svc\n\ngo 1.22\n");
     for (slot, &version) in versions.iter().enumerate() {
-        write_version(root, slot, version);
+        write_version(root, files, slot, version);
     }
 }
 
 /// Version 0 means that the file does not exist.
-fn write_version(root: &Path, slot: usize, version: usize) {
-    let (path, contents) = FILES[slot];
+fn write_version(root: &Path, files: Slots, slot: usize, version: usize) {
+    let (path, contents) = files[slot];
     match version.checked_sub(1).and_then(|v| contents.get(v)) {
         Some(text) => write_file(root, path, text),
         None => {
@@ -245,38 +373,54 @@ fn write_version(root: &Path, slot: usize, version: usize) {
     }
 }
 
+/// Sync after every step and compare with a fresh index of the same tree.
+fn check_steps(
+    files: Slots,
+    start: Vec<usize>,
+    steps: Vec<(usize, usize)>,
+) -> Result<(), TestCaseError> {
+    let synced = TempDir::new().expect("tempdir");
+    write_workspace(synced.path(), files, &start);
+    index_project(synced.path(), &test_config(), &IndexOptions::default()).expect("index");
+
+    let mut versions = start;
+    for (slot, version) in steps {
+        write_version(synced.path(), files, slot, version);
+        versions[slot] = version;
+        sync(synced.path());
+
+        let fresh = TempDir::new().expect("tempdir");
+        write_workspace(fresh.path(), files, &versions);
+        let want = edges(&index(fresh.path()));
+        let got = edges(&open_stacked_graph(synced.path()).expect("graph"));
+        let missing: Vec<_> = want.difference(&got).collect();
+        let stale: Vec<_> = got.difference(&want).collect();
+        prop_assert!(
+            missing.is_empty() && stale.is_empty(),
+            "after writing {} v{version} (versions {versions:?})\nmissing: {missing:#?}\nstale: {stale:#?}",
+            files[slot].0,
+        );
+    }
+    Ok(())
+}
+
+fn steps_of(files: Slots) -> impl Strategy<Value = (Vec<usize>, Vec<(usize, usize)>)> {
+    (
+        prop::collection::vec(0usize..4, files.len()),
+        prop::collection::vec((0..files.len(), 0usize..4), 1..=6),
+    )
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig {
-        failure_persistence: None,
-        ..ProptestConfig::with_cases(48)
-    })]
+    #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(48) })]
 
     #[test]
-    fn sync_ends_in_the_same_graph_as_a_fresh_index(
-        start in prop::collection::vec(0usize..4, FILES.len()),
-        steps in prop::collection::vec((0..FILES.len(), 0usize..4), 1..=6),
-    ) {
-        let synced = TempDir::new().expect("tempdir");
-        write_workspace(synced.path(), &start);
-        index_project(synced.path(), &test_config(), &IndexOptions::default()).expect("index");
+    fn sync_ends_in_the_same_graph_as_a_fresh_index((start, steps) in steps_of(FILES)) {
+        check_steps(FILES, start, steps)?;
+    }
 
-        let mut versions = start;
-        for (slot, version) in steps {
-            write_version(synced.path(), slot, version);
-            versions[slot] = version;
-            sync(synced.path());
-
-            let fresh = TempDir::new().expect("tempdir");
-            write_workspace(fresh.path(), &versions);
-            let want = edges(&index(fresh.path()));
-            let got = edges(&open_stacked_graph(synced.path()).expect("graph"));
-            let missing: Vec<_> = want.difference(&got).collect();
-            let stale: Vec<_> = got.difference(&want).collect();
-            prop_assert!(
-                missing.is_empty() && stale.is_empty(),
-                "after writing {} v{version} (versions {versions:?})\nmissing: {missing:#?}\nstale: {stale:#?}",
-                FILES[slot].0,
-            );
-        }
+    #[test]
+    fn synthesized_edges_survive_a_sync_unchanged((start, steps) in steps_of(SYNTH_FILES)) {
+        check_steps(SYNTH_FILES, start, steps)?;
     }
 }

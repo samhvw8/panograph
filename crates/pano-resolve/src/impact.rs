@@ -17,11 +17,11 @@ use pano_workspace::DiscoveredPackage;
 use rusqlite::params;
 
 use crate::passes::{
-    PathOnlyIndex, is_barrel_file, is_js_ts_family, is_test_rel_path, is_type_node_kind,
+    MAX_REEXPORT_DEPTH, PathOnlyIndex, is_barrel_file, is_js_ts_family, is_test_rel_path, is_type_node_kind,
     owner_name_from_qname, parent_posix_dir, pass5_kind_matches, path_container_names,
-    pick_go_package_anchor, split_last_path_symbol,
+    pick_go_package_anchor, shares_types, split_last_path_symbol,
 };
-use crate::receiver::{is_common_method_name, is_own_type_receiver, names_type, receiver_tail};
+use crate::receiver::{is_common_method_name, is_initials_of, is_own_type_receiver, names_type, receiver_tail};
 use crate::{Result, language_name, language_to_u8};
 
 /// Path, package and language of every file that is live after the change.
@@ -123,6 +123,7 @@ pub(crate) fn affected_files(
             }
             importers.extend(q.files_importing(fid)?);
         }
+        out.extend(q.waiting_importers(fid, &differing)?);
         out.extend(q.descendant_files(fid)?);
         symbols.extend(differing);
     }
@@ -193,7 +194,7 @@ struct Rules<'a> {
 
 impl Rules<'_> {
     fn visible(s: &Changed, m: &Mention) -> bool {
-        same_family(s.lang, m.lang) && (m.test || !s.test)
+        shares_types(s.lang, m.lang) && (m.test || !s.test)
     }
 
     /// The caller's file refers to the type that owns `s`, so a typed receiver can reach it.
@@ -241,6 +242,12 @@ impl Rules<'_> {
                 .any(|c| c.file == s.file && c.name == tail)
     }
 
+    /// Both files sit in one directory, which is what a Go package is.
+    fn is_next_to(&self, s: &Changed, m: &Mention) -> bool {
+        let dir = |f: FileId| self.workspace.files.get(&f).map(|(p, _, _)| parent_posix_dir(p));
+        dir(s.file) == dir(m.file)
+    }
+
     fn needs_receiver(&self, m: &Mention) -> bool {
         matches!(m.kind, EdgeKind::Calls | EdgeKind::References) && is_common_method_name(self.name)
     }
@@ -251,7 +258,7 @@ impl Rules<'_> {
         }
         let tail = receiver.and_then(receiver_tail);
         let names_owner = match (s.owner(), tail) {
-            (Some(owner), Some(tail)) => names_type(tail, owner),
+            (Some(owner), Some(tail)) => names_type(tail, owner) || is_initials_of(tail, owner),
             _ => false,
         };
         if names_owner || self.uses_owner(s, m) {
@@ -260,7 +267,11 @@ impl Rules<'_> {
         if self.needs_receiver(m) {
             return s.kind != NodeKind::Method
                 && match receiver {
-                    None => !self.stays_ambiguous(s, m) || self.importers.contains(&m.file),
+                    None => {
+                        !self.stays_ambiguous(s, m)
+                            || self.importers.contains(&m.file)
+                            || self.is_next_to(s, m)
+                    }
                     Some(r) if is_own_type_receiver(r) => false,
                     Some(_) => {
                         self.importers.contains(&m.file)
@@ -294,7 +305,10 @@ impl Rules<'_> {
         if self.needs_receiver(m) && (s.kind == NodeKind::Method || target.owner.is_some()) {
             return false;
         }
-        package_reaches && (is_type_node_kind(s.kind) || !self.stays_ambiguous(s, m))
+        package_reaches
+            && (is_type_node_kind(s.kind)
+                || !self.stays_ambiguous(s, m)
+                || (self.needs_receiver(m) && self.is_next_to(s, m)))
     }
 }
 
@@ -385,10 +399,40 @@ impl Queries<'_> {
     fn files_importing(&self, fid: FileId) -> Result<Vec<FileId>> {
         self.files(
             "SELECT DISTINCT s.file_id FROM nodes d
-             JOIN edges e ON e.dst = d.nid AND e.kind = ?2 JOIN nodes s ON s.nid = e.src
+             JOIN edges e ON e.dst = d.nid AND e.kind IN (?2, ?3) JOIN nodes s ON s.nid = e.src
              WHERE d.file_id = ?1",
-            &[&i64::from(fid.raw()), &(EdgeKind::Imports as u8)],
+            &[
+                &i64::from(fid.raw()),
+                &(EdgeKind::Imports as u8),
+                &(EdgeKind::Exports as u8),
+            ],
         )
+    }
+
+    /// Files that import, directly or through re-exports, one of `symbols` from `fid` and did not
+    /// find it there.
+    fn waiting_importers(&self, fid: FileId, symbols: &[Changed]) -> Result<BTreeSet<FileId>> {
+        let mut waiting = BTreeSet::new();
+        for s in symbols {
+            waiting.extend(self.files(
+                "SELECT DISTINCT file_id FROM unresolved_refs WHERE status = 1 AND name_tail = ?1",
+                &[&format!("module:{}", s.name)],
+            )?);
+        }
+        if waiting.is_empty() {
+            return Ok(waiting);
+        }
+        let mut reached = BTreeSet::from([fid]);
+        let mut frontier = vec![fid];
+        // The import itself, then one more level per re-export.
+        for _ in 0..=MAX_REEXPORT_DEPTH {
+            let mut next = Vec::new();
+            for f in frontier {
+                next.extend(self.files_importing(f)?.into_iter().filter(|&f| reached.insert(f)));
+            }
+            frontier = next;
+        }
+        Ok(waiting.intersection(&reached).copied().collect())
     }
 
     /// Files whose types extend or implement, directly or not, a type of `fid`.

@@ -14,6 +14,7 @@ pub mod pipeline;
 pub mod receiver;
 pub mod slicer;
 pub mod source_facts;
+pub mod synthesizers;
 
 use pano_contracts::ContractError;
 use pano_core::{PanoError, PathValidationError};

@@ -5,15 +5,16 @@
 //! every standard library also has, it is not: `Option::map` would become a caller of
 //! `QueryEngine::map`. This module holds the name list and the evidence rules.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::lexer::{Dialect, Tokens};
+use crate::synthesizers::scan::{functions, local_types};
 
 /// Method names that standard libraries share with user types (sorted for binary search).
 const COMMON_METHOD_NAMES: &[&str] = &[
-    "and_then", "append", "as_ref", "clear", "clone", "close", "cmp", "collect", "concat",
-    "contains", "default", "drop", "ends_with", "entries", "eq", "err", "expect", "extend",
-    "filter", "find", "flush", "fmt", "forEach", "format", "from", "get", "hash", "insert", "into",
+    "add", "and_then", "append", "as_ref", "clear", "clone", "close", "cmp", "collect", "concat",
+    "contains", "default", "delete", "drop", "ends_with", "entries", "eq", "err", "expect", "extend",
+    "filter", "find", "flush", "fmt", "forEach", "format", "from", "get", "has", "hash", "insert", "into",
     "into_iter", "is_empty", "iter", "join", "keys", "len", "map", "new", "next", "ok", "or_else",
     "parse", "pop", "push", "read", "reduce", "remove", "set", "slice", "splice", "split",
     "starts_with", "to_string", "trim", "unwrap", "update", "values", "write",
@@ -97,6 +98,13 @@ pub(crate) fn names_type(var: &str, type_name: &str) -> bool {
         && (v.ends_with(&t) || t.ends_with(&v))
 }
 
+/// `true` when `var` is the initials of `type_name`, as in `cg` for `CodeGraph`.
+#[must_use]
+pub fn is_initials_of(var: &str, type_name: &str) -> bool {
+    let initials: String = words(type_name).iter().filter_map(|w| w.chars().next()).collect();
+    initials.len() > 1 && initials == var
+}
+
 /// Case- and underscore-insensitive form used by [`same_name`].
 fn fold_name(name: &str) -> String {
     name.chars()
@@ -145,8 +153,8 @@ impl CallShapes {
                 CallShape::OnExpression
             };
             // Distinctive names never consult the shape, except to tell `this.run()` from
-            // `run()` in JS/TS.
-            if is_common_method_name(name) || dialect == Dialect::JsTs {
+            // `run()` where the extractor drops the `this` or `self`.
+            if is_common_method_name(name) || matches!(dialect, Dialect::JsTs | Dialect::Python) {
                 out.by_name
                     .entry(name.to_owned())
                     .or_default()
@@ -176,8 +184,9 @@ impl CallShapes {
 pub struct DeclaredTypes {
     /// `(field, type)` for struct fields, which the Rust extractor does not emit as nodes.
     pub fields: Vec<(String, String)>,
-    /// `(method, receiver variable, type)` for Go method receivers.
-    pub go_receivers: Vec<(String, String, String)>,
+    /// `(function, variable, type)` for Go method receivers and for locals that hold a freshly
+    /// constructed object.
+    pub scoped: Vec<(String, String, String)>,
 }
 
 impl DeclaredTypes {
@@ -188,8 +197,40 @@ impl DeclaredTypes {
             Dialect::Go => collect_go(toks, &mut out),
             _ => {}
         }
+        collect_locals(dialect, toks, &mut out.scoped);
         out
     }
+}
+
+pub(crate) fn is_js_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "AbortController" | "Array" | "ArrayBuffer" | "Blob" | "Date" | "Error" | "Event"
+            | "EventTarget" | "FormData" | "Function" | "Headers" | "Map" | "Object" | "Promise"
+            | "Proxy" | "RegExp" | "Request" | "Response" | "Set" | "String" | "TextDecoder"
+            | "TextEncoder" | "URL" | "URLSearchParams" | "WeakMap" | "WeakSet" | "WebSocket"
+            | "Worker"
+    )
+}
+
+/// Locals such as `store = GraphStore(db)`. Functions of the same name share a scope here, so a
+/// variable that they type differently is left out.
+fn collect_locals(dialect: Dialect, t: &Tokens<'_>, out: &mut Vec<(String, String, String)>) {
+    let mut found: BTreeMap<(&str, &str), Option<&str>> = BTreeMap::new();
+    for f in functions(t, dialect) {
+        for (var, ty) in local_types(t, dialect, f.body) {            found
+                .entry((f.name, var))
+                .and_modify(|old| {
+                    if *old != ty {
+                        *old = None;
+                    }
+                })
+                .or_insert(ty);
+        }
+    }
+    out.extend(found.into_iter().filter_map(|((f, var), ty)| {
+        Some((f.to_owned(), var.to_owned(), ty?.to_owned()))
+    }));
 }
 
 /// Head type of a Rust type, seen through smart pointers that auto-deref to their target.
@@ -253,7 +294,7 @@ fn collect_go(t: &Tokens<'_>, out: &mut DeclaredTypes) {
             if ty_at < close
                 && let (Some(ty), Some(method)) = (t.ident(ty_at), t.ident(close + 1))
             {
-                out.go_receivers
+                out.scoped
                     .push((method.to_owned(), var.to_owned(), ty.to_owned()));
             }
         }
@@ -284,6 +325,9 @@ mod tests {
         assert!(!names_type("engine", "EnginePool"));
         assert!(!names_type("machine_engine", "QueryEngine"));
         assert!(!names_type("e", "E2e"));
+        assert!(is_initials_of("cg", "CodeGraph"));
+        assert!(!is_initials_of("c", "Code"));
+        assert!(!is_initials_of("cg", "CodeGraphStore"));
     }
 
     #[test]
@@ -322,7 +366,7 @@ mod tests {
     fn go_method_receivers_are_typed() {
         let t = Tokens::lex("func (s *Server) Run() {}\nfunc plain(a int) {}", Dialect::Go);
         assert_eq!(
-            DeclaredTypes::collect(Dialect::Go, &t).go_receivers,
+            DeclaredTypes::collect(Dialect::Go, &t).scoped,
             [("Run".to_owned(), "s".to_owned(), "Server".to_owned())]
         );
     }
