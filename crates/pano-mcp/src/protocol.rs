@@ -25,6 +25,8 @@ use pano_query::{
     normalize_contract_key, pack_find_result, parse_selector, simulate_edit, status_report,
     tia_for_diff, tia_for_symbols,
 };
+use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
+use pano_query::knapsack::ReadHint;
 use pano_resolve::{SyncMode, SyncOptions, sync_project};
 use pano_storage::manifest::CurrentManifest;
 use pano_storage::{StorageError, open_db_rw};
@@ -36,6 +38,12 @@ use crate::{MCP_SCHEMA_VERSION, McpError, McpResult};
 
 /// MCP JSON-RPC protocol version advertised in `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+
+/// Session id shared by every stateless `/v1/query` caller.
+pub(crate) const REMOTE_SESSION_ID: &str = "v1-remote";
+
+/// Default `pano_impact` traversal depth. Same as `pano blast --depth`.
+const DEFAULT_IMPACT_DEPTH: u8 = 3;
 
 /// Concise (`< 1.1 KB`) `initialize` instructions covering the 3 orthogonal tools,
 /// line-numbered edit-safe output, and OpenCode `<server>_<tool>` naming.
@@ -771,6 +779,15 @@ impl McpServerState {
                     && find_res.literal_hits.is_empty()
                     && find_res.flows.is_empty()
                 {
+                    let banner = find_res
+                        .warnings
+                        .iter()
+                        .find(|w| w.starts_with(SYNTAX_WARNING_PREFIX));
+                    if let Some(banner) = banner {
+                        return ToolCallResult::recoverable(format!(
+                            "{banner}\nThe plain words matched nothing (epoch={current_epoch}). Fix the selector and call pano_query again."
+                        ));
+                    }
                     return ToolCallResult::recoverable(format!(
                         "No symbols matched '{}'. Try a shorter symbol name, `file:<path>`, or `pano_query(mode=\"map\")` to inspect indexed packages and files (epoch={current_epoch}).",
                         input.query
@@ -785,10 +802,14 @@ impl McpServerState {
                 let kopts = KnapsackOptions {
                     max_chars,
                     format: wire_format,
+                    read_hint: ReadHint::Mcp,
+                    compress_seen: input.epoch_token().is_some(),
                     ..KnapsackOptions::default()
                 };
 
-                let seen_key = input.epoch_key(session_id, &repo_root);
+                // Record emitted bodies on every call, so the first call that passes `epoch`
+                // already compresses what this session received before.
+                let seen_key = input.seen_key(session_id, &repo_root);
                 let packed = if let Some(ref key) = seen_key {
                     self.pool.with_seen_session(key, current_epoch, |sess| {
                         pack_find_result(&engine, &find_res, &kopts, Some(sess))
@@ -813,7 +834,19 @@ impl McpServerState {
                     Ok(r) => r,
                     Err(err) => return map_error_to_tool_result(McpError::Query(err)),
                 };
-                ToolCallResult::success(format_flow_text(&flow_res, &from, &to, current_epoch))
+                let mut missing = Vec::new();
+                for end in [&from, &to] {
+                    if let Ok(expr) = parse_selector(end) {
+                        engine.collect_missing_symbols(&expr, &mut missing);
+                    }
+                }
+                ToolCallResult::success(format_flow_text(
+                    &flow_res,
+                    &from,
+                    &to,
+                    current_epoch,
+                    &missing,
+                ))
             }
             "read" => {
                 let rel_or_sym = input.query.trim();
@@ -994,12 +1027,18 @@ impl McpServerState {
         };
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
-        let depth = input.depth.unwrap_or(2).clamp(1, 10);
+        let depth = input.depth.unwrap_or(DEFAULT_IMPACT_DEPTH).clamp(1, 10);
         let action = input.action.trim().to_ascii_lowercase();
 
         match action.as_str() {
             "blast" => match engine.blast(&input.target, depth) {
-                Ok(res) => ToolCallResult::success(format_blast_text(&res, epoch)),
+                Ok(res) => {
+                    let mut text = format_blast_text(&res, epoch);
+                    if engine.is_blast_target_missing(&input.target, &res) {
+                        text.push_str(&format!("MISSING: {}\n", input.target.trim()));
+                    }
+                    ToolCallResult::success(text)
+                }
                 Err(err) => map_error_to_tool_result(McpError::Query(err)),
             },
             "simulate" => {
@@ -1065,7 +1104,12 @@ impl McpServerState {
                 };
 
                 match report {
-                    Ok(tia) => ToolCallResult::success(format_tia_text(&tia, &input.target, epoch)),
+                    Ok(tia) => ToolCallResult::success(format_tia_text(
+                        &tia,
+                        &input.target,
+                        epoch,
+                        depth,
+                    )),
                     Err(err) => map_error_to_tool_result(err),
                 }
             }
@@ -1088,7 +1132,7 @@ impl McpServerState {
         }
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
-        let depth = input.depth.unwrap_or(2).clamp(1, 10);
+        let depth = input.depth.unwrap_or(DEFAULT_IMPACT_DEPTH).clamp(1, 10);
         let action = input.action.trim().to_ascii_lowercase();
         let target = input.target.clone();
 
@@ -1445,16 +1489,25 @@ struct PanoQueryInput {
 }
 
 impl PanoQueryInput {
-    fn epoch_key(&self, session_id: &str, repo_root: &Path) -> Option<String> {
-        let ep = self.epoch.as_ref()?;
-        let tok = match ep {
-            Value::Null => return None,
-            Value::String(s) if s.trim().is_empty() => return None,
-            Value::String(s) => s.trim().to_string(),
-            Value::Number(n) => n.to_string(),
-            other => other.to_string(),
-        };
-        Some(format!("{session_id}::{}::{tok}", repo_root.display()))
+    /// Dedup token from `epoch`, or `None` when the caller did not ask for `@seen`.
+    fn epoch_token(&self) -> Option<String> {
+        match self.epoch.as_ref()? {
+            Value::Null => None,
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::String(s) => Some(s.trim().to_string()),
+            other => Some(other.to_string()),
+        }
+    }
+
+    /// Key of the `@seen` table for this caller, or `None` when bodies must not be recorded.
+    ///
+    /// All `/v1/query` clients share one session id, so only their own token can separate them.
+    fn seen_key(&self, session_id: &str, repo_root: &Path) -> Option<String> {
+        let base = format!("{session_id}::{}", repo_root.display());
+        if session_id == REMOTE_SESSION_ID {
+            return self.epoch_token().map(|tok| format!("{base}::{tok}"));
+        }
+        Some(base)
     }
 }
 
@@ -1655,7 +1708,7 @@ pub fn tools_list_payload() -> Value {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 10,
-                            "default": 2
+                            "default": DEFAULT_IMPACT_DEPTH
                         },
                         "edit": {
                             "type": "object",
@@ -1911,11 +1964,26 @@ fn build_contract_query(filter: Option<&str>, orphans_only: bool) -> ContractQue
     q
 }
 
-fn format_flow_text(res: &FlowResult, from: &str, to: &str, epoch: u64) -> String {
+fn format_flow_text(
+    res: &FlowResult,
+    from: &str,
+    to: &str,
+    epoch: u64,
+    missing: &[String],
+) -> String {
     let mut out = format!(
         "FLOW ({from} ~> {to}, epoch={epoch}): {} path(s)\n",
         res.paths.len()
     );
+    if !missing.is_empty() {
+        out.push_str(&format!("MISSING: {}\n", missing.join(", ")));
+    }
+    if res.paths.is_empty() {
+        out.push_str(&format!(
+            "{NO_PATH_PREFIX} from `{from}` to `{to}` within {} hop(s)\n",
+            FlowOptions::default().max_hops
+        ));
+    }
     for (idx, p) in res.paths.iter().enumerate() {
         let mut tags = Vec::new();
         if p.has_observed {
@@ -2048,9 +2116,15 @@ fn format_blast_text(res: &BlastResult, epoch: u64) -> String {
 }
 
 fn format_simulation_text(report: &SimulationReport, epoch: u64) -> String {
+    if let Some(reason) = &report.unresolved_reason {
+        return format!(
+            "ERROR: SIMULATE target not resolved, breaking=unknown (epoch={epoch}): {reason}.\n\
+             Nothing was simulated, so this is not a safe result. Find the exact name with `pano_query`, then retry.\n"
+        );
+    }
     let mut out = format!(
         "SIMULATE (epoch={epoch}, {}us, breaking={}): {}\n",
-        report.elapsed_us, report.is_breaking, report.summary
+        report.elapsed_us, report.breaking_label(), report.summary
     );
     for bc in &report.broken_callers {
         out.push_str(&format!(
@@ -2084,13 +2158,16 @@ fn format_simulation_text(report: &SimulationReport, epoch: u64) -> String {
     out
 }
 
-fn format_tia_text(report: &TiaReport, target: &str, epoch: u64) -> String {
+fn format_tia_text(report: &TiaReport, target: &str, epoch: u64, depth: u8) -> String {
     let mut out = format!(
-        "TESTS (target='{target}', epoch={epoch}): {} affected (observed={}, static={})\n",
+        "TESTS (target='{target}', epoch={epoch}): {} affected within depth {depth} (observed={}, static={})\n",
         report.affected_tests.len(),
         report.observed_test_count,
         report.static_test_count
     );
+    if report.changed_symbols.is_empty() && !target.trim().starts_with("diff:") {
+        out.push_str(&format!("MISSING: {target}\n"));
+    }
     for t in &report.affected_tests {
         let tag = match t.evidence {
             pano_query::TestEvidence::Observed => "[observed]",

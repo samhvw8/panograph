@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -771,7 +772,13 @@ async fn handle_unix_client(
 
     let (reader, mut writer) = stream.into_split();
     let mut lines = BufReader::new(reader).lines();
-    let session_id = format!("unix-{}", std::process::id());
+    // One id per connection: `@seen` must never hide a body that another client received.
+    static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+    let session_id = format!(
+        "unix-{}-{}",
+        std::process::id(),
+        NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed)
+    );
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();

@@ -971,7 +971,7 @@ async fn handle_v1_query(
     let args_val = Value::Object(merged);
 
     let outcome = tokio::task::spawn_blocking(move || {
-        mcp.execute_v1_query(&tool, &format, args_val, "v1-remote")
+        mcp.execute_v1_query(&tool, &format, args_val, crate::protocol::REMOTE_SESSION_ID)
     })
     .await;
 
