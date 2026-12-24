@@ -27,6 +27,9 @@ use pano_storage::{
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+mod support;
+use support::ChildGuard;
+
 fn pano_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_pano"))
 }
@@ -793,7 +796,8 @@ fn chaos_sigkill_crash_injection_and_concurrent_sse_mmap() {
 
     // 2. Part A: Live concurrent SSE (`/mcp` + `/sse` + `/v1/query`) + local CLI `mmap` + `pano sync`.
     let port_file = tmp.path().join("chaos-live.port");
-    let mut server = pano_bin()
+    let mut server = ChildGuard(
+pano_bin()
         .env("HOME", &fake_home)
         .env_remove("XDG_CONFIG_HOME")
         .args([
@@ -810,7 +814,8 @@ fn chaos_sigkill_crash_injection_and_concurrent_sse_mmap() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap(),
+);
 
     let port = wait_for_port_file(&port_file, &mut server);
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1079,7 +1084,8 @@ fn chaos_sigkill_crash_injection_and_concurrent_sse_mmap() {
         )
         .unwrap();
 
-        let mut child = pano_bin()
+        let mut child = ChildGuard(
+pano_bin()
             .env("HOME", &fake_home)
             .env_remove("XDG_CONFIG_HOME")
             .args(["-C", repo.to_str().unwrap(), "sync", "--json"])
@@ -1087,7 +1093,8 @@ fn chaos_sigkill_crash_injection_and_concurrent_sse_mmap() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap();
+            .unwrap(),
+);
 
         // Varied crash window across 0..=14 ms to hit lock acquisition, SQLite write, and atomic rename phases.
         let delay_ms = (round as u64 * 3) % 15;
@@ -1150,7 +1157,8 @@ fn chaos_sigkill_crash_injection_and_concurrent_sse_mmap() {
 
     for round in 0..SSE_SIGKILL_ROUNDS {
         let pf = tmp.path().join(format!("sigkill-sse-{round}.port"));
-        let mut srv = pano_bin()
+        let mut srv = ChildGuard(
+pano_bin()
             .env("HOME", &fake_home)
             .env_remove("XDG_CONFIG_HOME")
             .args([
@@ -1167,7 +1175,8 @@ fn chaos_sigkill_crash_injection_and_concurrent_sse_mmap() {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .unwrap();
+            .unwrap(),
+);
 
         let p = wait_for_port_file(&pf, &mut srv);
         // Fire a live request right before hard SIGKILL.

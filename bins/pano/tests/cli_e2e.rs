@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use serde_json::Value;
 use tempfile::TempDir;
+
+mod support;
+use support::ChildGuard;
 
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -1829,7 +1832,8 @@ fn cli_mcp_stdio_real_binary_jsonrpc_roundtrip() {
         .unwrap();
     assert!(idx.status.success());
 
-    let mut child = pano_bin()
+    let mut child = ChildGuard(
+pano_bin()
         .env("HOME", &fake_home)
         .env_remove("XDG_CONFIG_HOME")
         .args(["-C", repo.to_str().unwrap(), "mcp"])
@@ -1837,7 +1841,8 @@ fn cli_mcp_stdio_real_binary_jsonrpc_roundtrip() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap(),
+);
 
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -1964,7 +1969,8 @@ fn cli_mcp_sse_publish_remote_find_and_sigterm_port_file_e2e() {
     assert!(bundle_path.is_file());
 
     // 2. Spawn live `pano mcp --sse --listen 127.0.0.1:0 --port-file <tmp>`.
-    let mut server = pano_bin()
+    let mut server = ChildGuard(
+pano_bin()
         .env("HOME", &fake_home)
         .env_remove("XDG_CONFIG_HOME")
         .args([
@@ -1985,7 +1991,8 @@ fn cli_mcp_sse_publish_remote_find_and_sigterm_port_file_e2e() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap(),
+);
 
     // Poll until port-file is written (up to 5s).
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -1998,11 +2005,11 @@ fn cli_mcp_sse_publish_remote_find_and_sigterm_port_file_e2e() {
             }
         }
         if let Ok(Some(exited)) = server.try_wait() {
-            let out = server.wait_with_output().unwrap();
-            panic!(
-                "pano mcp --sse exited prematurely ({exited}): stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let mut stderr = String::new();
+            if let Some(pipe) = server.stderr.as_mut() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!("pano mcp --sse exited prematurely ({exited}): stderr={stderr}");
         }
         assert!(
             Instant::now() < deadline,
@@ -2341,7 +2348,8 @@ fn p0_1_p2_1_p2_2_cli_nl_find_strict_selector_worktree_overlay_and_broken_pipe()
     );
 
     // P2-2: BrokenPipe / SIGPIPE exits 0 cleanly with zero Rust panic backtrace!
-    let mut child = pano_bin()
+    let mut child = ChildGuard(
+pano_bin()
         .env("HOME", &fake_home)
         .env_remove("XDG_CONFIG_HOME")
         .args([
@@ -2354,12 +2362,12 @@ fn p0_1_p2_1_p2_2_cli_nl_find_strict_selector_worktree_overlay_and_broken_pipe()
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap(),
+);
     // Immediately close the read end of stdout so the child hits EPIPE / BrokenPipe on write.
     drop(child.stdout.take());
     let mut stderr_str = String::new();
     if let Some(mut err) = child.stderr.take() {
-        use std::io::Read;
         let _ = err.read_to_string(&mut stderr_str);
     }
     let status = child.wait().unwrap();
