@@ -1004,12 +1004,15 @@ fn eval_fs_convention_router(
                 }
             }
         }
+        // `export const POST = withAuth(save)`. Frameworks match the name by case, so
+        // `const head = bucket.head(key)` inside a handler is not an endpoint.
         for call in &file.calls {
-            if let Some(assigned) = &call.assigned_to {
-                let verb = assigned.trim().to_ascii_uppercase();
-                if is_http_verb(&verb) && !verbs.iter().any(|(v, _)| v == &verb) {
-                    verbs.push((verb, call.line));
-                }
+            if let Some(verb) = call.assigned_to.as_deref().map(str::trim)
+                && !verb.contains(|c: char| c.is_ascii_lowercase())
+                && is_http_verb(verb)
+                && !verbs.iter().any(|(v, _)| v == verb)
+            {
+                verbs.push((verb.to_owned(), call.line));
             }
         }
     }

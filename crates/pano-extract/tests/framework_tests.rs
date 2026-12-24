@@ -822,6 +822,27 @@ export async function POST({ request }) { return new Response('{}'); }
 }
 
 #[test]
+fn a_local_variable_named_like_a_verb_is_not_an_endpoint() {
+    let body = r##"export const GET = async ({ platform }) => {
+  const head = await platform.env.BUCKET.head('key');
+  const options = buildOptions(head);
+  return new Response(options);
+};
+export const POST = withAuth(save);
+"##;
+    check(
+        &["@sveltejs/kit"],
+        &[("src/routes/api/audio/+server.ts", body)],
+        &["P GET /api/audio GET", "P POST /api/audio POST"],
+    );
+    check(
+        &["next"],
+        &[("app/api/audio/route.ts", body)],
+        &["P GET /api/audio GET", "P POST /api/audio POST"],
+    );
+}
+
+#[test]
 fn astro_pages_endpoints_and_links() {
     check(
         &["astro"],
