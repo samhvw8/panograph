@@ -355,7 +355,7 @@ fn child_of_a_printed_body_is_not_printed_twice() {
     let (_tmp, root) = bell_repo();
     let mut sess = SeenSession::new(QueryEngine::open(&root).unwrap().snapshot_epoch());
     let out = ask(&root, "BellPort markRead", &budget(22_000), Some(&mut sess)).text;
-    assert!(out.contains("(BellPort::feed, included in BellPort above)"), "{out}");
+    assert!(out.contains("  Also matched in the bodies above: BellPort::feed:2"), "{out}");
     assert_eq!(out.matches("\t  feed(): Promise<number>;").count(), 1, "{out}");
     // It arrived inside its parent, so the next turn does not print it on its own.
     let again = ask(&root, "BellPort markRead", &budget(22_000), Some(&mut sess)).text;
@@ -487,4 +487,83 @@ fn explicit_flow_marks_a_drifted_contract_hop() {
     }
     let matched = ask(&root, "viaPost ~> create_order", &budget(22_000), None).text;
     assert!(matched.contains("-[cross-tier HTTP POST /api/orders]-> create_order"), "{matched}");
+}
+
+// ============================================================================
+// Which ranks print their source
+// ============================================================================
+
+/// `count` ledger functions in one file. Only the last one says "refund".
+fn ledger_repo(count: usize) -> (TempDir, PathBuf) {
+    let mut src = String::new();
+    for i in 0..count {
+        src.push_str(&long_function(&format!("ledgerEntry{i}"), 20));
+    }
+    src.push_str("export function ledgerExit(input: number) {\n  return refund(input);\n}\n");
+    src.push_str("export function unrelatedHelper(input: number) {\n  return input;\n}\n");
+    index_repo(&[("src/ledger.ts", src)])
+}
+
+fn body_names(out: &str) -> Vec<&str> {
+    out.lines()
+        .filter_map(|l| l.strip_suffix(", full):")?.rsplit_once('(').map(|(_, name)| name))
+        .collect()
+}
+
+#[test]
+fn a_rank_that_adds_nothing_prints_one_outline_line() {
+    let (_tmp, root) = ledger_repo(10);
+    let packed = ask(&root, "how does the ledger entry refund work", &budget(22_000), None);
+    let out = &packed.text;
+    let bodies = body_names(out);
+    assert!(bodies.contains(&"ledgerExit"), "the only body that says refund: {out}");
+    assert!((3..=5).contains(&bodies.len()), "{bodies:?}\n{out}");
+    // Nothing that ranked is lost: the outline names the rest.
+    for i in 0..10 {
+        assert!(out.contains(&format!("ledgerEntry{i}")), "ledgerEntry{i} is gone: {out}");
+    }
+}
+
+#[test]
+fn printed_bodies_up_to_the_slice_threshold_stay_whole() {
+    let (_tmp, root) = index_repo(&[
+        ("src/a.ts", long_function("alphaLedger", 110)),
+        ("src/b.ts", long_function("betaLedger", 110)),
+        ("src/c.ts", long_function("gammaLedger", 60)),
+    ]);
+    let out = ask(&root, "alphaLedger betaLedger gammaLedger", &budget(40_000), None).text;
+    assert!(!out.contains("omitted"), "{out}");
+    assert_eq!(body_names(&out).len(), 3, "{out}");
+}
+
+#[test]
+fn one_named_symbol_brings_no_unrelated_siblings() {
+    let (_tmp, root) = ledger_repo(4);
+    let focused = ask(&root, "~test: & ledgerExit", &budget(22_000), None).text;
+    assert!(!focused.contains("unrelatedHelper"), "{focused}");
+    assert!(!focused.contains("(src/ledger.ts, "), "{focused}");
+    let broad = ask(&root, "how does the ledger exit work", &budget(22_000), None).text;
+    assert!(broad.contains("unrelatedHelper"), "a broad query sketches the file: {broad}");
+    // The members above cover half of the module, so the module does not print again.
+    assert!(!broad.contains("(src/ledger.ts, "), "{broad}");
+}
+
+#[test]
+fn outline_counts_the_names_that_do_not_fit() {
+    let (_tmp, root) = ledger_repo(80);
+    let small = ask(&root, "how does the ledger entry refund work", &budget(2_500), None).text;
+    assert!(small.len() <= 2_500, "{}", small.len());
+    assert!(small.contains(" more in these files"), "{small}");
+}
+
+#[test]
+fn a_file_that_the_query_names_prints_a_body() {
+    let mut files: Vec<(String, String)> = (0..8)
+        .map(|i| (format!("src/part{i}.ts"), long_function(&format!("retryBudget{i}"), 30)))
+        .collect();
+    files.push(("src/limits.ts".into(), long_function("retryBudgetLimit", 30)));
+    let files: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    let (_tmp, root) = index_repo(&files);
+    let out = ask(&root, "retry budget src/limits.ts", &budget(22_000), None).text;
+    assert!(body_names(&out).contains(&"retryBudgetLimit"), "{out}");
 }

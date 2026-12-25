@@ -41,6 +41,28 @@ const TOP_RANK_MAX_CHARS: usize = 7_500;
 /// from other files still fit.
 const TOP_RANK_SHARE_PERCENT: usize = 65;
 
+/// Top ranks of a broad query that print their source whatever they add.
+const CORE_BODIES: usize = 3;
+/// Down to this rank, the first match of each file prints its source.
+const NEW_FILE_RANKS: usize = 6;
+/// Down to this rank it still does when the body is small, because it then costs little more
+/// than its outline line.
+const SMALL_BODY_RANKS: usize = 16;
+/// Output lines of a small body, with its header.
+const SMALL_BODY_LINES: usize = 16;
+
+/// Outline lines with a full signature for demoted matches, and again for query-related
+/// siblings. Every other symbol becomes a `name:line` entry.
+const OUTLINE_SIGNATURES: usize = 8;
+/// Outline lines with a full signature for graph neighbors.
+const OUTLINE_NEIGHBOR_SIGNATURES: usize = 5;
+/// Characters of a signature in OUTLINE.
+const OUTLINE_SIGNATURE_CHARS: usize = 90;
+/// Siblings without any relation to the query, for each of the three best matched files.
+const UNRELATED_SIBLINGS_LEAD: usize = 24;
+/// The same for each later file.
+const UNRELATED_SIBLINGS_REST: usize = 4;
+
 /// Largest `limit` that MCP `pano_query(mode="read")` serves in one call.
 pub const MCP_READ_MAX_LINES: u32 = 500;
 
@@ -519,7 +541,10 @@ pub fn pack_find_result(
     // ------------------------------------------------------------------------
     // Tier 1 (55%..=70%): Body-First targets (up to 12 distinct matches) + flow-spine nodes
     // ------------------------------------------------------------------------
-    let mut spine_order: Vec<(NodeDetail, Vec<u32>)> = Vec::new();
+    let mut gate = BodyGate::new(&result.query);
+    let mut spine_order: Vec<(NodeDetail, Vec<u32>, bool)> = Vec::new();
+    // Matches that print one outline line and no source.
+    let mut outlined_matches: Vec<NodeDetail> = Vec::new();
     let mut queued_nids: HashSet<NodeId> = HashSet::new();
     let mut overflow_nodes: Vec<NodeDetail> = Vec::new();
 
@@ -540,7 +565,7 @@ pub fn pack_find_result(
                     }
                 }
             }
-            spine_order.push((m.detail.clone(), cs));
+            spine_order.push((m.detail.clone(), cs, BodyGate::is_requested(m)));
             matched_targets_queued += 1;
         }
     }
@@ -555,7 +580,7 @@ pub fn pack_find_result(
                             cs.push(h.callsite_line);
                         }
                     }
-                    spine_order.push((detail, cs));
+                    spine_order.push((detail, cs, false));
                 }
             }
         }
@@ -594,40 +619,25 @@ pub fn pack_find_result(
         } else {
             effective_t1_budget
         };
-        // Bodies printed whole so far: `(file, first line, last line, name)`.
-        let mut emitted_full_spans: Vec<(FileId, u32, u32, String)> = Vec::new();
+        // Bodies printed whole so far: `(file, first line, last line)`.
+        let mut emitted_full_spans: Vec<(FileId, u32, u32)> = Vec::new();
+        // Matches whose lines a body above already prints.
+        let mut included: Vec<(NodeDetail, SymbolBody)> = Vec::new();
         let mut whole_large_bodies_used = 0usize;
-        for (idx, (detail, callsites)) in spine_order.into_iter().enumerate() {
+        for (idx, (detail, callsites, requested)) in spine_order.into_iter().enumerate() {
             let body = SymbolBody::load(engine, &detail, &legend, opts);
 
             // A child of a body printed whole above needs no second copy of its lines.
-            let parent = emitted_full_spans.iter().find(|(fid, lo, hi, _)| {
+            let parent = emitted_full_spans.iter().find(|(fid, lo, hi)| {
                 *fid == detail.file_id && *lo <= detail.start_line && body.last_line <= *hi
             });
-            if let Some((_, _, _, parent_name)) = parent {
-                let line = render_included_pointer(
-                    engine.repo_root(),
-                    &detail,
-                    parent_name,
-                    &legend,
-                    opts,
-                );
-                if tier1_buf.len() + line.len() <= effective_t1_budget {
-                    emitted_bodies.push(EmittedBody {
-                        nid: detail.nid,
-                        body_hash: body.hash,
-                        first_line: count_lines(&tier1_buf),
-                        rows: vec![RowSpan::Shown(body.first_line, body.last_line)],
-                        body,
-                    });
-                    tier1_buf.push_str(&line);
-                } else {
-                    overflow_nodes.push(detail);
-                }
+            if parent.is_some() {
+                included.push((detail, body));
                 continue;
             }
 
-            let selected = body.select(&callsites, opts.slice_threshold_lines, opts);
+            let quoted = gate.quoted_lines(&body.lines);
+            let selected = body.select(&callsites, &quoted, opts.slice_threshold_lines, opts);
             // A body past the slice threshold or the per-body cap prints whole only while the
             // top-rank exemption lasts. Smaller bodies never use it up.
             let whole_large_body = if whole_large_bodies_used < TOP_RANK_COUNT
@@ -640,6 +650,7 @@ pub fn pack_find_result(
                 };
                 Some(body.select(
                     &callsites,
+                    &quoted,
                     opts.slice_threshold_lines.max(TOP_RANK_MAX_LINES),
                     opts,
                 ))
@@ -685,7 +696,13 @@ pub fn pack_find_result(
                 continue;
             }
 
+            if !requested && !gate.admits(idx, &detail, &rendered.text) {
+                outlined_matches.push(detail);
+                continue;
+            }
+
             if idx == 0 || tier1_buf.len() + rendered.text.len() <= effective_t1_budget {
+                gate.cover(&detail, &rendered.text);
                 bodies_included += 1;
                 if rendered.sliced {
                     bodies_sliced += 1;
@@ -694,7 +711,6 @@ pub fn pack_find_result(
                         detail.file_id,
                         body.first_line,
                         body.last_line,
-                        detail.qualified_name.clone(),
                     ));
                 }
                 if used_exemption {
@@ -710,6 +726,26 @@ pub fn pack_find_result(
                 tier1_buf.push_str(&rendered.text);
             } else {
                 overflow_nodes.push(detail);
+            }
+        }
+        if !included.is_empty() {
+            let names: Vec<String> = included
+                .iter()
+                .map(|(d, _)| format!("{}:{}", d.qualified_name, d.start_line))
+                .collect();
+            let line = format!("  Also matched in the bodies above: {}\n", names.join(", "));
+            if tier1_buf.len() + line.len() <= effective_t1_budget {
+                let first_line = count_lines(&tier1_buf);
+                tier1_buf.push_str(&line);
+                emitted_bodies.extend(included.into_iter().map(|(detail, body)| EmittedBody {
+                    nid: detail.nid,
+                    body_hash: body.hash,
+                    first_line,
+                    rows: vec![RowSpan::Shown(body.first_line, body.last_line)],
+                    body,
+                }));
+            } else {
+                overflow_nodes.extend(included.into_iter().map(|(detail, _)| detail));
             }
         }
     }
@@ -731,7 +767,7 @@ pub fn pack_find_result(
     // Collect concise file-outline siblings for the top 6 matched files (excluding symbols
     // already rendered in Tier 1 or Tier 2 neighbors).
     let mut outlined_nids: HashSet<NodeId> = queued_nids.clone();
-    let mut file_outline_items: Vec<NodeDetail> = Vec::new();
+    let mut file_outline_items: Vec<(NodeDetail, bool)> = Vec::new();
     {
         let mut seen_files: Vec<FileId> = Vec::new();
         for m in &result.matches {
@@ -742,20 +778,8 @@ pub fn pack_find_result(
                 }
             }
         }
-        let mut query_words: HashSet<String> = HashSet::new();
-        for raw in result
-            .query
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .filter(|w| w.len() >= 3)
-        {
-            query_words.insert(raw.to_ascii_lowercase());
-            query_words.insert(crate::rank_signals::light_stem(raw));
-            for sub in crate::rank_signals::split_identifier_words_ordered(raw) {
-                if sub.len() >= 3 {
-                    query_words.insert(crate::rank_signals::light_stem(&sub));
-                }
-            }
-        }
+        let query_words = query_content_words(&result.query);
+        let focused = is_focused_query(&result.query);
         let matched_containers: HashSet<String> = result
             .matches
             .iter()
@@ -772,7 +796,7 @@ pub fn pack_find_result(
             .map(|m| m.detail.name.to_ascii_lowercase())
             .collect();
         let nb_nids: HashSet<NodeId> = result.neighbors.iter().map(|n| n.nid).collect();
-        let mut per_file_lists: Vec<Vec<NodeDetail>> = Vec::with_capacity(seen_files.len());
+        let mut per_file_lists: Vec<Vec<(NodeDetail, bool)>> = Vec::with_capacity(seen_files.len());
         let per_file_defs_cap = if seen_files.len() <= 2 { 48 } else { 32 };
         for fid in seen_files {
             let is_go_file = engine
@@ -889,19 +913,35 @@ pub fn pack_find_result(
             defs.sort_unstable();
             fields.sort_unstable();
             let mut list = Vec::new();
-            let mut push_nid = |nid: NodeId, out: &mut Vec<NodeDetail>| {
+            let mut push_nid = |nid: NodeId, related: bool, out: &mut Vec<(NodeDetail, bool)>| {
                 if let Some(det) = engine.get_node_detail(nid) {
                     if !det.is_test {
                         outlined_nids.insert(nid);
-                        out.push(det);
+                        out.push((det, related));
                     }
                 }
             };
-            for (_, _, _, _, _, nid) in defs.iter().take(per_file_defs_cap) {
-                push_nid(*nid, &mut list);
+            // Siblings that share nothing with the query only sketch the files of the best
+            // matches. One named symbol needs no such sketch.
+            let unrelated_cap = if focused {
+                0
+            } else if per_file_lists.len() < 3 {
+                UNRELATED_SIBLINGS_LEAD
+            } else {
+                UNRELATED_SIBLINGS_REST
+            };
+            let mut unrelated = 0usize;
+            for (_, q, _, _, _, nid) in defs.iter().take(per_file_defs_cap) {
+                if *q == 3 {
+                    unrelated += 1;
+                    if unrelated > unrelated_cap {
+                        continue;
+                    }
+                }
+                push_nid(*nid, *q <= 1, &mut list);
             }
-            for (_, _, _, nid) in fields.iter().take(6) {
-                push_nid(*nid, &mut list);
+            for (unmatched, _, _, nid) in fields.iter().take(6) {
+                push_nid(*nid, *unmatched == 0, &mut list);
             }
             if !list.is_empty() {
                 per_file_lists.push(list);
@@ -932,7 +972,11 @@ pub fn pack_find_result(
         }
     }
 
-    if (!result.neighbors.is_empty() || !file_outline_items.is_empty()) && effective_t2_budget > 24 {
+    if (!result.neighbors.is_empty()
+        || !file_outline_items.is_empty()
+        || !outlined_matches.is_empty())
+        && effective_t2_budget > 24
+    {
         let mut section = match opts.format {
             WireFormat::Tree => String::from("OUTLINE:\n"),
             WireFormat::Raw => String::from("## Neighbors\n\n"),
@@ -945,35 +989,79 @@ pub fn pack_find_result(
             }
         };
         let mut added = 0usize;
-        // Reserve at least 50% of Tier-2 budget for matched-file outlines when present so
-        // 1-hop neighbors never crowd out sibling public APIs (`Context::JSON`, `HTTPBearer`).
-        let neighbor_budget = if file_outline_items.is_empty() {
-            effective_t2_budget
-        } else {
-            effective_t2_budget / 2
-        };
-        for nb in &result.neighbors {
-            let line = render_neighbor_line(engine.repo_root(), nb, &legend, opts);
-            if section.len() + line.len() <= neighbor_budget {
+        // Signature lines for what the query is about, then `name:line` entries per file for the
+        // rest, so a wide outline stays cheap and still names every symbol.
+        let mut compact = CompactOutline::default();
+        for (i, det) in outlined_matches.into_iter().enumerate() {
+            let line = render_outline_detail_line(engine, &det, &legend, opts);
+            if i < OUTLINE_SIGNATURES && section.len() + line.len() <= effective_t2_budget {
                 section.push_str(&line);
+                compact.listed.insert((det.file_path.clone(), det.start_line));
                 added += 1;
             } else {
-                overflow_neighbors.push(nb);
+                compact.push_definition(engine, &det);
             }
         }
-        for det in &file_outline_items {
-            let line = render_outline_detail_line(engine, det, &legend, opts);
-            if section.len() + line.len() <= effective_t2_budget {
+        for (i, nb) in result.neighbors.iter().enumerate() {
+            if compact.listed.contains(&(nb.file_path.clone(), nb.start_line)) {
+                continue;
+            }
+            let line = render_neighbor_line(engine.repo_root(), nb, &legend, opts);
+            if i < OUTLINE_NEIGHBOR_SIGNATURES && section.len() + line.len() <= effective_t2_budget {
                 section.push_str(&line);
+                compact.listed.insert((nb.file_path.clone(), nb.start_line));
                 added += 1;
             } else {
-                break;
+                compact.push(&nb.file_path, &nb.name, nb.start_line);
             }
+        }
+        let mut sib = 0;
+        for (det, related) in &file_outline_items {
+            if compact.listed.contains(&(det.file_path.clone(), det.start_line)) {
+                continue;
+            }
+            let line = render_outline_detail_line(engine, det, &legend, opts);
+            if *related && sib < OUTLINE_SIGNATURES && section.len() + line.len() <= effective_t2_budget {
+                section.push_str(&line);
+                compact.listed.insert((det.file_path.clone(), det.start_line));
+                added += 1;
+                sib += 1;
+            } else {
+                compact.push_definition(engine, det);
+            }
+        }
+        // Keep room for the line that counts what does not fit.
+        let compact_budget = effective_t2_budget.saturating_sub(40);
+        let mut left_out = 0usize;
+        for (path, entries) in &compact.files {
+            let loc = format_path_only(engine.repo_root(), path, &legend, opts);
+            let mut line = format!("  {loc}:");
+            let mut fitted = 0usize;
+            for (name, at) in entries {
+                let at: Vec<String> = at.iter().map(u32::to_string).collect();
+                let sep = if fitted > 0 { "," } else { "" };
+                let entry = format!("{sep} {name}:{}", at.join(","));
+                if section.len() + line.len() + entry.len() + 1 > compact_budget {
+                    break;
+                }
+                line.push_str(&entry);
+                fitted += 1;
+            }
+            left_out += entries.len() - fitted;
+            if fitted > 0 {
+                section.push_str(&line);
+                section.push('\n');
+                added += 1;
+            }
+        }
+        if left_out > 0 {
+            section.push_str(&format!("  +{left_out} more in these files\n"));
         }
         if added > 0 {
             tier2_buf = section;
         }
     } else {
+        overflow_nodes.append(&mut outlined_matches);
         overflow_neighbors.extend(result.neighbors.iter());
     }
 
@@ -983,11 +1071,23 @@ pub fn pack_find_result(
     let used_before_t4 =
         est_header_len + tier3_block.len() + tier1_buf.len() + tier2_buf.len();
     let effective_t4_budget = max_chars.saturating_sub(used_before_t4);
+    // A boundary matters where the reader sees the code that crosses it.
+    let shown_boundaries: Vec<DynamicBoundary> = result
+        .dynamic_boundaries
+        .iter()
+        .filter(|b| {
+            emitted_bodies.iter().any(|e| {
+                e.body.file_path == b.file_path
+                    && shown_ranges(&e.rows).iter().any(|&(lo, hi)| (lo..=hi).contains(&b.line))
+            })
+        })
+        .cloned()
+        .collect();
     let (tier4_buf, overflow_count, truncated) = render_tier4(
         engine.repo_root(),
         &overflow_nodes,
         &overflow_neighbors,
-        &result.dynamic_boundaries,
+        &shown_boundaries,
         &result.warnings,
         &legend,
         opts,
@@ -1200,29 +1300,10 @@ fn render_tier3(
 
     // 2. BLAST: + TESTS:
     if !result.neighbors.is_empty() || !result.affected_tests.is_empty() {
-        let callers: Vec<&ImpactedSymbol> = result
-            .neighbors
-            .iter()
-            .filter(|n| n.distance >= 1)
-            .take(6)
-            .collect();
         let mut buf = String::new();
-        if !callers.is_empty() {
-            let items: Vec<String> = callers
-                .iter()
-                .map(|c| {
-                    format!(
-                        "{} ({})",
-                        c.qualified_name,
-                        format_loc(repo_root, &c.file_path, c.start_line, legend, opts)
-                    )
-                })
-                .collect();
-            buf.push_str(&format!(
-                "BLAST:\n  {} neighbor(s): {}\n",
-                result.neighbors.len(),
-                items.join(", ")
-            ));
+        if !result.neighbors.is_empty() {
+            // OUTLINE names them.
+            buf.push_str(&format!("BLAST: {} neighbor(s)\n", result.neighbors.len()));
         }
         if !result.affected_tests.is_empty() {
             let t_items: Vec<String> = result
@@ -1426,6 +1507,9 @@ fn format_test_item(
         TestEvidence::Static => "",
     };
     let loc = format_path_only(repo_root, &t.file_path, legend, opts);
+    if t.test_name == t.file_path {
+        return format!("{loc}{tag}");
+    }
     format!("{loc}:{}{tag}", t.test_name)
 }
 
@@ -1478,23 +1562,218 @@ fn render_seen_pointer(
     )
 }
 
-/// One-line stand-in for a symbol whose lines are all inside a body printed above.
-fn render_included_pointer(
-    repo_root: &Path,
-    detail: &NodeDetail,
-    parent_name: &str,
-    legend: &PathLegend,
-    opts: &KnapsackOptions,
-) -> String {
-    let loc = format_span_loc(
-        repo_root,
-        &detail.file_path,
-        detail.start_line,
-        detail.end_line,
-        legend,
-        opts,
-    );
-    format!("  {loc} ({}, included in {parent_name} above)\n", detail.qualified_name)
+/// A symbol name and the lines that define it.
+type NameEntry = (String, Vec<u32>);
+
+/// `name:line` entries grouped by file, in the order the files were first added.
+#[derive(Default)]
+struct CompactOutline {
+    /// Locations that already have a signature line.
+    listed: HashSet<(String, u32)>,
+    files: Vec<(String, Vec<NameEntry>)>,
+}
+
+impl CompactOutline {
+    /// A type alias says nothing without its target, so its entry holds the definition.
+    fn push_definition(&mut self, engine: &QueryEngine, det: &NodeDetail) {
+        let text = (det.kind == pano_core::NodeKind::TypeAlias && det.end_line == det.start_line)
+            .then(|| engine.read_source_lines(&det.file_path, det.start_line, det.start_line))
+            .flatten()
+            .and_then(|lines| lines.into_iter().next())
+            .map(|(_, l)| l);
+        let alias = text
+            .as_deref()
+            .and_then(|l| l.split_once('='))
+            .map(|(_, target)| target.trim().trim_end_matches(';'))
+            .filter(|t| !t.is_empty() && t.len() <= 60);
+        match alias {
+            Some(target) => self.push(&det.file_path, &format!("{} = {target}", det.name), det.start_line),
+            None => self.push(&det.file_path, &det.name, det.start_line),
+        }
+    }
+
+    fn push(&mut self, path: &str, name: &str, line: u32) {
+        if self.listed.contains(&(path.to_string(), line)) {
+            return;
+        }
+        let at = match self.files.iter().position(|(p, _)| p == path) {
+            Some(at) => at,
+            None => {
+                self.files.push((path.to_string(), Vec::new()));
+                self.files.len() - 1
+            }
+        };
+        let entries = &mut self.files[at].1;
+        match entries.iter_mut().find(|(n, _)| n == name) {
+            Some((_, lines)) if lines.contains(&line) => {}
+            Some((_, lines)) => lines.push(line),
+            None => entries.push((name.to_string(), vec![line])),
+        }
+    }
+}
+
+
+/// Content words of a query: no question framing, compared by stem.
+fn query_content_words(query: &str) -> HashSet<String> {
+    let raw: Vec<&str> = query
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .filter(|w| w.len() >= 3)
+        .collect();
+    let mut words = HashSet::new();
+    for tok in crate::selector::filter_bag_stopwords(&raw) {
+        words.extend(text_stems(tok));
+    }
+    words
+}
+
+/// Stems of every identifier word in `text`.
+fn text_stems(text: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for run in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if run.len() < 3 || !seen.insert(run) {
+            continue;
+        }
+        for w in crate::rank_signals::split_identifier_words_ordered(run) {
+            if w.len() >= 3 {
+                out.insert(crate::rank_signals::light_stem(&w));
+            }
+        }
+    }
+    out
+}
+
+/// True when the query is one symbol, with or without graph operators and scope terms.
+fn is_focused_query(query: &str) -> bool {
+    let terms = query
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '&' | '|'))
+        .filter(|t| !t.is_empty() && !t.starts_with('~') && !t.contains(':'))
+        .filter(|t| t.chars().any(|c| c.is_ascii_alphabetic()))
+        .count();
+    terms <= 1
+}
+
+fn file_stem(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next()?;
+    Some(name.split('.').next()?.to_ascii_lowercase())
+}
+
+/// Decides which ranked symbols print their source. The others print one outline line, so the
+/// reader still sees the name, the signature and the place.
+///
+/// The top ranks always print. A lower rank prints when it adds something that no printed body
+/// has: a query word, a phrase or identifier copied from the query, a file the query names, or a
+/// file that the answer does not show yet.
+struct BodyGate {
+    /// Stems of the query words that no printed body contains yet.
+    uncovered: HashSet<String>,
+    /// Lowercase identifiers and pairs of adjacent query words that no printed body quotes yet.
+    phrases: Vec<String>,
+    /// Paths and file names from the query that no printed body comes from yet.
+    named_files: Vec<String>,
+    /// Every query word, to recognize a module file by its stem.
+    words: HashSet<String>,
+    /// Source lines printed from each file.
+    printed: HashMap<FileId, u32>,
+    /// The query is one symbol, so other files are no part of the answer.
+    focused: bool,
+}
+
+impl BodyGate {
+    fn new(query: &str) -> Self {
+        let lower = query.to_ascii_lowercase();
+        let raw: Vec<&str> = query
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|w| w.len() >= 3)
+            .collect();
+        let words = crate::selector::filter_bag_stopwords(&raw);
+        let pairs = words
+            .windows(2)
+            .map(|p| format!("{} {}", p[0], p[1]).to_ascii_lowercase())
+            .filter(|p| lower.contains(p.as_str()));
+        let identifiers = words
+            .iter()
+            .filter(|w| crate::rank_signals::is_identifier_shaped_token(w))
+            .map(|w| w.to_ascii_lowercase());
+        Self {
+            uncovered: query_content_words(query),
+            phrases: pairs.chain(identifiers).collect(),
+            named_files: lower
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '|' | '&'))
+                .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+                .filter(|t| t.contains('.') || t.contains('/'))
+                .map(str::to_string)
+                .collect(),
+            words: words.iter().map(|w| w.to_ascii_lowercase()).collect(),
+            printed: HashMap::new(),
+            focused: is_focused_query(query),
+        }
+    }
+
+    /// True when the caller named this symbol, or a selector put it on an explicit path.
+    fn is_requested(m: &crate::engine::RankedMatch) -> bool {
+        m.match_reasons.iter().any(|r| {
+            r == "flow"
+                || r.starts_with("qualified:")
+                || r.strip_prefix("exact:")
+                    .is_some_and(crate::rank_signals::is_identifier_shaped_token)
+        })
+    }
+
+    /// First line of the body that quotes each phrase not printed yet.
+    fn quoted_lines(&self, lines: &[(u32, String)]) -> Vec<u32> {
+        let quotes = |p: &String| {
+            lines.iter().find(|(_, l)| l.to_ascii_lowercase().contains(p.as_str())).map(|(n, _)| *n)
+        };
+        self.phrases.iter().filter_map(quotes).collect()
+    }
+
+    fn admits(&self, rank: usize, detail: &NodeDetail, text: &str) -> bool {
+        let core = if self.focused { 1 } else { CORE_BODIES };
+        if rank < core || self.adds_words(detail, text) {
+            return true;
+        }
+        let path = detail.file_path.to_ascii_lowercase();
+        if self.named_files.iter().any(|f| path.contains(f.as_str())) {
+            return true;
+        }
+        // A module whose members mostly printed on their own would repeat them.
+        let printed = self.printed.get(&detail.file_id).copied();
+        let is_named_module = detail.kind == pano_core::NodeKind::File
+            && printed.unwrap_or(0) * 2 < detail.end_line
+            && file_stem(&detail.file_path).is_some_and(|s| self.words.contains(&s));
+        let opens_file = !self.focused
+            && printed.is_none()
+            && (rank < NEW_FILE_RANKS
+                || (rank < SMALL_BODY_RANKS && count_lines(text) <= SMALL_BODY_LINES));
+        is_named_module || opens_file
+    }
+
+    fn adds_words(&self, detail: &NodeDetail, text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        self.phrases.iter().any(|p| lower.contains(p.as_str()))
+            || (!self.uncovered.is_empty()
+                && !self.uncovered.is_disjoint(&body_stems(detail, text)))
+    }
+
+    /// Record what a printed body adds to the answer.
+    fn cover(&mut self, detail: &NodeDetail, text: &str) {
+        let lower = text.to_ascii_lowercase();
+        self.phrases.retain(|p| !lower.contains(p.as_str()));
+        if !self.uncovered.is_empty() {
+            let stems = body_stems(detail, text);
+            self.uncovered.retain(|w| !stems.contains(w));
+        }
+        let path = detail.file_path.to_ascii_lowercase();
+        self.named_files.retain(|f| !path.contains(f.as_str()));
+        *self.printed.entry(detail.file_id).or_default() += count_lines(text) as u32;
+    }
+}
+
+fn body_stems(detail: &NodeDetail, text: &str) -> HashSet<String> {
+    let mut stems = text_stems(text);
+    stems.extend(text_stems(&detail.qualified_name));
+    stems
 }
 
 /// Source lines that one rendered output line stands for.
@@ -1543,6 +1822,8 @@ struct EmittedBody {
 
 /// Current source of one symbol, read once and rendered under several budgets.
 struct SymbolBody {
+    /// A type whose last lines close its last member and say nothing about the type.
+    container: bool,
     loc: String,
     qualified_name: String,
     file_path: String,
@@ -1630,6 +1911,13 @@ impl SymbolBody {
         hash.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
 
         Self {
+            container: matches!(
+                detail.kind,
+                pano_core::NodeKind::Class
+                    | pano_core::NodeKind::Struct
+                    | pano_core::NodeKind::Interface
+                    | pano_core::NodeKind::Trait
+            ),
             loc,
             qualified_name: detail.qualified_name.clone(),
             file_path: detail.file_path.clone(),
@@ -1642,7 +1930,14 @@ impl SymbolBody {
     }
 
     /// Render the body whole, or as callsite hunks when it is longer than `threshold` lines.
-    fn select(&self, callsites: &[u32], threshold: usize, opts: &KnapsackOptions) -> RenderedBody {
+    /// The hunks also cover the `quoted` lines, which hold words copied from the query.
+    fn select(
+        &self,
+        callsites: &[u32],
+        quoted: &[u32],
+        threshold: usize,
+        opts: &KnapsackOptions,
+    ) -> RenderedBody {
         if let Some(text) = &self.signature_only {
             return RenderedBody {
                 text: text.clone(),
@@ -1654,7 +1949,10 @@ impl SymbolBody {
             let all = 0..self.lines.len();
             self.render(&[all], false, None, opts)
         } else {
-            let hunks = slice_huge_body(&self.lines, callsites, opts.callsite_context_lines);
+            let mut pins = callsites.to_vec();
+            pins.extend_from_slice(quoted);
+            let hunks =
+                slice_huge_body(&self.lines, &pins, opts.callsite_context_lines, self.container);
             self.render(&hunks, true, None, opts)
         }
     }
@@ -1784,7 +2082,12 @@ fn read_command(file_path: &str, start: u32, end: u32, read_hint: ReadHint) -> S
 
 /// Choose the index ranges of a long body to show: its head, the callsites with `ctx` lines
 /// around each, and its tail when no callsite is known.
-fn slice_huge_body(lines: &[(u32, String)], callsites: &[u32], ctx: usize) -> Vec<Range<usize>> {
+fn slice_huge_body(
+    lines: &[(u32, String)],
+    callsites: &[u32],
+    ctx: usize,
+    container: bool,
+) -> Vec<Range<usize>> {
     let total = lines.len();
     let mut keep = vec![false; total];
     // Always preserve leading signature & doc block (first 18 lines).
@@ -1804,7 +2107,7 @@ fn slice_huge_body(lines: &[(u32, String)], callsites: &[u32], ctx: usize) -> Ve
         }
     }
     // If no callsites were pinned, also keep the closing 12 lines (return/exit block).
-    if !any_callsite && total > 18 {
+    if !any_callsite && !container && total > 18 {
         let tail_start = total.saturating_sub(12);
         for k in &mut keep[tail_start..total] {
             *k = true;
@@ -1932,8 +2235,8 @@ fn render_outline_detail_line(
             .unwrap_or_else(|| det.qualified_name.clone()),
         None => det.qualified_name.clone(),
     };
-    let clean = label.replace('\n', " ");
-    let clipped: String = clean.chars().take(120).collect();
+    let clean = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = clean.chars().take(OUTLINE_SIGNATURE_CHARS).collect();
     format!("  {loc} {} {clipped}\n", det.kind.as_str())
 }
 
@@ -1998,7 +2301,28 @@ fn render_tier4(
     // 2. NOTE: dynamic boundaries ("Where the graph stops") + warnings
     if !boundaries.is_empty() || !warnings.is_empty() {
         let mut note_buf = String::from("NOTE:\n");
-        for b in boundaries {
+        // A boundary without candidates only says that the graph is incomplete there, so they
+        // share one line.
+        let (open, blind): (Vec<_>, Vec<_>) =
+            boundaries.iter().partition(|b| !b.candidates.is_empty() || boundaries.len() == 1);
+        let mut blind_names: Vec<&str> = Vec::new();
+        for b in &blind {
+            if !blind_names.contains(&b.at_symbol.as_str()) {
+                blind_names.push(&b.at_symbol);
+            }
+        }
+        if !blind_names.is_empty() {
+            let line = format!(
+                "  Where the graph stops: unresolved dynamic references in {}\n",
+                blind_names.join(", ")
+            );
+            if out.len() + note_buf.len() + line.len() <= budget {
+                note_buf.push_str(&line);
+            } else {
+                truncated = true;
+            }
+        }
+        for b in open {
             let loc = format_loc(repo_root, &b.file_path, b.line, legend, opts);
             let cands: Vec<String> = b
                 .candidates
@@ -2123,5 +2447,63 @@ fn truncate_utf8_at_line_boundary(s: &str, max_bytes: usize) -> String {
         s[..=nl].to_string()
     } else {
         slice.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn numbered(lines: &[&str]) -> Vec<(u32, String)> {
+        lines.iter().enumerate().map(|(i, l)| (i as u32 + 1, (*l).to_string())).collect()
+    }
+
+    #[test]
+    fn focused_query_is_one_symbol_with_scope_terms() {
+        for q in ["TokenStore", "~test: & (TokenStore)", "TokenStore<-1 & ~test:", "kind:fn & run"] {
+            assert!(is_focused_query(q), "{q}");
+        }
+        for q in ["token store", "how does TokenStore work", "~test: & (parse render)"] {
+            assert!(!is_focused_query(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn quoted_identifier_counts_until_a_body_holds_it_verbatim() {
+        let gate = BodyGate::new("root turn ends with RootFailed");
+        let split = numbered(&["let root = turn();", "if failed { retry() }"]);
+        assert!(gate.quoted_lines(&split).is_empty(), "the parts are not the identifier");
+        let whole = numbered(&["match end {", "  outcome=RootFailed(value)", "}"]);
+        assert_eq!(gate.quoted_lines(&whole), [2]);
+    }
+
+    #[test]
+    fn adjacent_query_words_form_a_phrase_only_when_they_touch() {
+        let gate = BodyGate::new("trust proxy of the request");
+        assert!(gate.phrases.contains(&"trust proxy".to_string()));
+        assert!(!gate.phrases.contains(&"proxy request".to_string()));
+    }
+
+    #[test]
+    fn compact_outline_merges_one_name_and_skips_listed_lines() {
+        let mut outline = CompactOutline::default();
+        outline.listed.insert(("a.py".into(), 7));
+        for (name, line) in [("run", 3), ("run", 9), ("run", 3), ("stop", 7), ("go", 12)] {
+            outline.push("a.py", name, line);
+        }
+        assert_eq!(
+            outline.files,
+            [("a.py".to_string(), vec![("run".into(), vec![3, 9]), ("go".into(), vec![12])])]
+        );
+    }
+
+    #[test]
+    fn sliced_container_shows_no_tail_of_its_last_member() {
+        let lines: Vec<(u32, String)> = (1..=300).map(|n| (n, format!("line {n}"))).collect();
+        let starts = |container| -> Vec<usize> {
+            slice_huge_body(&lines, &[], 12, container).iter().map(|r| r.start).collect()
+        };
+        assert_eq!(starts(true), [0]);
+        assert_eq!(starts(false), [0, 288]);
     }
 }

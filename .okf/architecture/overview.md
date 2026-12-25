@@ -69,15 +69,18 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 ## Ranking and packing
 
 - **Compound phrases:** `notification bell` ranks `NotificationBell` above one-word matches such as `update` or `row`. The score depends on how much of the name the query covers. Each phrase gets one leading slot, so `RemoveMCPServer` does not take a second slot for `mcp server` after `MCPServer`. The bonus stays with the named symbol and does **not** raise its graph neighbors.
-- **Enclosed children:** a symbol inside a body that is already printed becomes one line (`included in ... above`).
-- **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A longer body is sliced, and each gap names the command that reads the missing lines.
+- **Which ranks print source:** the top `3` always do (`1` for a query of one symbol), and so does every symbol that the caller names or puts on an explicit path. A lower rank prints its body **only** when it adds something: a query word, a phrase or identifier copied from the query, a file the query names, or a file not shown yet (down to rank `6`, or `16` for a body of up to `15` lines). Every other match becomes an `OUTLINE` line. The rule cuts text that repeats, **not** recall: no match disappears.
+- **Outline:** full signatures go to `8` demoted matches, `5` graph neighbors and `8` query-related siblings. The rest are `name:line` entries grouped by file, and a last line counts what does not fit. Siblings without any relation to the query are capped per file, and a query of one symbol shows none.
+- **Notes:** `Where the graph stops` covers **only** the printed bodies. Boundaries without candidates share one line.
+- **Enclosed children:** symbols inside a body that is already printed share one line (`Also matched in the bodies above`). A module does **not** print again when its members already cover half of it.
+- **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A printed body of up to `120` lines is **never** sliced. A longer body is sliced, and each gap names the command that reads the missing lines.
 
 ## `blast` and `simulate`
 
 - `blast` of an HTTP handler lists **only** the consumers of the method and path that it serves. An `ANY` side matches every method.
 - `drop_column` skips a query that names its columns **without** the dropped one. `SELECT *` and a positional `INSERT` stay as warnings.
 - `--limit <N>` sets the rows per list (default `15`, `0` = all), and the output says how many rows are hidden. JSON is one compact line, ignores `--limit`, and leaves out empty optional fields.
-- `--tests --json` lists the tests (`blast.affected_tests`, with evidence in `tia.affected_tests`) and the first `10` seeds. It only **counts** callers, callees and consumers. Drop `--tests`, or add `--sim`, to list them.
+- `--tests --json` lists the tests (`blast.affected_tests`, with evidence in `tia.affected_tests`) and the first `10` seeds. A `tia` row leaves out a zero `hit_count`, and the `file_path` of a test that is named by its file. The payload only **counts** callers, callees and consumers. Drop `--tests`, or add `--sim`, to list them.
 - `--kind` is an alias of `--sim`.
 
 ## `check --dead` and `check --orphans`
