@@ -185,7 +185,15 @@ pub fn di_contract_key(service: &str) -> String {
 /// Join a mount prefix and child route path cleanly with a single `/`.
 #[must_use]
 pub fn join_route_path(prefix: &str, path: &str) -> String {
-    let a = prefix.trim().trim_end_matches('/');
+    let mut raw_a = prefix.trim();
+    if let Some(scheme_idx) = raw_a.find("://") {
+        let after_scheme = &raw_a[scheme_idx + 3..];
+        raw_a = match after_scheme.find('/') {
+            Some(slash) => &after_scheme[slash..],
+            None => "",
+        };
+    }
+    let a = raw_a.trim_end_matches('/');
     let b = path.trim().trim_start_matches('/');
     if a.is_empty() {
         if b.is_empty() {

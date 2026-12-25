@@ -472,6 +472,71 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 }
             }
 
+            // Consumers whose base URL could not be statically resolved (`/{unresolved_prefix}/...`)
+            // may target any moved route sharing their path suffix and compatible HTTP verb.
+            let unresolved_marker = pano_contracts::escape::UNRESOLVED_PREFIX;
+            for group in &groups {
+                if !moved.contains(group.key.as_str()) {
+                    continue;
+                }
+                let Some((prod_verb, prod_path)) = split_http_method_and_path(&group.key) else {
+                    continue;
+                };
+                let old_label = route_label(group);
+                for other in &report.groups {
+                    if other.consumers.is_empty() {
+                        continue;
+                    }
+                    let Some((cons_verb, cons_path)) = split_http_method_and_path(&other.key) else {
+                        continue;
+                    };
+                    let Some(suffix) = cons_path.strip_prefix(unresolved_marker) else {
+                        continue;
+                    };
+                    if suffix.is_empty() || suffix == "/" || !suffix.starts_with('/') {
+                        continue;
+                    }
+                    let path_matches = prod_path == suffix || prod_path.ends_with(suffix);
+                    let verb_matches = cons_verb == prod_verb
+                        || cons_verb == "ANY"
+                        || prod_verb == "ANY";
+                    if !path_matches || !verb_matches {
+                        continue;
+                    }
+                    for cons in &other.consumers {
+                        drifted_contracts.push(DriftedContract {
+                            contract_type: other.contract_type,
+                            key: other.key.clone(),
+                            consumer_file: cons.file_path.clone(),
+                            consumer_line: cons.line,
+                            consumer_nid: cons.nid,
+                            consumer_symbol: cons.symbol_name.clone(),
+                            severity: BreakSeverity::Breaking,
+                            reason: format!(
+                                "[Unresolved base URL] consumer calls `{cons_verb} {cons_path}` whose suffix matches `{old_label}` (changed to `{new_route}`)"
+                            ),
+                        });
+                        if let Some(cnid) = cons.nid {
+                            touched_nids.insert(cnid);
+                            if let Some(cd) = engine.get_node_detail(cnid) {
+                                broken_callers.push(BrokenCaller {
+                                    nid: cd.nid,
+                                    name: cd.name,
+                                    qualified_name: cd.qualified_name,
+                                    file_path: cd.file_path,
+                                    line: cons.line,
+                                    edge_kind: EdgeKind::Calls,
+                                    severity: BreakSeverity::Breaking,
+                                    reason: format!(
+                                        "[Unresolved base URL] calls `{cons_verb} {cons_path}` which may target `{old_label}` (changed to `{new_route}`)"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             let moved_keys: HashSet<&str> = groups.iter().map(|g| g.key.as_str()).collect();
             for other in &report.groups {
                 if moved_keys.contains(other.key.as_str()) || !route_matches(other, new_route) {
@@ -526,9 +591,20 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             .any(|d| d.severity == BreakSeverity::Breaking);
 
     let elapsed_us = start.elapsed().as_micros() as u64;
+    let breaking_caller_count = broken_callers
+        .iter()
+        .filter(|c| c.severity == BreakSeverity::Breaking)
+        .count();
+    let warning_caller_count = broken_callers.len() - breaking_caller_count;
+    let caller_summary = if warning_caller_count > 0 {
+        format!(
+            "{breaking_caller_count} broken caller(s), {warning_caller_count} compatible/warning caller(s)"
+        )
+    } else {
+        format!("{breaking_caller_count} broken caller(s)")
+    };
     let summary = format!(
-        "{} broken caller(s), {} drifted contract(s), {} collision(s), {} affected test(s) ({:.2} ms)",
-        broken_callers.len(),
+        "{caller_summary}, {} drifted contract(s), {} collision(s), {} affected test(s) ({:.2} ms)",
         drifted_contracts.len(),
         name_collisions.len(),
         tia.affected_tests.len(),

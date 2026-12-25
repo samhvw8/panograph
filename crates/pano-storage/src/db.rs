@@ -514,8 +514,25 @@ impl PanoDb {
     }
 
     /// Intern an edge metadata payload and return its `meta_id`.
+    ///
+    /// Hashes `metadata_json`, `synth_by`, and `registered_at` together so edges sharing the same
+    /// contract key from different source files never alias one `registered_at` row.
     pub fn intern_edge_meta(&self, meta: &EdgeMetaRecord) -> Result<i64> {
-        let hash = xxh3_64(meta.metadata_json.as_bytes()) as i64;
+        let mut key_bytes = Vec::with_capacity(meta.metadata_json.len() + 32);
+        key_bytes.extend_from_slice(meta.metadata_json.as_bytes());
+        key_bytes.push(0);
+        if let Some(synth) = &meta.synth_by {
+            key_bytes.extend_from_slice(synth.as_bytes());
+        }
+        key_bytes.push(0);
+        match meta.registered_at {
+            Some(fid) => {
+                key_bytes.push(1);
+                key_bytes.extend_from_slice(&fid.raw().to_le_bytes());
+            }
+            None => key_bytes.push(0),
+        }
+        let hash = xxh3_64(&key_bytes) as i64;
         {
             let mut sel = self
                 .conn

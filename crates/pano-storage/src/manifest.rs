@@ -95,6 +95,20 @@ impl WorktreeManifest {
     }
 }
 
+/// Edge metadata entry persisted in `overlay.meta.json` for Bit-31 overlay edges.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayEdgeMeta {
+    pub src: pano_core::NodeId,
+    pub dst: pano_core::NodeId,
+    pub kind: u8,
+    pub callsite_line: u32,
+    pub metadata_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synth_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_at: Option<pano_core::FileId>,
+}
+
 /// Overlay sidecar metadata persisted at `<wt>/.panograph/overlay.meta.json` alongside `overlay.cg`.
 ///
 /// Tracks which `main` files were modified or deleted in the worktree, the paths of newly added
@@ -107,6 +121,8 @@ pub struct OverlayMeta {
     pub tombstoned_file_ids: Vec<u32>,
     pub added_files: Vec<(u32, String)>,
     pub contracts: Vec<ContractRecord>,
+    #[serde(default)]
+    pub edge_meta: Vec<OverlayEdgeMeta>,
 }
 
 impl OverlayMeta {

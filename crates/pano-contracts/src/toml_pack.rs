@@ -434,7 +434,7 @@ query = '''
   arguments: (arguments . [(string) (template_string)] @route.path
     [(identifier) (member_expression) (arrow_function) (function_expression) (call_expression)] @route.handler .)
   (#any-of? @route.method "get" "post" "put" "patch" "delete" "head" "options" "all")
-  (#match? @route.owner "([aA]pp|[rR]outes?|[rR]outer|^server|^api)$|^express\\(") (#match? @route.path "^.[/*]"))
+  (#match? @route.path "^.[/*]"))
 (call_expression
   function: (member_expression
     object: (call_expression

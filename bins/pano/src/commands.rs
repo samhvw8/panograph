@@ -708,8 +708,12 @@ fn print_blast_report(report: &BlastCliReport, missing: Option<&str>, limit: usi
             sim.elapsed_us, sim.breaking_label(), sim.summary
         );
         print_limited(&sim.broken_callers, limit, |bc| {
+            let tag = match bc.severity {
+                pano_query::BreakSeverity::Breaking => "BROKEN",
+                pano_query::BreakSeverity::Warning => "WARN",
+            };
             outln!(
-                "  BROKEN [{:?}] {} ({}:{}) — {}",
+                "  {tag} [{:?}] {} ({}:{}) — {}",
                 bc.severity, bc.name, bc.file_path, bc.line, bc.reason
             );
         });

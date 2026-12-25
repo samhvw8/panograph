@@ -484,6 +484,10 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
     if cli.json {
         let mode = if report.read_only || report.legacy_compat {
             FreshnessMode::ReadOnly
+        } else if matches!(report.index, IndexState::NotIndexed)
+            || pano_resolve::has_unsynced_changes(&cwd, &loaded.effective).unwrap_or(true)
+        {
+            FreshnessMode::NotSynced
         } else {
             FreshnessMode::Fresh
         };

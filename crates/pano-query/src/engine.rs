@@ -584,6 +584,8 @@ struct D1Backend {
     delta_nodes: Vec<NodeRecord>,
     /// Overlay sidecar metadata (contracts, tombstoned files, added paths) for linked worktrees.
     overlay_meta: Option<OverlayMeta>,
+    /// Pre-indexed overlay edge annotations for Bit-31 worktree overlay edges.
+    overlay_edge_annotations: HashMap<(NodeId, NodeId, EdgeKind), EdgeAnnotation>,
     /// Files modified or deleted in the worktree (their `main_db` rows are stale).
     overlay_tombstoned_files: HashSet<FileId>,
     /// Files present in the worktree overlay (modified or newly added in the worktree).
@@ -897,6 +899,27 @@ impl QueryEngine {
             }
         }
 
+        let mut overlay_edge_annotations: HashMap<(NodeId, NodeId, EdgeKind), EdgeAnnotation> =
+            HashMap::new();
+        if let Some(meta) = &overlay_meta {
+            for em in &meta.edge_meta {
+                if let Some(kind) = EdgeKind::from_u8(em.kind) {
+                    let reg_path = em
+                        .registered_at
+                        .and_then(|fid| files.get(&fid))
+                        .map(|f| f.path.clone());
+                    let ann = parse_edge_annotation(
+                        em.synth_by.clone(),
+                        Some(em.metadata_json.clone()),
+                        reg_path,
+                    );
+                    overlay_edge_annotations
+                        .entry((em.src, em.dst, kind))
+                        .or_insert(ann);
+                }
+            }
+        }
+
         let observed_edges = load_d1_observed_edges(&db)?;
         let (observed_by_src, observed_by_dst) = index_observed(&observed_edges);
 
@@ -912,6 +935,7 @@ impl QueryEngine {
                 epoch,
                 delta_nodes,
                 overlay_meta,
+                overlay_edge_annotations,
                 overlay_tombstoned_files,
                 overlay_added_files,
                 base_file_ids,
@@ -1746,6 +1770,9 @@ impl QueryEngine {
     ) -> Option<EdgeAnnotation> {
         match &self.backend {
             EngineBackend::D1(d1) => {
+                if let Some(ann) = d1.overlay_edge_annotations.get(&(src, dst, kind)) {
+                    return Some(ann.clone());
+                }
                 let row: Option<(Option<String>, String, Option<i64>)> = d1
                     .db
                     .conn()
@@ -1768,6 +1795,7 @@ impl QueryEngine {
                 row.map(|(synth_by, meta_json, reg_fid)| {
                     let reg_path = reg_fid
                         .and_then(|v| u32::try_from(v).ok())
+                        .filter(|&fid| d1.is_live_main_file(FileId(fid)))
                         .and_then(|fid| self.files.get(&FileId(fid)))
                         .map(|f| f.path.clone());
                     parse_edge_annotation(synth_by, Some(meta_json), reg_path)
@@ -3988,6 +4016,11 @@ impl QueryEngine {
                 missing_symbols.push((*only).to_string());
                 ranked.clear();
             }
+        }
+        if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
+            && missing_symbols.iter().any(|m| m.eq_ignore_ascii_case(only))
+        {
+            ranked.clear();
         }
 
         let top_nids: Vec<NodeId> = ranked.iter().take(10).map(|m| m.detail.nid).collect();
@@ -9667,9 +9700,12 @@ pub fn normalize_contract_key(ctype: ContractKind, key: &str) -> String {
     let trimmed = key.trim();
     match ctype {
         ContractKind::Http | ContractKind::Ws => {
+            let unresolved = UNRESOLVED_PREFIX.trim_start_matches('/');
             let mut parts = Vec::new();
             for seg in trimmed.split('/') {
-                if seg.starts_with(':') || (seg.starts_with('{') && seg.ends_with('}')) {
+                if seg == unresolved {
+                    parts.push(seg);
+                } else if seg.starts_with(':') || (seg.starts_with('{') && seg.ends_with('}')) {
                     parts.push("{param}");
                 } else {
                     parts.push(seg);

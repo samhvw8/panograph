@@ -56,15 +56,21 @@ impl RouteRow {
         let mounts = if profile.mounts.is_empty() {
             0
         } else {
-            digest(&(&profile.mounts, &profile.mount_imports, &facts.string_constants))?
+            digest(&(
+                &profile.mounts,
+                &profile.mount_imports,
+                &facts.string_constants,
+                &facts.url_defs,
+            ))?
         };
         let offers = if profile.clients.is_empty()
             && facts.string_constants.is_empty()
+            && facts.url_defs.is_empty()
             && passed_on.is_empty()
         {
             0
         } else {
-            digest(&(&profile.clients, &facts.string_constants, &passed_on))?
+            digest(&(&profile.clients, &facts.string_constants, &facts.url_defs, &passed_on))?
         };
         Ok(Self {
             mounts,

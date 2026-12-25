@@ -275,6 +275,8 @@ pub(crate) struct Collected {
     call_hints: Vec<SynthesizedCallHint>,
     /// Top-level names of the file. `None` marks a name with no single string value.
     constants: BTreeMap<String, Option<String>>,
+    /// Static URL base definitions (composed templates, object members, fallbacks, defaults).
+    url_defs: BTreeMap<String, String>,
     pub(crate) value_reads: Vec<crate::value_reads::Read>,
     pub(crate) warnings: Vec<String>,
 }
@@ -312,6 +314,7 @@ impl Collected {
                 .into_iter()
                 .filter_map(|(name, value)| Some((name, value?))),
         );
+        facts.url_defs.extend(self.url_defs);
     }
 }
 
@@ -383,12 +386,18 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
         };
         let set = Arc::clone(&active.set);
         let (raw, map) = tree.raw();
-        let doc = Doc {
+        let mut doc = Doc {
             root: raw.root_node(),
             map,
             source,
             line_offset: u32::try_from(line_offset).unwrap_or(0),
+            url_defs: BTreeMap::new(),
+            express_routers: HashSet::new(),
+            http_client_vars: HashSet::new(),
         };
+        doc.collect_url_defs(language);
+        doc.collect_express_routers(language);
+        active.out.url_defs.extend(doc.url_defs.clone());
         run_rules(&set, &doc, &active.rel_path, language, &mut active.out);
         doc.path_constants(language, &mut active.out.constants);
         let source = crate::value_reads::Source {
@@ -483,6 +492,9 @@ struct Doc<'t> {
     map: Option<&'t Utf16Map>,
     source: &'t str,
     line_offset: u32,
+    url_defs: BTreeMap<String, String>,
+    express_routers: HashSet<String>,
+    http_client_vars: HashSet<String>,
 }
 
 impl<'t> Doc<'t> {
@@ -640,10 +652,11 @@ impl<'t> Doc<'t> {
 
     /// Split a JS/TS `template_string` into `(url, leading_prefix_symbol)`.
     ///
-    /// Substitutes same-file string constants (`${BASE}`) inline; when the leading hole is an
-    /// unresolved identifier or member expression (`${API_BASE}/items/${id}`), returns the
-    /// remaining path with `prefix_symbol = Some("API_BASE")` so `RouterMountPack` can resolve it
-    /// across files.
+    /// Substitutes same-file string/URL constants (`${BASE}`) inline; when the leading hole is an
+    /// unshadowed imported constant (`${API_BASE}/items/${id}`), returns the remaining path with
+    /// `prefix_symbol = Some("API_BASE")` so `RouterMountPack` can resolve it across files. When
+    /// the leading hole is a locally shadowed parameter/variable or an unresolvable expression, emits
+    /// `UNRESOLVED_PREFIX` so it never strips the prefix to match bare `/items/:id`.
     fn template_string_parts(&self, node: Node<'t>) -> (Option<String>, Option<String>) {
         let mut out = String::new();
         let mut prefix_symbol: Option<String> = None;
@@ -661,16 +674,41 @@ impl<'t> Doc<'t> {
                 "template_substitution" => {
                     let inner = child.named_child(0);
                     if let Some(expr) = inner {
-                        if let Some(val) = self.literal(expr) {
+                        if let Some(sym) = self.constant_name(expr) {
+                            let head = sym.split('.').next().unwrap_or(&sym);
+                            if self.is_locally_shadowed(node, head) {
+                                if at_start && prefix_symbol.is_none() {
+                                    out.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
+                                } else {
+                                    out.push_str(self.text(child));
+                                }
+                                at_start = false;
+                                continue;
+                            }
+                            if let Some(val) = self
+                                .url_defs
+                                .get(&sym)
+                                .cloned()
+                                .or_else(|| self.literal(expr))
+                            {
+                                out.push_str(&val);
+                                at_start = false;
+                                continue;
+                            }
+                            if at_start && prefix_symbol.is_none() {
+                                prefix_symbol = Some(sym);
+                                at_start = false;
+                                continue;
+                            }
+                        } else if let Some(val) = self
+                            .eval_url_expr(expr, &self.url_defs)
+                            .or_else(|| self.literal(expr))
+                        {
                             out.push_str(&val);
                             at_start = false;
                             continue;
-                        }
-                        if at_start
-                            && prefix_symbol.is_none()
-                            && let Some(sym) = self.constant_name(expr)
-                        {
-                            prefix_symbol = Some(sym);
+                        } else if at_start && prefix_symbol.is_none() {
+                            out.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
                             at_start = false;
                             continue;
                         }
@@ -697,6 +735,9 @@ impl<'t> Doc<'t> {
             kind,
             "binary_expression" | "binary_operator" | "binary" | "additive_expression"
         ) {
+            if let Some(val) = self.eval_url_expr(node, &self.url_defs) {
+                return (Some(val), None);
+            }
             let mut parts = Vec::new();
             let mut stack = vec![node];
             while let Some(cur) = stack.pop() {
@@ -713,34 +754,458 @@ impl<'t> Doc<'t> {
                     parts.push(cur);
                 }
             }
-            if let Some((&first, rest)) = parts.split_first()
-                && self.literal(first).is_none()
-                && let Some(sym) = self.constant_name(first)
-            {
-                let mut joined = String::new();
-                let mut known = false;
-                for &part in rest {
-                    match self.literal(part) {
-                        Some(s) => {
-                            known = true;
-                            joined.push_str(&s);
+            if let Some((&first, rest)) = parts.split_first() {
+                let first_sym = self.constant_name(first);
+                let first_shadowed = first_sym
+                    .as_deref()
+                    .is_some_and(|s| self.is_locally_shadowed(node, s.split('.').next().unwrap_or(s)));
+                let first_val = if first_shadowed {
+                    None
+                } else {
+                    first_sym
+                        .as_deref()
+                        .and_then(|s| self.url_defs.get(s).cloned())
+                        .or_else(|| self.literal(first))
+                };
+                if first_val.is_none() {
+                    let mut joined = String::new();
+                    let mut known = false;
+                    for &part in rest {
+                        match self.literal(part) {
+                            Some(s) => {
+                                known = true;
+                                joined.push_str(&s);
+                            }
+                            None => joined.push_str("${expr}"),
                         }
-                        None => joined.push_str("${expr}"),
                     }
-                }
-                if known {
-                    return (Some(joined), Some(sym));
+                    if known {
+                        if !first_shadowed && let Some(sym) = first_sym {
+                            return (Some(joined), Some(sym));
+                        }
+                        if joined.starts_with('/') {
+                            return (
+                                Some(format!(
+                                    "{}{joined}",
+                                    pano_contracts::escape::UNRESOLVED_PREFIX
+                                )),
+                                None,
+                            );
+                        }
+                    }
                 }
             }
             return (self.literal(node), None);
         }
+        if let Some(sym) = self.constant_name(node) {
+            let head = sym.split('.').next().unwrap_or(&sym);
+            if self.is_locally_shadowed(node, head) {
+                return (None, None);
+            }
+            if let Some(val) = self.url_defs.get(&sym).cloned().or_else(|| self.literal(node)) {
+                return (Some(val), None);
+            }
+            return (Some(String::new()), Some(sym));
+        }
+        if let Some(val) = self.eval_url_expr(node, &self.url_defs) {
+            return (Some(val), None);
+        }
         if let Some(lit) = self.literal(node) {
             return (Some(lit), None);
         }
-        if let Some(sym) = self.constant_name(node) {
-            return (Some(String::new()), Some(sym));
-        }
         (None, None)
+    }
+
+    /// True if `name` is bound by an enclosing function parameter, catch/for binding, or local
+    /// variable inside an enclosing function scope (shadowing any top-level or imported constant).
+    fn is_locally_shadowed(&self, node: Node<'t>, name: &str) -> bool {
+        let mut cur = node.parent();
+        let mut inside_fn = false;
+        let mut blocks = Vec::new();
+        while let Some(p) = cur {
+            let k = p.kind();
+            if matches!(
+                k,
+                "function_declaration"
+                    | "function_expression"
+                    | "function"
+                    | "arrow_function"
+                    | "generator_function"
+                    | "generator_function_declaration"
+                    | "method_definition"
+            ) {
+                inside_fn = true;
+                if let Some(params) = p
+                    .child_by_field_name("parameters")
+                    .or_else(|| p.child_by_field_name("parameter"))
+                    && self.pattern_binds_name(params, name)
+                {
+                    return true;
+                }
+            } else if k == "catch_clause" {
+                if let Some(param) = p.child_by_field_name("parameter")
+                    && self.pattern_binds_name(param, name)
+                {
+                    return true;
+                }
+            } else if k == "statement_block" {
+                blocks.push(p);
+            }
+            cur = p.parent();
+        }
+        if !inside_fn {
+            return false;
+        }
+        for block in blocks {
+            let mut walk = block.walk();
+            for stmt in block.named_children(&mut walk) {
+                if matches!(stmt.kind(), "lexical_declaration" | "variable_declaration") {
+                    let is_const = self.text(stmt).trim_start().starts_with("const");
+                    let mut sw = stmt.walk();
+                    for decl in stmt.named_children(&mut sw) {
+                        if decl.kind() == "variable_declarator"
+                            && let Some(lhs) = decl.child_by_field_name("name")
+                            && self.pattern_binds_name(lhs, name)
+                        {
+                            // A local `const BASE = '/api/v1'` with a literal string is fine;
+                            // any `let`/`var` or non-literal `const` shadows module constants.
+                            let has_static_lit = is_const
+                                && decl
+                                    .child_by_field_name("value")
+                                    .and_then(|v| self.plain_string(v))
+                                    .is_some();
+                            if !has_static_lit {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn pattern_binds_name(&self, node: Node<'t>, name: &str) -> bool {
+        match node.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => self.text(node) == name,
+            "required_parameter" | "optional_parameter" | "rest_pattern" => node
+                .child_by_field_name("pattern")
+                .or_else(|| node.named_child(0))
+                .is_some_and(|c| self.pattern_binds_name(c, name)),
+            "assignment_pattern" => node
+                .child_by_field_name("left")
+                .is_some_and(|c| self.pattern_binds_name(c, name)),
+            "pair_pattern" => node
+                .child_by_field_name("value")
+                .is_some_and(|c| self.pattern_binds_name(c, name)),
+            "formal_parameters" | "object_pattern" | "array_pattern" => {
+                let mut w = node.walk();
+                node.named_children(&mut w)
+                    .any(|c| self.pattern_binds_name(c, name))
+            }
+            _ => false,
+        }
+    }
+
+    /// Collect Express router/app variable names and HTTP client instance variables in JS/TS.
+    fn collect_express_routers(&mut self, language: &str) {
+        if !matches!(language, "typescript" | "tsx" | "javascript" | "jsx") {
+            return;
+        }
+        let has_express_hint =
+            self.source.contains("express") || self.source.contains("Router");
+        if !has_express_hint {
+            return;
+        }
+        let mut stack = vec![self.root];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "variable_declarator" => {
+                    if let (Some(lhs), Some(val)) = (
+                        node.child_by_field_name("name"),
+                        node.child_by_field_name("value"),
+                    ) && lhs.kind() == "identifier"
+                    {
+                        let var_name = self.text(lhs).trim();
+                        let val = unwrap_expression(val);
+                        if val.kind() == "call_expression"
+                            && let Some(func) = val.child_by_field_name("function")
+                        {
+                            let ftext = self.text(func).trim();
+                            if ftext == "express"
+                                || ftext == "Router"
+                                || ftext == "PromiseRouter"
+                                || ftext.ends_with(".Router")
+                            {
+                                self.express_routers.insert(var_name.to_owned());
+                            } else if let Some((obj, prop)) = ftext.rsplit_once('.')
+                                && matches!(prop, "create" | "extend")
+                                && is_client_library(obj.trim())
+                            {
+                                self.http_client_vars.insert(var_name.to_owned());
+                            }
+                        }
+                    }
+                    if let (Some(lhs), Some(ty)) = (
+                        node.child_by_field_name("name"),
+                        node.child_by_field_name("type"),
+                    ) && lhs.kind() == "identifier"
+                        && is_express_type_annotation(self.text(ty))
+                    {
+                        self.express_routers.insert(self.text(lhs).trim().to_owned());
+                    }
+                }
+                "required_parameter" | "optional_parameter" => {
+                    if let (Some(pat), Some(ty)) = (
+                        node.child_by_field_name("pattern"),
+                        node.child_by_field_name("type"),
+                    ) && pat.kind() == "identifier"
+                        && is_express_type_annotation(self.text(ty))
+                    {
+                        self.express_routers.insert(self.text(pat).trim().to_owned());
+                    }
+                }
+                "call_expression" => {
+                    if let Some(func) = node.child_by_field_name("function")
+                        && func.kind() == "member_expression"
+                        && func
+                            .child_by_field_name("property")
+                            .is_some_and(|p| self.text(p) == "use")
+                    {
+                        if let Some(obj) = func.child_by_field_name("object") {
+                            let head = self.text(obj).trim().split('.').next().unwrap_or("");
+                            if is_plain_name(head) && !is_client_library(head) {
+                                self.express_routers.insert(head.to_owned());
+                            }
+                        }
+                        if let Some(args) = node.child_by_field_name("arguments") {
+                            let mut aw = args.walk();
+                            for arg in args.named_children(&mut aw) {
+                                if arg.kind() == "identifier" {
+                                    let t = self.text(arg).trim();
+                                    if is_plain_name(t) && !is_client_library(t) {
+                                        self.express_routers.insert(t.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                stack.push(c);
+            }
+        }
+    }
+
+    /// Evaluate a static URL expression against `known` top-level constants.
+    ///
+    /// Handles string literals, `http(s)://host/path` (without credentials), composed templates
+    /// (`${ROOT}/v1`), `+` concatenation (`ROOT + '/v1'`), object members (`URLS.base`), and
+    /// fallback defaults (`process.env.X || '/api/v1'`, `process.env.X ?? '/api/v1'`).
+    fn eval_url_expr(&self, node: Node<'t>, known: &BTreeMap<String, String>) -> Option<String> {
+        let node = unwrap_expression(node);
+        if node.kind() == "expression_list" && node.named_child_count() == 1 {
+            return self.eval_url_expr(node.named_child(0)?, known);
+        }
+        if let Some(s) = self.plain_string(node) {
+            return normalize_static_url_value(&s);
+        }
+        if let Some(sym) = self.constant_name(node) {
+            return known.get(&sym).cloned();
+        }
+        if node.kind() == "template_string" {
+            let mut joined = String::new();
+            let mut walk = node.walk();
+            for child in node.named_children(&mut walk) {
+                match child.kind() {
+                    "string_fragment" => joined.push_str(self.text(child)),
+                    "template_substitution" => {
+                        let inner = child.named_child(0)?;
+                        let resolved = self.eval_url_expr(inner, known)?;
+                        joined.push_str(&resolved);
+                    }
+                    _ => return None,
+                }
+            }
+            return normalize_static_url_value(&joined);
+        }
+        if matches!(
+            node.kind(),
+            "binary_expression" | "binary_operator" | "binary" | "additive_expression"
+        ) {
+            let left = node.child_by_field_name("left").or_else(|| node.named_child(0))?;
+            let right = node.child_by_field_name("right").or_else(|| node.named_child(1))?;
+            let op = node
+                .child_by_field_name("operator")
+                .map(|o| self.text(o).trim())
+                .unwrap_or("");
+            if matches!(op, "||" | "??" | "or") {
+                return self
+                    .eval_url_expr(left, known)
+                    .or_else(|| self.eval_url_expr(right, known));
+            }
+            if op == "+" || op.is_empty() {
+                let l = self.eval_url_expr(left, known)?;
+                let r = self.eval_url_expr(right, known)?;
+                let combined = format!("{}{}", l.trim_end_matches('/'), r);
+                return normalize_static_url_value(&combined);
+            }
+        }
+        None
+    }
+
+    /// Collect static URL base definitions (`url_defs`) from top-level immutable bindings.
+    fn collect_url_defs(&mut self, language: &str) {
+        if !matches!(
+            language,
+            "python" | "typescript" | "tsx" | "javascript" | "jsx" | "go" | "rust"
+        ) {
+            return;
+        }
+        let mut mutable: HashSet<String> = HashSet::new();
+        let mut entries: Vec<(Option<String>, Node<'t>)> = Vec::new();
+        let mut pending = vec![(self.root, true)];
+        while let Some((parent, always)) = pending.pop() {
+            let mut walk = parent.walk();
+            for node in parent.named_children(&mut walk) {
+                match node.kind() {
+                    "export_statement" => {
+                        if let Some(decl) = node.child_by_field_name("declaration") {
+                            pending.push((decl, always));
+                        } else if let Some(val) = node.child_by_field_name("value") {
+                            if always {
+                                entries.push((Some("default".to_owned()), val));
+                            }
+                        } else {
+                            // `export default expr;` may carry the value as a named child.
+                            let text = self.text(node).trim_start();
+                            if always && text.starts_with("export default ") {
+                                let mut ew = node.walk();
+                                if let Some(val) = node
+                                    .named_children(&mut ew)
+                                    .find(|c| c.kind() != "decorator")
+                                {
+                                    entries.push((Some("default".to_owned()), val));
+                                }
+                            } else {
+                                pending.push((node, always));
+                            }
+                        }
+                    }
+                    "expression_statement" | "lexical_declaration" | "variable_declaration"
+                    | "const_declaration" => {
+                        pending.push((node, always));
+                    }
+                    "if_statement" | "else_clause" | "elif_clause" | "try_statement"
+                    | "except_clause" | "catch_clause" | "finally_clause" | "with_statement"
+                    | "block" | "statement_block" => {
+                        pending.push((node, false));
+                    }
+                    "variable_declarator" => {
+                        let is_const = self.text(parent).trim_start().starts_with("const");
+                        if let Some(lhs) = node.child_by_field_name("name") {
+                            let name = self.text(lhs).trim();
+                            if is_plain_name(name) && !name.contains('.') {
+                                if !always || !is_const {
+                                    mutable.insert(name.to_owned());
+                                } else if let Some(val) = node.child_by_field_name("value") {
+                                    entries.push((Some(name.to_owned()), val));
+                                }
+                            }
+                        }
+                    }
+                    "assignment" | "const_spec" | "const_item" => {
+                        let (lfield, rfield) = if node.kind() == "assignment" {
+                            ("left", "right")
+                        } else {
+                            ("name", "value")
+                        };
+                        if let Some(lhs) = node.child_by_field_name(lfield) {
+                            let name = self.text(lhs).trim();
+                            if is_plain_name(name) && !name.contains('.') {
+                                if !always {
+                                    mutable.insert(name.to_owned());
+                                } else if let Some(val) = node.child_by_field_name(rfield) {
+                                    entries.push((Some(name.to_owned()), val));
+                                }
+                            }
+                        }
+                    }
+                    "assignment_expression"
+                    | "augmented_assignment"
+                    | "augmented_assignment_expression" => {
+                        if let Some(lhs) = node.child_by_field_name("left") {
+                            let head = self.text(lhs).trim().split('.').next().unwrap_or("");
+                            if is_plain_name(head) {
+                                mutable.insert(head.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Any top-level name assigned more than once is ambiguous.
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (name, _) in &entries {
+            if let Some(n) = name {
+                *counts.entry(n.clone()).or_insert(0) += 1;
+            }
+        }
+        for (n, c) in counts {
+            if c > 1 {
+                mutable.insert(n);
+            }
+        }
+        let mut known: BTreeMap<String, String> = BTreeMap::new();
+        for _ in 0..3 {
+            let before = known.len();
+            for (name_opt, val_node) in &entries {
+                let Some(name) = name_opt.as_deref() else {
+                    continue;
+                };
+                if mutable.contains(name) {
+                    continue;
+                }
+                let unwrapped = unwrap_expression(*val_node);
+                if unwrapped.kind() == "object" {
+                    let mut ow = unwrapped.walk();
+                    for pair in unwrapped.named_children(&mut ow) {
+                        if pair.kind() == "pair"
+                            && let (Some(k), Some(v)) = (
+                                pair.child_by_field_name("key"),
+                                pair.child_by_field_name("value"),
+                            )
+                        {
+                            let key = unquote(self.text(k).trim()).unwrap_or(self.text(k).trim());
+                            if is_plain_name(key)
+                                && !key.contains('.')
+                                && let Some(resolved) = self.eval_url_expr(v, &known)
+                                && resolved.starts_with('/')
+                            {
+                                known.insert(format!("{name}.{key}"), resolved);
+                            }
+                        }
+                    }
+                } else if let Some(resolved) = self.eval_url_expr(unwrapped, &known)
+                    && resolved.starts_with('/')
+                {
+                    known.insert(name.to_owned(), resolved);
+                }
+            }
+            if known.len() == before {
+                break;
+            }
+        }
+        for m in &mutable {
+            known.remove(m);
+            let prefix = format!("{m}.");
+            known.retain(|k, _| !k.starts_with(&prefix));
+        }
+        self.url_defs = known;
     }
 
     /// A scope whose prefix is not a constant is dropped: its routes keep the path they state.
@@ -1084,7 +1549,23 @@ impl<'t> Doc<'t> {
             handler = m.first("route.path").and_then(|n| self.literal(n));
         }
         let (owner, owner_scope) = match m.first("route.owner") {
-            Some(node) => self.owner(node),
+            Some(node) => {
+                if rule.pack_id == "express" {
+                    let raw = self.text(node).trim();
+                    let head = raw.split(['.', '(']).next().unwrap_or(raw).trim();
+                    if is_client_library(head) || self.http_client_vars.contains(head) {
+                        return;
+                    }
+                    let known_router = raw.starts_with("express(")
+                        || raw.starts_with("Router(")
+                        || self.express_routers.contains(head)
+                        || is_express_router_name(raw);
+                    if !known_router {
+                        return;
+                    }
+                }
+                self.owner(node)
+            }
             None => (None, None),
         };
         // (verb, path, handler) of every route this match declares.
@@ -1251,23 +1732,31 @@ impl<'t> Doc<'t> {
         };
         let (prefix, prefix_symbol) = match m.first("mount.prefix") {
             // A prefix that is not a constant is unknown, not empty: mounting without it would
-            // state a wrong path. A client base URL may be an imported constant (`API_BASE`);
-            // otherwise its paths still hold.
-            Some(node) => match self.literal(node) {
+            // state a wrong path. A client base URL may be a static expression or an imported
+            // constant (`API_BASE`); an unresolvable explicit `baseURL` keeps `UNRESOLVED_PREFIX`.
+            Some(node) => match self
+                .eval_url_expr(node, &self.url_defs)
+                .or_else(|| self.literal(node))
+            {
                 Some(p) => (p, None),
                 // Another file may define the constant; `RouterMountPack` sees all files.
                 None => match self.constant_name(node) {
-                    Some(name) => (String::new(), Some(name)),
-                    None if rule.spec.emit == TsQueryEmitKind::Mount
+                    Some(name)
+                        if !self
+                            .is_locally_shadowed(node, name.split('.').next().unwrap_or(&name)) =>
+                    {
+                        (String::new(), Some(name))
+                    }
+                    _ if rule.spec.emit == TsQueryEmitKind::Mount
                         && rule.pack_id == "http-clients" =>
                     {
-                        (String::new(), None)
+                        (pano_contracts::escape::UNRESOLVED_PREFIX.to_owned(), None)
                     }
                     None if self.text(node).trim() == "None" => (String::new(), None),
                     None if pano_contracts::escape::keeps_unresolved_prefix(&rule.pack_id) => {
                         (pano_contracts::escape::UNRESOLVED_PREFIX.to_owned(), None)
                     }
-                    None => return,
+                    _ => return,
                 },
             },
             None => (String::new(), None),
@@ -1867,6 +2356,40 @@ fn is_client_library(name: &str) -> bool {
 /// A path, an absolute URL, or a template that starts with a base URL variable.
 fn is_http_target(url: &str) -> bool {
     pano_contracts::is_plausible_http_route_path(url)
+}
+
+fn normalize_static_url_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_NAME_LEN
+        || trimmed.contains(['\n', '\r', ' ', '\t'])
+    {
+        return None;
+    }
+    if let Some(scheme_idx) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_idx];
+        if !matches!(scheme, "http" | "https") || trimmed.contains('@') {
+            return None;
+        }
+        let after = &trimmed[scheme_idx + 3..];
+        let path = after.find('/').map_or("", |i| &after[i..]);
+        return (!path.is_empty()).then(|| path.to_owned());
+    }
+    trimmed.starts_with('/').then(|| trimmed.to_owned())
+}
+
+fn is_express_type_annotation(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| matches!(tok, "Router" | "Express" | "Application" | "IRouter"))
+}
+
+fn is_express_router_name(raw: &str) -> bool {
+    let tail = raw.rsplit('.').next().unwrap_or(raw).trim();
+    matches!(tail, "app" | "router" | "routes" | "server" | "api")
+        || tail.ends_with("App")
+        || tail.ends_with("Router")
+        || tail.ends_with("Routes")
+        || tail.ends_with("Route")
 }
 
 fn is_plain_name(s: &str) -> bool {

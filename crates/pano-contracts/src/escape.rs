@@ -259,7 +259,7 @@ impl<'a> MountGraph<'a> {
             };
             let path = match self.constant(fi, &symbol, 0) {
                 Some(path) => path,
-                None if m.pack_id == HTTP_CLIENT_PACK_ID => String::new(),
+                None if m.pack_id == HTTP_CLIENT_PACK_ID => UNRESOLVED_PREFIX.to_owned(),
                 None if keeps_unresolved_prefix(&m.pack_id) => UNRESOLVED_PREFIX.to_owned(),
                 None => return false,
             };
@@ -351,26 +351,69 @@ impl<'a> MountGraph<'a> {
     }
 
     /// Path held by the constant that file `fi` calls `name`: its own, or one it imports by name
-    /// (`from config import API_PREFIX`) or through a module (`config.API_PREFIX`).
+    /// (`from config import API_PREFIX`), default export, object member (`URLS.base`), namespace
+    /// (`config.API_PREFIX`), or wildcard re-export (`export * from './sub'`).
     fn constant(&self, fi: usize, name: &str, hops: usize) -> Option<String> {
-        if let Some(value) = self.files[fi].string_constants.get(name) {
+        if let Some(value) = self.files[fi]
+            .string_constants
+            .get(name)
+            .or_else(|| self.files[fi].url_defs.get(name))
+        {
             return Some(value.clone());
         }
         if hops >= MAX_MOUNT_DEPTH {
             return None;
         }
         let head = head_of(name);
-        let binding = self.binding(fi, head)?;
-        if name.len() == head.len() {
-            let module = self.module_file(fi, &binding.module)?;
-            return self.constant(module, binding.exported.as_deref()?, hops + 1);
+        if let Some(binding) = self.binding(fi, head) {
+            if name.len() == head.len() {
+                if let Some(module) = self.module_file(fi, &binding.module) {
+                    let target = binding.exported.as_deref().unwrap_or("default");
+                    if let Some(val) = self.constant(module, target, hops + 1) {
+                        return Some(val);
+                    }
+                }
+            } else {
+                let tail = &name[head.len() + 1..];
+                if let Some(module) = self.module_file(fi, &binding.module) {
+                    if let Some(exported) = &binding.exported
+                        && let Some(val) =
+                            self.constant(module, &format!("{exported}.{tail}"), hops + 1)
+                    {
+                        return Some(val);
+                    }
+                    if binding.exported.is_none() {
+                        if let Some(val) = self.constant(module, tail, hops + 1) {
+                            return Some(val);
+                        }
+                        if let Some(val) =
+                            self.constant(module, &format!("default.{tail}"), hops + 1)
+                        {
+                            return Some(val);
+                        }
+                    }
+                }
+                let sub_mod = match &binding.exported {
+                    Some(sub) => join_module(&binding.module, sub),
+                    None => binding.module,
+                };
+                if let Some(module) = self.module_file(fi, &sub_mod)
+                    && let Some(val) = self.constant(module, tail, hops + 1)
+                {
+                    return Some(val);
+                }
+            }
         }
-        let module = match &binding.exported {
-            Some(module) => join_module(&binding.module, module),
-            None => binding.module,
-        };
-        let module = self.module_file(fi, &module)?;
-        self.constant(module, &name[head.len() + 1..], hops + 1)
+        // Chase wildcard re-exports (`export * from './sub'`).
+        for b in &self.files[fi].import_bindings {
+            if b.local == "*"
+                && let Some(module) = self.module_file(fi, &b.module)
+                && let Some(val) = self.constant(module, name, hops + 1)
+            {
+                return Some(val);
+            }
+        }
+        None
     }
 
     fn module_file(&self, fi: usize, module: &str) -> Option<usize> {
@@ -703,6 +746,11 @@ impl RoutingProfile {
                 out.add_name(file, sym);
             }
         }
+        for b in &file.import_bindings {
+            if b.local == "*" {
+                out.add_module(file, &b.module);
+            }
+        }
         out.clients = stated.iter().filter(|m| m.pack_id == HTTP_CLIENT_PACK_ID).cloned().collect();
         if mounts_others {
             out.mounts = stated;
@@ -910,14 +958,11 @@ impl CustomFrameworkPack for RouterMountPack {
                 let resolved_url = match &call.prefix_symbol {
                     Some(sym) => match graph.constant(fi, sym, 0) {
                         Some(prefix) => join_prefix(&prefix, &call.url),
-                        // If an imported constant could not be resolved to a path, never drop a
-                        // known prefix and link to an unprefixed route; allow only non-imported
-                        // origin parameters with a concrete route path (e.g. `${origin}/api/x`).
-                        None if !call.url.is_empty()
-                            && crate::matcher::is_plausible_http_route_path(&call.url)
-                            && binding_of(file, head_of(sym)).is_none() =>
-                        {
-                            call.url.clone()
+                        // Never strip an unresolved prefix to match a bare unprefixed route, and
+                        // never drop a client call with a concrete path suffix: mark it with
+                        // `UNRESOLVED_PREFIX` so `simulate change_route` can warn/break safely.
+                        None if !call.url.is_empty() && call.url.starts_with('/') => {
+                            join_prefix(UNRESOLVED_PREFIX, &call.url)
                         }
                         None => continue,
                     },

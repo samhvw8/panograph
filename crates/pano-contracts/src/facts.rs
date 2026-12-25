@@ -442,6 +442,10 @@ pub struct FileFacts {
     /// in another file can name its prefix. No other string is kept here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub string_constants: BTreeMap<String, String>,
+    /// Resolved static URL base definitions for HTTP client composition (`const V1 = `${ROOT}/v1``,
+    /// `URLS.base`, `process.env.X || '/api/v1'`, `export default '/api/v1'`, and `http(s)://host/path`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub url_defs: BTreeMap<String, String>,
 }
 
 /// One use of a variable that the function around it does not declare.
@@ -572,6 +576,7 @@ impl Default for FileFacts {
             call_hints: Vec::new(),
             value_reads: Vec::new(),
             string_constants: BTreeMap::new(),
+            url_defs: BTreeMap::new(),
         }
     }
 }

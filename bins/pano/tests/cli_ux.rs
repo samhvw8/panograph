@@ -1843,3 +1843,173 @@ fn check_impl_subtypes_missing_and_no_sync_json_freshness() {
     let j = repo.json(&["find", "--no-sync", "alpha"]);
     assert_eq!(j["freshness"]["mode"], "not_synced", "{j}");
 }
+
+#[test]
+fn registered_at_survives_constant_edit_and_peer_file_delete() {
+    let repo = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function getItemV1(req: any, res: any) { res.json({}); }\napp.get('/api/v1/items/:id', getItemV1);\n",
+        ),
+        ("web/config.ts", "export const API_BASE = '/api/v1';\n"),
+        (
+            "web/aaa.ts",
+            "import { API_BASE } from './config';\nexport async function aaa(id: string) { return fetch(`${API_BASE}/items/${id}`); }\n",
+        ),
+        (
+            "web/bbb.ts",
+            "export async function bbb(id: string) { return fetch(`/api/v1/items/${id}`); }\n",
+        ),
+    ]);
+
+    // Edit config.ts -> aaa.ts moves to /api/v3, bbb.ts still calls /api/v1.
+    fs::write(repo.root().join("web/config.ts"), "export const API_BASE = '/api/v3';\n").unwrap();
+    assert!(repo.pano(&["sync"]).status.success());
+    let after_edit = repo.json(&["find", "bbb", "--no-sync"]);
+    assert!(
+        after_edit.to_string().contains("\"registered_at\":\"web/bbb.ts\""),
+        "after constant edit + sync, registered_at leaked peer file: {after_edit}"
+    );
+
+    // Delete aaa.ts -> bbb.ts must still keep its own registered_at!
+    fs::remove_file(repo.root().join("web/aaa.ts")).unwrap();
+    assert!(repo.pano(&["sync"]).status.success());
+    let after_del = repo.json(&["find", "bbb", "--no-sync"]);
+    assert!(
+        after_del.to_string().contains("\"registered_at\":\"web/bbb.ts\""),
+        "after aaa.ts delete + sync, registered_at disappeared: {after_del}"
+    );
+}
+
+#[test]
+fn express_routers_work_under_arbitrary_variable_names() {
+    for var_name in ["r", "users", "billing", "v1"] {
+        let server = format!(
+            "const express = require('express');\nfunction getItem(req, res) {{ res.json({{}}); }}\nconst app = express();\nconst {var_name} = express.Router();\n{var_name}.get('/items/:id', getItem);\napp.use('/api/v1', {var_name});\n"
+        );
+        let repo = repo_of(&[
+            ("s.js", &server),
+            ("w.ts", "export async function c(id: string) { return fetch(`/api/v1/items/${id}`); }\n"),
+        ]);
+        let contracts = repo.ok(&["check", "--contracts"]);
+        assert!(
+            contracts.contains("[Matched] http http::GET::/api/v1/items/{param}"),
+            "var `{var_name}` failed to match contract:\n{contracts}"
+        );
+        let sim = repo.ok(&["simulate", "getItem", "--sim", "change_route", "--to", "/x/:id"]);
+        assert!(
+            sim.contains("breaking=true") && sim.contains("c (w.ts:1)"),
+            "var `{var_name}` failed simulate change_route:\n{sim}"
+        );
+    }
+}
+
+#[test]
+fn client_url_bases_composed_default_reexport_and_unresolved_safety() {
+    let repo = repo_of(&[
+        (
+            "s.js",
+            "const express = require('express');\nconst app = express();\nfunction bare(req, res) { res.json({}); }\nfunction v1(req, res) { res.json({}); }\napp.get('/items/:id', bare);\napp.get('/api/v1/items/:id', v1);\n",
+        ),
+        (
+            "cfg.ts",
+            "const ROOT = '/api';\nexport const V1 = `${ROOT}/v1`;\nexport const PLUS = ROOT + '/v1';\nexport const URLS = { base: '/api/v1' };\nexport const FALLBACK = process.env.API_URL || '/api/v1';\nexport const FULL = 'http://api.example.com/api/v1';\nexport let MUTABLE = '/api/v1';\nexport default '/api/v1';\n",
+        ),
+        ("reexp.ts", "export * from './cfg';\n"),
+        (
+            "c_static.ts",
+            "import defBase, { V1, PLUS, URLS, FALLBACK, FULL } from './cfg';\nimport { V1 as ALIAS_V1 } from './reexp';\nexport const cTpl = (id: string) => fetch(`${V1}/items/${id}`);\nexport const cPlus = (id: string) => fetch(`${PLUS}/items/${id}`);\nexport const cObj = (id: string) => fetch(`${URLS.base}/items/${id}`);\nexport const cFb = (id: string) => fetch(`${FALLBACK}/items/${id}`);\nexport const cFull = (id: string) => fetch(`${FULL}/items/${id}`);\nexport const cDef = (id: string) => fetch(`${defBase}/items/${id}`);\nexport const cReexp = (id: string) => fetch(`${ALIAS_V1}/items/${id}`);\n",
+        ),
+        (
+            "c_dyn.ts",
+            "import { MUTABLE, V1 } from './cfg';\nexport const cMut = (id: string) => fetch(`${MUTABLE}/items/${id}`);\nexport const cParam = (base: string, id: string) => fetch(`${base}/items/${id}`);\nexport const cShadow = (V1: string, id: string) => fetch(`${V1}/items/${id}`);\n",
+        ),
+    ]);
+
+    // None of the prefixed or dynamic clients may link to bare `/items/:id`.
+    let blast_bare = repo.ok(&["blast", "bare"]);
+    for fn_name in ["cTpl", "cPlus", "cObj", "cFb", "cFull", "cDef", "cReexp", "cMut", "cParam", "cShadow"] {
+        assert!(
+            !blast_bare.contains(fn_name),
+            "{fn_name} falsely linked to bare /items/:id:\n{blast_bare}"
+        );
+    }
+
+    // All 7 static base forms must link to `v1` (`/api/v1/items/:id`).
+    let blast_v1 = repo.ok(&["blast", "v1"]);
+    for fn_name in ["cTpl", "cPlus", "cObj", "cFb", "cFull", "cDef", "cReexp"] {
+        assert!(
+            blast_v1.contains(fn_name),
+            "static client {fn_name} missing on v1:\n{blast_v1}"
+        );
+    }
+
+    // A repo with ONLY unresolved/mutable base clients must still break on `change_route` (P1-2).
+    let dyn_only = repo_of(&[
+        (
+            "s.js",
+            "const express = require('express');\nconst app = express();\nfunction v1(req, res) { res.json({}); }\napp.get('/api/v1/items/:id', v1);\n",
+        ),
+        ("cfg.ts", "export let MUTABLE = '/api/v1';\n"),
+        (
+            "c.ts",
+            "import { MUTABLE } from './cfg';\nexport const cMut = (id: string) => fetch(`${MUTABLE}/items/${id}`);\n",
+        ),
+    ]);
+    let sim = dyn_only.ok(&["simulate", "v1", "--sim", "change_route", "--to", "/api/v2/items/:id"]);
+    assert!(
+        sim.contains("breaking=true") && sim.contains("cMut"),
+        "unresolved base URL client did not break change_route:\n{sim}"
+    );
+}
+
+#[test]
+fn status_json_reports_not_synced_when_stale_and_worktree_flow_keeps_route_label() {
+    let repo = repo_of(&[
+        ("a.py", "def one():\n    return 1\n"),
+        (
+            "api/server.js",
+            "const app = require('express')();\nfunction getA(req, res) { res.json({}); }\napp.get('/api/a/:id', getA);\n",
+        ),
+        ("web/c.ts", "export const callA = (id: string) => fetch(`/api/a/${id}`);\n"),
+    ]);
+    // Immediately after index: status --json must say "fresh".
+    let fresh = repo.json(&["status"]);
+    assert_eq!(fresh["freshness"]["mode"], "fresh", "{fresh}");
+
+    // Modify a.py and add b.py without syncing: status --json & check --status --json must say "not_synced".
+    fs::write(repo.root().join("a.py"), "def zero():\n    return 0\n\ndef one():\n    return 1\n").unwrap();
+    fs::write(repo.root().join("b.py"), "x = 1\n").unwrap();
+    let stale_status = repo.json(&["status"]);
+    assert_eq!(stale_status["freshness"]["mode"], "not_synced", "{stale_status}");
+    let stale_check = repo.json(&["check", "--status"]);
+    assert_eq!(stale_check["freshness"]["mode"], "not_synced", "{stale_check}");
+
+    // After sync: status --json is "fresh" again.
+    assert!(repo.pano(&["sync"]).status.success());
+    let synced = repo.json(&["status"]);
+    assert_eq!(synced["freshness"]["mode"], "fresh", "{synced}");
+
+    // Worktree FLOW keeps `cross-tier HTTP GET /api/a/{p1}` route label (P2-2).
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    git(&repo.root(), &["init", "-q", "-b", "main"]);
+    fs::write(repo.root().join(".gitignore"), ".panograph/\n").unwrap();
+    git(&repo.root(), &["add", "-A"]);
+    git(&repo.root(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    assert!(repo.pano(&["index"]).status.success());
+    let linked = repo.dir.path().join("wt-flow");
+    git(&repo.root(), &["worktree", "add", "-q", "-b", "wt-flow", linked.to_str().unwrap()]);
+    fs::write(
+        linked.join("web/c.ts"),
+        "export const callA = (id: string) => fetch(`/api/a/${id}`); // edited\n",
+    )
+    .unwrap();
+    let wt_find = repo.ok(&["-C", linked.to_str().unwrap(), "find", "callA"]);
+    assert!(
+        wt_find.contains("cross-tier HTTP GET /api/a/{p1}"),
+        "worktree FLOW lost route label:\n{wt_find}"
+    );
+}

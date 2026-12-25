@@ -42,7 +42,8 @@ pub use passes::{
 pub use pipeline::{
     IndexOptions, IndexReport, MAX_DELTA_BYTES, MAX_INCREMENTAL_DIRTY_FILES, OverlayReport,
     PortableBundleSummary, SymbolTexts, SyncMode, SyncOptions, SyncReport, deterministic_file_id,
-    index_project, open_stacked_graph, symbol_texts, sync_project, sync_worktree_overlay,
+    has_unsynced_changes, index_project, open_stacked_graph, symbol_texts, sync_project,
+    sync_worktree_overlay,
 };
 pub use slicer::{
     DEFAULT_SLICE_BUDGET, MAX_SLICE_BUDGET, SliceCandidate, SliceProvenance, SliceResult,

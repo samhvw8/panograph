@@ -2045,12 +2045,30 @@ pub fn sync_worktree_overlay(
         .map(|f| (f.file_id.raw(), f.rel_path.clone()))
         .collect();
     added_files.sort_unstable();
+    let mut overlay_edge_meta: Vec<pano_storage::OverlayEdgeMeta> = Vec::new();
+    for edge in &resolution.edges {
+        if tombstoned_nids.contains(&edge.src) || tombstoned_nids.contains(&edge.dst) {
+            continue;
+        }
+        if let Some(meta) = &edge.meta {
+            overlay_edge_meta.push(pano_storage::OverlayEdgeMeta {
+                src: edge.src,
+                dst: edge.dst,
+                kind: edge.kind as u8,
+                callsite_line: edge.callsite_line,
+                metadata_json: meta.metadata_json.clone(),
+                synth_by: meta.synth_by.clone(),
+                registered_at: meta.registered_at,
+            });
+        }
+    }
     let overlay_meta = OverlayMeta {
         base_epoch: main_manifest.epoch,
         overlay_seq: next_seq,
         tombstoned_file_ids: tombstoned_fids_sorted,
         added_files,
         contracts: resolution.contracts,
+        edge_meta: overlay_edge_meta,
     };
     overlay_meta.write_atomic(&meta_path)?;
 
@@ -2091,6 +2109,195 @@ pub fn sync_worktree_overlay(
         overlay_path,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Read-only check reporting whether the working tree (main checkout or linked worktree) has
+/// unsynced file additions, modifications, deletions, or ignore-rule drift relative to the index.
+///
+/// Writes nothing and acquires no lock. Used by `pano status --json` and `pano check --status --json`
+/// so stale repositories report `FreshnessMode::NotSynced` instead of `Fresh`.
+pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool> {
+    struct TrackedRow {
+        file_id: FileId,
+        content_hash: Vec<u8>,
+        size: i64,
+        modified_at: i64,
+    }
+    let load_files = |db: &PanoDb| -> Result<HashMap<String, TrackedRow>> {
+        let mut out = HashMap::new();
+        let mut stmt = db
+            .conn()
+            .prepare_cached("SELECT file_id, path, content_hash, size, modified_at FROM files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(1)?,
+                TrackedRow {
+                    file_id: FileId(r.get::<_, u32>(0)?),
+                    content_hash: r.get::<_, Vec<u8>>(2)?,
+                    size: r.get::<_, i64>(3)?,
+                    modified_at: r.get::<_, i64>(4)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (path, info) = row?;
+            out.insert(path, info);
+        }
+        Ok(out)
+    };
+
+    let discovery = discover_repo(cwd)?;
+    let repo_root = discovery.root();
+    let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+
+    if let pano_workspace::GitCheckout::LinkedWorktree { main_root, .. } = &discovery.checkout {
+        let canonical_main = fs::canonicalize(main_root).unwrap_or_else(|_| main_root.clone());
+        let main_pano = canonical_main.join(".panograph");
+        let wt_pano = canonical_root.join(".panograph");
+        let main_manifest_path = main_pano.join(CURRENT_MANIFEST_FILE);
+        if !main_manifest_path.is_file() {
+            return Ok(true);
+        }
+        let main_manifest = CurrentManifest::read_from(&main_manifest_path)?;
+        let main_db = open_db_ro(&main_pano.join("panograph.db"), &RoOpenOptions::default())?;
+        let main_files = load_files(&main_db)?;
+
+        let ignore_stack =
+            IgnoreStack::from_effective_config(&canonical_root, discovery.common_dir(), config)?;
+        let walk = ignore_stack.walk_files()?;
+        let packages = discover_packages(&canonical_root)?;
+
+        let mut wt_seen_paths: HashSet<&str> = HashSet::with_capacity(walk.files.len());
+        let mut wt_stats: Vec<(&str, i64, i64)> = Vec::new();
+        for rel_path in walk.files.iter().map(String::as_str).filter(|p| is_supported_path(p)) {
+            wt_seen_paths.insert(rel_path);
+            let abs = canonical_root.join(rel_path);
+            let Ok(meta) = fs::metadata(&abs) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime_ns = metadata_mtime_ns(&meta);
+            let file_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            match main_files.get(rel_path) {
+                Some(info) if info.size == file_size && info.modified_at == mtime_ns => {}
+                _ => wt_stats.push((rel_path, file_size, mtime_ns)),
+            }
+        }
+        let mut deleted: Vec<u32> = main_files
+            .iter()
+            .filter(|(rel, _)| !wt_seen_paths.contains(rel.as_str()))
+            .map(|(_, info)| info.file_id.raw())
+            .collect();
+        deleted.sort_unstable();
+
+        // Clean worktree with zero diffs vs main base needs no overlay yet.
+        let overlay_path = wt_pano.join("overlay.cg");
+        let meta_path = wt_pano.join(OVERLAY_META_FILE);
+        let wt_manifest_path = wt_pano.join(WORKTREE_MANIFEST_FILE);
+        let state_path = wt_pano.join(OVERLAY_STATE_FILE);
+        if !overlay_path.is_file() {
+            if !deleted.is_empty() {
+                return Ok(true);
+            }
+            for &(rel_path, file_size, _) in &wt_stats {
+                let abs = canonical_root.join(rel_path);
+                let Ok(bytes) = fs::read(&abs) else {
+                    continue;
+                };
+                match main_files.get(rel_path) {
+                    None => return Ok(true),
+                    Some(info)
+                        if file_size != info.size
+                            || blake3::hash(&bytes).as_bytes().as_slice()
+                                != info.content_hash.as_slice() =>
+                    {
+                        return Ok(true);
+                    }
+                    Some(_) => {}
+                }
+            }
+            return Ok(false);
+        }
+
+        let state_hash = {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&serde_json::to_vec(&(
+                main_manifest.epoch,
+                main_manifest.nonce,
+                main_manifest.delta_seq,
+                &VersionEnvelope::current(),
+                &discovery.head_oid,
+                hex_encode(&ignore_stack.fingerprint_loaded_sources()),
+                framework_pack_stats(&canonical_root),
+                manifest_stats(&canonical_root, &packages),
+            ))?);
+            hasher.update(&serde_json::to_vec(&(&deleted, &wt_stats))?);
+            hasher.finalize().to_hex().to_string()
+        };
+        let fresh = if meta_path.is_file()
+            && let Ok(wt_manifest) = WorktreeManifest::read_from(&wt_manifest_path)
+            && (wt_manifest.base_epoch, wt_manifest.base_nonce)
+                == (main_manifest.epoch, main_manifest.nonce)
+            && let Some(state) = fs::read(&state_path)
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<OverlayState>(&raw).ok())
+        {
+            state.hash == state_hash && state.overlay_seq == wt_manifest.overlay_seq
+        } else {
+            false
+        };
+        return Ok(!fresh);
+    }
+
+    let pano_dir = canonical_root.join(".panograph");
+    let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);
+    if !manifest_path.is_file() {
+        return Ok(true);
+    }
+    let db = open_db_ro(&pano_dir.join("panograph.db"), &RoOpenOptions::default())?;
+    let ignore_stack =
+        IgnoreStack::from_effective_config(&canonical_root, discovery.common_dir(), config)?;
+    let new_ignore_fp_hex = hex_encode(&ignore_stack.fingerprint_loaded_sources());
+    if let Some(stored_fp) = db.get_metadata("ignore_fingerprint")?
+        && stored_fp != new_ignore_fp_hex
+    {
+        return Ok(true);
+    }
+    let walk = ignore_stack.walk_files()?;
+    let tracked_by_path = load_files(&db)?;
+
+    let mut seen_count = 0usize;
+    for rel_path in walk.files.iter().map(String::as_str).filter(|p| is_supported_path(p)) {
+        let abs = canonical_root.join(rel_path);
+        let Ok(meta) = fs::metadata(&abs) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        seen_count += 1;
+        let mtime_ns = metadata_mtime_ns(&meta);
+        let file_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+        match tracked_by_path.get(rel_path) {
+            None => return Ok(true),
+            Some(tf) => {
+                if mtime_ns == tf.modified_at && file_size == tf.size {
+                    continue;
+                }
+                if file_size != tf.size {
+                    return Ok(true);
+                }
+                if let Ok(bytes) = fs::read(&abs)
+                    && blake3::hash(&bytes).as_bytes().as_slice() != tf.content_hash.as_slice()
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(seen_count != tracked_by_path.len())
 }
 
 /// Contents of [`OVERLAY_STATE_FILE`].
