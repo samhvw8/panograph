@@ -437,6 +437,20 @@ pub(crate) const HTTP_CLIENT_PACK_ID: &str = "http-clients";
 const FLASK_PACK_ID: &str = "flask";
 const NEST_PACK_ID: &str = "nestjs";
 
+/// Packs whose router prefix is a keyword argument, so that an expression there is a prefix for
+/// sure. An expression in front of an Express router can also be a middleware.
+const KEYWORD_PREFIX_PACK_IDS: &[&str] = &["fastapi", FLASK_PACK_ID];
+
+/// Stands for a prefix that is known to exist but not what it is (`prefix=os.environ["P"]`).
+/// Dropping it would state a path that the server does not serve.
+pub const UNRESOLVED_PREFIX: &str = "/{unresolved_prefix}";
+
+/// True when a mount of this pack keeps [`UNRESOLVED_PREFIX`] for a prefix it cannot read.
+#[must_use]
+pub fn keeps_unresolved_prefix(pack_id: &str) -> bool {
+    KEYWORD_PREFIX_PACK_IDS.contains(&pack_id)
+}
+
 /// Target of a mount that applies to every router of its framework (`setGlobalPrefix`).
 pub const GLOBAL_MOUNT_TARGET: &str = "*";
 
@@ -496,6 +510,9 @@ fn stated_prefix(raw: &str) -> Option<(String, Option<String>)> {
     if text.len() < raw.len() || raw.is_empty() || raw.starts_with('/') {
         return Some((text.to_owned(), None));
     }
+    if raw == "None" {
+        return Some((String::new(), None));
+    }
     let is_name = raw.split('.').all(|part| {
         part.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
             && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
@@ -513,15 +530,18 @@ fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
     let mut out = Vec::new();
     for call in &file.calls {
         let mut push = |owner: Option<&str>, target: &str, prefix: &str| {
-            let Some((prefix, prefix_symbol)) = stated_prefix(prefix) else {
-                return;
+            let pack_id = match call.callee.as_str() {
+                "register_blueprint" | "Blueprint" => FLASK_PACK_ID,
+                "include_router" | "APIRouter" => "fastapi",
+                _ => "",
+            };
+            let (prefix, prefix_symbol) = match stated_prefix(prefix) {
+                Some(stated) => stated,
+                None if keeps_unresolved_prefix(pack_id) => (UNRESOLVED_PREFIX.to_owned(), None),
+                None => return,
             };
             out.push(RouterMount {
-                pack_id: if call.callee == "register_blueprint" {
-                    FLASK_PACK_ID.to_owned()
-                } else {
-                    String::new()
-                },
+                pack_id: pack_id.to_owned(),
                 rule_id: String::new(),
                 owner: owner.map(str::to_owned),
                 owner_scope: None,
@@ -635,8 +655,10 @@ impl CustomFrameworkPack for RouterMountPack {
                     let Some(symbol) = m.prefix_symbol.take() else {
                         return true;
                     };
-                    let Some(path) = graph.constant(fi, &symbol, 0) else {
-                        return false;
+                    let path = match graph.constant(fi, &symbol, 0) {
+                        Some(path) => path,
+                        None if keeps_unresolved_prefix(&m.pack_id) => UNRESOLVED_PREFIX.to_owned(),
+                        None => return false,
                     };
                     m.prefix = join_prefix(&m.prefix, &path);
                     true

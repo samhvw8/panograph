@@ -303,6 +303,14 @@ pub fn normalize_http_path(raw: &str) -> NormalizedHttpPath {
             }
         }
 
+        // An unknown prefix is not a parameter: it can have any number of segments.
+        let unresolved = &crate::escape::UNRESOLVED_PREFIX[1..];
+        if s[i..].starts_with(unresolved) {
+            out.push_str(unresolved);
+            i += unresolved.len();
+            continue;
+        }
+
         // 5. `{id}` / `{id:int}` (FastAPI / Axum / Spring / OpenAPI / ASP.NET)
         if b == b'{' {
             if let Some(rel_end) = s[i + 1..].find('}') {

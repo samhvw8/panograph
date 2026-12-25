@@ -1504,16 +1504,20 @@ fn flask_and_express_prefixes_can_be_imported_constants() {
 }
 
 #[test]
-fn an_unknown_mount_prefix_never_becomes_a_path() {
+fn an_unknown_mount_prefix_stays_visible_in_the_path() {
     let router = "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/orders\")\n\n@router.get(\"/\")\ndef orders():\n    return []\n";
     for prefix in ["get_prefix()", "UNKNOWN_VAR", "settings.API_PREFIX", "config[\"prefix\"]"] {
         let main = format!("from fastapi import FastAPI\nfrom api.orders import router\napp = FastAPI()\napp.include_router(router, prefix={prefix})\n");
         check(
             &["fastapi"],
             &[("api/orders.py", router), ("api/main.py", &main)],
-            &["P GET /orders orders"],
+            &["P GET /{unresolved_prefix}/orders orders"],
         );
         let own = format!("from fastapi import APIRouter\nrouter = APIRouter(prefix={prefix})\n\n@router.get(\"/orders\")\ndef orders():\n    return []\n");
-        check(&["fastapi"], &[("api/orders.py", &own)], &["P GET /orders orders"]);
+        check(
+            &["fastapi"],
+            &[("api/orders.py", &own)],
+            &["P GET /{unresolved_prefix}/orders orders"],
+        );
     }
 }
