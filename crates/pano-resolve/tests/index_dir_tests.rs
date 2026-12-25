@@ -30,19 +30,36 @@ fn committed_repo(root: &Path) {
     git(root, &["commit", "-q", "-m", "initial"]);
 }
 
+const IGNORE_FILE: &str = "*\n!.gitignore\n!config.toml\n!frameworks/\n!frameworks/**\n";
+
 #[test]
-fn the_index_directory_never_shows_in_git_status() {
+fn git_sees_the_shared_config_but_no_index_file() {
     let dir = TempDir::new().expect("tempdir");
     let (main, wt) = (dir.path().join("main"), dir.path().join("wt"));
     committed_repo(&main);
     index(&main);
-    assert_eq!(git(&main, &["status", "--porcelain"]), "");
+    let untracked = |root: &Path| git(root, &["status", "--porcelain", "--untracked-files=all"]);
+    assert_eq!(untracked(&main), "?? .panograph/.gitignore\n");
 
     // An index from before the ignore file existed gets one with its next sync.
     let ignore = main.join(".panograph/.gitignore");
     fs::remove_file(&ignore).expect("remove");
     sync_project(&main, &test_config(), &SyncOptions::default()).expect("sync");
-    assert_eq!(fs::read_to_string(&ignore).expect("read"), "*\n");
+    assert_eq!(fs::read_to_string(&ignore).expect("read"), IGNORE_FILE);
+
+    // With the ignore file committed, only what a team shares shows up.
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-q", "-m", "ignore file"]);
+    assert_eq!(untracked(&main), "");
+    write_file(&main, ".panograph/config.toml", "schema_version = 1\n");
+    let pack = "schema_version = 1\nid = \"mine\"\nname = \"Mine\"\nlanguages = [\"typescript\"]\n";
+    write_file(&main, ".panograph/frameworks/mine.toml", pack);
+    assert_eq!(
+        untracked(&main),
+        "?? .panograph/config.toml\n?? .panograph/frameworks/mine.toml\n"
+    );
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-q", "-m", "shared config"]);
 
     // The file belongs to the user once it exists.
     fs::write(&ignore, "*\n!frameworks/\n").expect("write");

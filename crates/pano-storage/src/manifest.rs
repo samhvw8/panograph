@@ -116,6 +116,23 @@ pub fn guard_write_access(
     Ok(class)
 }
 
+/// Text of `.panograph/.gitignore`. Git ignores the index files and sees the files that a team
+/// commits: the project config and its framework packs.
+const INDEX_DIR_GITIGNORE: &str =
+    "*\n!.gitignore\n!config.toml\n!frameworks/\n!frameworks/**\n";
+
+/// Create the index directory, with a `.gitignore` that keeps index files out of git.
+///
+/// A `.gitignore` that exists stays as it is: it belongs to the user.
+pub fn ensure_index_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        fs::write(&ignore, INDEX_DIR_GITIGNORE)?;
+    }
+    Ok(())
+}
+
 /// Exclusive OS `flock` single-writer guard over `.panograph/write.lock`.
 ///
 /// Kernel automatically releases the lock on process exit or `SIGKILL`.

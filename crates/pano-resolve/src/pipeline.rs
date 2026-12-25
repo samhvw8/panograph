@@ -32,8 +32,8 @@ use pano_storage::manifest::{CURRENT_MANIFEST_FILE, WORKTREE_MANIFEST_FILE};
 use pano_storage::{
     CgSnapshot, CgSnapshotBuilder, CsrEdgeInput, CurrentManifest, DeltaGraph, DeltaGraphBuilder,
     EdgeRow, FileRecord, NodeRecord, NodeRow, PackageRecord, PanoDb, PortablePackOptions,
-    RoOpenOptions, StackedGraph, WorktreeManifest, WriteLock, gc_old_snapshots, guard_write_access,
-    open_db_ro, open_db_rw, pack_portable_snapshot, pin_worktree_base,
+    RoOpenOptions, StackedGraph, WorktreeManifest, WriteLock, ensure_index_dir, gc_old_snapshots,
+    guard_write_access, open_db_ro, open_db_rw, pack_portable_snapshot, pin_worktree_base,
 };
 use pano_workspace::{
     DiscoveredPackage, IgnoreStack, IgnoreStackOptions, PackageEcosystem, discover_packages,
@@ -61,18 +61,6 @@ use crate::source_facts::SourceFacts;
 use crate::synthesizers::keys::{self, ChangedSource};
 use crate::synthesizers::{Anchors, add_uses, add_uses_to_files};
 use crate::{ResolveError, Result, hex_decode, hex_encode, language_name, language_to_u8};
-
-/// Create the index directory, with a `.gitignore` that keeps it out of `git status`.
-///
-/// A `.gitignore` that exists stays as it is: the user can choose to commit part of the directory.
-fn ensure_pano_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
-    let ignore = dir.join(".gitignore");
-    if !ignore.exists() {
-        fs::write(&ignore, "*\n")?;
-    }
-    Ok(())
-}
 
 /// Maximum number of dirty files before `sync_project` compacts into `graph.<epoch+1>.cg`.
 pub const MAX_INCREMENTAL_DIRTY_FILES: usize = 32;
@@ -239,7 +227,7 @@ pub fn index_project(
     let started = Instant::now();
     let canonical_root = fs::canonicalize(repo_root)?;
     let panograph_dir = canonical_root.join(".panograph");
-    ensure_pano_dir(&panograph_dir)?;
+    ensure_index_dir(&panograph_dir)?;
 
     let _lock = WriteLock::acquire(&panograph_dir)?;
 
@@ -635,7 +623,7 @@ pub fn sync_project(
         return full_index();
     }
 
-    ensure_pano_dir(&panograph_dir)?;
+    ensure_index_dir(&panograph_dir)?;
     let lock = WriteLock::acquire(&panograph_dir)?;
     let manifest = CurrentManifest::read_from(&manifest_path)?;
     let current_env = VersionEnvelope::current();
@@ -1490,7 +1478,7 @@ pub fn sync_worktree_overlay(
 
     let main_pano = canonical_main.join(".panograph");
     let wt_pano = canonical_wt.join(".panograph");
-    ensure_pano_dir(&wt_pano)?;
+    ensure_index_dir(&wt_pano)?;
 
     // Acquire write lock strictly on the worktree directory (main stays 100% read-only!).
     let _wt_lock = WriteLock::acquire(&wt_pano)?;

@@ -22,10 +22,13 @@ use rusqlite::{Transaction, params};
 
 use crate::cg_format::{CgSnapshot, CgSnapshotBuilder};
 use crate::db::{
-    EdgeRow, FileRecord, NodeRow, RoOpenOptions, open_db_rw, unix_timestamp_secs,
+    EdgeRow, FileRecord, NodeRow, RoOpenOptions, open_db_rw, probe_dir_writable,
+    unix_timestamp_secs,
 };
 use crate::legacy_v18::{LegacyV18Store, is_legacy_v18_db};
-use crate::manifest::{CURRENT_MANIFEST_FILE, CurrentManifest, WriteLock, guard_write_access};
+use crate::manifest::{
+    CURRENT_MANIFEST_FILE, CurrentManifest, WriteLock, ensure_index_dir, guard_write_access,
+};
 use crate::{Result, StorageError};
 
 /// Execution flags for [`MigrationRunner::run`].
@@ -110,6 +113,22 @@ impl MigrationRunner {
 
     /// Execute or preview migrations for `repo_root`.
     pub fn run(&self, repo_root: &Path, opts: MigrateOptions) -> Result<MigrateOutcome> {
+        let outcome = self.run_steps(repo_root, opts)?;
+        // An index from before the ignore file existed gets one, also when it is up to date.
+        let pano_dir = repo_root.join(".panograph");
+        let settled = matches!(outcome, MigrateOutcome::UpToDate | MigrateOutcome::Migrated { .. });
+        if settled
+            && !opts.check
+            && !opts.dry_run
+            && pano_dir.join(CURRENT_MANIFEST_FILE).exists()
+            && probe_dir_writable(&pano_dir)
+        {
+            ensure_index_dir(&pano_dir)?;
+        }
+        Ok(outcome)
+    }
+
+    fn run_steps(&self, repo_root: &Path, opts: MigrateOptions) -> Result<MigrateOutcome> {
         let pano_dir = repo_root.join(".panograph");
         let legacy_dir = repo_root.join(".codegraph");
         let legacy_db_path = legacy_dir.join("codegraph.db");

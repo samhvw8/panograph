@@ -822,11 +822,32 @@ fn legacy_v18_0444_ro_and_migrate_dry_run_live_idempotent_and_prune() {
     assert_eq!(snap.edge_count(), 1);
     assert_eq!(snap.lookup_exact("bootstrap").len(), 1);
 
-    // Idempotent re-run reports `UpToDate`.
+    // The index files stay out of git, the shared config does not.
+    let ignore = repo_root.join(".panograph/.gitignore");
+    let expected = "*\n!.gitignore\n!config.toml\n!frameworks/\n!frameworks/**\n";
+    assert_eq!(fs::read_to_string(&ignore).unwrap(), expected);
+
+    // Idempotent re-run reports `UpToDate`. It writes a missing ignore file, a preview does not.
+    fs::remove_file(&ignore).unwrap();
+    let preview = MigrateOptions { check: true, ..MigrateOptions::default() };
+    assert_eq!(runner.run(&repo_root, preview).unwrap(), MigrateOutcome::UpToDate);
+    assert!(!ignore.exists());
     let rerun = runner
         .run(&repo_root, MigrateOptions::default())
         .unwrap();
     assert_eq!(rerun, MigrateOutcome::UpToDate);
+    assert_eq!(fs::read_to_string(&ignore).unwrap(), expected);
+
+    // An ignore file of the user stays, and a read-only index is no error.
+    fs::write(&ignore, "*\n").unwrap();
+    runner.run(&repo_root, MigrateOptions::default()).unwrap();
+    assert_eq!(fs::read_to_string(&ignore).unwrap(), "*\n");
+    fs::remove_file(&ignore).unwrap();
+    set_mode(&repo_root.join(".panograph"), 0o555);
+    let read_only = runner.run(&repo_root, MigrateOptions::default());
+    set_mode(&repo_root.join(".panograph"), 0o755);
+    assert_eq!(read_only.unwrap(), MigrateOutcome::UpToDate);
+    assert!(!ignore.exists());
 
     // Restore perms on `.codegraph/` and verify `--prune-legacy` removes it after integrity check.
     set_mode(&legacy_dir, 0o755);
