@@ -277,6 +277,8 @@ pub(crate) struct Collected {
     constants: BTreeMap<String, Option<String>>,
     /// Static URL base definitions (composed templates, object members, fallbacks, defaults).
     url_defs: BTreeMap<String, String>,
+    /// Inner `fetch(...)` lines inside thin HTTP wrapper bodies suppressed from `builder_call_route`.
+    suppressed_call_lines: HashSet<u32>,
     pub(crate) value_reads: Vec<crate::value_reads::Read>,
     pub(crate) warnings: Vec<String>,
 }
@@ -315,6 +317,12 @@ impl Collected {
                 .filter_map(|(name, value)| Some((name, value?))),
         );
         facts.url_defs.extend(self.url_defs);
+        if !self.suppressed_call_lines.is_empty() {
+            let suppressed = &self.suppressed_call_lines;
+            facts
+                .calls
+                .retain(|c| !(c.callee == "fetch" && suppressed.contains(&c.line)));
+        }
     }
 }
 
@@ -1014,7 +1022,16 @@ impl<'t> Doc<'t> {
                         .and_then(|s| self.url_defs.get(s).cloned())
                         .or_else(|| self.literal(first))
                 };
-                if first_val.is_none() {
+                if let Some(mut joined) = first_val {
+                    for &part in rest {
+                        match self.literal(part) {
+                            Some(s) => joined.push_str(&s),
+                            None => joined.push_str("${expr}"),
+                        }
+                    }
+                    return vec![(Some(joined), None)];
+                }
+                {
                     let mut joined = String::new();
                     let mut known = false;
                     for &part in rest {
@@ -1105,14 +1122,14 @@ impl<'t> Doc<'t> {
                     .or_else(|| p.child_by_field_name("parameter"))
                     && self.pattern_binds_name(params, name)
                 {
-                    return Some(Vec::new());
+                    return None;
                 }
                 break;
             } else if k == "catch_clause" {
                 if let Some(param) = p.child_by_field_name("parameter")
                     && self.pattern_binds_name(param, name)
                 {
-                    return Some(Vec::new());
+                    return None;
                 }
             } else if k == "statement_block" {
                 enclosing_blocks.push(p);
@@ -1617,6 +1634,7 @@ impl<'t> Doc<'t> {
         if !suppressed_lines.is_empty() {
             out.client_calls
                 .retain(|c| !suppressed_lines.contains(&c.line));
+            out.suppressed_call_lines.extend(suppressed_lines);
         }
 
         if wrappers.is_empty() && imported_fns.is_empty() {

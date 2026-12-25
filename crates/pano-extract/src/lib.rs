@@ -117,6 +117,7 @@ use pano_core::{
 use pano_grammars::{DocFormat, LanguageId};
 use rayon::prelude::*;
 pub use ts_query::{QUERY_MATCH_LIMIT, TsQueryError, TsQuerySet};
+pub use facts_extract::extract_js_default_export_name;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -983,6 +984,18 @@ fn decode_emit_out(
     warnings.append(&mut found.warnings);
     let mut file_facts =
         facts_extract::extract_code_facts(rel_path, language, content, &nodes, &refs);
+    if let Some(ref def_name) = file_facts.default_export {
+        for n in &mut nodes {
+            if n.name == *def_name
+                && !matches!(
+                    n.kind,
+                    NodeKind::File | NodeKind::Import | NodeKind::Export | NodeKind::Parameter
+                )
+            {
+                n.is_exported = true;
+            }
+        }
+    }
     let reads = std::mem::take(&mut found.value_reads);
     found.append_to(&mut file_facts);
     routes::append_file_route_facts(rel_path, language, content, &mut file_facts);

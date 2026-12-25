@@ -1467,22 +1467,35 @@ fn render_tier3(
             }
         };
         let mut buf = String::from(heading);
-        let mut omitted_flows = 0usize;
-        for fp in &result.flows {
-            let formatted = format_flow_path(repo_root, fp, legend, opts);
-            if out.len() + buf.len() + formatted.len() <= budget {
-                buf.push_str(&formatted);
+        let formatted_flows: Vec<String> = result
+            .flows
+            .iter()
+            .map(|fp| format_flow_path(repo_root, fp, legend, opts))
+            .collect();
+        let all_flows_len: usize = formatted_flows.iter().map(String::len).sum();
+        let needs_notice =
+            result.omitted_flows > 0 || out.len() + buf.len() + all_flows_len > budget;
+        let flow_limit = if needs_notice {
+            budget.saturating_sub(84)
+        } else {
+            budget
+        };
+        let mut shown_flows = 0usize;
+        for formatted in &formatted_flows {
+            if out.len() + buf.len() + formatted.len() <= flow_limit || shown_flows == 0 {
+                buf.push_str(formatted);
+                shown_flows += 1;
             } else {
-                omitted_flows += 1;
+                break;
             }
         }
-        if omitted_flows > 0 {
-            let note = format!(
-                "  ... (+{omitted_flows} more flow(s); raise --budget or run `pano blast`)\n"
-            );
-            if out.len() + buf.len() + note.len() <= budget.saturating_add(96) {
-                buf.push_str(&note);
-            }
+        let total_omitted = result
+            .omitted_flows
+            .saturating_add(formatted_flows.len().saturating_sub(shown_flows));
+        if total_omitted > 0 {
+            buf.push_str(&format!(
+                "  ... (+{total_omitted} more flow(s); raise --budget or run `pano blast`)\n"
+            ));
         }
         if buf.len() > heading.len() {
             out.push_str(&buf);

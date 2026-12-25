@@ -512,6 +512,10 @@ impl Default for FindOptions {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 /// Full hybrid retrieval result returned by [`QueryEngine::find`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FindResult {
@@ -525,6 +529,8 @@ pub struct FindResult {
     pub dynamic_boundaries: Vec<DynamicBoundary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_symbols: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_flows: usize,
     pub warnings: Vec<String>,
     pub elapsed_us: u64,
 }
@@ -3619,6 +3625,7 @@ impl QueryEngine {
                 affected_tests: Vec::new(),
                 dynamic_boundaries: Vec::new(),
                 missing_symbols: Vec::new(),
+                omitted_flows: 0,
                 warnings: vec![format!(
                     "{SYNTAX_WARNING_PREFIX}: no search ran, correct the selector and run it again\n{}",
                     err.format_rustc().trim_end()
@@ -4207,8 +4214,9 @@ impl QueryEngine {
             (Vec::new(), Vec::new(), Vec::new())
         };
 
+        let mut omitted_flows = 0usize;
         if opts.include_flows && !is_explicit_flow_query && !contracts.is_empty() {
-            self.fold_contract_flows(
+            omitted_flows = self.fold_contract_flows(
                 &contracts,
                 &ranked,
                 &eff_exclude_files,
@@ -4251,6 +4259,7 @@ impl QueryEngine {
             affected_tests,
             dynamic_boundaries,
             missing_symbols,
+            omitted_flows,
             warnings,
             elapsed_us: start.elapsed().as_micros() as u64,
         })
@@ -4276,6 +4285,13 @@ impl QueryEngine {
         let Ok(expr) = parse_selector(target) else {
             return true;
         };
+        if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
+            && !only.contains('*')
+            && !only.contains('?')
+            && self.file_by_path(target.trim()).is_none()
+        {
+            return true;
+        }
         let mut requested = Vec::new();
         expr.requested_symbols(&mut requested);
         if requested.is_empty() {
@@ -4534,7 +4550,7 @@ impl QueryEngine {
         flow_scope: &ContractFlowScope<'_>,
         flows: &mut Vec<FlowPath>,
         warnings: &mut Vec<String>,
-    ) {
+    ) -> usize {
         let near = self.contract_flow_anchors(ranked);
         let mut seen_pairs: HashSet<(NodeId, NodeId)> = HashSet::new();
         let mut seen_file_labels: HashSet<(String, String, String)> = HashSet::new();
@@ -4605,7 +4621,7 @@ impl QueryEngine {
 
             let label = contract_group_hop_label(group);
 
-            'pair: for f_ep in from_eps.iter().take(16) {
+            'pair: for f_ep in from_eps.iter() {
                 let Some(src_rec) = self.resolve_contract_endpoint_node(f_ep) else {
                     continue;
                 };
@@ -4741,6 +4757,7 @@ impl QueryEngine {
                 "{omitted_p0} more cross-tier flow(s) omitted; run `pano blast` for the complete caller list"
             ));
         }
+        omitted_p0
     }
 
     /// Fallback for `A ~> B`: synthesize a direct cross-tier `FlowPath` when `srcs` and
@@ -5909,7 +5926,7 @@ impl QueryEngine {
                     // `nodes_fts`: apply the same `!names_one_symbol` gate and check `name`,
                     // `qualified_name`, and overlay `signature` so overlay `Import` and symbol
                     // rows match a fresh index.
-                    if !names_one_symbol && lower.len() >= 3 {
+                    if !names_one_symbol && !lower.is_empty() {
                         let fts_word_match = |haystack: &str, needle: &str| -> bool {
                             !needle.is_empty()
                                 && haystack

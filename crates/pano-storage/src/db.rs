@@ -534,11 +534,24 @@ impl PanoDb {
         }
         let hash = xxh3_64(&key_bytes) as i64;
         {
-            let mut sel = self
-                .conn
-                .prepare_cached("SELECT meta_id FROM edge_meta WHERE payload_hash = ?1")?;
-            if let Some(existing) = sel.query_row(params![hash], |r| r.get(0)).optional()? {
-                return Ok(existing);
+            let mut sel = self.conn.prepare_cached(
+                "SELECT meta_id, registered_at FROM edge_meta WHERE payload_hash = ?1",
+            )?;
+            if let Some((existing_id, existing_reg)) = sel
+                .query_row(params![hash], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+                })
+                .optional()?
+            {
+                if let Some(fid) = meta.registered_at
+                    && existing_reg != Some(i64::from(fid.raw()))
+                {
+                    let mut upd = self.conn.prepare_cached(
+                        "UPDATE edge_meta SET registered_at = ?1 WHERE meta_id = ?2",
+                    )?;
+                    upd.execute(params![i64::from(fid.raw()), existing_id])?;
+                }
+                return Ok(existing_id);
             }
         }
         let mut ins = self.conn.prepare_cached(

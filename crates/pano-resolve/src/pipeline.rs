@@ -48,14 +48,14 @@ use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
 use crate::package_links::PackageLinks;
-use crate::impact::WorkspaceFiles;
+use crate::impact::{WorkspaceFiles, affected_files};
 use crate::incremental::{
     FileInterfaceHash, build_cumulative_delta, compute_dirty_plan, compute_interface_hash,
 };
 use crate::passes::{
     AllocatedSymbol, MAX_REEXPORT_DEPTH, add_imported_dependencies, PathOnlyIndex, ResolutionOutput, ResolutionStats,
     ResolveScope, ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
-    is_barrel_file, is_hard_negative_ref, is_test_file, package_inits, is_test_rel_path, is_type_node_kind,
+    is_barrel_file, is_hard_negative_ref, is_js_ts_family, is_test_file, package_inits, is_test_rel_path, is_type_node_kind,
     StoredContractNodes, exported_name, owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
     split_last_path_symbol,
 };
@@ -1689,6 +1689,7 @@ pub fn sync_worktree_overlay(
         let mut deleted: Vec<u32> = wt_deleted_fids.iter().map(|f| f.raw()).collect();
         deleted.sort_unstable();
         let mut hasher = blake3::Hasher::new();
+        hasher.update(b"wt-overlay-v2");
         hasher.update(&serde_json::to_vec(&(
             main_manifest.epoch,
             main_manifest.nonce,
@@ -1843,14 +1844,49 @@ pub fn sync_worktree_overlay(
         }
         None => RoutePlan::default(),
     };
-    let moved: Vec<FileId> = route_plan.dirty.iter().copied().collect();
-    reader.read(&moved);
-    for file in moved {
-        if let (Some((source, extracted)), Some(&(_, pkg_id, _))) =
-            (reader.read.remove(&file), live_files.get(&file))
-        {
-            wt_modified_fids.insert(file);
-            wt_extracted.push((file, pkg_id, extracted, source));
+    // Expand unchanged worktree files whose edges can change because of added, modified, or
+    // deleted files relative to `main` (same `impact::affected_files` rules as normal `sync`).
+    {
+        let wt_workspace = WorkspaceFiles {
+            repo_root: &canonical_wt,
+            packages: &packages,
+            files: live_files.clone(),
+        };
+        let mut wt_added_refs: Vec<(FileId, &ExtractedFile)> = Vec::new();
+        let mut wt_modified_refs: Vec<(FileId, &ExtractedFile)> = Vec::new();
+        for (fid, _, ext, _) in &wt_extracted {
+            if main_files.contains_key(&ext.rel_path) {
+                wt_modified_refs.push((*fid, ext));
+            } else {
+                wt_added_refs.push((*fid, ext));
+            }
+        }
+        let deleted_vec: Vec<FileId> = wt_deleted_fids.iter().copied().collect();
+        let affected = affected_files(
+            &main_db,
+            &wt_workspace,
+            &wt_added_refs,
+            &wt_modified_refs,
+            &deleted_vec,
+        )?;
+        let already_in_wt: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
+        let mut extra_dirty: Vec<FileId> = route_plan
+            .dirty
+            .iter()
+            .copied()
+            .chain(affected)
+            .filter(|f| live_files.contains_key(f) && !already_in_wt.contains(f))
+            .collect();
+        extra_dirty.sort_unstable();
+        extra_dirty.dedup();
+        reader.read(&extra_dirty);
+        for file in extra_dirty {
+            if let (Some((source, extracted)), Some(&(_, pkg_id, _))) =
+                (reader.read.remove(&file), live_files.get(&file))
+            {
+                wt_modified_fids.insert(file);
+                wt_extracted.push((file, pkg_id, extracted, source));
+            }
         }
     }
 
@@ -3224,34 +3260,41 @@ fn load_snapshot_slice_for_dirty_files(
                 materialized_nodes.insert(rec.nid, (rec, parent));
             }
 
-            // If this imported file is a barrel file (`index.ts`, `lib.rs`, `__init__.py`),
-            // follow its outgoing `Imports` edges in `base_snap` so re-export chains resolve!
+            // If this imported file is a barrel file (`index.ts`, `lib.rs`, `__init__.py`) or has
+            // explicit `EdgeKind::Exports` edges (e.g. Python `from api.one import *` in `config.py`),
+            // preserve its re-export targets in `extra_refs_by_file` even when the target file is in
+            // `excluded_fids` (re-resolved in the current batch), while only pushing non-excluded
+            // targets onto `barrel_queue`.
             if depth < MAX_REEXPORT_DEPTH
                 && let Some(&(rel_path, _, _)) = tracked_meta.get(&fid)
-                && is_barrel_file(rel_path)
                 && let Some(fnid) = file_node_nid
             {
+                let is_barrel = is_barrel_file(rel_path);
                 for (peer, kind, line) in forward_neighbors_live(fnid) {
-                    if kind == EdgeKind::Imports
-                        && let Some(peer_rec) = get_live_node(peer)
+                    if ((is_barrel && kind == EdgeKind::Imports) || kind == EdgeKind::Exports)
+                        && let Some(target_fid) = delta_added_by_nid
+                            .get(&peer)
+                            .map(|r| r.file_id)
+                            .or_else(|| base_snap.get_node(peer).map(|r| r.file_id))
+                        && target_fid != fid
+                        && let Some(target_path) = dirty_paths
+                            .get(&target_fid)
+                            .copied()
+                            .or_else(|| tracked_meta.get(&target_fid).map(|&(p, _, _)| p))
                     {
-                        let target_fid = peer_rec.file_id;
-                        if target_fid != fid
-                            && !excluded_fids.contains(&target_fid)
-                            && let Some(&(target_path, _, _)) = tracked_meta.get(&target_fid)
+                        extra_refs_by_file.entry(fid).or_default().push(ExtractedRef {
+                            from_key: fnid.raw().to_string(),
+                            target_name: target_path.to_owned(),
+                            receiver: None,
+                            edge_kind: EdgeKind::Exports,
+                            line,
+                            col: 0,
+                            flags: EdgeFlags::NONE,
+                        });
+                        if !excluded_fids.contains(&target_fid)
+                            && imported_fids.insert(target_fid)
                         {
-                            extra_refs_by_file.entry(fid).or_default().push(ExtractedRef {
-                                from_key: fnid.raw().to_string(),
-                                target_name: target_path.to_owned(),
-                                receiver: None,
-                                edge_kind: EdgeKind::Exports,
-                                line,
-                                col: 0,
-                                flags: EdgeFlags::NONE,
-                            });
-                            if imported_fids.insert(target_fid) {
-                                barrel_queue.push_back((target_fid, depth + 1));
-                            }
+                            barrel_queue.push_back((target_fid, depth + 1));
                         }
                     }
                 }
@@ -3684,6 +3727,14 @@ fn load_snapshot_slice_for_dirty_files(
         nodes_by_file.entry(rec.file_id).or_default().push(sym);
     }
 
+    let any_dirty_has_default_import = dirty_files.iter().any(|f| {
+        is_js_ts_family(f.lang_code)
+            && (f.file_facts.imports.iter().any(|i| i.is_default)
+                || f.file_facts
+                    .import_bindings
+                    .iter()
+                    .any(|b| b.exported.is_none()))
+    });
     let mut out = Vec::with_capacity(nodes_by_file.len());
     for (fid, mut syms) in nodes_by_file {
         let Some(&(rel_path, pkg_id, lang_code)) = tracked_meta.get(&fid) else {
@@ -3697,6 +3748,14 @@ fn load_snapshot_slice_for_dirty_files(
         let is_test_file = is_test_file(rel_path, &syms);
         let refs = extra_refs_by_file.remove(&fid).unwrap_or_default();
         let lang_str = language_name(lang_code);
+        let mut file_facts = FileFacts::new(fid, rel_path.to_owned(), lang_str);
+        if any_dirty_has_default_import
+            && imported_fids.contains(&fid)
+            && is_js_ts_family(lang_code)
+            && let Ok(src) = fs::read_to_string(repo_root.join(rel_path))
+        {
+            file_facts.default_export = pano_extract::extract_js_default_export_name(&src);
+        }
         out.push(ResolvedFileInput {
             file_id: fid,
             pkg_id,
@@ -3707,7 +3766,7 @@ fn load_snapshot_slice_for_dirty_files(
             nodes: syms,
             local_key_map,
             refs,
-            file_facts: FileFacts::new(fid, rel_path.to_owned(), lang_str),
+            file_facts,
             source: SourceFacts::default(),
         });
     }
@@ -4137,24 +4196,33 @@ fn load_untouched_files_from_db(
         }
     }
 
-    // What an untouched barrel file imports is what its importers can reach through it.
+    // What an untouched barrel or re-export file imports/exports is what its importers can reach.
     {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT e.src, src_f.file_id, src_f.path, dst_f.path, e.callsite_line
+            "SELECT DISTINCT e.src, src_f.file_id, src_f.path, dst_f.path, e.callsite_line, e.kind
              FROM edges e
              JOIN nodes src_n ON e.src = src_n.nid
              JOIN files src_f ON src_f.file_id = src_n.file_id
              JOIN nodes dst_n ON e.dst = dst_n.nid
              JOIN files dst_f ON dst_f.file_id = dst_n.file_id
-             WHERE e.kind = ?1 AND src_n.kind = ?2 AND src_f.file_id <> dst_f.file_id",
+             WHERE e.kind IN (?1, ?3) AND src_n.kind = ?2 AND src_f.file_id <> dst_f.file_id",
         )?;
-        let rows = stmt.query_map(params![EdgeKind::Imports as u8, NodeKind::File as u8], |r| {
-            let from = (NodeId(r.get(0)?), FileId(r.get(1)?), r.get::<_, String>(2)?);
-            Ok((from, r.get::<_, String>(3)?, r.get::<_, u32>(4)?))
-        })?;
+        let rows = stmt.query_map(
+            params![
+                EdgeKind::Imports as u8,
+                NodeKind::File as u8,
+                EdgeKind::Exports as u8
+            ],
+            |r| {
+                let from = (NodeId(r.get(0)?), FileId(r.get(1)?), r.get::<_, String>(2)?);
+                Ok((from, r.get::<_, String>(3)?, r.get::<_, u32>(4)?, r.get::<_, u8>(5)?))
+            },
+        )?;
         for row in rows {
-            let ((src, fid, path), target_name, line) = row?;
-            if !excluded_fids.contains(&fid) && is_barrel_file(&path) {
+            let ((src, fid, path), target_name, line, kind_raw) = row?;
+            if !excluded_fids.contains(&fid)
+                && (kind_raw == EdgeKind::Exports as u8 || is_barrel_file(&path))
+            {
                 refs_by_file.entry(fid).or_default().push(ExtractedRef {
                     from_key: src.raw().to_string(),
                     target_name,

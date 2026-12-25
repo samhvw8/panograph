@@ -2569,3 +2569,327 @@ fn qa_v8_p1_and_p2_regressions() {
         .args(["worktree", "remove", "--force", wt_dir.to_str().unwrap()])
         .status();
 }
+
+#[test]
+fn qa_v9_p0_p1_and_p2_regressions() {
+    // 1. P0-1: linked worktree keeps callers after main moves a symbol's file and retargets barrel
+    let m1 = repo_of(&[
+        ("package.json", r#"{"name":"p01"}"#),
+        ("src/lib/impl.ts", "export function calc(a: number) { return a; }\n"),
+        ("src/lib/index.ts", "export * from './impl';\n"),
+        ("src/use.ts", "import { calc } from './lib';\nexport function useCalc() { return calc(1); }\n"),
+    ]);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(Command::new("git").current_dir(m1.root()).args(args).status().unwrap().success());
+    }
+    assert!(m1.pano(&["index"]).status.success());
+    let wt1 = m1.root().parent().unwrap().join("wt-qa-v9-p01");
+    let _ = fs::remove_dir_all(&wt1);
+    assert!(
+        Command::new("git")
+            .current_dir(m1.root())
+            .args(["worktree", "add", "-q", "-b", "feat-p01", wt1.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt1)
+            .args(["--no-daemon", "sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(m1.root())
+            .args(["mv", "src/lib/impl.ts", "src/lib/impl2.ts"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(m1.root().join("src/lib/index.ts"), "export * from './impl2';\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(m1.root())
+            .args(["commit", "-qam", "mv"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(m1.pano(&["sync"]).status.success());
+    let wt1_sim = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt1)
+        .args(["--no-daemon", "simulate", "calc", "--sim", "remove"])
+        .output()
+        .unwrap();
+    let wt1_sim_txt = String::from_utf8_lossy(&wt1_sim.stdout);
+    assert!(
+        wt1_sim.status.success() && wt1_sim_txt.contains("breaking=true") && wt1_sim_txt.contains("useCalc"),
+        "P0-1: linked worktree lost callers after main moved impl.ts:\n{wt1_sim_txt}"
+    );
+    let _ = Command::new("git")
+        .current_dir(m1.root())
+        .args(["worktree", "remove", "--force", wt1.to_str().unwrap()])
+        .status();
+
+    // 2. P0-2: linked worktree keeps callers when it deletes a file defining a same-named symbol
+    let m2 = repo_of(&[
+        ("backend/api/one.py", "API_PREFIX = '/api/v1'\n"),
+        ("backend/api/two.py", "API_PREFIX = '/api/v2'\n"),
+        ("backend/config.py", "from api.one import *\n"),
+        ("backend/main.py", "from config import API_PREFIX\ndef boot():\n    return API_PREFIX\nboot()\n"),
+    ]);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(Command::new("git").current_dir(m2.root()).args(args).status().unwrap().success());
+    }
+    assert!(m2.pano(&["index"]).status.success());
+    let wt2 = m2.root().parent().unwrap().join("wt-qa-v9-p02");
+    let _ = fs::remove_dir_all(&wt2);
+    assert!(
+        Command::new("git")
+            .current_dir(m2.root())
+            .args(["worktree", "add", "-q", "-b", "feat-p02", wt2.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_file(wt2.join("backend/api/two.py")).unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt2)
+            .args(["--no-daemon", "sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt2_sim = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt2)
+        .args(["--no-daemon", "simulate", "API_PREFIX", "--sim", "remove"])
+        .output()
+        .unwrap();
+    let wt2_sim_txt = String::from_utf8_lossy(&wt2_sim.stdout);
+    assert!(
+        wt2_sim.status.success() && wt2_sim_txt.contains("breaking=true") && wt2_sim_txt.contains("boot"),
+        "P0-2: worktree lost API_PREFIX caller after deleting two.py:\n{wt2_sim_txt}"
+    );
+    let wt2_dead = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt2)
+        .args(["--no-daemon", "check", "--dead"])
+        .output()
+        .unwrap();
+    let wt2_dead_txt = String::from_utf8_lossy(&wt2_dead.stdout);
+    assert!(
+        !wt2_dead_txt.contains("API_PREFIX"),
+        "P0-2: worktree falsely marked live API_PREFIX as dead:\n{wt2_dead_txt}"
+    );
+    let _ = Command::new("git")
+        .current_dir(m2.root())
+        .args(["worktree", "remove", "--force", wt2.to_str().unwrap()])
+        .status();
+
+    // 3. P0-3: plain `pano sync` keeps callers when barrel target file gains symbol
+    let r3 = repo_of(&[
+        ("use1.ts", "import { calc } from './a';\nexport function u1() { return calc(1); }\n"),
+        ("a/index.ts", "export * from './lib2';\n"),
+        ("a/lib.ts", "export function calc(a: number) { return a; }\n"),
+        ("a/lib2.ts", "export function calc2() { return 1; }\n"),
+    ]);
+    fs::write(r3.root().join("a/lib2.ts"), "export function calc(a: number) { return a * 2; }\n").unwrap();
+    assert!(r3.pano(&["sync"]).status.success());
+    let sim3 = r3.ok(&["simulate", "calc", "--sim", "remove"]);
+    assert!(
+        sim3.contains("breaking=true") && sim3.contains("u1"),
+        "P0-3: plain sync lost barrel caller when lib2.ts gained calc:\n{sim3}"
+    );
+
+    // 4. P0-4 + P1-2 + P2-4: `+` constant URL + shadowed param `+` URL + function-decl wrapper
+    let r4 = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function getItem(req: any, res: any) { res.json({}); }\nexport function bareItem(req: any, res: any) { res.json({}); }\napp.get('/api/v1/items/:id', getItem);\napp.get('/items/:id', bareItem);\n",
+        ),
+        (
+            "web/c.ts",
+            concat!(
+                "const ROOT = '/api';\n",
+                "const V1 = ROOT + '/v1';\n",
+                "export const loadIt = (id: string) => fetch(V1 + '/items/' + id);\n",
+                "export const loadDyn = (base: string, id: string) => fetch(base + '/items/' + id);\n",
+                "function request(p: string) { return fetch(`/api${p}`); }\n",
+                "export const loadWrap = (id: string) => request(`/v1/items/${id}`);\n",
+            ),
+        ),
+    ]);
+    let c4 = r4.ok(&["check", "--contracts"]);
+    assert!(
+        c4.contains("[Matched] http http::GET::/api/v1/items/{param}")
+            && !c4.contains("/api{p1}"),
+        "P0-4/P2-4: unexpected contracts:\n{c4}"
+    );
+    let sim4 = r4.ok(&["simulate", "GET /api/v1/items/:id", "--sim", "change_route", "--to", "GET /api/v2/items/:id"]);
+    assert!(
+        sim4.contains("breaking=true")
+            && sim4.contains("loadIt")
+            && sim4.contains("loadDyn")
+            && sim4.contains("loadWrap"),
+        "P0-4/P1-2/P2-4: change_route missed loadIt/loadDyn/loadWrap:\n{sim4}"
+    );
+    let bare4 = r4.ok(&["blast", "bareItem"]);
+    assert!(
+        !bare4.contains("loadIt") && !bare4.contains("loadDyn"),
+        "P0-4/P1-2: prefixed/param client falsely linked to bare /items/:id:\n{bare4}"
+    );
+
+    // 5. P0-5: registered_at provenance survives client delete + restore via sync
+    let r5 = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function apiItem(req: any, res: any) { res.json({}); }\napp.get('/api/items/:id', apiItem);\n",
+        ),
+        ("web/bbb.ts", "export function fetchB(id: string) { return fetch(`/api/items/${id}`); }\n"),
+    ]);
+    let bak = r5.root().parent().unwrap().join("bbb.ts.bak");
+    fs::rename(r5.root().join("web/bbb.ts"), &bak).unwrap();
+    assert!(r5.pano(&["sync"]).status.success());
+    fs::rename(&bak, r5.root().join("web/bbb.ts")).unwrap();
+    assert!(r5.pano(&["sync"]).status.success());
+    let f5 = r5.ok(&["find", "apiItem", "--json"]);
+    assert!(
+        f5.contains("\"registered_at\":\"web/bbb.ts\""),
+        "P0-5: registered_at lost after delete + restore sync:\n{f5}"
+    );
+
+    // 6. P1-1 + P2-6: renamed default imports (fn/const/class) + CJS `module.exports = makeSvc`
+    let r6 = repo_of(&[
+        ("src/t.ts", "export default function dflt() { return 1; }\n"),
+        ("src/Btn.ts", "const Btn = () => 2;\nexport default Btn;\n"),
+        ("src/Store.ts", "export default class Store { run() { return 3; } }\n"),
+        ("src/svc.js", "function makeSvc() { return 4; }\nmodule.exports = makeSvc;\n"),
+        (
+            "src/app.ts",
+            "import other from './t';\nimport PrimaryBtn from './Btn';\nimport AppStore from './Store';\nconst svc = require('./svc');\nexport function runAll() { other(); PrimaryBtn(); new AppStore().run(); svc(); }\n",
+        ),
+    ]);
+    for sym in ["dflt", "Btn", "Store", "makeSvc"] {
+        let s = r6.ok(&["simulate", sym, "--sim", "remove"]);
+        assert!(
+            s.contains("breaking=true") && s.contains("runAll"),
+            "P1-1/P2-6: renamed default/CJS export `{sym}` missed caller runAll:\n{s}"
+        );
+    }
+
+    // 7. P1-3: 24 HTTP callers report exact total omitted count (never silent, never wrong)
+    let mut callers24 = String::new();
+    for i in 1..=24 {
+        callers24.push_str(&format!(
+            "export function c{i}(id: string) {{ return fetch(`/api/many/${{id}}`); }}\n"
+        ));
+    }
+    let r7 = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function manyHandler(req: any, res: any) { res.json({}); }\napp.get('/api/many/:id', manyHandler);\n",
+        ),
+        ("web/callers.ts", &callers24),
+        ("src/users.ts", "export function doomed_user() { return 1; }\n"),
+    ]);
+    let find24 = r7.ok(&["find", "manyHandler"]);
+    let shown_count = find24.lines().filter(|l| l.contains("-[cross-tier")).count();
+    let expected_omitted = 24usize.saturating_sub(shown_count);
+    assert!(
+        expected_omitted == 0 || find24.contains(&format!("(+{expected_omitted} more flow(s)")),
+        "P1-3: expected (+{expected_omitted} more flow(s)) for 24 callers (shown={shown_count}):\n{find24}"
+    );
+
+    // P2-1: `blast doomed` exits 1 with `MISSING: doomed` in text and JSON
+    let bd_txt = r7.pano(&["blast", "doomed"]);
+    assert!(!bd_txt.status.success(), "P2-1: blast doomed should exit non-zero");
+    assert!(
+        String::from_utf8_lossy(&bd_txt.stdout).contains("MISSING: doomed"),
+        "P2-1: blast doomed missing `MISSING: doomed`:\n{}",
+        String::from_utf8_lossy(&bd_txt.stdout)
+    );
+    let bd_json = r7.pano(&["blast", "doomed", "--json"]);
+    assert!(!bd_json.status.success(), "P2-1: blast doomed --json should exit non-zero");
+    assert!(
+        String::from_utf8_lossy(&bd_json.stdout).contains("MISSING: doomed"),
+        "P2-1: blast doomed --json missing warning:\n{}",
+        String::from_utf8_lossy(&bd_json.stdout)
+    );
+
+    // 8. P1-4: `find V1` in edited linked worktree matches fresh index count (including Import rows)
+    let m8 = repo_of(&[
+        ("web/consts.ts", "export const V1 = '/api/v1';\n"),
+        ("web/barrel2.ts", "export { V1 } from './consts';\n"),
+        ("web/client.ts", "import { V1 } from './barrel2';\nexport function go() { return fetch(V1 + '/x'); }\n"),
+    ]);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(Command::new("git").current_dir(m8.root()).args(args).status().unwrap().success());
+    }
+    assert!(m8.pano(&["index"]).status.success());
+    let main_v1: Value = serde_json::from_str(&m8.ok(&["find", "V1", "--json"])).unwrap();
+    let main_v1_len = main_v1["data"]["result"]["matches"].as_array().map(Vec::len).unwrap_or(0);
+    let wt8 = m8.root().parent().unwrap().join("wt-qa-v9-p14");
+    let _ = fs::remove_dir_all(&wt8);
+    assert!(
+        Command::new("git")
+            .current_dir(m8.root())
+            .args(["worktree", "add", "-q", "-b", "feat-p14", wt8.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        wt8.join("web/client.ts"),
+        "import { V1 } from './barrel2';\n// edited\nexport function go() { return fetch(V1 + '/x'); }\n",
+    )
+    .unwrap();
+    fs::write(
+        wt8.join("web/barrel2.ts"),
+        "// edited\nexport { V1 } from './consts';\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt8)
+            .args(["--no-daemon", "sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt8_v1_out = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt8)
+        .args(["--no-daemon", "find", "V1", "--json"])
+        .output()
+        .unwrap();
+    let wt8_v1: Value = serde_json::from_slice(&wt8_v1_out.stdout).unwrap();
+    let wt8_v1_len = wt8_v1["data"]["result"]["matches"].as_array().map(Vec::len).unwrap_or(0);
+    assert_eq!(
+        wt8_v1_len, main_v1_len,
+        "P1-4: worktree `find V1` returned {wt8_v1_len} vs main {main_v1_len}"
+    );
+    let _ = Command::new("git")
+        .current_dir(m8.root())
+        .args(["worktree", "remove", "--force", wt8.to_str().unwrap()])
+        .status();
+}

@@ -110,6 +110,7 @@ pub(crate) fn affected_files(
 
     for &(fid, ext) in added {
         symbols.extend(q.new_symbols(workspace, fid, ext));
+        importers.extend(q.transitive_importers(workspace, fid)?);
     }
     for &fid in deleted {
         symbols.extend(q.stored_symbols(fid)?);
@@ -120,14 +121,20 @@ pub(crate) fn affected_files(
         let old: HashSet<Changed> = q.stored_symbols(fid)?.into_iter().collect();
         let differing: Vec<Changed> = new.symmetric_difference(&old).cloned().collect();
         let reexports = is_barrel_file(&ext.rel_path)
-            || ext.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports);
+            || ext.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports)
+            || (ext.language == "python"
+                && ext
+                    .file_facts
+                    .imports
+                    .iter()
+                    .any(|i| i.imported_names.iter().any(|n| n == "*")));
         if reexports {
             out.extend(q.files_into_file(fid)?);
         } else {
             for s in &differing {
                 out.extend(q.files_into_symbol(s)?);
             }
-            importers.extend(q.files_importing(fid)?);
+            importers.extend(q.transitive_importers(workspace, fid)?);
         }
         out.extend(q.waiting_importers(fid, &differing)?);
         out.extend(q.descendant_files(fid)?);
@@ -459,6 +466,53 @@ impl Queries<'_> {
                 &(EdgeKind::Exports as u8),
             ],
         )
+    }
+
+    fn has_outgoing_exports(&self, fid: FileId) -> Result<bool> {
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT 1 FROM nodes s
+             JOIN edges e ON e.src = s.nid AND e.kind = ?2
+             WHERE s.file_id = ?1
+             LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![i64::from(fid.raw()), EdgeKind::Exports as u8], |_| Ok(()))
+            .is_ok())
+    }
+
+    /// Direct importers of `fid` plus files that import `fid` through barrel / `Exports` chains
+    /// (up to `MAX_REEXPORT_DEPTH` hops).
+    fn transitive_importers(
+        &self,
+        workspace: &WorkspaceFiles<'_>,
+        fid: FileId,
+    ) -> Result<HashSet<FileId>> {
+        let mut out = HashSet::new();
+        let mut frontier = vec![fid];
+        let mut visited = HashSet::from([fid]);
+        for hop in 0..=MAX_REEXPORT_DEPTH {
+            let mut next = Vec::new();
+            for cur in frontier {
+                for imp_fid in self.files_importing(cur)? {
+                    out.insert(imp_fid);
+                    if hop < MAX_REEXPORT_DEPTH && visited.insert(imp_fid) {
+                        let is_reexporter = workspace
+                            .files
+                            .get(&imp_fid)
+                            .is_some_and(|(p, _, _)| is_barrel_file(p))
+                            || self.has_outgoing_exports(imp_fid)?;
+                        if is_reexporter {
+                            next.push(imp_fid);
+                        }
+                    }
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            frontier = next;
+        }
+        Ok(out)
     }
 
     /// Files that import, directly or through re-exports, one of `symbols` from `fid` and did not

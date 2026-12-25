@@ -1874,18 +1874,31 @@ fn build_import_table(
     idx: &WorkspaceIndex<'_>,
     files: &[ResolvedFileInput],
 ) -> HashMap<FileId, FileImportBindings> {
-    // First pass: resolve direct re-export chains ONLY for barrel files or files that have
-    // explicit `EdgeKind::Exports` refs or `NodeKind::Export` nodes (skips ~95% of normal files!).
+    let default_export_by_file: HashMap<FileId, &str> = files
+        .iter()
+        .filter_map(|f| Some((f.file_id, f.file_facts.default_export.as_deref()?)))
+        .collect();
+    // First pass: resolve direct re-export chains ONLY for barrel files, Python wildcard
+    // `from mod import *` re-exporters, or files with explicit `EdgeKind::Exports` / `NodeKind::Export`.
     let mut reexport_targets: HashMap<FileId, Vec<FileId>> = HashMap::new();
     for file in files {
         let barrel = is_barrel_file(&file.rel_path);
+        let has_py_star = file.language == "python"
+            && file
+                .file_facts
+                .imports
+                .iter()
+                .any(|imp| imp.imported_names.iter().any(|n| n == "*"));
         let has_exports = file.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports)
             || file.nodes.iter().any(|n| n.kind == NodeKind::Export);
-        if !barrel && !has_exports {
+        if !barrel && !has_exports && !has_py_star {
             continue;
         }
         for imp in &file.file_facts.imports {
+            let py_star_line =
+                file.language == "python" && imp.imported_names.iter().any(|n| n == "*");
             let line_is_reexport = barrel
+                || py_star_line
                 || file
                     .refs
                     .iter()
@@ -1958,15 +1971,23 @@ fn build_import_table(
                     .entry(alias.to_owned())
                     .or_default()
                     .extend(target_files.iter().copied());
-                // Default import can also bind a symbol directly if the target exports a single
-                // matching symbol or default export.
+                // Default import can also bind a symbol directly if the target exports a
+                // matching symbol or a default export (even under a different local alias).
                 if imp.is_default {
-                    let syms = lookup_exported_with_reexports(
+                    let mut syms = lookup_exported_with_reexports(
                         idx,
                         &reexport_targets,
                         &target_files,
                         alias,
                     );
+                    if syms.is_empty() && is_js_ts_family(file.lang_code) {
+                        syms = lookup_default_exported_with_reexports(
+                            idx,
+                            &default_export_by_file,
+                            &reexport_targets,
+                            &target_files,
+                        );
+                    }
                     if !syms.is_empty() {
                         for &snid in &syms {
                             bindings.symbol_import_edges.push((snid, imp.line));
@@ -1987,7 +2008,10 @@ fn build_import_table(
             }
 
             // Named imports (`import { a, b } from './mod'`, `use crate::foo::{a, b}`)
+            let py_star_line =
+                file.language == "python" && imp.imported_names.iter().any(|n| n == "*");
             let is_reexport_line = is_barrel_file(&file.rel_path)
+                || py_star_line
                 || file
                     .refs
                     .iter()
@@ -1999,6 +2023,15 @@ fn build_import_table(
             for name in &imp.imported_names {
                 let (orig_name, local_name) = split_import_alias(name);
                 if orig_name == "*" {
+                    if is_reexport_line {
+                        for &tfid in &target_files {
+                            if tfid != file.file_id
+                                && let Some(&tfnid) = idx.file_node_by_file.get(&tfid)
+                            {
+                                bindings.symbol_export_edges.push((tfnid, imp.line));
+                            }
+                        }
+                    }
                     // Wildcard import: expose all exported definitions from target files,
                     // following local barrel re-export chains up to `MAX_REEXPORT_DEPTH`.
                     let mut wvisited: HashSet<FileId> = HashSet::new();
@@ -2233,12 +2266,20 @@ fn build_import_table(
                                 .entry(b.local.clone())
                                 .or_default()
                                 .extend(target_files.iter().copied());
-                            let syms = lookup_exported_with_reexports(
+                            let mut syms = lookup_exported_with_reexports(
                                 idx,
                                 &reexport_targets,
                                 &target_files,
                                 &b.local,
                             );
+                            if syms.is_empty() && is_js_ts_family(file.lang_code) {
+                                syms = lookup_default_exported_with_reexports(
+                                    idx,
+                                    &default_export_by_file,
+                                    &reexport_targets,
+                                    &target_files,
+                                );
+                            }
                             if !syms.is_empty() {
                                 for &snid in &syms {
                                     bindings.symbol_import_edges.push((snid, line));
@@ -2296,6 +2337,43 @@ fn build_import_table(
     }
 
     table
+}
+
+fn lookup_default_exported_with_reexports(
+    idx: &WorkspaceIndex<'_>,
+    default_export_by_file: &HashMap<FileId, &str>,
+    reexport_targets: &HashMap<FileId, Vec<FileId>>,
+    start_files: &[FileId],
+) -> Vec<NodeId> {
+    let mut visited = HashSet::new();
+    let mut queue: VecDeque<(FileId, usize)> = VecDeque::new();
+    for &fid in start_files {
+        if visited.insert(fid) {
+            queue.push_back((fid, 0));
+        }
+    }
+    let mut found = Vec::new();
+    while let Some((fid, depth)) = queue.pop_front() {
+        if let Some(&def_name) = default_export_by_file.get(&fid) {
+            let syms = lookup_exported_with_reexports(idx, reexport_targets, &[fid], def_name);
+            if !syms.is_empty() {
+                found.extend(syms);
+                break;
+            }
+        }
+        if depth < MAX_REEXPORT_DEPTH
+            && let Some(next_files) = reexport_targets.get(&fid)
+        {
+            for &nfid in next_files {
+                if visited.insert(nfid) {
+                    queue.push_back((nfid, depth + 1));
+                }
+            }
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
 }
 
 fn lookup_exported_with_reexports(

@@ -446,6 +446,10 @@ pub struct FileFacts {
     /// `URLS.base`, `process.env.X || '/api/v1'`, `export default '/api/v1'`, and `http(s)://host/path`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub url_defs: BTreeMap<String, String>,
+    /// Name of the JS/TS/CommonJS default-exported symbol (`export default fn/class/ident`,
+    /// `export { ident as default }`, `module.exports = ident`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_export: Option<String>,
 }
 
 /// One use of a variable that the function around it does not declare.
@@ -577,6 +581,7 @@ impl Default for FileFacts {
             value_reads: Vec::new(),
             string_constants: BTreeMap::new(),
             url_defs: BTreeMap::new(),
+            default_export: None,
         }
     }
 }

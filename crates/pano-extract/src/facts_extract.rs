@@ -104,6 +104,22 @@ static RE_JS_BINDINGS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)^\s*(?:import|export)\s+(?:type\s+)?([^'"`;()=]+?)\s+from\s+["']([^"']+)["']|(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})\s*=\s*require\(\s*["']([^"']+)["']\s*\)"#)
         .expect("valid JS bindings regex")
 });
+static RE_JS_DEFAULT_DECL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*export\s+default\s+(?:async\s+)?(?:function\*?|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b")
+        .expect("valid JS default decl regex")
+});
+static RE_JS_DEFAULT_IDENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*export\s+default\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*;?\s*(?://.*)?$")
+        .expect("valid JS default ident regex")
+});
+static RE_JS_AS_DEFAULT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*export\s*\{[^}]*\b([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+default\b")
+        .expect("valid JS as default regex")
+});
+static RE_CJS_DEFAULT_EXPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*(?:module\.exports|exports\.default)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*;?\s*(?://.*)?$")
+        .expect("valid CJS default export regex")
+});
 static RE_PY_BINDINGS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+(\([^()]*\)|[^\n]+)")
         .expect("valid Python bindings regex")
@@ -738,7 +754,42 @@ pub fn extract_code_facts(
         }
     }
 
+    if is_js_like {
+        facts.default_export = extract_js_default_export_name(source);
+    }
+
     facts
+}
+
+/// Extract the symbol name exported as the default export (ESM `export default` / `export { X as default }`
+/// or CommonJS `module.exports = X` / `exports.default = X`) from JS/TS source text.
+#[must_use]
+pub fn extract_js_default_export_name(source: &str) -> Option<String> {
+    if let Some(caps) = RE_JS_DEFAULT_DECL.captures(source) {
+        return Some(caps[1].to_owned());
+    }
+    if let Some(caps) = RE_JS_DEFAULT_IDENT.captures(source) {
+        let name = &caps[1];
+        if !matches!(
+            name,
+            "true" | "false" | "null" | "undefined" | "new" | "function" | "class" | "async" | "void"
+        ) {
+            return Some(name.to_owned());
+        }
+    }
+    if let Some(caps) = RE_JS_AS_DEFAULT.captures(source) {
+        return Some(caps[1].to_owned());
+    }
+    if let Some(caps) = RE_CJS_DEFAULT_EXPORT.captures(source) {
+        let name = &caps[1];
+        if !matches!(
+            name,
+            "true" | "false" | "null" | "undefined" | "new" | "function" | "class" | "async" | "void"
+        ) {
+            return Some(name.to_owned());
+        }
+    }
+    None
 }
 
 /// Every imported name with its alias resolved, also for imports that span lines.
