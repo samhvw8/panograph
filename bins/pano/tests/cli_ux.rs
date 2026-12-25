@@ -402,8 +402,39 @@ fn blast_of_a_handler_lists_only_the_consumers_of_its_method() {
     };
     assert_eq!(consumers("createOrder"), ["submitOrder"]);
     assert_eq!(consumers("listOrders"), ["fetchOrders"]);
-    // The file serves every route in it.
+    // The file serves every route in it, also when the target is only its path.
     assert_eq!(consumers("file:server/orders.js").len(), 3);
+    assert_eq!(consumers("server/orders.js").len(), 3);
+}
+
+#[test]
+fn blast_of_a_path_starts_from_the_symbols_of_that_file_only() {
+    let repo = Repo { dir: TempDir::new().unwrap() };
+    fs::create_dir_all(repo.home()).unwrap();
+    let beat = "package main\n\nfunc runHeartbeat() int {\n\treturn 1\n}\n";
+    let test = "package main\n\nimport \"testing\"\n\nfunc TestBeat(t *testing.T) {\n\tif runHeartbeat() != 1 {\n\t\tt.Fatal(\"no beat\")\n\t}\n}\n";
+    for dir in ["bot", "copy/bot"] {
+        fs::create_dir_all(repo.root().join(dir)).unwrap();
+        fs::write(repo.root().join(dir).join("go.mod"), "module example.com/bot\n\ngo 1.24\n").unwrap();
+        fs::write(repo.root().join(dir).join("main.go"), beat).unwrap();
+        fs::write(repo.root().join(dir).join("main_test.go"), test).unwrap();
+    }
+    repo.ok(&["index"]);
+    let v = repo.json(&["blast", "bot/main.go", "--tests"]);
+    let blast = &v["data"]["blast"];
+    let paths = |list: &Value| {
+        let mut paths: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["file_path"].as_str().unwrap().to_string())
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    };
+    assert_eq!(paths(&blast["affected_tests"]), ["bot/main_test.go"], "{blast}");
+    assert_eq!(paths(&blast["seeds"]), ["bot/main.go"], "{blast}");
 }
 
 #[test]

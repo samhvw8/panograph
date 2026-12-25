@@ -7874,16 +7874,20 @@ impl QueryEngine {
     /// Keep only the symbols spelled exactly like `target`, when there are any.
     ///
     /// The symbol lookup folds case styles, so `create_shipment` also finds the `createShipment`
-    /// that calls it. A blast radius must not start from its own caller.
+    /// that calls it. A blast radius must not start from its own caller. A path spells every
+    /// symbol of its file, because most callers link to the symbols and not to the file.
     pub(crate) fn prefer_exact_case(&self, target: &str, nids: Vec<NodeId>) -> Vec<NodeId> {
         let target = target.trim();
         let qualified = target.replace('.', "::");
+        let file = self.file_by_path(target).map(|f| f.file_id);
         let exact: Vec<NodeId> = nids
             .iter()
             .copied()
             .filter(|&n| {
                 self.get_node(n).is_some_and(|r| {
-                    r.name == target || r.qualified_name.replace('.', "::") == qualified
+                    file == Some(r.file_id)
+                        || r.name == target
+                        || r.qualified_name.replace('.', "::") == qualified
                 })
             })
             .collect();

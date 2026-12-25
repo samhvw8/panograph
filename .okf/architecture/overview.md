@@ -120,7 +120,8 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 
 ## `blast` and `simulate`
 
-- **Targets:** a symbol, a file, a route (`/api/orders`, `POST /api/orders`), a contract key (`http::POST::/api/shipments`) or a table (`table::orders`).
+- **Targets:** a symbol, a file path, a route (`/api/orders`, `POST /api/orders`), a contract key (`http::POST::/api/shipments`) or a table (`table::orders`).
+- **File:** a path starts from **every** symbol of that one file, because callers link to symbols and not to files. A file with the same name in another folder does not count.
 - **Case:** an exact spelling wins, so `blast create_shipment` has one seed and lists the client `createShipment`. Without an exact spelling, every case form is a seed.
 - **Unknown target:** the CLI prints `MISSING:` and exits with `1`, in text and in JSON. The MCP tool prints the same line, and the JSON form has it as a warning. A known name with an empty answer is no miss.
 - **`FLOW:`** shows **only** the contract flows of the matches, or of the contract that the query names.
