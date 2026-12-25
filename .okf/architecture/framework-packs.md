@@ -3,10 +3,10 @@ type: Architecture
 title: Framework Packs and Dynamic Dispatch
 description: 34 built-in framework packs, 7 rule primitives including ts_query, repo-local packs, and 7 synthesizers for calls that no single call site spells out.
 tags: [architecture, frameworks, contracts, ts-query, synthesizers]
-keywords: [framework pack, frameworks toml, ts_query, tree-sitter query, scm, route, contract, custom framework, synthesizer, dynamic dispatch, event emitter, zustand, pinia, mixin]
+keywords: [framework pack, frameworks toml, ts_query, tree-sitter query, scm, route, contract, custom framework, synthesizer, dynamic dispatch, event emitter, zustand, pinia, mixin, jsx, fetch options, method drift, router prefix, include_router, as_view, class-based view]
 covers: ["crates/pano-contracts/src/**", "crates/pano-extract/src/ts_query.rs", "crates/pano-resolve/src/synthesizers/**"]
 status: stable
-generated: { by: process:panograph-v3.5, at: "2026-12-25T00:52:00+07:00" }
+generated: { by: process:panograph-v3.6, at: "2026-12-25T07:38:00+07:00" }
 ---
 
 # Overview
@@ -28,6 +28,42 @@ A framework pack is one TOML file with rules that turn source code into contract
 `ts_query` rules run on the live syntax tree in the single extraction pass. `emit` says what a match becomes, for example `route`, `scope` (a route prefix), or `edge`. In an `edge` rule, **only** the labels `call` and `render` give a `Calls` edge. Other labels give a `References` edge.
 
 File-system routers accept an exported verb **only** in upper case. `const head = await bucket.head(key)` is a local variable, not a `HEAD` route.
+
+# How Clients, Routes and Handlers Are Matched
+
+A value that the source does not state for certain is stored as unknown. It is never guessed.
+
+## JSX tags
+
+`<Header title="Orders" />` gives a render edge to `Header`, also when all props are strings. The text `Header title="Orders"` is **not** an assignment to a constant named `Header`.
+
+## Method of a `fetch` call
+
+`fetch(url, opts)` takes the method from the local variable `opts` when its value is certain.
+
+| Source | Contract |
+|---|---|
+| `const opts = { method: 'PUT' }; fetch('/api/orders', opts)` | `http::PUT::/api/orders`. Against a `POST` route it is a `Drift`. |
+| `opts` is a parameter, is assigned again, or its `method` changes later | The method is `ANY`. |
+
+An `ANY` client matches a route of any verb. The edge metadata then says `http::ANY->POST::/api/orders`, and the flow hop shows `ANY->POST`, because the client never stated `POST`.
+
+A drifted pair has no edge in the graph. Flow output still shows the hop and marks it `(drift)`.
+
+## Router prefixes
+
+The prefix of a router mount (FastAPI, Flask, Express) can be a string, a constant of the same file, or an imported constant: `app.include_router(router, prefix=API_PREFIX)`.
+
+- `FileFacts.string_constants` holds **only** top-level constants whose value is a URL path. Other strings, such as secrets, never reach the facts.
+- A prefix that cannot be resolved (`get_prefix()`) is unknown. Its text never becomes part of a path.
+
+## Handlers in another file
+
+A route finds its handler through the import, also under an alias. A plain name **without** an import does not reach another file in JS/TS or Python.
+
+## Django class-based views
+
+`path("invoices/", InvoiceView.as_view())` resolves to the class `InvoiceView`. A client that states its verb also gets an edge to the method for that verb, for example `InvoiceView::get`. The class has dispatch edges to each verb method that it defines. An inherited method has no edge.
 
 # Built-in Packs (34)
 

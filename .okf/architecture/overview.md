@@ -3,10 +3,10 @@ type: Architecture
 title: Panograph Architecture Overview
 description: Layered 11-crate Rust workspace, zero-tokio CLI boundary, D1 hybrid storage engine, and unified local/MCP/remote surfaces.
 tags: [architecture, workspace, d1-storage, zero-tokio, mcp]
-keywords: [crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst]
+keywords: [crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst, seen, epoch, ranking, blast, drop_column, dead code, orphans]
 covers: ["Cargo.toml", "deny.toml", "crates/**", "bins/**", ".github/workflows/release.yml"]
 status: stable
-generated: { by: process:panograph-v3.5, at: "2026-12-25T00:52:00+07:00" }
+generated: { by: process:panograph-v3.6, at: "2026-12-25T07:38:00+07:00" }
 ---
 
 # Overview
@@ -54,6 +54,38 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 3. **Flat `ArchivedSoaRoot` + O(1) `bytecheck`:** Zero recursive pointers or nested `ArchivedVec`. Validate header magic, endian marker, format version, file length, and section counts in O(1); run full `xxh3_128` verification after writes, on bounds anomalies, and under `pano check --health`.
 4. **Clamped CSR Slices:** Guard every CSR slice with `start <= end && end <= col_dst.len()` via `.get()`. Corrupt `.cg` files return `Err(StorageError::CorruptSnapshot)` and fall back to `panograph.db` cleanly.
 5. **`yoke` Lifetime Binding:** Wrap `GraphView` in `Yoke<GraphView<'static>, Arc<Mmap>>` so all zero-copy slices and `fst::Map` views borrow safely from `Arc<Mmap>` with zero hand-rolled self-referential `unsafe`.
+
+# Query, Session and Hygiene Behavior
+
+## `@seen` freshness
+
+An MCP session stores `(body_hash, covered_ranges)` for each printed body, **not** only its node id. An incremental sync keeps the epoch, so the epoch alone cannot show that a body changed. A body becomes a one-line `@seen` reference **only** when both conditions hold:
+
+- The content hash is the same as before.
+- Every line that would print now was printed before.
+
+So an edited body prints again under the same `epoch`. A body that a small `max_chars` cut prints its missing lines when the budget grows.
+
+## Ranking and packing
+
+- **Compound phrases:** `notification bell` ranks `NotificationBell` above one-word matches such as `update` or `row`. The score depends on how much of the name the query covers.
+- **Enclosed children:** a symbol inside a body that is already printed becomes one line (`included in ... above`).
+- **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A longer body is sliced, and each gap names the command that reads the missing lines.
+
+## `blast` and `simulate`
+
+- `blast` of an HTTP handler lists **only** the consumers of the method and path that it serves. An `ANY` side matches every method.
+- `drop_column` skips a query that names its columns **without** the dropped one. `SELECT *` and a positional `INSERT` stay as warnings.
+- `--limit <N>` sets the rows per list (default `15`, `0` = all), and the output says how many rows are hidden. JSON always holds every row.
+- `--kind` is an alias of `--sim`.
+
+## `check --dead` and `check --orphans`
+
+The resolver drops references to short Rust names and does not read attributes or format strings. So a Rust symbol without an edge is looked up in the Rust sources before it is reported: calls, values, paths, imports, attributes, and format captures such as `{name}`.
+
+- `pub(crate)` and `pub(super)` do **not** count as public API.
+- Generated files, tree-sitter grammars, and C code that a build script or an `extern` block uses are left out of both checks.
+- A server object such as `app = FastAPI()` is an entrypoint, because the server loads it by name.
 
 # v3.5 Verification Baseline
 
