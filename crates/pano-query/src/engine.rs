@@ -5,13 +5,15 @@
 //! seamlessly falls back to a strictly read-only legacy `.codegraph/codegraph.db`
 //! (`v18`, zero bytes written!).
 
+use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use pano_contracts::ContractRole;
 use pano_core::{
@@ -30,6 +32,7 @@ use pano_storage::{
     WorktreeManifest, open_db_ro,
 };
 use roaring::RoaringBitmap;
+use rayon::prelude::*;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
@@ -414,6 +417,18 @@ pub struct ContractGroup {
     pub drift_reason: Option<String>,
 }
 
+/// One source file in memory.
+struct SourceFile {
+    /// Size and modification time when the text was read.
+    stamp: (u64, SystemTime),
+    text: String,
+    /// Byte offset of each line.
+    line_starts: Vec<usize>,
+}
+
+/// Source files kept in memory at the same time. One answer reads about 30.
+const MAX_CACHED_SOURCES: usize = 64;
+
 /// Filter specification for [`QueryEngine::contracts`].
 #[derive(Debug, Clone, Default)]
 pub struct ContractQuery {
@@ -594,6 +609,11 @@ pub struct QueryEngine {
     observed_edges: Vec<ObservedEdgeInfo>,
     observed_by_src: HashMap<NodeId, Vec<ObservedEdgeInfo>>,
     observed_by_dst: HashMap<NodeId, Vec<ObservedEdgeInfo>>,
+    /// All contract groups with the number of records, built on first use. One answer needs them
+    /// more than once.
+    contract_groups: OnceCell<(Vec<ContractGroup>, usize)>,
+    /// Source files that answers quote, see [`Self::source_file`].
+    sources: RefCell<HashMap<PathBuf, Arc<SourceFile>>>,
 }
 
 impl QueryEngine {
@@ -639,7 +659,7 @@ impl QueryEngine {
         let (stacked, db_path, epoch, is_worktree_overlay) = if is_worktree {
             let wt_manifest = WorktreeManifest::read_from(&pano_dir.join(WORKTREE_MANIFEST_FILE))?;
             let base_path = pano_dir.join(&wt_manifest.pinned_base_rel);
-            let base = CgSnapshot::open(&base_path)?;
+            let base = CgSnapshot::open_for_queries(&base_path)?;
             let epoch = base.header().snapshot_epoch;
             let overlay_path = pano_dir.join("overlay.cg");
             let overlay = if overlay_path.exists() {
@@ -676,7 +696,8 @@ impl QueryEngine {
         } else {
             let manifest = CurrentManifest::read_from(&pano_dir.join(CURRENT_MANIFEST_FILE))?;
             let snapshots_dir = pano_dir.join("snapshots");
-            let base = CgSnapshot::open(&snapshots_dir.join(manifest.base_graph_filename()))?;
+            let base =
+                CgSnapshot::open_for_queries(&snapshots_dir.join(manifest.base_graph_filename()))?;
             let epoch = base.header().snapshot_epoch;
             let delta = match manifest.delta_graph_filename() {
                 Some(name) => Some(DeltaGraph::open(&snapshots_dir.join(name))?),
@@ -770,6 +791,8 @@ impl QueryEngine {
             observed_edges,
             observed_by_src,
             observed_by_dst,
+            contract_groups: OnceCell::new(),
+            sources: RefCell::new(HashMap::new()),
         })
     }
 
@@ -882,6 +905,8 @@ impl QueryEngine {
             observed_edges: Vec::new(),
             observed_by_src: HashMap::new(),
             observed_by_dst: HashMap::new(),
+            contract_groups: OnceCell::new(),
+            sources: RefCell::new(HashMap::new()),
         })
     }
 
@@ -1399,6 +1424,57 @@ impl QueryEngine {
     /// Return rich detail for a node, combining fast CSR data with SQLite metadata.
     #[must_use]
     pub fn get_node_detail(&self, nid: NodeId) -> Option<NodeDetail> {
+        let mut detail = self.node_facts(nid)?;
+        self.load_texts(&mut detail);
+        Some(detail)
+    }
+
+    /// Fill the texts that [`Self::node_facts`] leaves out. Each call reads one database row.
+    pub(crate) fn load_texts(&self, detail: &mut NodeDetail) {
+        let nid = detail.nid;
+        match &self.backend {
+            EngineBackend::D1(d1) => {
+                let texts = d1
+                    .db
+                    .conn()
+                    .prepare_cached(
+                        "SELECT signature, docstring, decorators, return_type FROM nodes WHERE nid = ?1",
+                    )
+                    .and_then(|mut stmt| {
+                        stmt.query_row([i64::from(nid.raw())], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                        })
+                    });
+                if let Ok(texts) = texts {
+                    (detail.signature, detail.docstring, detail.decorators, detail.return_type) = texts;
+                }
+            }
+            EngineBackend::Legacy(leg) => {
+                if let Some(n) = self.legacy_node(leg, nid) {
+                    detail.signature = n.meta.signature.clone();
+                    detail.docstring = n.meta.docstring.clone();
+                }
+            }
+        }
+    }
+
+    /// The decorators of every node that has some, in one scan. Legacy indexes store none.
+    pub(crate) fn decorators_by_node(&self) -> HashMap<NodeId, String> {
+        let EngineBackend::D1(d1) = &self.backend else {
+            return HashMap::new();
+        };
+        d1.db
+            .conn()
+            .prepare("SELECT nid, decorators FROM nodes WHERE decorators IS NOT NULL")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((NodeId(r.get(0)?), r.get(1)?)))?.collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// [`Self::get_node_detail`] without the texts that only the database holds (signature,
+    /// docstring, decorators, return type). Reads the graph alone, so a traversal can filter first.
+    pub(crate) fn node_facts(&self, nid: NodeId) -> Option<NodeDetail> {
         let rec = self.get_node(nid)?;
         let file_path = self
             .files
@@ -1410,25 +1486,6 @@ impl QueryEngine {
             .get(&rec.pkg_id)
             .map(|p| p.name.clone())
             .unwrap_or_default();
-
-        let (signature, docstring, decorators, return_type) = match &self.backend {
-            EngineBackend::D1(d1) => d1
-                .db
-                .conn()
-                .query_row(
-                    "SELECT signature, docstring, decorators, return_type FROM nodes WHERE nid = ?1",
-                    [i64::from(nid.raw())],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or((None, None, None, None)),
-            EngineBackend::Legacy(leg) => self
-                .legacy_node(leg, nid)
-                .map(|n| (n.meta.signature.clone(), n.meta.docstring.clone(), None, None))
-                .unwrap_or((None, None, None, None)),
-        };
 
         let is_test = (rec.flags & NODE_FLAG_TEST) != 0
             || self.files.get(&rec.file_id).is_some_and(|f| f.is_test);
@@ -1454,10 +1511,10 @@ impl QueryEngine {
             end_line: rec.end_line,
             name: rec.name,
             qualified_name: rec.qualified_name,
-            signature,
-            docstring,
-            decorators,
-            return_type,
+            signature: None,
+            docstring: None,
+            decorators: None,
+            return_type: None,
             is_exported,
             is_test,
             is_generated,
@@ -1837,21 +1894,36 @@ impl QueryEngine {
         if file_path.is_empty() || file_path.starts_with('/') || file_path.contains("..") {
             return None;
         }
-        let full = self.repo_root.join(file_path);
-        let content = fs::read_to_string(&full).ok()?;
-        let start = start_line.max(1) as usize;
-        let end = end_line.max(start_line).max(1) as usize;
-        let mut out = Vec::new();
-        for (idx, line) in content.lines().enumerate() {
-            let ln = idx + 1;
-            if ln > end {
-                break;
-            }
-            if ln >= start {
-                out.push((ln as u32, line.to_string()));
-            }
+        let source = self.source_file(&self.repo_root.join(file_path))?;
+        let start = start_line.max(1);
+        let end = end_line.max(start);
+        let Some(&offset) = source.line_starts.get(start as usize - 1) else {
+            return Some(Vec::new());
+        };
+        Some((start..=end).zip(source.text[offset..].lines().map(str::to_string)).collect())
+    }
+
+    /// The text of `path`, kept for the next symbol of the same file. An answer quotes the same few
+    /// files many times. The size and the modification time are checked on each use, so an edited
+    /// file is read again.
+    fn source_file(&self, path: &Path) -> Option<Arc<SourceFile>> {
+        let meta = fs::metadata(path).ok()?;
+        let stamp = (meta.len(), meta.modified().ok()?);
+        let mut sources = self.sources.borrow_mut();
+        if let Some(known) = sources.get(path).filter(|s| s.stamp == stamp) {
+            return Some(Arc::clone(known));
         }
-        Some(out)
+        let text = fs::read_to_string(path).ok()?;
+        let line_starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
+            .filter(|&at| at < text.len())
+            .collect();
+        let source = Arc::new(SourceFile { stamp, text, line_starts });
+        if sources.len() >= MAX_CACHED_SOURCES {
+            sources.clear();
+        }
+        sources.insert(path.to_path_buf(), Arc::clone(&source));
+        Some(source)
     }
 
     /// Resolve dirty or diff-range repository-relative file paths via git (or `delta.cg`).
@@ -2413,27 +2485,31 @@ impl QueryEngine {
         );
         if hits.is_empty() && !skip_disk_scan {
             let lower = needle.to_ascii_lowercase();
-            for fe in self.all_files() {
+            let root = &self.repo_root;
+            // The first line of each file that holds the text. Chunks keep the early stop.
+            for files in self.all_files().chunks(512) {
                 if hits.len() >= limit {
                     break;
                 }
-                let full = self.repo_root.join(&fe.path);
-                if let Ok(text) = fs::read_to_string(&full) {
-                    for (idx, line) in text.lines().enumerate() {
-                        if line.to_ascii_lowercase().contains(&lower) {
-                            let ln = (idx + 1) as u32;
-                            let enclosing = self.find_enclosing_node(fe.file_id, ln);
-                            hits.push(LiteralHit {
-                                file_id: fe.file_id,
-                                file_path: fe.path.clone(),
-                                nid: enclosing.as_ref().map(|r| r.nid),
-                                symbol_name: enclosing.map(|r| r.qualified_name),
-                                line: ln,
-                                snippet: line.trim().to_string(),
-                            });
-                            break;
-                        }
-                    }
+                let found: Vec<(&FileEntry, u32, String)> = files
+                    .par_iter()
+                    .filter_map(|fe| {
+                        let text = fs::read_to_string(root.join(&fe.path)).ok()?;
+                        let at = text.to_ascii_lowercase().find(&lower)?;
+                        let index = text[..at].matches('\n').count();
+                        Some((*fe, index as u32 + 1, text.lines().nth(index)?.trim().to_string()))
+                    })
+                    .collect();
+                for (fe, line, snippet) in found {
+                    let enclosing = self.find_enclosing_node(fe.file_id, line);
+                    hits.push(LiteralHit {
+                        file_id: fe.file_id,
+                        file_path: fe.path.clone(),
+                        nid: enclosing.as_ref().map(|r| r.nid),
+                        symbol_name: enclosing.map(|r| r.qualified_name),
+                        line,
+                        snippet,
+                    });
                 }
             }
         }
@@ -3569,6 +3645,9 @@ impl QueryEngine {
         }
 
         ranked.truncate(opts.limit.max(1));
+        for m in &mut ranked {
+            self.load_texts(&mut m.detail);
+        }
         // A lowercase single word is not identifier-shaped, so `rank_symbol_bag` skips it.
         if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
             && ranked.is_empty()
@@ -3583,7 +3662,7 @@ impl QueryEngine {
             .split_whitespace()
             .any(is_non_core_query_token);
         let (neighbors, affected_tests, contracts) = if opts.include_blast && !top_nids.is_empty() {
-            let blast = self.blast_nodes(&top_nids, 1);
+            let blast = self.blast_without_signatures(&top_nids, 1);
             let seed_dirs: HashSet<String> = ranked
                 .iter()
                 .take(6)
@@ -3652,7 +3731,8 @@ impl QueryEngine {
                     .then_with(|| a.file_path.cmp(&b.file_path))
                     .then_with(|| a.start_line.cmp(&b.start_line))
             });
-            let nb: Vec<ImpactedSymbol> = nb.into_iter().take(40).map(|(_, x)| x).collect();
+            let mut nb: Vec<ImpactedSymbol> = nb.into_iter().take(40).map(|(_, x)| x).collect();
+            self.load_signatures(&mut nb);
             let mut file_set = HashSet::new();
             for m in &ranked {
                 file_set.insert(m.detail.file_id);
@@ -4983,6 +5063,17 @@ impl QueryEngine {
             is_nl_bag && t.eq_ignore_ascii_case("handle") && t.bytes().all(|b| b.is_ascii_lowercase())
         };
 
+        let is_in_scope = |nid: NodeId| {
+            scope.is_none_or(|bm| bm.contains(nid.raw()))
+                && self.get_node(nid).is_some_and(|r| {
+                    scope_files.is_none_or(|sf| sf.contains(&r.file_id))
+                        && exclude_files.is_none_or(|ef| !ef.contains(&r.file_id))
+                        && (include_tests
+                            || ((r.flags & NODE_FLAG_TEST) == 0
+                                && !self.files.get(&r.file_id).is_some_and(|f| f.is_test)))
+                })
+        };
+
         for (tok_idx, &tok) in tokens.iter().enumerate() {
             if is_weak_nl_verb(tok) {
                 continue;
@@ -5192,12 +5283,20 @@ impl QueryEngine {
             match &self.backend {
                 EngineBackend::D1(d1) => {
                     let mut fts_terms = Vec::new();
-                    let primary_fts = sanitize_fts_query(tok);
+                    // One identifier that names a symbol: the lexicon has the answer, and the edges
+                    // give its users. A text search only adds symbols that mention the name.
+                    let names_one_symbol = tokens.len() == 1
+                        && is_identifier_shaped_token(tok)
+                        && tok_best.iter().any(|(&nid, &(_, tag))| {
+                            matches!(tag, "exact" | "qualified") && is_in_scope(nid)
+                        });
+                    let primary_fts =
+                        if names_one_symbol { String::new() } else { sanitize_fts_query(tok) };
                     if !primary_fts.is_empty() {
                         fts_terms.push(primary_fts);
                     }
                     for variant in [&snake, &compact] {
-                        if !variant.is_empty() && variant != &lower {
+                        if !names_one_symbol && !variant.is_empty() && variant != &lower {
                             let vq = sanitize_fts_query(variant);
                             if !vq.is_empty() && !fts_terms.contains(&vq) {
                                 fts_terms.push(vq);
@@ -5343,16 +5442,7 @@ impl QueryEngine {
 
             let scoped_df = tok_best
                 .keys()
-                .filter(|&&nid| {
-                    scope.is_none_or(|bm| bm.contains(nid.raw()))
-                        && self.get_node(nid).is_some_and(|r| {
-                            scope_files.is_none_or(|sf| sf.contains(&r.file_id))
-                                && exclude_files.is_none_or(|ef| !ef.contains(&r.file_id))
-                                && (include_tests
-                                    || ((r.flags & NODE_FLAG_TEST) == 0
-                                        && !self.files.get(&r.file_id).is_some_and(|f| f.is_test)))
-                        })
-                })
+                .filter(|&&nid| is_in_scope(nid))
                 .count();
             tok_candidate_df[tok_idx] = scoped_df;
 
@@ -7120,7 +7210,7 @@ impl QueryEngine {
         // winners so 190K-node repos stay sub-20ms!
         let mut ranked = Vec::with_capacity(pre_scored.len().min(80));
         for item in pre_scored.into_iter().take(80) {
-            if let Some(detail) = self.get_node_detail(item.nid) {
+            if let Some(detail) = self.node_facts(item.nid) {
                 ranked.push(RankedMatch {
                     detail,
                     score: item.score,
@@ -7576,6 +7666,22 @@ impl QueryEngine {
     /// Compute transitive impact radius from an explicit list of seed `NodeId`s.
     #[must_use]
     pub fn blast_nodes(&self, seeds: &[NodeId], depth: u8) -> BlastResult {
+        let mut blast = self.blast_without_signatures(seeds, depth);
+        self.load_signatures(&mut blast.direct_callers);
+        self.load_signatures(&mut blast.transitive_callers);
+        self.load_signatures(&mut blast.callees);
+        blast
+    }
+
+    fn load_signatures(&self, symbols: &mut [ImpactedSymbol]) {
+        for symbol in symbols {
+            symbol.signature = self.get_node_detail(symbol.nid).and_then(|d| d.signature);
+        }
+    }
+
+    /// The graph part of [`Self::blast_nodes`]. A `find` keeps few of these symbols, and each
+    /// signature costs a database read.
+    fn blast_without_signatures(&self, seeds: &[NodeId], depth: u8) -> BlastResult {
         let max_depth = depth.clamp(1, MAX_TRAVERSAL_DEPTH);
         let seed_set: HashSet<NodeId> = seeds.iter().copied().collect();
         let seed_details: Vec<NodeDetail> = seeds
@@ -7603,7 +7709,7 @@ impl QueryEngine {
                     continue;
                 }
                 let next_dist = dist + 1;
-                if let Some(detail) = self.get_node_detail(edge.peer) {
+                if let Some(detail) = self.node_facts(edge.peer) {
                     if !detail.is_test {
                         let item = ImpactedSymbol {
                             nid: detail.nid,
@@ -7617,7 +7723,7 @@ impl QueryEngine {
                             via_edge_kind: edge.kind,
                             observed: edge.flags.contains(EdgeFlags::OBSERVED),
                             cross_tier: edge.flags.contains(EdgeFlags::CROSS_TIER),
-                            signature: detail.signature,
+                            signature: None,
                         };
                         if next_dist == 1 {
                             direct_callers.push(item);
@@ -7639,7 +7745,7 @@ impl QueryEngine {
                     continue;
                 }
                 if callee_seen.insert(edge.peer) {
-                    if let Some(detail) = self.get_node_detail(edge.peer) {
+                    if let Some(detail) = self.node_facts(edge.peer) {
                         callees.push(ImpactedSymbol {
                             nid: detail.nid,
                             name: detail.name,
@@ -7652,7 +7758,7 @@ impl QueryEngine {
                             via_edge_kind: edge.kind,
                             observed: edge.flags.contains(EdgeFlags::OBSERVED),
                             cross_tier: edge.flags.contains(EdgeFlags::CROSS_TIER),
-                            signature: detail.signature,
+                            signature: None,
                         });
                     }
                 }
@@ -7662,15 +7768,16 @@ impl QueryEngine {
         // Cross-tier contract consumers linked to seed files or seed nodes
         let seed_files: HashSet<FileId> = seed_details.iter().map(|d| d.file_id).collect();
         let mut contract_consumers = Vec::new();
-        if let Ok(report) = self.contracts(&ContractQuery::default()) {
-            let (served, handler_nids) = self.http_routes_served_by(&seed_details, &report.groups);
+        {
+            let (groups, _) = self.all_contract_groups();
+            let (served, handler_nids) = self.http_routes_served_by(&seed_details, groups);
             // A handler stands for its own routes only, not for the other routes of its file.
             let route_files: HashSet<FileId> = seed_details
                 .iter()
                 .filter(|d| !handler_nids.contains(&d.nid))
                 .map(|d| d.file_id)
                 .collect();
-            for group in report.groups {
+            for group in groups {
                 let is_http = group.contract_type == ContractKind::Http;
                 let is_served = is_http
                     && split_http_method_and_path(&group.key).is_some_and(|(method, path)| {
@@ -7759,9 +7866,6 @@ impl QueryEngine {
                 .filter(|d| d.kind == NodeKind::Route)
                 .collect();
             for group in groups.iter().filter(|g| g.contract_type == ContractKind::Http) {
-                let Some((method, path)) = split_http_method_and_path(&group.key) else {
-                    continue;
-                };
                 // In a group with method drift the producers serve another method than the key says.
                 let drifted = group
                     .drift_reason
@@ -7775,7 +7879,9 @@ impl QueryEngine {
                                     || (ep.file_id == r.file_id && ep.line == r.start_line)
                             })
                     });
-                if serves {
+                if serves
+                    && let Some((method, path)) = split_http_method_and_path(&group.key)
+                {
                     served.insert((method, path));
                     handlers.insert(seed.nid);
                 }
@@ -7989,6 +8095,60 @@ impl QueryEngine {
 
     /// Query persisted contracts + ordered migrations directly from SQLite (zero disk scans).
     pub fn contracts(&self, filter: &ContractQuery) -> Result<ContractsReport> {
+        let mut report = ContractsReport {
+            groups: Vec::new(),
+            total_records: 0,
+            matched_count: 0,
+            orphan_count: 0,
+            drift_count: 0,
+            undef_count: 0,
+        };
+        let mut add = |g: Cow<'_, ContractGroup>| {
+            let endpoints = || {
+                g.producers.iter().chain(&g.consumers).chain(&g.schemas).chain(&g.migrations)
+            };
+            let in_scope = filter
+                .pkg_ids
+                .as_ref()
+                .is_none_or(|pkgs| endpoints().any(|ep| pkgs.contains(&ep.pkg_id)))
+                && filter
+                    .file_ids
+                    .as_ref()
+                    .is_none_or(|fids| endpoints().any(|ep| fids.contains(&ep.file_id)))
+                && (filter.statuses.is_empty() || filter.statuses.contains(&g.status));
+            if !in_scope {
+                return;
+            }
+            match g.status {
+                ContractStatus::Matched => report.matched_count += 1,
+                ContractStatus::Orphan => report.orphan_count += 1,
+                ContractStatus::Drift => report.drift_count += 1,
+                ContractStatus::Undef => report.undef_count += 1,
+            }
+            report.groups.push(g.into_owned());
+        };
+        let total_records = if filter.types.is_empty() && filter.key_contains.is_none() {
+            let (groups, total) = self.all_contract_groups();
+            groups.iter().for_each(|g| add(Cow::Borrowed(g)));
+            *total
+        } else {
+            let (groups, total) = self.group_contracts(filter);
+            groups.into_iter().for_each(|g| add(Cow::Owned(g)));
+            total
+        };
+        report.total_records = total_records;
+        Ok(report)
+    }
+
+    /// Every contract group of the repository, with the number of records.
+    fn all_contract_groups(&self) -> &(Vec<ContractGroup>, usize) {
+        self.contract_groups
+            .get_or_init(|| self.group_contracts(&ContractQuery::default()))
+    }
+
+    /// Groups of the records that pass the `types` and `key_contains` filters, with the number of
+    /// records before the filters.
+    fn group_contracts(&self, filter: &ContractQuery) -> (Vec<ContractGroup>, usize) {
         let all = self.persisted_contracts();
         let total_records = all.len();
 
@@ -8138,57 +8298,7 @@ impl QueryEngine {
             }
         }
 
-        let mut groups = Vec::new();
-        let mut matched_count = 0usize;
-        let mut orphan_count = 0usize;
-        let mut drift_count = 0usize;
-        let mut undef_count = 0usize;
-
-        for g in raw_groups {
-            if let Some(ref pkgs) = filter.pkg_ids {
-                let any_pkg = g
-                    .producers
-                    .iter()
-                    .chain(&g.consumers)
-                    .chain(&g.schemas)
-                    .chain(&g.migrations)
-                    .any(|ep| pkgs.contains(&ep.pkg_id));
-                if !any_pkg {
-                    continue;
-                }
-            }
-            if let Some(ref fids) = filter.file_ids {
-                let any_file = g
-                    .producers
-                    .iter()
-                    .chain(&g.consumers)
-                    .chain(&g.schemas)
-                    .chain(&g.migrations)
-                    .any(|ep| fids.contains(&ep.file_id));
-                if !any_file {
-                    continue;
-                }
-            }
-            if !filter.statuses.is_empty() && !filter.statuses.contains(&g.status) {
-                continue;
-            }
-            match g.status {
-                ContractStatus::Matched => matched_count += 1,
-                ContractStatus::Orphan => orphan_count += 1,
-                ContractStatus::Drift => drift_count += 1,
-                ContractStatus::Undef => undef_count += 1,
-            }
-            groups.push(g);
-        }
-
-        Ok(ContractsReport {
-            groups,
-            total_records,
-            matched_count,
-            orphan_count,
-            drift_count,
-            undef_count,
-        })
+        (raw_groups, total_records)
     }
 
     // ========================================================================

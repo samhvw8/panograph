@@ -1104,11 +1104,16 @@ pub(crate) fn open_legacy_sqlite_ro(
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
+        conn.execute_batch(PAGE_CACHE)?;
         return Ok((conn, DbOpenMode::ReadOnlyImmutable));
     }
 
     stage_and_checkpoint_ro(path, &wal_path, opts)
 }
+
+/// Upper limit of the page cache, as for the write connection. With the SQLite default of 2 MB one
+/// query reads the same pages again and again. Pages are allocated only when a query reads them.
+const PAGE_CACHE: &str = "PRAGMA cache_size = -32000;";
 
 /// Low-level strict read-only opener implementing §3.6 `0444`/`0555` fallback protocol.
 pub(crate) fn open_raw_sqlite_ro(
@@ -1135,6 +1140,7 @@ pub(crate) fn open_raw_sqlite_ro(
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+        conn.execute_batch(PAGE_CACHE)?;
         return Ok((conn, DbOpenMode::ReadOnlyDirect));
     }
 
@@ -1149,6 +1155,7 @@ pub(crate) fn open_raw_sqlite_ro(
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.execute_batch("PRAGMA query_only = ON;")?;
+        conn.execute_batch(PAGE_CACHE)?;
         return Ok((conn, DbOpenMode::ReadOnlyImmutable));
     }
 
@@ -1224,6 +1231,7 @@ fn stage_and_checkpoint_ro(
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
+    conn.execute_batch(PAGE_CACHE)?;
 
     Ok((
         conn,

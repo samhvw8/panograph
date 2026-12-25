@@ -13,6 +13,7 @@ use pano_contracts::ContractRole;
 use pano_core::{EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, PackageId};
 use pano_resolve::rust_source::{RustFileFacts, is_in_module_of, scan_rust_files};
 use pano_storage::cg_format::NODE_FLAG_SYNTHETIC;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{NodeDetail, QueryEngine, file_looks_like_entrypoint, path_looks_like_generated};
@@ -193,6 +194,7 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
     let rust = RustSources::of(engine);
     let origins = FileOrigins::of(engine);
     let all_nids = engine.all_live_node_ids();
+    let mut decorators = engine.decorators_by_node();
     let mut dead_symbols = Vec::new();
     // Rust symbols without an edge. Their names are looked up in the sources at the end.
     let mut rust_candidates: Vec<NodeDetail> = Vec::new();
@@ -200,7 +202,7 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
     let mut exclusion_total = 0usize;
 
     for nid in &all_nids {
-        let Some(detail) = engine.get_node_detail(*nid) else {
+        let Some(mut detail) = engine.node_facts(*nid) else {
             continue;
         };
 
@@ -239,6 +241,8 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
             exclusion_total += 1;
             continue;
         }
+
+        detail.decorators = decorators.remove(nid);
 
         // 4. Tests (Bucket 1)
         if detail.is_test || name_looks_like_test_symbol(&detail.name, detail.decorators.as_deref()) {
@@ -287,6 +291,8 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
             referenced_count += 1;
             continue;
         }
+        // Most symbols are referenced. Only the others need their texts from the database.
+        engine.load_texts(&mut detail);
 
         // 7. Runtime observed (Bucket 11)
         if has_observed_ref {
@@ -723,7 +729,7 @@ impl FileOrigins {
         let files = engine.all_files();
         let root = engine.repo_root();
         let generated: HashSet<FileId> = files
-            .iter()
+            .par_iter()
             .filter(|f| {
                 f.is_generated
                     || path_looks_like_generated(&f.path)
@@ -1103,18 +1109,22 @@ struct RustCode {
 
 impl RustCode {
     fn scan(engine: &QueryEngine, wanted: &HashSet<&str>) -> Self {
-        let mut files = BTreeMap::new();
-        for entry in engine.all_files().into_iter().filter(|f| f.path.ends_with(".rs")) {
-            if let Ok(source) = fs::read_to_string(engine.repo_root().join(&entry.path)) {
+        let root = engine.repo_root();
+        let files = engine
+            .all_files()
+            .into_par_iter()
+            .filter(|f| f.path.ends_with(".rs"))
+            .filter_map(|entry| {
+                let source = fs::read_to_string(root.join(&entry.path)).ok()?;
                 // Without a name to look for, only `extern` blocks matter.
                 if wanted.is_empty() && !source.contains("extern") {
-                    continue;
+                    return None;
                 }
                 let mut code = scan_rust_code(&source, wanted);
                 code.pkg = Some(entry.pkg_id);
-                files.insert(entry.path.clone(), code);
-            }
-        }
+                Some((entry.path.clone(), code))
+            })
+            .collect();
         Self { files }
     }
 

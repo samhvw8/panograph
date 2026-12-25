@@ -840,6 +840,25 @@ impl CgSnapshot {
         Self::from_mmap_fast(Arc::new(mmap))
     }
 
+    /// [`Self::open_fast`] with the checksum and the bitmaps that selectors read.
+    ///
+    /// The writer ran the full table scans of [`Self::open`] on the same bytes, so the checksum
+    /// stands for them. It cannot go: a damaged lexicon makes the `fst` crate panic.
+    pub fn open_for_queries(path: &Path) -> Result<Self> {
+        let mut snapshot = Self::open_fast(path)?;
+        let bytes: &[u8] = snapshot.yoke.backing_cart().as_ref();
+        if xxh3_128(&bytes[HEADER_SIZE..]).to_le_bytes() != snapshot.header().xxh3_128 {
+            return Err(StorageError::CorruptGraph("xxh3_128 payload checksum mismatch".to_string()));
+        }
+        let sections = parse_and_validate_sections(snapshot.header(), bytes)?;
+        let (start, end) = sections
+            .get(&SectionKind::Roaring)
+            .copied()
+            .ok_or_else(|| StorageError::CorruptGraph("missing ROARING section".to_string()))?;
+        snapshot.bitmaps = Arc::new(decode_roaring_section(&bytes[start..end])?);
+        Ok(snapshot)
+    }
+
     /// Validate and construct a [`CgSnapshot`] in O(1) from an already-opened read-only `Arc<Mmap>`.
     pub fn from_mmap_fast(mmap: Arc<Mmap>) -> Result<Self> {
         let bytes: &[u8] = mmap.as_ref();

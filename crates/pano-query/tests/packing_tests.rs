@@ -610,3 +610,33 @@ fn methods_of_a_matched_type_keep_their_signatures() {
     let out = ask(&root, CLIENT_QUESTION, &budget(22_000), None).text;
     assert!(out.contains("Close(force bool)"), "{out}");
 }
+
+#[test]
+fn an_exact_name_answers_from_the_lexicon_without_symbols_that_only_mention_it() {
+    let (_tmp, root) = index_repo(&[
+        ("src/ledger.ts", "export class LedgerStore {\n  add() {}\n}\n".into()),
+        ("src/report.ts", "/** Prints what LedgerStore holds. */\nexport function printReport() {}\n".into()),
+        ("src/probe.test.ts", "export class LedgerProbe {}\n".into()),
+        ("src/checks.ts", "/** Same rules as LedgerProbe. */\nexport function runChecks() {}\n".into()),
+    ]);
+    assert_eq!(ranked_names(&root, "LedgerStore")[0], "LedgerStore");
+    assert!(!ranked_names(&root, "LedgerStore").contains(&"printReport".to_string()));
+    // The only exact match is a test, which the answer leaves out. The mention still counts.
+    assert!(ranked_names(&root, "LedgerProbe").contains(&"runChecks".to_string()));
+    // Two words are a question, not a name.
+    assert!(ranked_names(&root, "LedgerStore holds").contains(&"printReport".to_string()));
+}
+
+#[test]
+fn one_engine_reads_an_edited_file_again() {
+    let (_tmp, root) = index_repo(&[("src/fee.ts", FEE_FILE.to_string())]);
+    let engine = QueryEngine::open(&root).unwrap();
+    let line = |n: u32| engine.read_source_lines("src/fee.ts", n, n).unwrap();
+    assert_eq!(line(2), [(2, "  const fee = 1;".to_string())]);
+    fs::write(root.join("src/fee.ts"), "// moved\r\nlet fee = 2;").unwrap();
+    assert_eq!(line(1), [(1, "// moved".to_string())]);
+    assert_eq!(engine.read_source_lines("src/fee.ts", 2, 9).unwrap(), [(2, "let fee = 2;".to_string())]);
+    assert!(line(3).is_empty());
+    fs::remove_file(root.join("src/fee.ts")).unwrap();
+    assert!(engine.read_source_lines("src/fee.ts", 1, 1).is_none());
+}

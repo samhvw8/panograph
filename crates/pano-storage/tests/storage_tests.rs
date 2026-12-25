@@ -1863,3 +1863,38 @@ fn legacy_edge_flags_maps_tier_synthesizer_and_channel_to_cross_tier_synthesized
     assert_eq!(legacy_edge_flags(None), EdgeFlags::NONE);
     assert_eq!(legacy_edge_flags(Some("{}")), EdgeFlags::NONE);
 }
+
+#[test]
+fn open_for_queries_rejects_a_flipped_payload_byte() {
+    let tmp = TempDir::new().unwrap();
+    let valid = CgSnapshotBuilder::build_bytes(&build_sample_snapshot_input()).unwrap();
+    let path = tmp.path().join("flipped.cg");
+    for at in (HEADER_SIZE..valid.len()).step_by(7) {
+        let mut bytes = valid.clone();
+        bytes[at] ^= 0xFF;
+        fs::write(&path, &bytes).unwrap();
+        let opened = CgSnapshot::open_for_queries(&path);
+        assert!(matches!(opened, Err(StorageError::CorruptGraph(_))), "byte {at}");
+    }
+}
+
+#[test]
+fn open_for_queries_has_the_bitmaps_and_reports_damaged_ones() {
+    let tmp = TempDir::new().unwrap();
+    let mut bytes = CgSnapshotBuilder::build_bytes(&build_sample_snapshot_input()).unwrap();
+    let path = tmp.path().join("graph.cg");
+    fs::write(&path, &bytes).unwrap();
+    let snap = CgSnapshot::open_for_queries(&path).unwrap();
+    assert!(snap.bitmap(BitmapTag::IsTest, 0).unwrap().contains(30));
+
+    let descriptor = (0..16)
+        .map(|i| HEADER_SIZE + i * 32)
+        .find(|&d| bytes[d..d + 4] == (SectionKind::Roaring as u32).to_le_bytes())
+        .unwrap();
+    let start = u64::from_le_bytes(bytes[descriptor + 8..descriptor + 16].try_into().unwrap()) as usize;
+    bytes[start..start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    let hash = xxh3_128(&bytes[HEADER_SIZE..]).to_le_bytes();
+    bytes[40..56].copy_from_slice(&hash);
+    fs::write(&path, &bytes).unwrap();
+    assert!(matches!(CgSnapshot::open_for_queries(&path), Err(StorageError::CorruptGraph(_))));
+}

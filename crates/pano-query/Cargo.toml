@@ -19,6 +19,7 @@ pano-grammars.workspace = true
 pano-resolve.workspace = true
 pano-storage.workspace = true
 pano-workspace.workspace = true
+rayon.workspace = true
 roaring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

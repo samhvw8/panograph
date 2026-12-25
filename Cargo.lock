@@ -1660,6 +1660,7 @@ dependencies = [
  "pano-resolve",
  "pano-storage",
  "pano-workspace",
+ "rayon",
  "roaring",
  "rusqlite",
  "serde",

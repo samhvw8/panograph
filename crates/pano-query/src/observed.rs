@@ -644,6 +644,11 @@ fn is_test_case(engine: &QueryEngine, detail: &crate::NodeDetail) -> bool {
     }
 }
 
+/// The runnable test at `nid`, without the texts of the database.
+fn test_case_at(engine: &QueryEngine, nid: NodeId) -> Option<crate::NodeDetail> {
+    engine.node_facts(nid).filter(|n| is_test_case(engine, n))
+}
+
 /// `test_x`, `x_test`, `testX`, `TestX`, `it(...)`, `describe(...)`, `test(...)`.
 fn has_test_name(name: &str) -> bool {
     if name.ends_with("_test") {
@@ -677,7 +682,8 @@ fn has_test_marker(engine: &QueryEngine, detail: &crate::NodeDetail) -> bool {
                 | "testcase" | "fact" | "theory" | "wasm_bindgen_test" | "quickcheck"
         )
     };
-    if detail.decorators.iter().any(|d| is_marker(d)) {
+    let decorators = engine.get_node_detail(detail.nid).and_then(|d| d.decorators);
+    if decorators.iter().any(|d| is_marker(d)) {
         return true;
     }
     // Not every extractor or legacy index stores attributes: read the lines above the symbol.
@@ -813,15 +819,13 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
             if edge.kind == EdgeKind::Contains {
                 continue;
             }
-            if let Some(detail) = engine.get_node_detail(edge.peer) {
-                if is_test_case(engine, &detail) {
-                    record_test(
-                        &detail,
-                        next_dist,
-                        edge.flags.contains(EdgeFlags::OBSERVED),
-                        &origin_name,
-                    );
-                }
+            if let Some(detail) = test_case_at(engine, edge.peer) {
+                record_test(
+                    &detail,
+                    next_dist,
+                    edge.flags.contains(EdgeFlags::OBSERVED),
+                    &origin_name,
+                );
             }
             if visited.insert(edge.peer) {
                 queue.push_back((edge.peer, next_dist, origin_name.clone()));
@@ -843,15 +847,13 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
                         if edge.kind != EdgeKind::Imports {
                             continue;
                         }
-                        if let Some(detail) = engine.get_node_detail(edge.peer) {
-                            if is_test_case(engine, &detail) {
-                                record_test(
-                                    &detail,
-                                    next_dist,
-                                    edge.flags.contains(EdgeFlags::OBSERVED),
-                                    &origin_name,
-                                );
-                            }
+                        if let Some(detail) = test_case_at(engine, edge.peer) {
+                            record_test(
+                                &detail,
+                                next_dist,
+                                edge.flags.contains(EdgeFlags::OBSERVED),
+                                &origin_name,
+                            );
                         }
                         if visited.insert(edge.peer) {
                             queue.push_back((edge.peer, next_dist, origin_name.clone()));

@@ -51,7 +51,7 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 
 1. **Never `MmapMut`:** Import only read-only `memmap2::Mmap::map`. Build `.cg` files via `BufWriter<File>` -> `sync_all()` -> atomic `rename`.
 2. **Strict 64-Byte Alignment & Bounds:** Verify `(mmap.as_ptr() as usize) % 64 == 0`, every section offset `% 64 == 0`, and `offset + byte_len <= mmap.len()` before forming typed slices.
-3. **Flat `ArchivedSoaRoot` + O(1) `bytecheck`:** Zero recursive pointers or nested `ArchivedVec`. Validate header magic, endian marker, format version, file length, and section counts in O(1); run full `xxh3_128` verification after writes, on bounds anomalies, and under `pano check --health`.
+3. **Flat `ArchivedSoaRoot` + O(1) `bytecheck`:** Zero recursive pointers or nested `ArchivedVec`. Validate header magic, endian marker, format version, file length, and section counts in O(1); run full `xxh3_128` verification after writes, on bounds anomalies, and under `pano check --health`. Queries open the graph with `open_for_queries`: O(1) header checks, the checksum and the bitmaps, but **not** the full table scans, because the writer ran them on the same bytes. The checksum stays, because a damaged `fst` lexicon makes the `fst` crate panic.
 4. **Clamped CSR Slices:** Guard every CSR slice with `start <= end && end <= col_dst.len()` via `.get()`. Corrupt `.cg` files return `Err(StorageError::CorruptSnapshot)` and fall back to `panograph.db` cleanly.
 5. **`yoke` Lifetime Binding:** Wrap `GraphView` in `Yoke<GraphView<'static>, Arc<Mmap>>` so all zero-copy slices and `fst::Map` views borrow safely from `Arc<Mmap>` with zero hand-rolled self-referential `unsafe`.
 
@@ -75,6 +75,13 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 - **Notes:** `Where the graph stops` covers **only** the printed bodies. Boundaries without candidates share one line.
 - **Enclosed children:** symbols inside a body that is already printed share one line (`Also matched in the bodies above`). A module does **not** print again when its members already cover half of it.
 - **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A printed body of up to `120` lines is **never** sliced. A longer body is sliced, and each gap names the command that reads the missing lines.
+
+## Query speed
+
+- **Exact names:** when the query is one identifier and the index has a symbol with that name in scope, `find` answers from the name lexicon and skips the full-text search. If the only exact match is out of scope (a test, for example), the full-text search still runs.
+- **Late texts:** ranking reads the graph only. Signatures, docstrings and decorators come from SQLite for the matches that print.
+- **Parallel reads:** `check --dead`, `check --orphans` and the source scan for a word that the index does not have read files with `rayon`. `find` and `blast` **never** run the dead-code scan.
+- **Caches:** one engine keeps its contract groups and up to `64` source files. A source file is read again when its size or modification time changes.
 
 ## `blast` and `simulate`
 
