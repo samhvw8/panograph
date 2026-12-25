@@ -246,7 +246,7 @@ pub struct BlastArgs {
     pub depth: u8,
 
     /// Pre-edit virtual simulation (`remove`, `rename`, `change_sig`, `drop_column`, `change_route`, or `op:value`).
-    #[arg(long = "sim", value_name = "EDIT")]
+    #[arg(long = "sim", visible_alias = "kind", value_name = "EDIT")]
     pub sim: Option<String>,
 
     /// Target value for `--sim` (`rename` new name, `change_sig` signature, `drop_column` column, `change_route` new route).
@@ -264,6 +264,10 @@ pub struct BlastArgs {
     /// Passively import a coverage artifact (V8 JSON, Go coverprofile, coverage.py JSON, LCOV) before TIA.
     #[arg(long = "coverage", value_name = "PATH")]
     pub coverage: Option<PathBuf>,
+
+    /// Maximum rows printed per list (`0` = all). JSON output always holds every row.
+    #[arg(long = "limit", value_name = "N", default_value_t = 15)]
+    pub limit: usize,
 }
 
 #[derive(Debug, Args)]
@@ -273,7 +277,7 @@ pub struct SimulateArgs {
     pub expr: Vec<String>,
 
     /// Edit to simulate (`remove`, `rename`, `change_sig`, `drop_column`, `change_route`, or `op:value`).
-    #[arg(long = "sim", visible_alias = "edit", value_name = "EDIT", required = true)]
+    #[arg(long = "sim", visible_aliases = ["edit", "kind"], value_name = "EDIT", required = true)]
     pub sim: String,
 
     /// Target value for the edit (new name, signature, column, or route).
@@ -287,6 +291,10 @@ pub struct SimulateArgs {
     /// Maximum reverse traversal depth (`1..=16`).
     #[arg(long = "depth", default_value_t = 3)]
     pub depth: u8,
+
+    /// Maximum rows printed per list (`0` = all). JSON output always holds every row.
+    #[arg(long = "limit", value_name = "N", default_value_t = 15)]
+    pub limit: usize,
 }
 
 impl SimulateArgs {
@@ -300,6 +308,7 @@ impl SimulateArgs {
             sim_arg: self.sim_arg.clone(),
             tests: false,
             coverage: None,
+            limit: self.limit,
         }
     }
 }

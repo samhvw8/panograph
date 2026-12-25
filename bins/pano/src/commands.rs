@@ -475,7 +475,7 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
     }
 
     let engine = &opened.engine;
-    let blast = engine
+    let mut blast = engine
         .blast(&expr, args.depth)
         .map_err(|e| e.to_string())?;
 
@@ -485,6 +485,15 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
     } else {
         None
     };
+
+    // The name of a table also finds unrelated symbols. The simulation knows the sites of the column.
+    let simulated_by_column = simulation.as_ref().is_some_and(|sim: &SimulationReport| {
+        sim.target_resolved && matches!(sim.edit, VirtualEdit::DropColumn { .. })
+    });
+    if simulated_by_column && let Some(sim) = &simulation {
+        let sites: Vec<NodeId> = sim.resolved_targets.iter().map(|d| d.nid).collect();
+        blast = engine.blast_nodes(&sites, args.depth);
+    }
 
     let tia = if args.tests || coverage_import.is_some() {
         let seed_nids: Vec<NodeId> = blast.seeds.iter().map(|s| s.nid).collect();
@@ -525,7 +534,8 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
 
     print_blast_report(
         &report,
-        engine.is_blast_target_missing(&report.target, &report.blast),
+        !simulated_by_column && engine.is_blast_target_missing(&report.target, &report.blast),
+        args.limit,
     );
     match unresolved {
         Some(reason) => Err(format!("simulation target not resolved: {reason}")),
@@ -599,7 +609,16 @@ fn parse_virtual_edit(
     }
 }
 
-fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
+/// Print at most `limit` rows (`0` = all), then how many are hidden.
+fn print_limited<T>(rows: &[T], limit: usize, print: impl Fn(&T)) {
+    let shown = if limit == 0 { rows.len() } else { limit.min(rows.len()) };
+    rows[..shown].iter().for_each(print);
+    if rows.len() > shown {
+        outln!("  ... (+{} more; pass --limit 0 for all)", rows.len() - shown);
+    }
+}
+
+fn print_blast_report(report: &BlastCliReport, target_missing: bool, limit: usize) {
     outln!(
         "BLAST: {} (depth {}, {} seed(s))",
         report.target,
@@ -625,7 +644,7 @@ fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
         report.blast.callees.len(),
         report.blast.contract_consumers.len()
     );
-    for c in report.blast.direct_callers.iter().take(15) {
+    print_limited(&report.blast.direct_callers, limit, |c| {
         outln!(
             "  <- [d={}] {} ({}) {}:{}",
             c.distance,
@@ -634,8 +653,8 @@ fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
             c.file_path,
             c.start_line
         );
-    }
-    for c in report.blast.transitive_callers.iter().take(10) {
+    });
+    print_limited(&report.blast.transitive_callers, limit, |c| {
         outln!(
             "  << [d={}] {} ({}) {}:{}",
             c.distance,
@@ -644,8 +663,17 @@ fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
             c.file_path,
             c.start_line
         );
-    }
-    for cc in report.blast.contract_consumers.iter().take(10) {
+    });
+    print_limited(&report.blast.callees, limit, |c| {
+        outln!(
+            "  -> {} ({}) {}:{}",
+            c.name,
+            c.via_edge_kind.as_str(),
+            c.file_path,
+            c.start_line
+        );
+    });
+    print_limited(&report.blast.contract_consumers, limit, |cc| {
         outln!(
             "  CONTRACT {} {} -> {}:{}",
             cc.contract_type.as_str(),
@@ -653,7 +681,7 @@ fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
             cc.consumer_file,
             cc.consumer_line
         );
-    }
+    });
 
     if let Some(cov) = &report.coverage_import {
         outln!(
@@ -667,19 +695,13 @@ fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
             "SIMULATION ({} us, breaking={}): {}",
             sim.elapsed_us, sim.breaking_label(), sim.summary
         );
-        for bc in sim.broken_callers.iter().take(15) {
+        print_limited(&sim.broken_callers, limit, |bc| {
             outln!(
                 "  BROKEN [{:?}] {} ({}:{}) — {}",
                 bc.severity, bc.name, bc.file_path, bc.line, bc.reason
             );
-        }
-        if sim.broken_callers.len() > 15 {
-            outln!(
-                "  ... (+{} more broken; pass --json for all)",
-                sim.broken_callers.len() - 15
-            );
-        }
-        for dc in &sim.drifted_contracts {
+        });
+        print_limited(&sim.drifted_contracts, limit, |dc| {
             outln!(
                 "  DRIFT [{:?}] {} {} ({}:{}) — {}",
                 dc.severity,
@@ -689,13 +711,13 @@ fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
                 dc.consumer_line,
                 dc.reason
             );
-        }
-        for nc in &sim.name_collisions {
+        });
+        print_limited(&sim.name_collisions, limit, |nc| {
             outln!(
                 "  COLLISION {} ({}:{})",
                 nc.existing_qualified_name, nc.file_path, nc.line
             );
-        }
+        });
     }
 
     let tests_slice = report
@@ -705,7 +727,7 @@ fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
         .unwrap_or(report.blast.affected_tests.as_slice());
     if !tests_slice.is_empty() {
         outln!("TESTS ({}, within depth {}):", tests_slice.len(), report.depth);
-        for t in tests_slice.iter().take(15) {
+        print_limited(tests_slice, limit, |t| {
             let tag = match t.evidence {
                 TestEvidence::Observed => "[OBS]",
                 TestEvidence::Both => "[OBS+STATIC]",
@@ -715,7 +737,7 @@ fn print_blast_report(report: &BlastCliReport, target_missing: bool) {
                 "  {} {} ({}, d={}, hits={})",
                 tag, t.test_name, t.file_path, t.distance, t.hit_count
             );
-        }
+        });
     }
 }
 

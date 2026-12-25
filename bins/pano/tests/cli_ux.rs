@@ -306,6 +306,135 @@ fn drop_column_reports_every_sql_callsite_once_for_both_table_spellings() {
     }
 }
 
+/// A shop with two handlers on one path and SQL readers that share a table.
+fn shop() -> Repo {
+    let repo = Repo {
+        dir: TempDir::new().unwrap(),
+    };
+    let callers: String = (0..18)
+        .map(|i| format!("function caller{i}() {{ return loadOrders(); }}\n"))
+        .collect();
+    for (path, text) in [
+        ("package.json", "{\"name\":\"shop\"}".to_string()),
+        (
+            "server/orders.js",
+            "const express = require('express');\nconst db = require('./db');\nconst app = express();\n\nfunction listOrders(req, res) { res.json(db.loadOrders()); }\nfunction createOrder(req, res) { res.json(db.insertOrder(req.body)); }\n\napp.get('/api/orders', listOrders);\napp.post('/api/orders', createOrder);\napp.post('/api/refunds', createRefund);\n".to_string(),
+        ),
+        (
+            "server/db.js",
+            format!("const pool = require('./pool');\nfunction loadOrders() {{\n  return pool.query('SELECT id FROM orders');\n}}\nfunction loadStatuses() {{\n  return pool.query('SELECT id, status FROM orders');\n}}\nfunction dumpOrders() {{\n  return pool.query('SELECT * FROM orders');\n}}\nfunction insertOrder(o) {{\n  return pool.query('INSERT INTO orders (id, status) VALUES ($1, $2)', [o.id, o.status]);\n}}\n{callers}module.exports = {{ loadOrders, loadStatuses, dumpOrders, insertOrder }};\n"),
+        ),
+        (
+            "db/migrations/001.sql",
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT);\n".to_string(),
+        ),
+        (
+            "web/client.js",
+            "export async function fetchOrders() {\n  return fetch('/api/orders');\n}\nexport async function submitOrder(o) {\n  return fetch('/api/orders', { method: 'POST', body: o });\n}\nexport async function refund(o) {\n  return fetch('/api/refunds', { method: 'POST', body: o });\n}\n".to_string(),
+        ),
+    ] {
+        let full = repo.root().join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, text).unwrap();
+    }
+    fs::create_dir_all(repo.home()).unwrap();
+    assert!(repo.pano(&["index"]).status.success());
+    repo
+}
+
+#[test]
+fn kind_is_another_name_for_sim() {
+    let repo = shop();
+    let answer = |command: &str, flag: &str| {
+        let mut v = repo.json(&[command, "createOrder", flag, "remove"]);
+        v["data"]["simulation"]["elapsed_us"] = Value::Null;
+        v["data"]["simulation"]["summary"] = Value::Null;
+        v["data"].clone()
+    };
+    let want = answer("simulate", "--sim");
+    assert_eq!(want["simulation"]["is_breaking"], true);
+    for (command, flag) in [("simulate", "--kind"), ("blast", "--kind"), ("blast", "--sim")] {
+        assert_eq!(answer(command, flag), want, "{command} {flag}");
+    }
+}
+
+#[test]
+fn blast_says_how_many_rows_it_hides() {
+    let repo = shop();
+    let rows = |out: &str, mark: &str| out.lines().filter(|l| l.starts_with(mark)).count();
+    let total = repo.json(&["blast", "loadOrders"])["data"]["blast"]["direct_callers"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert!(total > 15, "{total}");
+
+    let hint = |hidden: usize| format!("  ... (+{hidden} more; pass --limit 0 for all)");
+    for (args, shown) in [(vec![], 15), (vec!["--limit", "4"], 4), (vec!["--limit", "0"], total)] {
+        let mut command = vec!["blast", "loadOrders"];
+        command.extend(&args);
+        let out = repo.ok(&command);
+        assert_eq!(rows(&out, "  <- "), shown, "{args:?}: {out}");
+        assert_eq!(out.contains(&hint(total - shown)), shown < total, "{args:?}: {out}");
+    }
+    // Callees are rows too, not only a number.
+    let out = repo.ok(&["blast", "createOrder"]);
+    assert_eq!(rows(&out, "  -> insertOrder"), 1, "{out}");
+    let out = repo.ok(&["simulate", "loadOrders", "--sim", "remove", "--limit", "2"]);
+    assert_eq!(rows(&out, "  BROKEN"), 2, "{out}");
+}
+
+#[test]
+fn blast_of_a_handler_lists_only_the_consumers_of_its_method() {
+    let repo = shop();
+    let consumers = |target: &str| {
+        repo.json(&["blast", target])["data"]["blast"]["contract_consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["contract_type"] == "http")
+            .map(|c| c["consumer_name"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(consumers("createOrder"), ["submitOrder"]);
+    assert_eq!(consumers("listOrders"), ["fetchOrders"]);
+    // The file serves every route in it.
+    assert_eq!(consumers("file:server/orders.js").len(), 3);
+}
+
+#[test]
+fn drop_column_skips_queries_that_do_not_use_the_column() {
+    let repo = shop();
+    let v = repo.json(&["simulate", "orders", "--sim", "drop_column", "--to", "status"]);
+    let names = |list: &Value| {
+        let mut names: Vec<String> = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap().to_string())
+            .collect();
+        names.sort();
+        names
+    };
+    let sim = &v["data"]["simulation"];
+    assert_eq!(names(&sim["broken_callers"]), ["insertOrder", "loadStatuses"]);
+    // `SELECT *` reads the column without naming it: a warning, not a broken caller.
+    let using = ["dumpOrders", "insertOrder", "loadStatuses"];
+    assert_eq!(names(&sim["resolved_targets"]), using);
+    assert_eq!(names(&v["data"]["blast"]["seeds"]), using);
+    assert_eq!(sim["drifted_contracts"].as_array().unwrap().len(), 3);
+    let shown = repo.ok(&["simulate", "orders", "--sim", "drop_column", "--to", "status"]);
+    assert!(!shown.contains("seed: loadOrders"), "{shown}");
+    assert!(!shown.contains("server/db.js:3)"), "{shown}");
+}
+
+#[test]
+fn a_fastapi_app_is_not_dead_code() {
+    let repo = Repo::new();
+    let out = repo.ok(&["check", "--dead", "--limit", "0"]);
+    assert!(!out.contains("  app ("), "{out}");
+    assert!(out.contains("  list_customers ("), "{out}");
+}
+
 #[test]
 fn simulate_and_status_forward_to_blast_and_check() {
     let repo = Repo::new();
