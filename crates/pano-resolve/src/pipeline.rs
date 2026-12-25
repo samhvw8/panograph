@@ -52,7 +52,7 @@ use crate::passes::{
     AllocatedSymbol, MAX_REEXPORT_DEPTH, PathOnlyIndex, ResolutionOutput, ResolutionStats,
     ResolveScope, ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
     is_barrel_file, is_hard_negative_ref, is_test_file, is_test_rel_path, is_type_node_kind,
-    owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
+    StoredContractNodes, owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
     split_last_path_symbol,
 };
 use crate::receiver::{names_type, receiver_tail};
@@ -1086,7 +1086,7 @@ pub fn sync_project(
             .copied()
             .collect();
 
-        let (mut slice_inputs, targeted_contracts) = load_snapshot_slice_for_dirty_files(
+        let (mut slice_inputs, targeted_contracts, stored_nodes) = load_snapshot_slice_for_dirty_files(
             &canonical_root,
             &db,
             &base_snap,
@@ -1108,6 +1108,7 @@ pub fn sync_project(
             &ResolveScope {
                 target_files: Some(&re_resolve_set),
                 preserved_contracts: Some(&targeted_contracts),
+                stored_nodes: Some(&stored_nodes),
                 oversized_keys: Some(&synth_plan.oversized),
             },
             &mut allocator,
@@ -1140,7 +1141,8 @@ pub fn sync_project(
             .chain(deleted_fids.iter())
             .copied()
             .collect();
-        let preserved_contracts = load_preserved_contracts_from_db(&db, &exclude_contracts)?;
+        let (preserved_contracts, stored_nodes) =
+            load_preserved_contracts_from_db(&db, &exclude_contracts)?;
 
         let resolution = resolve_workspace_with_allocator(
             &canonical_root,
@@ -1150,6 +1152,7 @@ pub fn sync_project(
             &ResolveScope {
                 target_files: Some(&re_resolve_set),
                 preserved_contracts: Some(&preserved_contracts),
+                stored_nodes: Some(&stored_nodes),
                 oversized_keys: Some(&synth_plan.oversized),
             },
             &mut allocator,
@@ -1665,7 +1668,7 @@ pub fn sync_worktree_overlay(
         .chain(context.keys())
         .copied()
         .collect();
-    let (mut combined_files, preserved_contracts) = load_snapshot_slice_for_dirty_files(
+    let (mut combined_files, preserved_contracts, stored_nodes) = load_snapshot_slice_for_dirty_files(
         &canonical_wt,
         &main_db,
         &base_snap,
@@ -1687,6 +1690,7 @@ pub fn sync_worktree_overlay(
         &ResolveScope {
             target_files: Some(&overlay_fids),
             preserved_contracts: Some(&preserved_contracts),
+            stored_nodes: Some(&stored_nodes),
             oversized_keys: Some(&synth_plan.oversized),
         },
         &mut overlay_alloc,
@@ -2315,7 +2319,7 @@ fn load_snapshot_slice_for_dirty_files(
     dirty_files: &[ResolvedFileInput],
     excluded_fids: &HashSet<FileId>,
     extra_deps: &[String],
-) -> Result<(Vec<ResolvedFileInput>, Vec<EmittedContract>)> {
+) -> Result<(Vec<ResolvedFileInput>, Vec<EmittedContract>, StoredContractNodes)> {
     let path_index = PathOnlyIndex::build(
         repo_root,
         packages,
@@ -2773,6 +2777,7 @@ fn load_snapshot_slice_for_dirty_files(
     // 5. Targeted Pass 4 contracts: evaluate `ContractEngine` ONLY on `dirty_files` first;
     // only query SQLite `contracts` for the contract_types actually emitted by `dirty_files`!
     let mut targeted_contracts: Vec<EmittedContract> = Vec::new();
+    let mut stored_nodes = StoredContractNodes::new();
     {
         let deps = discover_dependencies(repo_root, packages, dirty_files, extra_deps);
         let mut engine = ContractEngine::with_defaults()?;
@@ -2872,16 +2877,29 @@ fn load_snapshot_slice_for_dirty_files(
                     continue;
                 }
                 peer_contract_fids.insert(contract.file_id);
-                if let Some(cnid) = opt_nid
-                    && !materialized_nodes.contains_key(&cnid)
-                    && let Some(rec) = get_live_node(cnid)
-                {
-                    let parent = if rec.kind == NodeKind::File {
-                        None
-                    } else {
-                        reverse_contains_parent(cnid)
-                    };
-                    materialized_nodes.insert(cnid, (rec, parent));
+                if let Some(cnid) = opt_nid {
+                    if contract.role == ContractRole::Producer {
+                        let site = (contract.file_id, contract.line, contract.key.clone());
+                        stored_nodes.insert(site, cnid);
+                    }
+                    if let Some(rec) = get_live_node(cnid) {
+                        // A class serves a route through its methods (Django views).
+                        if rec.kind == NodeKind::Class && contract.role == ContractRole::Producer {
+                            for (peer, kind, _) in forward_neighbors_live(cnid) {
+                                if kind == EdgeKind::Contains
+                                    && let Some(member) = get_live_node(peer)
+                                {
+                                    materialized_nodes.entry(peer).or_insert((member, Some(cnid)));
+                                }
+                            }
+                        }
+                        let parent = if rec.kind == NodeKind::File {
+                            None
+                        } else {
+                            reverse_contains_parent(cnid)
+                        };
+                        materialized_nodes.entry(cnid).or_insert((rec, parent));
+                    }
                 }
                 targeted_contracts.push(contract);
             }
@@ -2951,7 +2969,7 @@ fn load_snapshot_slice_for_dirty_files(
         });
     }
 
-    Ok((out, targeted_contracts))
+    Ok((out, targeted_contracts, stored_nodes))
 }
 
 /// An unchanged file that is read again because a change elsewhere can alter its edges.
@@ -3296,9 +3314,9 @@ fn load_untouched_files_from_db(
 fn load_preserved_contracts_from_db(
     db: &PanoDb,
     excluded_fids: &HashSet<FileId>,
-) -> Result<Vec<EmittedContract>> {
+) -> Result<(Vec<EmittedContract>, StoredContractNodes)> {
     let mut stmt = db.conn().prepare(
-        "SELECT file_id, contract_type, key, role, seq_order, line, source_tag, meta_json
+        "SELECT file_id, contract_type, key, role, seq_order, line, source_tag, meta_json, nid
          FROM contracts",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -3314,7 +3332,8 @@ fn load_preserved_contracts_from_db(
             .as_deref()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
             .and_then(|v| v.get("symbol_name").and_then(|s| s.as_str()).map(str::to_owned));
-        Ok(EmittedContract {
+        let nid = r.get::<_, Option<u32>>(8)?.map(NodeId);
+        let contract = EmittedContract {
             file_id: fid,
             contract_type: ctype,
             key,
@@ -3323,16 +3342,22 @@ fn load_preserved_contracts_from_db(
             line,
             symbol_name,
             framework_id: source_tag.unwrap_or_else(|| "persisted".to_owned()),
-        })
+        };
+        Ok((contract, nid))
     })?;
     let mut out = Vec::new();
+    let mut stored_nodes = StoredContractNodes::new();
     for row in rows {
-        let c = row?;
-        if !excluded_fids.contains(&c.file_id) {
-            out.push(c);
+        let (c, nid) = row?;
+        if excluded_fids.contains(&c.file_id) {
+            continue;
         }
+        if let Some(nid) = nid.filter(|_| c.role == ContractRole::Producer) {
+            stored_nodes.insert((c.file_id, c.line, c.key.clone()), nid);
+        }
+        out.push(c);
     }
-    Ok(out)
+    Ok((out, stored_nodes))
 }
 
 fn metadata_mtime_ns(meta: &fs::Metadata) -> i64 {

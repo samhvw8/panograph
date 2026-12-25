@@ -31,7 +31,7 @@ use std::path::Path;
 
 use pano_contracts::{
     ContractEngine, ContractLink, ContractLinkKind, ContractRole, DependencySet, DriftWarning,
-    EmittedContract, FileFacts, analyze_contracts, parse_http_contract_key,
+    EmittedContract, FileFacts, ImportBinding, analyze_contracts, parse_http_contract_key,
 };
 use pano_core::{
     ContractKind, EdgeFlags, EdgeKind, FileId, IdNamespace, NodeId, NodeIdAllocator, NodeKind,
@@ -418,11 +418,15 @@ pub fn resolve_workspace(
         &ResolveScope {
             target_files,
             preserved_contracts,
+            stored_nodes: None,
             oversized_keys: None,
         },
         &mut allocator,
     )
 }
+
+/// (file, line, key) of a producer contract -> the node that the index stores for it.
+pub(crate) type StoredContractNodes = HashMap<(FileId, u32, String), NodeId>;
 
 /// Which files a resolver run covers. The default is the whole workspace.
 #[derive(Default)]
@@ -431,6 +435,9 @@ pub(crate) struct ResolveScope<'a> {
     pub(crate) target_files: Option<&'a HashSet<FileId>>,
     /// See [`resolve_workspace`].
     pub(crate) preserved_contracts: Option<&'a [EmittedContract]>,
+    /// Nodes that the index stores for the preserved contracts. The imports of an unchanged file
+    /// are not loaded, so its handlers in other files cannot be resolved again.
+    pub(crate) stored_nodes: Option<&'a StoredContractNodes>,
     /// Synthesizer keys that too many files share; `None` when the run sees every file and can
     /// count them itself.
     pub(crate) oversized_keys: Option<&'a HashSet<String>>,
@@ -447,6 +454,7 @@ pub(crate) fn resolve_workspace_with_allocator(
     let &ResolveScope {
         target_files,
         preserved_contracts,
+        stored_nodes,
         oversized_keys,
     } = scope;
     let idx = WorkspaceIndex::build(repo_root, packages, files);
@@ -915,7 +923,8 @@ pub(crate) fn resolve_workspace_with_allocator(
             .get(&c.file_id)
             .copied()
             .unwrap_or(PackageId::ROOT);
-        let mut nid = resolve_contract_node(&idx, c);
+        let imports = RouteImports::of(c.file_id, &import_table, &file_meta_by_id);
+        let mut nid = resolve_contract_endpoint(&idx, &imports, stored_nodes, c);
 
         if c.contract_type == ContractKind::Http
             && c.role == ContractRole::Producer
@@ -995,13 +1004,9 @@ pub(crate) fn resolve_workspace_with_allocator(
 
                 // Resolve handler symbol (same-file, Pass 1 imported symbol, same-package, or
                 // enclosing non-file symbol) and emit a `Route -> Calls -> Handler` edge.
-                let handler_nid = resolve_route_handler_node(
-                    &idx,
-                    import_table.get(&c.file_id),
-                    c,
-                    pkg_id,
-                    route_nid,
-                );
+                let handler_nid = resolve_handler_in_other_file(&idx, &imports, c).or_else(|| {
+                    resolve_route_handler_node(&idx, imports.bindings, c, pkg_id, route_nid)
+                });
                 if let Some(target_nid) = handler_nid {
                     if insert_edge(ResolvedEdge {
                         src: route_nid,
@@ -1020,7 +1025,10 @@ pub(crate) fn resolve_workspace_with_allocator(
                 if nid.is_none()
                     || nid == idx.file_node_by_file.get(&c.file_id).copied()
                 {
-                    nid = handler_nid.or(Some(route_nid));
+                    // A guess in another file is not stored: a sync would take it for the handler.
+                    nid = handler_nid
+                        .filter(|n| idx.node_by_id.get(n).is_some_and(|s| s.file_id == c.file_id))
+                        .or(Some(route_nid));
                 }
             }
         }
@@ -1050,7 +1058,10 @@ pub(crate) fn resolve_workspace_with_allocator(
 
     // Emit cross-tier `ContractLink` edges (`EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED`).
     for link in &contract_links {
-        let Some(from_contract_nid) = resolve_contract_node(&idx, &link.from) else {
+        let imports = RouteImports::of(link.from.file_id, &import_table, &file_meta_by_id);
+        let Some(from_contract_nid) =
+            resolve_contract_endpoint(&idx, &imports, stored_nodes, &link.from)
+        else {
             continue;
         };
         let Some(to_contract_nid) = resolve_contract_node(&idx, &link.to) else {
@@ -1147,7 +1158,7 @@ pub(crate) fn resolve_workspace_with_allocator(
         let meta = EdgeMetaRecord {
             metadata_json: serde_json::json!({
                 "contract_type": link.contract_type.as_str(),
-                "contract_key": link.normalized_key,
+                "contract_key": cross_tier_key(link),
                 "link_kind": link.link_kind,
                 "from_framework": link.from.framework_id,
                 "to_framework": link.to.framework_id,
@@ -1157,18 +1168,49 @@ pub(crate) fn resolve_workspace_with_allocator(
             registered_at: Some(src_file_id),
         };
 
-        if insert_edge(ResolvedEdge {
-            src,
-            dst,
-            kind: edge_kind,
-            callsite_line: line,
-            col: 0,
-            flags: EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED | extra_flags,
-            confidence: 90,
-            pass: 4,
-            meta: Some(meta),
-        }) {
-            out.stats.pass4_contract_edges += 1;
+        for dst in std::iter::once(dst).chain(view_method(&idx, link, dst)) {
+            if insert_edge(ResolvedEdge {
+                src,
+                dst,
+                kind: edge_kind,
+                callsite_line: line,
+                col: 0,
+                flags: EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED | extra_flags,
+                confidence: 90,
+                pass: 4,
+                meta: Some(meta.clone()),
+            }) {
+                out.stats.pass4_contract_edges += 1;
+            }
+        }
+    }
+
+    // A Django class-based view runs its method for the verb of the request (`View.dispatch`).
+    if out.active_pack_ids.iter().any(|id| id == DJANGO_PACK_ID) {
+        for file in files {
+            if file.language != "python" || !should_resolve_file(file.file_id, target_files) {
+                continue;
+            }
+            for (view, method, line) in django_view_methods(file) {
+                if insert_edge(ResolvedEdge {
+                    src: view,
+                    dst: method,
+                    kind: EdgeKind::Calls,
+                    callsite_line: line,
+                    col: 0,
+                    flags: EdgeFlags::SYNTHESIZED | EdgeFlags::DYNAMIC,
+                    confidence: 90,
+                    pass: 4,
+                    meta: Some(EdgeMetaRecord {
+                        metadata_json: serde_json::json!({ "synth_by": DJANGO_VIEW_DISPATCH })
+                            .to_string(),
+                        synth_by: Some(DJANGO_VIEW_DISPATCH.to_owned()),
+                        registered_at: Some(file.file_id),
+                    }),
+                }) {
+                    out.stats.pass4_contract_edges += 1;
+                }
+            }
         }
     }
 
@@ -3411,6 +3453,193 @@ fn resolve_route_handler_node(
         }
     }
     None
+}
+
+const DJANGO_PACK_ID: &str = "django";
+const DJANGO_VIEW_DISPATCH: &str = "django-view-dispatch";
+
+/// Methods that Django's `View.dispatch` can call.
+const VIEW_VERBS: &[&str] = &["get", "post", "put", "patch", "delete", "head", "options"];
+
+/// (view class, verb method, line of the method) for every class-based view that `file` defines.
+/// A view is a class whose own name or base class ends in `View` (`View`, `APIView`, `ListView`).
+fn django_view_methods(file: &ResolvedFileInput) -> Vec<(NodeId, NodeId, u32)> {
+    let is_view = |class: &AllocatedSymbol| {
+        class.kind == NodeKind::Class
+            && (class.name.ends_with("View")
+                || file.refs.iter().any(|r| {
+                    r.edge_kind == EdgeKind::Extends
+                        && r.from_key == class.local_key
+                        && r.target_name.ends_with("View")
+                }))
+    };
+    let views: HashMap<&str, NodeId> = file
+        .nodes
+        .iter()
+        .filter(|s| is_view(s))
+        .map(|s| (s.local_key.as_str(), s.nid))
+        .collect();
+    file.nodes
+        .iter()
+        .filter(|s| s.kind == NodeKind::Method && VIEW_VERBS.contains(&s.name.as_str()))
+        .filter_map(|m| Some((*views.get(m.parent_key.as_deref()?)?, m.nid, m.start_line)))
+        .collect()
+}
+
+/// Method of the class-based view `view` that serves the verb of an HTTP client call. `None` when
+/// the client does not state a verb, or the view inherits the method.
+fn view_method(idx: &WorkspaceIndex<'_>, link: &ContractLink, view: NodeId) -> Option<NodeId> {
+    if link.contract_type != ContractKind::Http
+        || link.from.framework_id != DJANGO_PACK_ID
+        || idx.node_by_id.get(&view)?.kind != NodeKind::Class
+    {
+        return None;
+    }
+    let (verb, _) = parse_http_contract_key(&link.to.key)?;
+    let verb = verb.to_ascii_lowercase();
+    VIEW_VERBS
+        .contains(&verb.as_str())
+        .then(|| lookup_member_direct(idx, view, &verb))
+        .flatten()
+}
+
+/// Contract key for the metadata of a cross-tier edge. A client that does not state its method
+/// (`fetch(url, init)`) gives `http::ANY->POST::/orders`, because the key of the server alone would
+/// say that the client sends `POST`.
+fn cross_tier_key(link: &ContractLink) -> String {
+    if link.contract_type == ContractKind::Http
+        && let Some((server, path)) = parse_http_contract_key(&link.normalized_key)
+        && let Some(("ANY", _)) = parse_http_contract_key(&link.to.key)
+        && server != "ANY"
+    {
+        return format!("http::ANY->{server}::{path}");
+    }
+    link.normalized_key.clone()
+}
+
+/// What the file of a route imports.
+struct RouteImports<'a> {
+    bindings: Option<&'a FileImportBindings>,
+    /// Local name -> exported name; the import table does not keep an alias.
+    aliases: &'a [ImportBinding],
+    /// A plain name of another file is visible only through an import (JS/TS, Python). Also true
+    /// for a file whose facts are not loaded.
+    needs_import: bool,
+}
+
+impl<'a> RouteImports<'a> {
+    fn of(
+        file_id: FileId,
+        import_table: &'a HashMap<FileId, FileImportBindings>,
+        files: &HashMap<FileId, (&'a ResolvedFileInput, Option<String>)>,
+    ) -> Self {
+        let file = files.get(&file_id).map(|(f, _)| *f);
+        Self {
+            bindings: import_table.get(&file_id),
+            aliases: file.map_or(&[], |f| f.file_facts.import_bindings.as_slice()),
+            needs_import: file
+                .is_none_or(|f| f.language == "python" || is_js_ts_family(f.lang_code)),
+        }
+    }
+
+    /// The name that the module itself uses for `local`.
+    fn exported<'n>(&'n self, local: &'n str) -> &'n str {
+        self.aliases
+            .iter()
+            .find(|b| b.local == local)
+            .and_then(|b| b.exported.as_deref())
+            .unwrap_or(local)
+    }
+}
+
+/// The node that a contract stands for. The handler of a route is often defined in another file
+/// than the route (`path("orders/", views.orders)`), and then it, not the route table, is the node.
+fn resolve_contract_endpoint(
+    idx: &WorkspaceIndex<'_>,
+    imports: &RouteImports<'_>,
+    stored: Option<&StoredContractNodes>,
+    contract: &EmittedContract,
+) -> Option<NodeId> {
+    let is_http_route =
+        contract.contract_type == ContractKind::Http && contract.role == ContractRole::Producer;
+    if !is_http_route {
+        return resolve_contract_node(idx, contract);
+    }
+    let site = (contract.file_id, contract.line, contract.key.clone());
+    stored
+        .and_then(|s| s.get(&site).copied())
+        .filter(|&nid| {
+            is_handler_node(idx, nid) && idx.node_by_id[&nid].file_id != contract.file_id
+        })
+        .or_else(|| resolve_handler_in_other_file(idx, imports, contract))
+        .or_else(|| resolve_contract_node(idx, contract))
+}
+
+fn is_handler_node(idx: &WorkspaceIndex<'_>, nid: NodeId) -> bool {
+    idx.node_by_id.get(&nid).is_some_and(|s| {
+        matches!(s.kind, NodeKind::Function | NodeKind::Method | NodeKind::Class)
+    })
+}
+
+/// The one symbol outside the file of the route that its handler name can mean: an imported one,
+/// or one of the same package. For a qualified name (`views.orders`, `OrderController::show`) the
+/// qualifier must name its file or its class, and the directory of the route breaks a tie. A plain
+/// name without an import reaches only the same directory, and only in a language that allows it.
+fn resolve_handler_in_other_file(
+    idx: &WorkspaceIndex<'_>,
+    imports: &RouteImports<'_>,
+    contract: &EmittedContract,
+) -> Option<NodeId> {
+    let name = contract.symbol_name.as_deref()?;
+    let mut parts = name.rsplit(['.', ':']).filter(|s| !s.is_empty());
+    let leaf = parts.next()?;
+    let qualifier = parts.next();
+    if idx.by_file_and_name.contains_key(&(contract.file_id, leaf.to_owned())) {
+        return None;
+    }
+    let leaf = if qualifier.is_none() { imports.exported(leaf) } else { leaf };
+    let handler_in = |nids: Option<&Vec<NodeId>>| {
+        nids?.iter().copied().find(|&n| is_handler_node(idx, n))
+    };
+    if let Some(b) = imports.bindings {
+        // `views.orders` with `from . import views`, or an imported `orders`.
+        let by_module = qualifier
+            .and_then(|q| b.namespace_bindings.get(q))
+            .into_iter()
+            .flatten()
+            .find_map(|&f| handler_in(idx.by_file_and_name.get(&(f, leaf.to_owned()))));
+        let imported = by_module.or_else(|| handler_in(b.named_bindings.get(leaf)));
+        if imported.is_some() {
+            return imported;
+        }
+    }
+    let pkg_id = *idx.pkg_by_file.get(&contract.file_id)?;
+    let path_of = |s: &AllocatedSymbol| idx.path_by_file.get(&s.file_id).copied().unwrap_or("");
+    let route_dir = parent_posix_dir(idx.path_by_file.get(&contract.file_id)?);
+    if qualifier.is_none() && imports.needs_import {
+        return None;
+    }
+    let candidates: Vec<&AllocatedSymbol> = idx
+        .by_pkg_and_name
+        .get(&(pkg_id, leaf.to_owned()))?
+        .iter()
+        .filter(|&&n| is_handler_node(idx, n))
+        .filter_map(|n| idx.node_by_id.get(n).copied())
+        .filter(|s| {
+            qualifier.map_or(parent_posix_dir(path_of(s)) == route_dir, |q| {
+                owner_name_from_qname(&s.qualified_name, &s.name) == Some(q)
+                    || path_container_names(path_of(s)).any(|c| c == q)
+            })
+        })
+        .collect();
+    let mut near = candidates
+        .iter()
+        .filter(|s| parent_posix_dir(path_of(s)) == route_dir);
+    match (&candidates[..], near.next(), near.next()) {
+        ([only], _, _) => Some(only.nid),
+        (_, Some(only), None) => Some(only.nid),
+        _ => None,
+    }
 }
 
 fn resolve_contract_node(idx: &WorkspaceIndex<'_>, contract: &EmittedContract) -> Option<NodeId> {
