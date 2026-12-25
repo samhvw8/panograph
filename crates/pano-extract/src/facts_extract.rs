@@ -45,6 +45,17 @@ static RE_SQL_TABLE_REF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\b(?:FROM|INTO|UPDATE|JOIN)\s+(?:["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?\.)?["`\[]?([A-Za-z_][A-Za-z0-9_]*)["`\]]?"#)
         .expect("valid SQL table ref regex")
 });
+static RE_SQL_STRING_OPEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)("""|'''|`)\s*\b(SELECT|INSERT|UPDATE|DELETE|WITH|CREATE|ALTER|DROP|BEGIN)\s"#)
+        .expect("valid SQL string opening regex")
+});
+static RE_SQL_WITH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bWITH\s+(?:RECURSIVE\s+)?[A-Za-z_]").expect("valid SQL WITH regex")
+});
+static RE_SQL_CTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\bWITH\s+(?:RECURSIVE\s+)?|\)\s*,\s*)([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^()]*\)\s*)?AS\s*(?:(?:NOT\s+)?MATERIALIZED\s*)?\(")
+        .expect("valid SQL CTE regex")
+});
 static RE_SQL_STATEMENT: LazyLock<Regex> = LazyLock::new(|| {
     const TABLE: &str = r#"["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?(?:\.["`\[]?[A-Za-z_][A-Za-z0-9_]*["`\]]?)?"#;
     Regex::new(&format!(
@@ -699,6 +710,16 @@ pub fn extract_code_facts(
         }
     }
 
+    for (first_line, sql) in multiline_sql_strings(source) {
+        scan_sql_text(
+            sql,
+            seq_order,
+            first_line - 1,
+            enclosing_symbol_at(&scopes, first_line).as_deref(),
+            &mut facts,
+        );
+    }
+
     facts.import_bindings = import_bindings(source, is_js_like, is_py, is_rs);
 
     // 3. Backfill imports from AST walker refs if not already captured.
@@ -895,6 +916,26 @@ fn classify_string_literal(
     }
 }
 
+/// SQL statements in triple-quoted and backtick strings that span lines, with the line each starts
+/// on. The line scan above reads the strings that fit on one line.
+fn multiline_sql_strings(source: &str) -> Vec<(u32, &str)> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(caps) = RE_SQL_STRING_OPEN.captures_at(source, from) {
+        let (quote, verb) = (&caps[1], caps.get(2).expect("the verb always matches").start());
+        let end = source[verb..].find(quote).map_or(source.len(), |len| verb + len);
+        let text = &source[verb..end];
+        if text.contains('\n') && is_sql_statement(text) {
+            let line = source[..verb].matches('\n').count() + 1;
+            out.push((u32::try_from(line).unwrap_or(u32::MAX), text));
+            from = end;
+        } else {
+            from = verb;
+        }
+    }
+    out
+}
+
 /// True when the text starts with a complete SQL statement head: a verb, its keyword and a table
 /// name. Prose and code fragments that only contain the words do not count.
 fn is_sql_statement(text: &str) -> bool {
@@ -950,6 +991,7 @@ fn scan_sql_text(
     facts: &mut FileFacts,
 ) {
     let mut seen_tables: HashSet<(u32, String)> = HashSet::new();
+    let ctes = cte_names(sql);
     for (idx, line) in sql.lines().enumerate() {
         let line_no = line_offset.saturating_add(u32::try_from(idx + 1).unwrap_or(u32::MAX));
         let clean = line.split("--").next().unwrap_or(line);
@@ -996,7 +1038,13 @@ fn scan_sql_text(
 
         for caps in RE_SQL_TABLE_REF.captures_iter(clean) {
             let table = caps[1].to_owned();
-            if is_sql_keyword(&table) {
+            let at = caps.get(0).expect("group 0 is the match");
+            if is_sql_keyword(&table)
+                || !reads_a_table(&clean[..at.start()], at.as_str(), &clean[at.end()..])
+                || ctes.iter().any(|(name, lines)| {
+                    lines.contains(&idx) && name.eq_ignore_ascii_case(&table)
+                })
+            {
                 continue;
             }
             if seen_tables.insert((line_no, table.clone())) {
@@ -1009,6 +1057,69 @@ fn scan_sql_text(
             }
         }
     }
+}
+
+/// False when `FROM`, `JOIN` or `UPDATE` is no table access: `ON DUPLICATE KEY UPDATE col`,
+/// `FOR UPDATE`, `IS DISTINCT FROM`, `EXTRACT(EPOCH FROM col)` and `FROM unnest(...)`.
+fn reads_a_table(before: &str, matched: &str, after: &str) -> bool {
+    let verb = matched.split_whitespace().next().unwrap_or("").to_ascii_uppercase();
+    let previous = before.split_whitespace().next_back().unwrap_or("").to_ascii_uppercase();
+    match verb.as_str() {
+        "UPDATE" => !matches!(previous.as_str(), "KEY" | "FOR"),
+        "FROM" | "JOIN" if after.trim_start().starts_with('(') => false,
+        "FROM" => {
+            let mut depth = 0i32;
+            let call = before.char_indices().rev().find_map(|(i, c)| {
+                depth += match c {
+                    ')' => 1,
+                    '(' => -1,
+                    _ => 0,
+                };
+                (depth < 0).then(|| before[..i].trim_end().to_ascii_uppercase())
+            });
+            previous != "DISTINCT"
+                && !call.is_some_and(|c| {
+                    ["EXTRACT", "SUBSTRING", "TRIM", "OVERLAY"].iter().any(|f| c.ends_with(f))
+                })
+        }
+        _ => true,
+    }
+}
+
+/// Names that a `WITH` clause defines, with the lines of their statement. A name that its own
+/// non-recursive body reads (`WITH days AS (SELECT * FROM days)`) is a real table and is left out.
+fn cte_names(sql: &str) -> Vec<(String, std::ops::Range<usize>)> {
+    let mut out = Vec::new();
+    let mut first_line = 0usize;
+    for statement in sql.split_inclusive(';') {
+        let next_line = first_line + statement.matches('\n').count();
+        if let Some(with) = RE_SQL_WITH.find(statement) {
+            let recursive = with.as_str().to_ascii_uppercase().contains("RECURSIVE");
+            for caps in RE_SQL_CTE.captures_iter(&statement[with.start()..]) {
+                let body_start = with.start() + caps.get(0).expect("group 0").end();
+                let mut depth = 1i32;
+                let body_len = statement[body_start..]
+                    .find(|c| {
+                        depth += match c {
+                            '(' => 1,
+                            ')' => -1,
+                            _ => 0,
+                        };
+                        depth == 0
+                    })
+                    .unwrap_or(statement.len() - body_start);
+                let body = &statement[body_start..body_start + body_len];
+                let reads_itself = RE_SQL_TABLE_REF
+                    .captures_iter(body)
+                    .any(|r| r[1].eq_ignore_ascii_case(&caps[1]));
+                if recursive || !reads_itself {
+                    out.push((caps[1].to_owned(), first_line..next_line + 1));
+                }
+            }
+        }
+        first_line = next_line;
+    }
+    out
 }
 
 fn is_sql_keyword(ident: &str) -> bool {
@@ -1496,5 +1607,67 @@ fn next_decorated_symbol(
             (Some(t.name.clone()), enc)
         }
         None => (None, fallback_enclosing),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tables(sql: &str) -> Vec<String> {
+        let mut facts = FileFacts::new(FileId::INVALID, "a.sql", "sql");
+        scan_sql_text(sql, None, 0, None, &mut facts);
+        let mut names: Vec<String> = facts
+            .literals
+            .into_iter()
+            .filter(|l| l.kind == LiteralKind::TableName)
+            .map(|l| l.value)
+            .collect();
+        names.dedup();
+        names
+    }
+
+    #[test]
+    fn sql_syntax_that_reuses_a_table_keyword_names_no_table() {
+        for (sql, want) in [
+            ("INSERT INTO hits (k) VALUES (1) ON DUPLICATE KEY UPDATE n = n + 1", vec!["hits"]),
+            ("INSERT INTO hits (k) VALUES (1) ON CONFLICT (k) DO UPDATE SET n = 1 RETURNING k", vec!["hits"]),
+            ("SELECT id FROM jobs FOR UPDATE SKIP LOCKED", vec!["jobs"]),
+            ("SELECT EXTRACT(EPOCH FROM created_at) FROM events", vec!["events"]),
+            ("SELECT id FROM events WHERE a IS DISTINCT FROM b", vec!["events"]),
+            ("SELECT * FROM generate_series(1, 3) JOIN days ON true", vec!["days"]),
+            ("DELETE FROM jobs WHERE id IN (SELECT id FROM gone)", vec!["jobs", "gone"]),
+        ] {
+            assert_eq!(tables(sql), want, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_cte_name_is_no_table_in_its_own_statement() {
+        assert_eq!(
+            tables("WITH gone AS (DELETE FROM orders RETURNING *) INSERT INTO archive SELECT * FROM gone"),
+            ["orders", "archive"]
+        );
+        assert_eq!(
+            tables("WITH RECURSIVE tree AS (\n SELECT id FROM nodes UNION SELECT id FROM tree\n), leaf (id) AS (SELECT id FROM tree)\nSELECT * FROM leaf JOIN owners ON true"),
+            ["nodes", "owners"]
+        );
+        // The body reads the real table of the same name.
+        assert_eq!(tables("WITH days AS (SELECT * FROM days WHERE ok) SELECT 1"), ["days"]);
+        // The next statement does not see the CTE.
+        assert_eq!(
+            tables("WITH gone AS (SELECT 1) SELECT * FROM gone;\nSELECT * FROM gone"),
+            ["gone"]
+        );
+    }
+
+    #[test]
+    fn multiline_strings_hold_sql_only_when_they_start_a_statement() {
+        let source = "def f(c):\n    \"\"\"Select the best\n    row from memory.\"\"\"\n    c.execute(\"\"\"\n        INSERT INTO orders (id)\n        VALUES (1)\n    \"\"\")\nconst q = `\n  UPDATE jobs\n  SET done = true\n`;\n";
+        let found: Vec<(u32, &str)> = multiline_sql_strings(source)
+            .into_iter()
+            .map(|(line, sql)| (line, sql.split_whitespace().next().unwrap()))
+            .collect();
+        assert_eq!(found, [(5, "INSERT"), (9, "UPDATE")]);
     }
 }

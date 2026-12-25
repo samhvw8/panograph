@@ -1015,3 +1015,29 @@ mod tests {
     assert!(find("nested_handler_case").is_test);
     assert!(find("LocalFixture").is_test);
 }
+
+#[test]
+fn python_signatures_reference_the_functions_they_name() {
+    let src = r#"
+def read_token(): return 1
+def normalize(x): return x
+def limit(): return 9
+
+def current_user(token=Depends(read_token)): return token
+
+class Api:
+    def me(self, user: Annotated[int, Security(current_user)], key=normalize, size: int = limit):
+        return user
+"#;
+    let extracted = extract_file("api/deps.py", src.as_bytes()).expect("extract python");
+    let refers = |from: &str, to: &str| {
+        extracted.refs.iter().any(|r| {
+            r.target_name == to
+                && extracted.nodes.iter().any(|n| n.local_key == r.from_key && n.name == from)
+        })
+    };
+    assert!(refers("current_user", "read_token"));
+    assert!(refers("me", "current_user"));
+    assert!(refers("me", "normalize"));
+    assert!(refers("me", "limit"));
+}

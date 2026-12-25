@@ -27,6 +27,10 @@ A framework pack is one TOML file with rules that turn source code into contract
 
 `ts_query` rules run on the live syntax tree in the single extraction pass. `emit` says what a match becomes, for example `route`, `scope` (a route prefix), or `edge`. In an `edge` rule, **only** the labels `call` and `render` give a `Calls` edge. Other labels give a `References` edge.
 
+**SQL tables** come from `.sql` files, one-line strings, and triple-quoted or backtick strings that start with a statement. A name that a `WITH` clause defines is **not** a table in that statement. `FOR UPDATE`, `ON DUPLICATE KEY UPDATE`, `EXTRACT(x FROM y)`, `IS DISTINCT FROM` and `FROM fn(...)` name no table.
+
+A Python signature references the functions it names, such as `Depends(get_conn)` or `key=normalize`, so `blast get_conn` lists the endpoints. Express middleware between the path and the handler gets **no** route edge. `blast` shows it as an import of the route file.
+
 File-system routers accept an exported verb **only** in upper case. `const head = await bucket.head(key)` is a local variable, not a `HEAD` route.
 
 # How Clients, Routes and Handlers Are Matched

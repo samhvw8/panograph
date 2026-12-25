@@ -508,6 +508,7 @@ impl<'t> Walker<'t> {
         // (python is not a TYPE_ANNOTATION language — no type refs)
         self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "function", name });
+        self.scan_parameters(node);
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
         }
@@ -526,6 +527,7 @@ impl<'t> Walker<'t> {
         let Some(row) = self.create_node("method", &name, node, extra) else { return };
         self.extract_decorators_for(node, row);
         self.stack.push(Scope { row, kind: "method", name });
+        self.scan_parameters(node);
         if let Some(body) = node.child_by_field_name("body") {
             self.visit_function_body(body);
         }
@@ -880,7 +882,9 @@ impl<'t> Walker<'t> {
         let (mode, field): (&str, &str) = match node.kind() {
             "argument_list" => ("args", ""),
             "assignment" => ("rhs", "right"),
-            "keyword_argument" => ("value", "value"),
+            "keyword_argument" | "default_parameter" | "typed_default_parameter" => {
+                ("value", "value")
+            }
             "pair" => ("value", "value"),
             "list" => ("list", ""),
             // `return SomeClass` / `return handler` (#1478) — a single
@@ -985,6 +989,15 @@ impl<'t> Walker<'t> {
         self.maybe_capture_fn_refs(node);
         for c in node.named_children(&mut node.walk()) {
             self.scan_fn_ref_subtree(c, depth + 1, walked);
+        }
+    }
+
+    /// Functions that a signature names as values: `user = Depends(current_user)`,
+    /// `Annotated[User, Depends(current_user)]`, `key = normalize`. The signature runs them or
+    /// hands them to the framework, so the function depends on them.
+    fn scan_parameters(&mut self, function: Node<'t>) {
+        if let Some(params) = function.child_by_field_name("parameters") {
+            self.scan_fn_ref_subtree(params, 0, &HashSet::new());
         }
     }
 
