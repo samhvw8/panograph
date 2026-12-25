@@ -1283,6 +1283,14 @@ fn print_status_report(report: &StatusReport) {
                     stats.is_portable
                 );
             }
+            if let Some(delta) = &pano.delta_stats {
+                outln!(
+                    "delta: seq {} ({} added, {} tombstoned)",
+                    delta.seq,
+                    delta.added,
+                    delta.tombstoned
+                );
+            }
             if let Some(err) = &pano.graph_error {
                 outln!("graph_error: {err}");
             }

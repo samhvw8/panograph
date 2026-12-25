@@ -1427,3 +1427,142 @@ fn index_runs_the_ts_query_rules_of_a_repo_local_pack() {
     assert!(!out.status.success());
     assert!(text(&out).contains("acme/expose"), "{}", text(&out));
 }
+
+#[test]
+fn find_says_that_a_symbol_does_not_exist_although_its_words_do() {
+    let repo = repo_of(&[
+        ("src/orders.py", "def no_order_symbol_left(x):\n    return x\n\ndef load_orders():\n    return 1\n"),
+        ("src/env.py", "import os\n\ndef secret():\n    return os.environ['ORDER_KEY_V2']\n"),
+    ]);
+    for absent in ["NoSuchOrderSymbol", "ordersLoadEngine", "order_left_symbol", "loadOrders9"] {
+        let shown = repo.ok(&["find", absent]);
+        assert!(shown.contains(&format!("MISSING: {absent}\n")), "{absent}: {shown}");
+    }
+    // A name in another case style, a part of a name, a word in the text and plain English.
+    for present in ["loadOrders", "LoadOrders", "order_symbol", "orderSymbolLeft", "ORDER_KEY_V2", "symbol"] {
+        let shown = repo.ok(&["find", present]);
+        assert!(!shown.contains("MISSING"), "{present}: {shown}");
+    }
+}
+
+#[test]
+fn outline_rows_keep_the_name_of_the_symbol() {
+    let members: String = ["db", "conn", "id"]
+        .iter()
+        .map(|n| format!("{n} = sqlite3.connect(\"app.{n}\")\n"))
+        .collect();
+    let repo = repo_of(&[(
+        "store.py",
+        &format!("import sqlite3\n\n{members}\ndef order(order):\n    return order\n\ndef load_rows():\n    return db.execute(conn, id)\n"),
+    )]);
+    let shown = repo.ok(&["find", "load_rows"]);
+    for name in ["db", "conn", "id"] {
+        assert!(shown.contains(&format!("variable {name} = sqlite3.connect(")), "{name}: {shown}");
+    }
+    assert!(!shown.contains("variable ="), "{shown}");
+}
+
+#[test]
+fn a_larger_budget_prints_a_larger_body_whole() {
+    let body: String = (0..500)
+        .map(|i| format!("  acc += input[{i}] ?? {i}; // step {i} of the reducer\n"))
+        .collect();
+    let big = format!("export function giantReducer(input: number[]) {{\n  let acc = 0;\n{body}  return acc;\n}}\n");
+    assert!(big.len() > 22_000);
+    let repo = repo_of(&[("web/giant.ts", &big)]);
+    let steps = |shown: &str| shown.lines().filter(|l| l.contains("acc += input[")).count();
+    let default = repo.ok(&["find", "giantReducer"]);
+    assert!(default.len() <= 22_000 && default.contains("omitted"), "{}", default.len());
+    let whole = repo.ok(&["find", "--max-chars", "60000", "giantReducer"]);
+    assert_eq!(steps(&whole), 500, "{}", whole.len());
+    assert!(!whole.contains("omitted") && whole.len() <= 60_000);
+}
+
+#[test]
+fn contracts_stay_inside_the_file_filter() {
+    let repo = polyglot();
+    let endpoints = |query: &str| -> Vec<String> {
+        let v = repo.json(&["find", query]);
+        let groups = v["data"]["result"]["contracts"].as_array().unwrap_or_else(|| panic!("{v}"));
+        groups.iter().map(ToString::to_string).collect()
+    };
+    let all = endpoints("file:web/* | file:api/*");
+    assert!(!all.is_empty());
+    for (query, dir) in [("file:web/*", "web/"), ("file:api/*", "api/"), ("/api/orders file:web/*", "web/")] {
+        for group in endpoints(query) {
+            assert!(group.contains(&format!("\"file_path\":\"{dir}")), "{query}: {group}");
+        }
+    }
+}
+
+#[test]
+fn a_contract_row_names_the_endpoint_inside_the_file_filter() {
+    let page = "export default function Page() {\n  return null;\n}\n";
+    let next = "{\"dependencies\":{\"next\":\"15.0.0\"}}";
+    let repo = repo_of(&[
+        ("package.json", next),
+        ("alpha/src/app/home/page.tsx", page),
+        ("beta/src/app/home/page.tsx", page),
+    ]);
+    for app in ["alpha", "beta"] {
+        let shown = repo.ok(&["find", &format!("file:{app}* & kind:route")]);
+        let row = shown.lines().find(|l| l.contains("/home -> ")).unwrap_or_else(|| panic!("{shown}"));
+        let paths = shown.lines().find(|l| l.starts_with("PATHS")).unwrap_or("");
+        assert!(row.contains(app) || (row.contains("@1") && paths.contains(app)), "{shown}");
+        assert!(!shown.contains(if app == "alpha" { "beta/" } else { "alpha/" }), "{shown}");
+    }
+}
+
+#[test]
+fn a_worktree_shows_its_own_signatures_and_the_state_of_its_index() {
+    let repo = repo_of(&[("lib/work.py", "def work1(x):\n    return x\n")]);
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    git(&repo.root(), &["init", "-q", "-b", "main"]);
+    fs::write(repo.root().join(".gitignore"), ".panograph/\n").unwrap();
+    git(&repo.root(), &["add", "-A"]);
+    git(&repo.root(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    let linked = repo.dir.path().join("linked");
+    git(&repo.root(), &["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap()]);
+    let at = linked.to_str().unwrap();
+    assert!(repo.pano(&["index"]).status.success());
+    assert!(!repo.ok(&["status"]).contains("delta:"));
+
+    let edited = "import functools\n\n@functools.cache\ndef work5(left: int, *, right: str = \"a\") -> str:\n    \"\"\"Join both.\"\"\"\n    return work1(left)\n\ndef work1(x, extra):\n    return x\n";
+    fs::write(linked.join("lib/work.py"), edited).unwrap();
+    let nodes = |args: &[&str]| -> Vec<(String, Value, Value)> {
+        let v = repo.json(args);
+        let matches = v["data"]["result"]["matches"].as_array().unwrap_or_else(|| panic!("{v}")).clone();
+        matches
+            .iter()
+            .map(|m| &m["detail"])
+            .filter(|d| d["kind"] == "function")
+            .map(|d| (d["name"].as_str().unwrap().to_owned(), d["signature"].clone(), d["docstring"].clone()))
+            .collect()
+    };
+    let mut in_worktree = nodes(&["-C", at, "find", "work1 work5"]);
+    let shown = repo.ok(&["-C", at, "find", "work1"]);
+    assert!(shown.contains("function work5(left: int, *, right: str = \"a\") -> str"), "{shown}");
+
+    // The main index has the same texts once it holds the same source.
+    fs::write(repo.root().join("lib/work.py"), edited).unwrap();
+    let mut in_main = nodes(&["find", "work1 work5"]);
+    in_worktree.sort_by_key(|n| n.0.clone());
+    in_main.sort_by_key(|n| n.0.clone());
+    assert_eq!(in_worktree.len(), 2);
+    assert!(in_worktree.iter().all(|n| n.1.is_string()), "{in_worktree:?}");
+    assert_eq!(in_worktree, in_main);
+
+    let status = repo.ok(&["status"]);
+    let delta = status.lines().find(|l| l.starts_with("delta: seq ")).unwrap_or_else(|| panic!("{status}"));
+    assert!(delta.ends_with(" tombstoned)") && !delta.contains("(0 added"), "{delta}");
+
+    let mut mcp = Mcp::start(&repo);
+    let health = |mcp: &mut Mcp, path: &str| {
+        mcp.call("pano_audit", json!({ "action": "health", "project_path": path })).1
+    };
+    assert!(health(&mut mcp, at).contains("worktree_overlay: true"));
+    assert!(!health(&mut mcp, repo.root().to_str().unwrap()).contains("worktree_overlay"));
+}

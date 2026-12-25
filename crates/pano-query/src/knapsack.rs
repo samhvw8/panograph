@@ -684,6 +684,9 @@ pub fn pack_find_result(
             } else {
                 (TOP_RANK_MAX_LINES, TOP_RANK_MAX_CHARS)
             };
+            // A caller that asks for more than the default wants longer bodies too.
+            let scaled = |cap: usize| cap * opts.max_chars.max(DEFAULT_MAX_CHARS) / DEFAULT_MAX_CHARS;
+            let (max_lines, max_chars) = (scaled(max_lines), scaled(max_chars));
             let whole_large_body = if whole_large_bodies_used < TOP_RANK_COUNT
                 && (selected.sliced || selected.text.len() > single_body_cap)
             {
@@ -2354,14 +2357,31 @@ fn render_neighbor_line(
 ) -> String {
     let loc = format_loc(repo_root, &nb.file_path, nb.start_line, legend, opts);
     let obs_tag = if nb.observed { " [OBS]" } else { "" };
-    // Always name the symbol: a bare signature (`(obj any) error`) tells the reader nothing.
     let label = match nb.signature.as_deref() {
-        Some(sig) if sig.contains(nb.name.as_str()) => sig.to_string(),
-        Some(sig) if sig.starts_with(['(', '<', '[']) => format!("{}{sig}", nb.qualified_name),
-        Some(sig) => format!("{} {sig}", nb.qualified_name),
+        Some(sig) => label_with_signature(&nb.name, &nb.qualified_name, sig),
         None => nb.qualified_name.clone(),
     };
     format!("  {loc} {} {label}{obs_tag}\n", nb.kind.as_str())
+}
+
+/// `signature`, with the symbol's name in front unless it declares the name itself. A bare signature
+/// (`(obj any) error`, `= connect("app.db")`) tells the reader nothing.
+fn label_with_signature(name: &str, qualified_name: &str, signature: &str) -> String {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let declares = |only_called: bool| {
+        signature.match_indices(name).any(|(at, _)| {
+            let after = &signature[at + name.len()..];
+            !signature[..at].ends_with(is_word)
+                && !after.starts_with(is_word)
+                && (!only_called || after.starts_with(['(', '<']))
+        })
+    };
+    match signature.chars().next() {
+        Some('=' | ':') => format!("{qualified_name} {signature}"),
+        Some('(' | '<' | '[') if !declares(true) => format!("{qualified_name}{signature}"),
+        Some(_) if declares(false) => signature.to_string(),
+        _ => format!("{qualified_name} {signature}"),
+    }
 }
 
 fn render_outline_detail_line(
@@ -2372,9 +2392,7 @@ fn render_outline_detail_line(
 ) -> String {
     let loc = format_loc(engine.repo_root(), &det.file_path, det.start_line, legend, opts);
     let label = match det.signature.as_deref() {
-        Some(sig) if sig.contains(det.name.as_str()) => sig.to_string(),
-        Some(sig) if sig.starts_with(['(', '<', '[']) => format!("{}{sig}", det.qualified_name),
-        Some(sig) => format!("{} {sig}", det.qualified_name),
+        Some(sig) => label_with_signature(&det.name, &det.qualified_name, sig),
         None if det.end_line == det.start_line => engine
             .read_source_lines(&det.file_path, det.start_line, det.start_line)
             .and_then(|lines| lines.into_iter().next())

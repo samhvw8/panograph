@@ -12,7 +12,7 @@ use pano_core::{
     EffectiveConfig, SemVer, UpgradeClass, VersionEnvelope, classify_upgrade,
 };
 use pano_storage::{
-    CgSnapshot, CurrentManifest, DbOpenMode, FLAG_HAS_OBSERVED, FLAG_IS_PORTABLE, GraphHeader,
+    CgSnapshot, CurrentManifest, DbOpenMode, DeltaGraph, FLAG_HAS_OBSERVED, FLAG_IS_PORTABLE, GraphHeader,
     HEADER_SIZE, LegacyV18Store, RoOpenOptions, WorktreeManifest,
     manifest::{CURRENT_MANIFEST_FILE, WORKTREE_MANIFEST_FILE},
     open_db_ro,
@@ -112,6 +112,14 @@ impl GraphHeaderStats {
     }
 }
 
+/// What the synced files changed on top of the base graph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaStats {
+    pub seq: u32,
+    pub added: u64,
+    pub tombstoned: u64,
+}
+
 /// Status details for a native `.panograph/` D1 index.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PanographIndexStatus {
@@ -120,6 +128,9 @@ pub struct PanographIndexStatus {
     pub graph_stats: Option<GraphHeaderStats>,
     pub graph_error: Option<String>,
     pub delta_present: bool,
+    /// The counts of `graph_stats` do not include these nodes. `None` right after a full index.
+    #[serde(default)]
+    pub delta_stats: Option<DeltaStats>,
     pub db_present: bool,
     pub db_open_mode: Option<String>,
     pub db_ignore_fingerprint: Option<String>,
@@ -295,8 +306,18 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             None => (None, None),
         };
 
-        let delta_present = manifest.delta_graph_filename().is_some_and(|name| {
-            pano_dir.join("snapshots").join(&name).is_file() || pano_dir.join(&name).is_file()
+        let delta_path = manifest.delta_graph_filename().and_then(|name| {
+            [pano_dir.join("snapshots").join(&name), pano_dir.join(&name)]
+                .into_iter()
+                .find(|path| path.is_file())
+        });
+        let delta_present = delta_path.is_some();
+        let delta = delta_path.map(|path| DeltaGraph::open(&path)).transpose();
+        let graph_error = graph_error.or(delta.as_ref().err().map(ToString::to_string));
+        let delta_stats = delta.ok().flatten().map(|d| DeltaStats {
+            seq: d.delta_seq,
+            added: d.added_nodes.len() as u64,
+            tombstoned: d.tombstone_nids.len(),
         });
 
         let db_path = pano_dir.join("panograph.db");
@@ -338,6 +359,7 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             graph_stats,
             graph_error,
             delta_present,
+            delta_stats,
             db_present,
             db_open_mode,
             db_ignore_fingerprint,

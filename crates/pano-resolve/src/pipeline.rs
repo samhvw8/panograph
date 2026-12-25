@@ -2306,12 +2306,43 @@ fn allocate_files_symbols(
         .collect()
 }
 
-fn symbol_to_node_row(sym: &AllocatedSymbol) -> NodeRow {
-    let decorators = if sym.decorators.is_empty() {
-        None
-    } else {
-        Some(sym.decorators.join("\0"))
+/// Texts of one symbol that an index keeps in its database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolTexts {
+    pub kind: NodeKind,
+    pub qualified_name: String,
+    pub start_line: u32,
+    pub signature: Option<String>,
+    pub docstring: Option<String>,
+    pub decorators: Option<String>,
+}
+
+/// The texts of every symbol in one source file. The overlay of a worktree has no database, so its
+/// symbols get their texts from the source again.
+#[must_use]
+pub fn symbol_texts(rel_path: &str, source: &[u8]) -> Vec<SymbolTexts> {
+    let Ok(file) = pano_extract::extract_file(rel_path, source) else {
+        return Vec::new();
     };
+    file.nodes
+        .into_iter()
+        .map(|n| SymbolTexts {
+            kind: n.kind,
+            start_line: n.span.start_line,
+            decorators: stored_decorators(&n.decorators),
+            qualified_name: n.qualified_name,
+            signature: n.signature,
+            docstring: n.docstring,
+        })
+        .collect()
+}
+
+fn stored_decorators(list: &[String]) -> Option<String> {
+    (!list.is_empty()).then(|| list.join("\0"))
+}
+
+fn symbol_to_node_row(sym: &AllocatedSymbol) -> NodeRow {
+    let decorators = stored_decorators(&sym.decorators);
     NodeRow {
         nid: sym.nid,
         semantic_hash: sym.semantic_hash,

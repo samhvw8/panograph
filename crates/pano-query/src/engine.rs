@@ -21,7 +21,7 @@ use pano_core::{
     ContractKind, EdgeFlags, EdgeKind, FileId, Freshness, FreshnessMode, NodeId, NodeKind,
     PackageId,
 };
-use pano_resolve::{DEFAULT_SLICE_BUDGET, SliceCandidate, demand_slice};
+use pano_resolve::{DEFAULT_SLICE_BUDGET, SliceCandidate, SymbolTexts, demand_slice, symbol_texts};
 use pano_storage::cg_format::{
     NODE_FLAG_ABSTRACT, NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED, NODE_FLAG_GENERATED,
     NODE_FLAG_TEST,
@@ -645,6 +645,8 @@ pub struct QueryEngine {
     contract_groups: OnceCell<(Vec<ContractGroup>, usize)>,
     /// Source files that answers quote, see [`Self::source_file`].
     sources: RefCell<HashMap<PathBuf, Arc<SourceFile>>>,
+    /// Texts of the symbols in the files that a worktree changed, see [`Self::overlay_texts`].
+    overlay_texts: RefCell<HashMap<FileId, Arc<Vec<SymbolTexts>>>>,
 }
 
 impl QueryEngine {
@@ -824,6 +826,7 @@ impl QueryEngine {
             observed_by_dst,
             contract_groups: OnceCell::new(),
             sources: RefCell::new(HashMap::new()),
+            overlay_texts: RefCell::new(HashMap::new()),
         })
     }
 
@@ -938,6 +941,7 @@ impl QueryEngine {
             observed_by_dst: HashMap::new(),
             contract_groups: OnceCell::new(),
             sources: RefCell::new(HashMap::new()),
+            overlay_texts: RefCell::new(HashMap::new()),
         })
     }
 
@@ -1463,6 +1467,19 @@ impl QueryEngine {
     /// Fill the texts that [`Self::node_facts`] leaves out. Each call reads one database row.
     pub(crate) fn load_texts(&self, detail: &mut NodeDetail) {
         let nid = detail.nid;
+        if nid.is_overlay() {
+            let texts = self.overlay_texts(detail);
+            if let Some(t) = texts.iter().find(|t| {
+                t.start_line == detail.start_line
+                    && t.kind == detail.kind
+                    && t.qualified_name == detail.qualified_name
+            }) {
+                detail.signature = t.signature.clone();
+                detail.docstring = t.docstring.clone();
+                detail.decorators = t.decorators.clone();
+            }
+            return;
+        }
         match &self.backend {
             EngineBackend::D1(d1) => {
                 let texts = d1
@@ -1487,6 +1504,19 @@ impl QueryEngine {
                 }
             }
         }
+    }
+
+    /// Texts of the symbols in the file of `detail`, read from the worktree. The database belongs to
+    /// the main checkout and has no row for a symbol of the overlay.
+    fn overlay_texts(&self, detail: &NodeDetail) -> Arc<Vec<SymbolTexts>> {
+        if let Some(known) = self.overlay_texts.borrow().get(&detail.file_id) {
+            return Arc::clone(known);
+        }
+        let source = self.source_file(&self.repo_root.join(&detail.file_path));
+        let texts = source.map(|s| symbol_texts(&detail.file_path, s.text.as_bytes()));
+        let texts = Arc::new(texts.unwrap_or_default());
+        self.overlay_texts.borrow_mut().insert(detail.file_id, Arc::clone(&texts));
+        texts
     }
 
     /// The decorators of every node that has some, in one scan. Legacy indexes store none.
@@ -1922,6 +1952,28 @@ impl QueryEngine {
             out.push_str(&format!("  did you mean: {}\n", similar.join(", ")));
         }
         out
+    }
+
+    /// `name` is a symbol name, or a part of one, in any case style.
+    fn is_part_of_a_name(&self, name: &str) -> bool {
+        if !self.lookup_symbol_nodes(name).is_empty() {
+            return true;
+        }
+        let fold = |s: &str| -> String {
+            s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
+        };
+        let wanted = fold(name);
+        match &self.backend {
+            EngineBackend::Legacy(leg) => {
+                let lower = name.to_ascii_lowercase();
+                !self.legacy_substring(leg, &[&lower, &wanted], &[&lower], 1).is_empty()
+            }
+            EngineBackend::D1(_) => self
+                .all_live_node_ids()
+                .into_iter()
+                .filter_map(|nid| self.get_node(nid))
+                .any(|rec| fold(&rec.name).contains(&wanted)),
+        }
     }
 
     /// Up to three indexed names that differ from `name` by a typing mistake.
@@ -3744,6 +3796,16 @@ impl QueryEngine {
         {
             missing_symbols.push((*only).to_string());
         }
+        // Parts of the name matched other symbols. The answer must not look like a hit.
+        if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
+            && missing_symbols.is_empty()
+            && literal_hits.is_empty()
+            && is_plain_identifier(only)
+            && !self.is_part_of_a_name(only)
+            && self.search_literals(only, 1).is_empty()
+        {
+            missing_symbols.push((*only).to_string());
+        }
 
         let top_nids: Vec<NodeId> = ranked.iter().take(10).map(|m| m.detail.nid).collect();
         let wants_non_core_nb = query
@@ -3844,6 +3906,19 @@ impl QueryEngine {
                 if !c_report.iter().any(|g| same_contract(g, group)) {
                     c_report.push((*group).clone());
                 }
+            }
+            if let Some(patterns) = expr.file_scope() {
+                let in_scope: HashSet<FileId> =
+                    patterns.iter().flat_map(|p| self.match_files_by_pattern(p)).collect();
+                c_report.retain_mut(|g| {
+                    // A row prints the first endpoint of a side, and that must be one in scope.
+                    let mut has_any = false;
+                    for side in [&mut g.producers, &mut g.consumers, &mut g.schemas, &mut g.migrations] {
+                        side.sort_by_key(|end| !in_scope.contains(&end.file_id));
+                        has_any |= side.first().is_some_and(|end| in_scope.contains(&end.file_id));
+                    }
+                    has_any
+                });
             }
             (nb, blast.affected_tests, c_report)
         } else {
@@ -9133,6 +9208,15 @@ pub(crate) fn normalize_table_name(raw: &str) -> String {
         .unwrap_or(raw)
         .replace(['"', '`', '[', ']'], "")
         .to_ascii_lowercase()
+}
+
+/// `name` is one word that people write only for a symbol: `parseUrl`, `parse_url`, `utf8`.
+fn is_plain_identifier(name: &str) -> bool {
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    name.len() >= 3
+        && name.chars().all(is_word)
+        && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && (is_identifier_shaped_token(name) || name.contains(|c: char| c.is_ascii_digit()))
 }
 
 /// True when two table names match, treating a missing schema (`orders` / `public.orders`)

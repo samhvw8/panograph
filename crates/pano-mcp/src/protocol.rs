@@ -2424,6 +2424,15 @@ fn format_health_text(report: &StatusReport) -> String {
                     pano.manifest.epoch, stats.file_count, stats.node_count, stats.edge_count, stats.pkg_count
                 ));
             }
+            if let Some(delta) = &pano.delta_stats {
+                out.push_str(&format!(
+                    "  DELTA: seq={} added={} tombstoned={}\n",
+                    delta.seq, delta.added, delta.tombstoned
+                ));
+            }
+            if report.worktree_overlay {
+                out.push_str(&format!("  worktree_overlay: true overlay_present={}\n", pano.overlay_present));
+            }
         }
         IndexState::LegacyCodegraph(leg) => {
             out.push_str(&format!(

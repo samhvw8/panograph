@@ -387,6 +387,24 @@ impl SelectorExpr {
         }
     }
 
+    /// The positive `file:` patterns, when every match has to come from one of them or from its
+    /// graph neighbors. `None` when a part of the query can match anywhere.
+    #[must_use]
+    pub fn file_scope(&self) -> Option<Vec<&str>> {
+        match self {
+            Self::Predicate(Predicate::File(pattern)) => Some(vec![pattern]),
+            Self::Predicate(_) | Self::Not(_) => None,
+            Self::Traverse { expr, .. } | Self::Diff { lhs: expr, .. } => expr.file_scope(),
+            Self::And { lhs, rhs, .. } => match (lhs.file_scope(), rhs.file_scope()) {
+                (Some(a), Some(b)) => Some([a, b].concat()),
+                (a, b) => a.or(b),
+            },
+            Self::Or { lhs: a, rhs: b } | Self::Flow { from: a, to: b, .. } => {
+                Some([a.file_scope()?, b.file_scope()?].concat())
+            }
+        }
+    }
+
     /// True when the expression asks for a state of the repository (`diff:`, `dead:`), for which
     /// "nothing" is a valid answer.
     #[must_use]
