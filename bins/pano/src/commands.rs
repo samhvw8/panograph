@@ -740,13 +740,13 @@ fn print_blast_report(
         for t in tests_slice {
             all_paths.push(&t.file_path);
         }
-        pano_query::PathLegend::build(all_paths)
+        pano_query::PathLegend::build_prefix_legend(all_paths, 16)
     } else {
         pano_query::PathLegend::default()
     };
     let compact_path = |p: &str| -> String {
         if use_tree_paths {
-            legend.compact(p)
+            legend.compact_prefix(p)
         } else {
             p.to_string()
         }

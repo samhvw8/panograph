@@ -277,6 +277,118 @@ impl PathLegend {
         }
     }
 
+    /// Build a compact shared-prefix directory legend (up to `max_aliases` prefixes of length >= 5)
+    /// that maximizes net byte savings under longest-prefix matching (`@N/subpath/file`).
+    #[must_use]
+    pub fn build_prefix_legend<'a>(
+        paths: impl IntoIterator<Item = &'a str>,
+        max_aliases: usize,
+    ) -> Self {
+        let mut dir_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for p in paths {
+            if let Some((dir, _)) = p.rsplit_once('/') {
+                if !dir.is_empty() {
+                    *dir_counts.entry(dir.to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+        let dirs: Vec<(String, usize)> = dir_counts.into_iter().collect();
+        if dirs.is_empty() || max_aliases == 0 {
+            return Self::default();
+        }
+        let mut candidate_hits: BTreeMap<String, usize> = BTreeMap::new();
+        for (dir, cnt) in &dirs {
+            let parts: Vec<&str> = dir.split('/').collect();
+            let mut acc = String::new();
+            for (idx, part) in parts.iter().enumerate() {
+                if idx > 0 {
+                    acc.push('/');
+                }
+                acc.push_str(part);
+                if acc.len() >= 5 {
+                    *candidate_hits.entry(acc.clone()).or_insert(0) += *cnt;
+                }
+            }
+        }
+        let candidates: Vec<String> = candidate_hits
+            .into_iter()
+            .filter(|(_, hits)| *hits >= 2)
+            .map(|(pref, _)| pref)
+            .collect();
+        if candidates.is_empty() {
+            return Self::default();
+        }
+
+        let compact_dir_len = |dir: &str, chosen: &[(String, usize)]| -> usize {
+            let mut best = dir.len();
+            for (pref, alias_width) in chosen {
+                if dir == pref {
+                    best = best.min(*alias_width);
+                } else if dir.starts_with(pref.as_str())
+                    && dir.as_bytes().get(pref.len()) == Some(&b'/')
+                {
+                    best = best.min(*alias_width + (dir.len() - pref.len()));
+                }
+            }
+            best
+        };
+
+        let mut chosen: Vec<(String, usize)> = Vec::new();
+        for step in 0..max_aliases {
+            let alias_width = if step + 1 >= 10 { 3 } else { 2 };
+            let cur_total: usize = dirs
+                .iter()
+                .map(|(d, cnt)| compact_dir_len(d, &chosen) * cnt)
+                .sum();
+            let mut best_pref: Option<&String> = None;
+            let mut best_gain: usize = 0;
+            for pref in &candidates {
+                if chosen.iter().any(|(c, _)| c == pref) {
+                    continue;
+                }
+                let def_cost = pref.len() + alias_width + 2 + if chosen.is_empty() { 7 } else { 0 };
+                let mut next_total = 0usize;
+                for (d, cnt) in &dirs {
+                    let base = compact_dir_len(d, &chosen);
+                    let with_pref = if d == pref {
+                        alias_width
+                    } else if d.starts_with(pref.as_str())
+                        && d.as_bytes().get(pref.len()) == Some(&b'/')
+                    {
+                        alias_width + (d.len() - pref.len())
+                    } else {
+                        base
+                    };
+                    next_total += base.min(with_pref) * cnt;
+                }
+                if cur_total > next_total + def_cost {
+                    let gain = cur_total - next_total - def_cost;
+                    if gain > best_gain {
+                        best_gain = gain;
+                        best_pref = Some(pref);
+                    }
+                }
+            }
+            if let Some(pref) = best_pref {
+                chosen.push((pref.clone(), alias_width));
+            } else {
+                break;
+            }
+        }
+
+        let mut dir_to_alias = HashMap::new();
+        let mut entries = Vec::new();
+        for (idx, (dir, _)) in chosen.into_iter().enumerate() {
+            let alias = idx + 1;
+            dir_to_alias.insert(dir.clone(), alias);
+            entries.push((alias, dir));
+        }
+        Self {
+            dir_to_alias,
+            entries,
+        }
+    }
+
     /// Format a relative file path using `@N/basename` when its directory is in the legend.
     #[must_use]
     pub fn compact(&self, rel_path: &str) -> String {
@@ -284,6 +396,25 @@ impl PathLegend {
             if let Some(&alias) = self.dir_to_alias.get(dir) {
                 return format!("@{alias}/{file}");
             }
+        }
+        rel_path.to_string()
+    }
+
+    /// Format a relative file path by substituting the longest matching directory prefix in the
+    /// legend (`@N/subpath/file`).
+    #[must_use]
+    pub fn compact_prefix(&self, rel_path: &str) -> String {
+        let mut best: Option<(usize, usize)> = None;
+        for (alias, dir) in &self.entries {
+            if rel_path.starts_with(dir.as_str())
+                && rel_path.as_bytes().get(dir.len()) == Some(&b'/')
+                && best.is_none_or(|(_, best_len)| dir.len() > best_len)
+            {
+                best = Some((*alias, dir.len()));
+            }
+        }
+        if let Some((alias, dir_len)) = best {
+            return format!("@{alias}/{}", &rel_path[dir_len + 1..]);
         }
         rel_path.to_string()
     }
@@ -534,10 +665,8 @@ pub fn pack_find_result(
     );
 
     // Pre-measure Tier 2 demand so unused Tier 2 + Tier 3 budget spills into Tier 1 (up to 70%)!
-    let tier2_needed = if result.neighbors.is_empty() {
-        0usize
-    } else {
-        let mut acc = 16usize;
+    let tier2_needed = {
+        let mut acc = if result.neighbors.is_empty() { 0usize } else { 16usize };
         for nb in &result.neighbors {
             let line = render_neighbor_line(engine.repo_root(), nb, &legend, opts);
             if acc + line.len() > t2_budget {
@@ -545,6 +674,7 @@ pub fn pack_find_result(
             }
             acc += line.len();
         }
+        acc += result.matches.len().saturating_sub(3).min(16) * 96;
         acc.min(t2_budget)
     };
 
@@ -558,14 +688,14 @@ pub fn pack_find_result(
     let quote_helper = QueryQuoteHelper::new(&result.query);
     let mut spine_order: Vec<(NodeDetail, Vec<u32>, bool)> = Vec::new();
     let mut queued_nids: HashSet<NodeId> = HashSet::new();
-    let mut overflow_nodes: Vec<NodeDetail> = Vec::new();
+    let mut overflow_matches: Vec<NodeDetail> = Vec::new();
 
     // Direct matched symbols first (highest relevance, up to 12 distinct targets).
     let mut matched_targets_queued = 0usize;
     for m in &result.matches {
         if queued_nids.insert(m.detail.nid) {
             if matched_targets_queued >= MAX_TIER1_MATCHED_TARGETS {
-                overflow_nodes.push(m.detail.clone());
+                overflow_matches.push(m.detail.clone());
                 continue;
             }
             let mut cs = m.matched_lines.clone();
@@ -604,7 +734,7 @@ pub fn pack_find_result(
             let seams = field_call_sites(engine, &lead.detail, &result.query);
             for (at, (detail, lines)) in seams.into_iter().enumerate() {
                 queued_nids.insert(detail.nid);
-                overflow_nodes.retain(|d| d.nid != detail.nid);
+                overflow_matches.retain(|d| d.nid != detail.nid);
                 spine_order.retain(|(d, _, _)| d.nid != detail.nid);
                 let at = (3 + at).min(spine_order.len());
                 spine_order.insert(at, (detail, lines, true));
@@ -688,14 +818,25 @@ pub fn pack_find_result(
                 included.push((detail, body));
                 continue;
             }
-            // A whole-file node arriving after its own symbols were already printed would only
-            // duplicate those bodies; send it to `MORE:` instead of repeating the file.
+            // A whole-file node arriving after its own symbols were already printed is skipped
+            // ONLY when 100% of its non-blank, non-comment, non-`package` lines were already
+            // printed verbatim in `emitted_full_spans` (lossless deduplication).
             if detail.kind == pano_core::NodeKind::File
+                && !body.lines.is_empty()
                 && emitted_full_spans
                     .iter()
                     .any(|(fid, _, _)| *fid == detail.file_id)
+                && body.lines.iter().all(|(ln, txt)| {
+                    let t = txt.trim();
+                    t.is_empty()
+                        || t.starts_with("package ")
+                        || t.starts_with("//")
+                        || emitted_full_spans.iter().any(|(fid, lo, hi)| {
+                            *fid == detail.file_id && *lo <= *ln && *ln <= *hi
+                        })
+                })
             {
-                overflow_nodes.push(detail);
+                overflow_matches.push(detail);
                 continue;
             }
 
@@ -776,7 +917,7 @@ pub fn pack_find_result(
                     tier1_buf.push_str(&line);
                     bodies_seen_deduped += 1;
                 } else {
-                    overflow_nodes.push(detail);
+                    overflow_matches.push(detail);
                 }
                 continue;
             }
@@ -804,7 +945,7 @@ pub fn pack_find_result(
                 });
                 tier1_buf.push_str(&rendered.text);
             } else {
-                overflow_nodes.push(detail);
+                overflow_matches.push(detail);
             }
         }
         if !included.is_empty() {
@@ -824,7 +965,7 @@ pub fn pack_find_result(
                     body,
                 }));
             } else {
-                overflow_nodes.extend(included.into_iter().map(|(detail, _)| detail));
+                overflow_matches.extend(included.into_iter().map(|(detail, _)| detail));
             }
         }
     }
@@ -1026,7 +1167,11 @@ pub fn pack_find_result(
         }
     }
 
-    if (!result.neighbors.is_empty() || !file_outline_items.is_empty())
+    let mut remaining_overflow_matches: Vec<NodeDetail> = Vec::new();
+    let mut overflow_siblings: Vec<NodeDetail> = Vec::new();
+    if (!overflow_matches.is_empty()
+        || !result.neighbors.is_empty()
+        || !file_outline_items.is_empty())
         && effective_t2_budget > 24
     {
         let mut section = match opts.format {
@@ -1042,12 +1187,34 @@ pub fn pack_find_result(
         };
         let mut added = 0usize;
         let mut listed: HashSet<(String, u32)> = HashSet::new();
-        // Reserve at least 50% of Tier-2 budget for matched-file outlines when present so
+        // Direct matches that did not fit in Tier 1 `SRC:` come first in `OUTLINE:`.
+        let match_budget = if !result.neighbors.is_empty() || !file_outline_items.is_empty() {
+            (effective_t2_budget * 2) / 5
+        } else {
+            effective_t2_budget
+        };
+        for det in overflow_matches {
+            if det.kind == pano_core::NodeKind::File {
+                remaining_overflow_matches.push(det);
+                continue;
+            }
+            if !listed.insert((det.file_path.clone(), det.start_line)) {
+                continue;
+            }
+            let line = render_outline_detail_line(engine, &det, &legend, opts);
+            if section.len() + line.len() <= match_budget {
+                section.push_str(&line);
+                added += 1;
+            } else {
+                remaining_overflow_matches.push(det);
+            }
+        }
+        // Reserve at least 50% of remaining Tier-2 budget for matched-file outlines when present so
         // 1-hop neighbors never crowd out sibling public APIs (`Context::JSON`, `HTTPBearer`).
         let neighbor_budget = if file_outline_items.is_empty() {
             effective_t2_budget
         } else {
-            effective_t2_budget / 2
+            section.len() + effective_t2_budget.saturating_sub(section.len()) / 2
         };
         for nb in &result.neighbors {
             if !listed.insert((nb.file_path.clone(), nb.start_line)) {
@@ -1070,16 +1237,20 @@ pub fn pack_find_result(
                 section.push_str(&line);
                 added += 1;
             } else {
-                overflow_nodes.push(det);
+                overflow_siblings.push(det);
             }
         }
         if added > 0 {
             tier2_buf = section;
         }
     } else {
-        overflow_nodes.extend(file_outline_items);
+        remaining_overflow_matches.extend(overflow_matches);
+        overflow_siblings.extend(file_outline_items);
         overflow_neighbors.extend(result.neighbors.iter());
     }
+
+    let mut overflow_nodes = remaining_overflow_matches;
+    overflow_nodes.extend(overflow_siblings);
 
     // ------------------------------------------------------------------------
     // Tier 4 (8% budget + remaining): Lossless MORE: overflow pointers + NOTE: dynamic boundaries
@@ -2192,7 +2363,8 @@ fn render_neighbor_line(
         Some(sig) => label_with_signature(&nb.name, &nb.qualified_name, sig),
         None => nb.qualified_name.clone(),
     };
-    format!("  {loc} {} {label}{obs_tag}\n", nb.kind.as_str())
+    let clean = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("  {loc} {} {clean}{obs_tag}\n", nb.kind.as_str())
 }
 
 /// `signature`, with the symbol's name in front unless it declares the name itself. A bare signature
@@ -2251,42 +2423,88 @@ fn render_tier4(
     let mut overflow_count = 0usize;
     let mut truncated = false;
 
-    // 1. MORE: lossless overflow pointers (zero silent drops!)
+    // 1. MORE: lossless overflow pointers in relevance order (zero silent drops!)
     if !overflow_nodes.is_empty() || !overflow_neighbors.is_empty() {
-        let mut by_file: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        let mut by_file: Vec<(&str, Vec<String>)> = Vec::new();
+        let mut file_idx: HashMap<&str, usize> = HashMap::new();
         for n in overflow_nodes {
-            by_file
-                .entry(&n.file_path)
-                .or_default()
-                .push(format!("{}:{}", n.name, n.start_line));
-            overflow_count += 1;
-        }
-        for nb in overflow_neighbors {
-            by_file
-                .entry(&nb.file_path)
-                .or_default()
-                .push(format!("{}:{}", nb.name, nb.start_line));
-            overflow_count += 1;
-        }
-        let mut more_buf = String::from("MORE:\n");
-        let mut shown_files = 0usize;
-        let total_files = by_file.len();
-        for (fp, syms) in by_file {
-            let loc = format_path_only(repo_root, fp, legend, opts);
-            let line = format!("  - {loc}: {}\n", syms.join(", "));
-            if out.len() + more_buf.len() + line.len() + 48 <= budget {
-                more_buf.push_str(&line);
-                shown_files += 1;
-            } else {
-                truncated = true;
-                break;
+            let sym = format!("{}:{}", n.name, n.start_line);
+            let idx = *file_idx.entry(n.file_path.as_str()).or_insert_with(|| {
+                let i = by_file.len();
+                by_file.push((n.file_path.as_str(), Vec::new()));
+                i
+            });
+            if !by_file[idx].1.contains(&sym) {
+                by_file[idx].1.push(sym);
+                overflow_count += 1;
             }
         }
-        if shown_files < total_files {
-            let rem = total_files - shown_files;
-            let tail = format!("  - ... ({rem} more file(s) omitted due to budget)\n");
-            if out.len() + more_buf.len() + tail.len() <= budget {
-                more_buf.push_str(&tail);
+        for nb in overflow_neighbors {
+            let sym = format!("{}:{}", nb.name, nb.start_line);
+            let idx = *file_idx.entry(nb.file_path.as_str()).or_insert_with(|| {
+                let i = by_file.len();
+                by_file.push((nb.file_path.as_str(), Vec::new()));
+                i
+            });
+            if !by_file[idx].1.contains(&sym) {
+                by_file[idx].1.push(sym);
+                overflow_count += 1;
+            }
+        }
+
+        let full_lines: Vec<String> = by_file
+            .iter()
+            .map(|(fp, syms)| {
+                let loc = format_path_only(repo_root, fp, legend, opts);
+                format!("  - {loc}: {}\n", syms.join(", "))
+            })
+            .collect();
+        let full_len: usize = "MORE:\n".len() + full_lines.iter().map(String::len).sum::<usize>();
+
+        let mut more_buf = String::from("MORE:\n");
+        if out.len() + full_len <= budget {
+            for line in full_lines {
+                more_buf.push_str(&line);
+            }
+        } else {
+            // Budget is tight: emit 10-symbol round-robin slices across files in relevance order
+            // so one large file (e.g. `app.py`) never starves other matched files.
+            const CHUNK: usize = 10;
+            let mut cursors = vec![0usize; by_file.len()];
+            let mut omitted_files = 0usize;
+            'outer: loop {
+                let mut progressed = false;
+                for (fi, (fp, syms)) in by_file.iter().enumerate() {
+                    if cursors[fi] >= syms.len() {
+                        continue;
+                    }
+                    let end = (cursors[fi] + CHUNK).min(syms.len());
+                    let loc = format_path_only(repo_root, fp, legend, opts);
+                    let line = format!("  - {loc}: {}\n", syms[cursors[fi]..end].join(", "));
+                    if out.len() + more_buf.len() + line.len() + 48 <= budget {
+                        more_buf.push_str(&line);
+                        cursors[fi] = end;
+                        progressed = true;
+                    } else {
+                        truncated = true;
+                        omitted_files = by_file
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, (_, s))| cursors[*i] < s.len())
+                            .count();
+                        break 'outer;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+            if truncated && omitted_files > 0 {
+                let tail =
+                    format!("  - ... ({omitted_files} more file(s) omitted due to budget)\n");
+                if out.len() + more_buf.len() + tail.len() <= budget {
+                    more_buf.push_str(&tail);
+                }
             }
         }
         if more_buf.len() > "MORE:\n".len() {
