@@ -704,6 +704,7 @@ fn wildcard_reexports(file: &FileFacts) -> Vec<ImportBinding> {
                 local: "*".to_owned(),
                 module: r.module.clone()?,
                 exported: None,
+                scope_lines: None,
             })
         })
         .collect();
@@ -719,6 +720,7 @@ fn wildcard_reexports(file: &FileFacts) -> Vec<ImportBinding> {
                     local: "*".to_owned(),
                     module: imp.module_path.clone(),
                     exported: None,
+                    scope_lines: None,
                 });
             }
         }
@@ -740,6 +742,7 @@ fn binding_of(file: &FileFacts, local: &str) -> Option<ImportBinding> {
             local: r.exported.clone(),
             module,
             exported: (r.imported != "default").then(|| r.imported.clone()),
+            scope_lines: None,
         });
     }
     if !file.import_bindings.is_empty() || !file.reexports.is_empty() {
@@ -751,6 +754,7 @@ fn binding_of(file: &FileFacts, local: &str) -> Option<ImportBinding> {
             local: local.to_owned(),
             module: imp.module_path.clone(),
             exported: exported.cloned(),
+            scope_lines: None,
         })
     })
 }

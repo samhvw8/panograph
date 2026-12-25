@@ -3565,3 +3565,231 @@ fn qa_v11_p0_p1_and_p2_regressions() {
     let s9_err = String::from_utf8_lossy(&s9_base.stderr);
     assert!(!s9_err.contains("closest: `base`"), "P2-2: stale closest base hint: {s9_err}");
 }
+
+#[test]
+fn qa_v12_p0_p1_and_p2_regressions() {
+    // P0-1: Same-file aliased local export survives unrelated file delete + sync and --force-compact.
+    let m1 = repo_of(&[
+        ("a.ts", "function a() { return 1; }\nexport { a as ax };\n"),
+        ("u.ts", "import { ax } from './a';\nexport function useA() { return ax(); }\n"),
+        ("z.ts", "export const z = 1;\n"),
+    ]);
+    fs::remove_file(m1.root().join("z.ts")).unwrap();
+    assert!(m1.pano(&["sync"]).status.success());
+    let s1_sync = m1.ok(&["simulate", "a", "--sim", "remove"]);
+    assert!(
+        s1_sync.contains("breaking=true") && s1_sync.contains("useA"),
+        "P0-1 sync lost useA:\n{s1_sync}"
+    );
+    assert!(m1.pano(&["sync", "--force-compact"]).status.success());
+    let s1_cmp = m1.ok(&["simulate", "a", "--sim", "remove"]);
+    assert!(
+        s1_cmp.contains("breaking=true") && s1_cmp.contains("useA"),
+        "P0-1 --force-compact lost useA:\n{s1_cmp}"
+    );
+
+    // P0-2: Deleting middle default barrel wakes multi-hop consumer and restoring recovers it.
+    let m2 = repo_of(&[
+        ("leaf.ts", "export default function lf() { return 1; }\n"),
+        ("b1.ts", "export { default } from './leaf';\n"),
+        ("b2.ts", "export { default } from './b1';\n"),
+        ("u0.ts", "import g from './b2';\nexport function callG() { return g(); }\n"),
+    ]);
+    fs::remove_file(m2.root().join("b2.ts")).unwrap();
+    assert!(m2.pano(&["sync"]).status.success());
+    let s2_del = m2.ok(&["simulate", "lf", "--sim", "remove"]);
+    assert!(
+        !s2_del.contains("callG"),
+        "P0-2 deleted b2.ts left stale caller callG:\n{s2_del}"
+    );
+    fs::write(m2.root().join("b2.ts"), "export { default } from './b1';\n").unwrap();
+    assert!(m2.pano(&["sync"]).status.success());
+    let s2_rest = m2.ok(&["simulate", "lf", "--sim", "remove"]);
+    assert!(
+        s2_rest.contains("breaking=true") && s2_rest.contains("callG"),
+        "P0-2 restored b2.ts missed callG:\n{s2_rest}"
+    );
+
+    // P0-3 + P2-1 + P2-4: Scoped .then() dynamic imports (main + linked worktree),
+    // `const m = await import('./h')` no default leak, and saved-promise `p.then(...)`.
+    let m3 = repo_of(&[
+        ("a.ts", "export function shared() { return 1; }\nexport default function defA() { return 10; }\n"),
+        ("b.ts", "export function shared() { return 2; }\nexport default function defB() { return 20; }\n"),
+        (
+            "c.ts",
+            concat!(
+                "export function u1() { return import('./a').then(m => m.shared()); }\n",
+                "export function u2() { return import('./b').then(m => m.shared()); }\n",
+                "export function u3() { return import('./a').then(({ shared }) => shared()); }\n",
+                "export function u4() { return import('./b').then(({ shared }) => shared()); }\n",
+                "export async function u5() { const m = await import('./a'); return m.shared(); }\n",
+                "export function u6() { const p = import('./b'); return p.then(m => m.shared()); }\n",
+            ),
+        ),
+    ]);
+    assert!(Command::new("git").current_dir(m3.root()).args(["init", "-q"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(m3.root()).args(["config", "user.email", "t@t.io"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(m3.root()).args(["config", "user.name", "t"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(m3.root()).args(["add", "-A"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(m3.root()).args(["commit", "-q", "-m", "base"]).status().unwrap().success());
+    assert!(m3.pano(&["index"]).status.success());
+
+    let names_of = |json: &Value| -> Vec<String> {
+        let mut out: Vec<String> = json["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["edge_kind"].as_str() == Some("calls"))
+            .filter_map(|b| b["name"].as_str().map(ToString::to_string))
+            .collect();
+        out.sort();
+        out
+    };
+    let j3_a: Value = serde_json::from_slice(&m3.pano(&["simulate", "shared file:a.ts", "--sim", "remove", "--json"]).stdout).unwrap();
+    let j3_b: Value = serde_json::from_slice(&m3.pano(&["simulate", "shared file:b.ts", "--sim", "remove", "--json"]).stdout).unwrap();
+    assert_eq!(names_of(&j3_a), vec!["u1", "u3", "u5"], "P0-3/P2-1 main a.ts mismatch: {j3_a}");
+    assert_eq!(names_of(&j3_b), vec!["u2", "u4", "u6"], "P0-3/P2-4 main b.ts mismatch: {j3_b}");
+    let j3_da: Value = serde_json::from_slice(&m3.pano(&["simulate", "defA", "--sim", "remove", "--json"]).stdout).unwrap();
+    let j3_db: Value = serde_json::from_slice(&m3.pano(&["simulate", "defB", "--sim", "remove", "--json"]).stdout).unwrap();
+    assert_eq!(j3_da["data"]["simulation"]["is_breaking"], false, "P2-1 defA leaked: {j3_da}");
+    assert_eq!(j3_db["data"]["simulation"]["is_breaking"], false, "P2-4 defB leaked: {j3_db}");
+
+    let wt3 = m3.root().parent().unwrap().join("qa-v12-wt3");
+    let _ = fs::remove_dir_all(&wt3);
+    assert!(
+        Command::new("git")
+            .current_dir(m3.root())
+            .args(["worktree", "add", "-q", "-b", "feat", wt3.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        wt3.join("c.ts"),
+        concat!(
+            "export function u1() { return import('./a').then(m => m.shared()); }\n",
+            "export function u2() { return import('./b').then(m => m.shared()); }\n",
+            "export function u3() { return import('./a').then(({ shared }) => shared()); }\n",
+            "export function u4() { return import('./b').then(({ shared }) => shared()); }\n",
+            "export async function u5() { const m = await import('./a'); return m.shared(); }\n",
+            "export function u6() { const p = import('./b'); return p.then(m => m.shared()); }\n",
+            "// wt edit\n",
+        ),
+    )
+    .unwrap();
+    let wt_sync = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt3)
+        .args(["--no-daemon", "sync"])
+        .output()
+        .unwrap();
+    assert!(wt_sync.status.success(), "wt3 sync failed: {}", String::from_utf8_lossy(&wt_sync.stderr));
+    let wt3_a: Value = serde_json::from_slice(
+        &Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt3)
+            .args(["--no-daemon", "simulate", "shared file:a.ts", "--sim", "remove", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let wt3_b: Value = serde_json::from_slice(
+        &Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt3)
+            .args(["--no-daemon", "simulate", "shared file:b.ts", "--sim", "remove", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(names_of(&wt3_a), vec!["u1", "u3", "u5"], "P0-3 worktree a.ts mismatch: {wt3_a}");
+    assert_eq!(names_of(&wt3_b), vec!["u2", "u4", "u6"], "P0-3 worktree b.ts mismatch: {wt3_b}");
+    let _ = Command::new("git")
+        .current_dir(m3.root())
+        .args(["worktree", "remove", "--force", wt3.to_str().unwrap()])
+        .status();
+
+    // P1-1 + P1-2: Python aliased re-export barrel + 2-step TS namespace re-exports (3 forms) across sync.
+    let m4 = repo_of(&[
+        ("pt.py", "def nm():\n    return 1\n"),
+        ("pr.py", "from pt import nm as again\n"),
+        ("pu.py", "from pr import again\ndef call_py():\n    return again()\n"),
+        ("leaf.ts", "export function fn() { return 1; }\n"),
+        ("mid1.ts", "export * as N1 from './leaf';\n"),
+        ("top1.ts", "export { N1 } from './mid1';\n"),
+        ("u1.ts", "import { N1 } from './top1';\nexport function c1() { return N1.fn(); }\n"),
+        ("mid2.ts", "import * as N2 from './leaf';\nexport { N2 };\n"),
+        ("top2.ts", "export { N2 } from './mid2';\n"),
+        ("u2.ts", "import { N2 } from './top2';\nexport function c2() { return N2.fn(); }\n"),
+        ("mid3.ts", "export * as N3 from './leaf';\n"),
+        ("top3.ts", "export * from './mid3';\n"),
+        ("u3.ts", "import { N3 } from './top3';\nexport function c3() { return N3.fn(); }\n"),
+    ]);
+    let s4_py_init = m4.ok(&["simulate", "nm", "--sim", "remove"]);
+    assert!(
+        s4_py_init.contains("breaking=true") && s4_py_init.contains("call_py"),
+        "P1-1 fresh index missed call_py:\n{s4_py_init}"
+    );
+    let s4_ns_init = m4.ok(&["simulate", "fn", "--sim", "remove"]);
+    for c in ["c1", "c2", "c3"] {
+        assert!(s4_ns_init.contains(c), "P1-2 fresh index missed {c}:\n{s4_ns_init}");
+    }
+    fs::write(m4.root().join("pt.py"), "def nm():\n    return 2\n").unwrap();
+    fs::write(m4.root().join("leaf.ts"), "export function fn() { return 2; }\n").unwrap();
+    assert!(m4.pano(&["sync"]).status.success());
+    let s4_py_sync = m4.ok(&["simulate", "nm", "--sim", "remove"]);
+    assert!(
+        s4_py_sync.contains("breaking=true") && s4_py_sync.contains("call_py"),
+        "P1-1 sync missed call_py:\n{s4_py_sync}"
+    );
+    let s4_ns_sync = m4.ok(&["simulate", "fn", "--sim", "remove"]);
+    for c in ["c1", "c2", "c3"] {
+        assert!(s4_ns_sync.contains(c), "P1-2 sync missed {c}:\n{s4_ns_sync}");
+    }
+
+    // P1-3 + P2-2 + P2-3: Next.js app/page.tsx vs api GET, callsite-aware change_sig, blast deleted Base.
+    let m5 = repo_of(&[
+        ("package.json", r#"{"name":"web","dependencies":{"next":"15.0.0"}}"#),
+        ("app/page.tsx", "export default function Page() { return <main/>; }\n"),
+        ("app/api/items/route.ts", "export async function GET() { return Response.json({}); }\n"),
+        ("client.ts", "export const goHome = () => fetch('/');\nexport const getItems = () => fetch('/api/items');\n"),
+        ("sig.ts", "export function f(a: number, b?: string): number { return a; }\nexport function useF() { return f(1); }\n"),
+        ("sig2.ts", "export function g(a: number, b?: string): number { return a; }\nexport function useG() { return g(1) + g(1, 'b'); }\n"),
+        ("base.py", "class Base:\n    def run(self):\n        return 1\n"),
+        ("sub.py", "from base import Base\nclass Sub(Base):\n    pass\n"),
+    ]);
+    fs::remove_file(m5.root().join("base.py")).unwrap();
+    assert!(m5.pano(&["sync"]).status.success());
+
+    let b_page = m5.ok(&["blast", "Page"]);
+    let b_get = m5.ok(&["blast", "GET"]);
+    assert!(b_page.contains("goHome"), "P1-3 blast Page missed goHome:\n{b_page}");
+    assert!(
+        b_get.contains("getItems") && !b_get.contains("goHome"),
+        "P1-3 blast GET hijacked page route or missed getItems:\n{b_get}"
+    );
+
+    let sig_drop = m5.ok(&["simulate", "f", "--sim", "change_sig", "--to", "(a: number)"]);
+    assert!(sig_drop.contains("breaking=false"), "P2-2 narrowing optional should not break f(1):\n{sig_drop}");
+    let sig_rest = m5.ok(&["simulate", "f", "--sim", "change_sig", "--to", "(...xs: any[])"]);
+    assert!(sig_rest.contains("breaking=false"), "P2-2 rest param should not break f(1):\n{sig_rest}");
+    let sig_req = m5.ok(&["simulate", "f", "--sim", "change_sig", "--to", "(a: number, b: string)"]);
+    assert!(sig_req.contains("breaking=true"), "P2-2 required 2nd param must break f(1):\n{sig_req}");
+    let sig_type = m5.ok(&["simulate", "f", "--sim", "change_sig", "--to", "(a: string, b?: string)"]);
+    assert!(sig_type.contains("breaking=true"), "P2-2 prefix type change must break f(1):\n{sig_type}");
+    let sig_ret = m5.ok(&["simulate", "f", "--sim", "change_sig", "--to", "(a: number, b?: string): boolean"]);
+    assert!(sig_ret.contains("breaking=true"), "P2-2 return type change must break f(1):\n{sig_ret}");
+    let sig_multi = m5.ok(&["simulate", "g", "--sim", "change_sig", "--to", "(a: number)"]);
+    assert!(sig_multi.contains("breaking=true"), "P2-2 second call g(1, 'b') on same line must break:\n{sig_multi}");
+
+    let b_del = m5.pano(&["blast", "Base"]);
+    assert!(
+        !b_del.status.success(),
+        "P2-3 blast deleted Base should exit 1, got stdout:\n{}",
+        String::from_utf8_lossy(&b_del.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&b_del.stdout).contains("MISSING: Base"),
+        "P2-3 blast deleted Base missing MISSING message:\n{}",
+        String::from_utf8_lossy(&b_del.stdout)
+    );
+}

@@ -115,7 +115,9 @@ pub(crate) fn affected_files(
     }
     for &fid in deleted {
         symbols.extend(q.stored_symbols(fid)?);
-        out.extend(q.files_into_file(fid)?);
+        let direct = q.files_into_file(fid)?;
+        out.extend(q.expand_reverse_importers(direct)?);
+        out.extend(q.transitive_importers(workspace, fid)?);
     }
     for &(fid, ext) in modified {
         let new: HashSet<Changed> = q.new_symbols(workspace, fid, ext).into_iter().collect();

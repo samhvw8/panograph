@@ -333,6 +333,24 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                         continue;
                     }
                     if let Some(caller) = engine.get_node_detail(edge.peer) {
+                        let call_line = if edge.callsite_line > 0 {
+                            edge.callsite_line
+                        } else {
+                            caller.start_line
+                        };
+                        if edge.kind == EdgeKind::Calls
+                            && !optional_only
+                            && callsite_is_compatible_with_new_sig(
+                                engine,
+                                &caller.file_path,
+                                call_line,
+                                &target.name,
+                                target.signature.as_deref(),
+                                new_sig,
+                            )
+                        {
+                            continue;
+                        }
                         let reason = if optional_only {
                             format!(
                                 "optional trailing parameter added to `{}` -> `{new_sig}` ({} site remains compatible)",
@@ -359,11 +377,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                             name: caller.name,
                             qualified_name: caller.qualified_name,
                             file_path: caller.file_path,
-                            line: if edge.callsite_line > 0 {
-                                edge.callsite_line
-                            } else {
-                                caller.start_line
-                            },
+                            line: call_line,
                             edge_kind: edge.kind,
                             severity,
                             reason,
@@ -666,6 +680,274 @@ fn is_backward_compatible_sig_addition(old_sig: Option<&str>, new_sig: &str) -> 
             || trimmed.starts_with('*')
             || trimmed.starts_with("...")
     })
+}
+
+fn is_receiver_param(param: &str) -> bool {
+    let clean = param.trim();
+    matches!(clean, "self" | "&self" | "&mut self" | "mut self" | "this" | "cls")
+        || clean.starts_with("self:")
+        || clean.starts_with("this:")
+}
+
+fn is_optional_or_variadic_param(param: &str) -> bool {
+    let trimmed = param.trim();
+    let before_colon = trimmed.split(':').next().unwrap_or(trimmed).trim();
+    trimmed.contains('=')
+        || before_colon.ends_with('?')
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("...")
+}
+
+fn is_variadic_param(param: &str) -> bool {
+    let trimmed = param.trim();
+    trimmed.starts_with("...") || trimmed.starts_with('*')
+}
+
+/// Normalize a parameter declaration (`a?: number = 1` -> `a: number`) so comparing prefix
+/// parameters ignores only optionality/default changes while catching type/name changes.
+fn normalize_param_core(param: &str) -> String {
+    let no_default = param.split('=').next().unwrap_or(param).trim();
+    let core = if let Some((lhs, rhs)) = no_default.split_once(':') {
+        format!(
+            "{}: {}",
+            lhs.trim().trim_end_matches('?').trim(),
+            rhs.trim()
+        )
+    } else {
+        no_default.trim_end_matches('?').trim().to_owned()
+    };
+    core.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Extract the normalized return-type suffix following the closing `)` of a signature
+/// (e.g. `(a: number): number` -> `Some("number")`, `(a: i32) -> bool` -> `Some("bool")`).
+fn extract_return_type(sig: &str) -> Option<String> {
+    let open = sig.find('(')?;
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, ch) in sig[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let tail = sig[close? + 1..].trim();
+    let stripped = tail
+        .strip_prefix("->")
+        .or_else(|| tail.strip_prefix(':'))
+        .map(str::trim)?;
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(stripped.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+/// True when a call argument looks like a Python/Kotlin named keyword argument (`ident = expr`)
+/// at nesting depth 0 (excluding `==`, `!=`, `<=`, `>=`, `=>`, and `=` inside quotes).
+fn is_named_keyword_arg(arg: &str) -> bool {
+    let bytes = arg.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b')' | b']' | b'}' | b'>' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => {
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(i + 1).copied();
+                if matches!(prev, Some(b'=' | b'!' | b'<' | b'>'))
+                    || matches!(next, Some(b'=' | b'>'))
+                {
+                    i += 1;
+                    continue;
+                }
+                let lhs = arg[..i].trim();
+                return !lhs.is_empty()
+                    && lhs
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && !lhs.as_bytes()[0].is_ascii_digit();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Inspect the actual callsite at `file_path:call_line` and return `true` when every call to
+/// `callee_name` on `call_line` passes an argument count within `new_sig`'s `[min_req, max_allowed]`
+/// bounds, uses no spread or named-keyword arguments, matches `old_sig` on every passed
+/// positional parameter (or is covered by a variadic rest parameter), and preserves any explicit
+/// return type.
+fn callsite_is_compatible_with_new_sig(
+    engine: &QueryEngine,
+    file_path: &str,
+    call_line: u32,
+    callee_name: &str,
+    old_sig: Option<&str>,
+    new_sig: &str,
+) -> bool {
+    if let (Some(old_ret), Some(new_ret)) =
+        (old_sig.and_then(extract_return_type), extract_return_type(new_sig))
+        && old_ret != new_ret
+    {
+        return false;
+    }
+
+    let Some(raw_new_params) = extract_param_list(new_sig) else {
+        return false;
+    };
+    let new_params: Vec<String> = raw_new_params
+        .into_iter()
+        .filter(|p| !is_receiver_param(p))
+        .collect();
+    let has_variadic = new_params.iter().any(|p| is_variadic_param(p));
+    let min_req = new_params
+        .iter()
+        .filter(|p| !is_optional_or_variadic_param(p))
+        .count();
+    let max_allowed = if has_variadic {
+        None
+    } else {
+        Some(new_params.len())
+    };
+
+    let Some(lines) = engine.read_source_lines(file_path, call_line, call_line.saturating_add(4))
+    else {
+        return false;
+    };
+    let first_line_len = lines.first().map_or(0, |(_, text)| text.len());
+    let snippet: String = lines
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let leaf = callee_name
+        .rsplit(['.', ':'])
+        .next()
+        .unwrap_or(callee_name);
+    if leaf.is_empty() {
+        return false;
+    }
+
+    let Some(raw_old_params) = old_sig.and_then(extract_param_list) else {
+        return false;
+    };
+    let old_params: Vec<String> = raw_old_params
+        .into_iter()
+        .filter(|p| !is_receiver_param(p))
+        .collect();
+
+    // Locate every `<leaf>(...)` call starting on `call_line` (allowing optional TS generic
+    // `<...>` and multiline argument lists across `snippet`).
+    let bytes = snippet.as_bytes();
+    let mut search_from = 0usize;
+    let mut matched_calls: Vec<Vec<String>> = Vec::new();
+    while search_from < first_line_len
+        && let Some(rel) = snippet[search_from..first_line_len].find(leaf)
+    {
+        let start = search_from + rel;
+        let end = start + leaf.len();
+        search_from = end;
+        let prev_ok = start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let next_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        // Skip function/method declarations (`function f(...)`, `def f(...)`, `fn f(...)`, `func f(...)`).
+        let before = snippet[..start].trim_end();
+        let prev_word = before
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        if matches!(prev_word, "function" | "fn" | "def" | "func") {
+            continue;
+        }
+        let mut cursor = end;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'<' {
+            let mut depth = 0usize;
+            while cursor < bytes.len() {
+                match bytes[cursor] {
+                    b'<' => depth += 1,
+                    b'>' => {
+                        depth = depth.saturating_sub(1);
+                        cursor += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                cursor += 1;
+            }
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'(' {
+            let Some(args) = extract_param_list(&snippet[cursor..]) else {
+                return false;
+            };
+            matched_calls.push(args);
+        }
+    }
+
+    if matched_calls.is_empty() {
+        return false;
+    }
+
+    for args in matched_calls {
+        if args.iter().any(|a| {
+            let t = a.trim();
+            t.starts_with("...") || t.starts_with('*') || is_named_keyword_arg(t)
+        }) {
+            return false;
+        }
+        let argc = args.len();
+        if argc < min_req || max_allowed.is_some_and(|mx| argc > mx) {
+            return false;
+        }
+        for i in 0..argc {
+            if i < new_params.len() && is_variadic_param(&new_params[i]) {
+                break;
+            }
+            if i >= old_params.len()
+                || i >= new_params.len()
+                || normalize_param_core(&old_params[i]) != normalize_param_core(&new_params[i])
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn extract_param_list(sig: &str) -> Option<Vec<String>> {

@@ -8376,10 +8376,13 @@ impl QueryEngine {
             let suffix = format!(".{want}");
             seeds.retain(|&nid| {
                 self.get_node(nid).is_some_and(|rec| {
-                    let qualified = crate::simulate::fold_symbol(&rec.qualified_name);
-                    crate::simulate::fold_symbol(&rec.name) == want
-                        || qualified == want
-                        || qualified.ends_with(&suffix)
+                    !matches!(rec.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
+                        && ({
+                            let qualified = crate::simulate::fold_symbol(&rec.qualified_name);
+                            crate::simulate::fold_symbol(&rec.name) == want
+                                || qualified == want
+                                || qualified.ends_with(&suffix)
+                        })
                 })
             });
         }

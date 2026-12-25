@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-26
+* 00:03 **Update**: Document QA v12 fixes: scoped .then()/saved-promise dynamic imports, Python aliased re-export barrels, multi-step TS namespace re-exports, Next.js page route handler binding, callsite-aware change_sig, and bare blast plumbing exclusion
+
 ## 2026-12-25
 * 22:35 **Update**: QA v11 closure: 2-step import-then-export barrels across sync/compact/worktree, aliased & deleted-leaf re-export wakeup, FastAPI blast --tests file_node_id fix, mixed barrel wildcard guard, delta segment seeds, chained dynamic import(), split-repo nested manifest discovery, and simulate plumbing-node exclusion
 * 21:43 **Update**: Close QA v10: NODE_FLAG_DEFAULT_EXPORT + ModuleExportGraph re-exports/dynamic import, concrete HTTP template matching, Python EnumMember, FLOW --max-chars/JSON parity, scoped simulate, check --no-sync, worktree FileEntry metadata, Next.js page symbol

@@ -3327,10 +3327,10 @@ fn load_snapshot_slice_for_dirty_files(
                         }
                     }
                 }
+                let lang_str = language_name(lang_code);
                 if is_js_ts_family(lang_code) && (is_barrel || has_exports_edge || depth == 0)
                     && let Ok(src) = fs::read_to_string(repo_root.join(rel_path))
                 {
-                    let lang_str = language_name(lang_code);
                     let mut ff = FileFacts::new(fid, rel_path.to_owned(), lang_str);
                     pano_extract::populate_js_module_surface(&src, &mut ff);
                     for rx in &ff.reexports {
@@ -3360,6 +3360,27 @@ fn load_snapshot_slice_for_dirty_files(
                         if reexported_locally
                             && let Some(targets) =
                                 path_index.resolve_specifier(rel_path, lang_str, pkg_id, &b.module)
+                        {
+                            for tfid in targets {
+                                if tfid != fid
+                                    && !excluded_fids.contains(&tfid)
+                                    && imported_fids.insert(tfid)
+                                {
+                                    barrel_queue.push_back((tfid, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    hydrated_js_facts.insert(fid, ff);
+                } else if lang_str == "python"
+                    && (is_barrel || has_exports_edge || depth == 0)
+                    && let Ok(src) = fs::read_to_string(repo_root.join(rel_path))
+                {
+                    let mut ff = FileFacts::new(fid, rel_path.to_owned(), lang_str);
+                    pano_extract::populate_py_module_surface(&src, &mut ff);
+                    for b in &ff.import_bindings {
+                        if let Some(targets) =
+                            path_index.resolve_specifier(rel_path, lang_str, pkg_id, &b.module)
                         {
                             for tfid in targets {
                                 if tfid != fid
@@ -4305,6 +4326,29 @@ fn load_untouched_files_from_db(
         }
     }
 
+    // Track every file whose `File` node has an outgoing `Exports` edge (including same-file
+    // aliased exports like `export { a as ax };` where `src_f.file_id == dst_f.file_id`) so
+    // untouched files with local aliases or Python re-exports are hydrated on compaction/delete syncs.
+    let mut files_with_exports: HashSet<FileId> = HashSet::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT src_n.file_id
+             FROM edges e
+             JOIN nodes src_n ON e.src = src_n.nid
+             WHERE e.kind = ?1 AND src_n.kind = ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![EdgeKind::Exports as u8, NodeKind::File as u8],
+            |r| Ok(FileId(r.get::<_, u32>(0)?)),
+        )?;
+        for row in rows {
+            let fid = row?;
+            if !excluded_fids.contains(&fid) {
+                files_with_exports.insert(fid);
+            }
+        }
+    }
+
     // Load files metadata.
     let mut file_meta: Vec<(FileId, String, PackageId, u8)> = Vec::new();
     {
@@ -4357,10 +4401,16 @@ fn load_untouched_files_from_db(
             let mut file_facts = FileFacts::new(fid, rel_path.clone(), lang_str);
             if is_js_ts_family(lang_code)
                 && (is_barrel_file(&rel_path)
+                    || files_with_exports.contains(&fid)
                     || refs.iter().any(|r| r.edge_kind == EdgeKind::Exports))
                 && let Ok(src) = fs::read_to_string(repo_root.join(&rel_path))
             {
                 pano_extract::populate_js_module_surface(&src, &mut file_facts);
+            } else if lang_str == "python"
+                && (is_barrel_file(&rel_path) || files_with_exports.contains(&fid))
+                && let Ok(src) = fs::read_to_string(repo_root.join(&rel_path))
+            {
+                pano_extract::populate_py_module_surface(&src, &mut file_facts);
             }
             if file_facts.default_export.is_none() {
                 file_facts.default_export = syms

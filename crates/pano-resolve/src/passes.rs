@@ -1150,7 +1150,7 @@ pub(crate) fn resolve_workspace_with_allocator(
             .copied()
             .unwrap_or(PackageId::ROOT);
         let imports = RouteImports::of(c.file_id, &import_table, &file_meta_by_id);
-        let mut nid = resolve_contract_endpoint(&idx, &imports, stored_nodes, c);
+        let mut nid = resolve_contract_endpoint(&idx, &export_graph, &imports, stored_nodes, c);
 
         if c.contract_type == ContractKind::Http
             && c.role == ContractRole::Producer
@@ -1231,7 +1231,14 @@ pub(crate) fn resolve_workspace_with_allocator(
                 // Resolve handler symbol (same-file, Pass 1 imported symbol, same-package, or
                 // enclosing non-file symbol) and emit a `Route -> Calls -> Handler` edge.
                 let handler_nid = resolve_handler_in_other_file(&idx, &imports, c).or_else(|| {
-                    resolve_route_handler_node(&idx, imports.bindings, c, pkg_id, route_nid)
+                    resolve_route_handler_node(
+                        &idx,
+                        &export_graph,
+                        imports.bindings,
+                        c,
+                        pkg_id,
+                        route_nid,
+                    )
                 });
                 if let Some(target_nid) = handler_nid {
                     if insert_edge(ResolvedEdge {
@@ -1290,14 +1297,14 @@ pub(crate) fn resolve_workspace_with_allocator(
         let route = route_nodes.get(&(link.from.file_id, link.from.line, link.from.key.clone()));
         let is_file = |n: &NodeId| idx.file_node_by_file.get(&link.from.file_id) == Some(n);
         let Some(from_contract_nid) =
-            resolve_contract_endpoint(&idx, &imports, stored_nodes, &link.from)
+            resolve_contract_endpoint(&idx, &export_graph, &imports, stored_nodes, &link.from)
                 .filter(|n| !is_file(n))
                 .or_else(|| route.copied())
-                .or_else(|| resolve_contract_node(&idx, &link.from))
+                .or_else(|| resolve_contract_node(&idx, &export_graph, &link.from))
         else {
             continue;
         };
-        let Some(to_contract_nid) = resolve_contract_node(&idx, &link.to) else {
+        let Some(to_contract_nid) = resolve_contract_node(&idx, &export_graph, &link.to) else {
             continue;
         };
         if from_contract_nid == to_contract_nid {
@@ -1885,6 +1892,10 @@ pub(crate) struct FileImportBindings {
     pub(crate) named_bindings: HashMap<String, Vec<NodeId>>,
     /// Local namespace/module alias -> target `FileId`s.
     pub(crate) namespace_bindings: HashMap<String, Vec<FileId>>,
+    /// Callback-scoped named bindings `(start_line, end_line, local_name, nids)` for `.then(({ a }) => ...)`.
+    pub(crate) scoped_named_bindings: Vec<(u32, u32, String, Vec<NodeId>)>,
+    /// Callback-scoped namespace bindings `(start_line, end_line, local_name, fids)` for `.then(m => ...)`.
+    pub(crate) scoped_namespace_bindings: Vec<(u32, u32, String, Vec<FileId>)>,
     /// Ordered list of imported `FileId`s.
     imported_files: Vec<FileId>,
     /// File-level `Imports` edges `(target_file_id, line)`.
@@ -1901,6 +1912,42 @@ impl FileImportBindings {
     /// `recv` starts with a name that the file imports from outside the repository.
     fn is_external(&self, recv: &str) -> bool {
         recv.split(['.', ':']).next().is_some_and(|head| self.external.contains(head))
+    }
+
+    /// Look up namespace target files for `name` at `line`, preferring the tightest enclosing
+    /// callback-scoped binding (`.then(m => ...)`) over file-wide `namespace_bindings`.
+    fn lookup_namespace_at(&self, name: &str, line: u32) -> Option<&[FileId]> {
+        let mut best: Option<(u32, &[FileId])> = None;
+        for (lo, hi, local, fids) in &self.scoped_namespace_bindings {
+            if *lo <= line && line <= *hi && local == name {
+                let span = hi.saturating_sub(*lo);
+                if best.is_none_or(|(bspan, _)| span < bspan) {
+                    best = Some((span, fids.as_slice()));
+                }
+            }
+        }
+        if let Some((_, fids)) = best {
+            return Some(fids);
+        }
+        self.namespace_bindings.get(name).map(Vec::as_slice)
+    }
+
+    /// Look up named import `NodeId`s for `name` at `line`, preferring the tightest enclosing
+    /// callback-scoped binding (`.then(({ a }) => ...)`) over file-wide `named_bindings`.
+    fn lookup_named_at(&self, name: &str, line: u32) -> Option<&[NodeId]> {
+        let mut best: Option<(u32, &[NodeId])> = None;
+        for (lo, hi, local, nids) in &self.scoped_named_bindings {
+            if *lo <= line && line <= *hi && local == name {
+                let span = hi.saturating_sub(*lo);
+                if best.is_none_or(|(bspan, _)| span < bspan) {
+                    best = Some((span, nids.as_slice()));
+                }
+            }
+        }
+        if let Some((_, nids)) = best {
+            return Some(nids);
+        }
+        self.named_bindings.get(name).map(Vec::as_slice)
     }
 }
 
@@ -2112,9 +2159,33 @@ impl ModuleExportGraph {
 
     fn lookup_namespace(&self, start_files: &[FileId], ns_name: &str) -> Vec<FileId> {
         let mut out = Vec::new();
+        let mut visited: HashSet<(FileId, String)> = HashSet::new();
+        let mut queue: VecDeque<(FileId, String, usize)> = VecDeque::new();
         for &fid in start_files {
-            if let Some(targets) = self.namespace_reexports.get(&(fid, ns_name.to_owned())) {
+            if visited.insert((fid, ns_name.to_owned())) {
+                queue.push_back((fid, ns_name.to_owned(), 0));
+            }
+        }
+        while let Some((fid, cur_name, depth)) = queue.pop_front() {
+            if let Some(targets) = self.namespace_reexports.get(&(fid, cur_name.clone())) {
                 out.extend(targets.iter().copied());
+            }
+            if depth >= MAX_REEXPORT_DEPTH {
+                continue;
+            }
+            if let Some(entries) = self.named_reexports.get(&(fid, cur_name.clone())) {
+                for (tfid, orig) in entries {
+                    if visited.insert((*tfid, orig.clone())) {
+                        queue.push_back((*tfid, orig.clone(), depth + 1));
+                    }
+                }
+            }
+            if let Some(next_files) = self.wildcard_reexports.get(&fid) {
+                for &nfid in next_files {
+                    if visited.insert((nfid, cur_name.clone())) {
+                        queue.push_back((nfid, cur_name.clone(), depth + 1));
+                    }
+                }
             }
         }
         out.sort();
@@ -2181,6 +2252,27 @@ fn build_import_table(
             }
         }
 
+        // Python `from mod import nm as again` exposes `again` on this module's namespace,
+        // enabling downstream `from re2 import again` (including through `__init__.py`).
+        if file.language == "python" {
+            for b in &file.file_facts.import_bindings {
+                let Some(orig) = b.exported.as_deref().filter(|e| *e != "*") else {
+                    continue;
+                };
+                if let Some(targets) = resolve_import_specifier(idx, file, &b.module) {
+                    let entry = export_graph
+                        .named_reexports
+                        .entry((file.file_id, b.local.clone()))
+                        .or_default();
+                    for tfid in targets {
+                        if tfid != file.file_id {
+                            entry.push((tfid, orig.to_owned()));
+                        }
+                    }
+                }
+            }
+        }
+
         if has_reexports {
             for rx in &file.file_facts.reexports {
                 if let Some(mod_path) = rx.module.as_deref() {
@@ -2211,7 +2303,7 @@ fn build_import_table(
                         }
                     }
                 } else {
-                    // Local `export { a as b }` or `export { imported as b }`.
+                    // Local `export { a as b }`, `export { imported as b }`, or `import * as N from './t'; export { N }`.
                     if let Some(b) = file
                         .file_facts
                         .import_bindings
@@ -2219,14 +2311,22 @@ fn build_import_table(
                         .find(|b| b.local == rx.imported)
                         && let Some(targets) = resolve_import_specifier(idx, file, &b.module)
                     {
-                        let orig = b.exported.clone().unwrap_or_else(|| "default".to_owned());
-                        let entry = export_graph
-                            .named_reexports
-                            .entry((file.file_id, rx.exported.clone()))
-                            .or_default();
-                        for tfid in targets {
-                            if tfid != file.file_id {
-                                entry.push((tfid, orig.clone()));
+                        if b.exported.as_deref() == Some("*") {
+                            export_graph
+                                .namespace_reexports
+                                .entry((file.file_id, rx.exported.clone()))
+                                .or_default()
+                                .extend(targets.into_iter().filter(|&t| t != file.file_id));
+                        } else {
+                            let orig = b.exported.clone().unwrap_or_else(|| "default".to_owned());
+                            let entry = export_graph
+                                .named_reexports
+                                .entry((file.file_id, rx.exported.clone()))
+                                .or_default();
+                            for tfid in targets {
+                                if tfid != file.file_id {
+                                    entry.push((tfid, orig.clone()));
+                                }
                             }
                         }
                     } else if rx.imported != rx.exported {
@@ -2389,9 +2489,19 @@ fn build_import_table(
             }
             if rx.imported != "*" {
                 let syms = export_graph.lookup(idx, &target_files, &rx.imported);
-                for &snid in &syms {
-                    bindings.symbol_import_edges.push((snid, rx.line));
-                    bindings.symbol_export_edges.push((snid, rx.line));
+                if !syms.is_empty() {
+                    for &snid in &syms {
+                        bindings.symbol_import_edges.push((snid, rx.line));
+                        bindings.symbol_export_edges.push((snid, rx.line));
+                    }
+                } else {
+                    for ns_fid in export_graph.lookup_namespace(&target_files, &rx.imported) {
+                        if ns_fid != file.file_id
+                            && let Some(&tfnid) = idx.file_node_by_file.get(&ns_fid)
+                        {
+                            bindings.symbol_export_edges.push((tfnid, rx.line));
+                        }
+                    }
                 }
             }
         }
@@ -2698,26 +2808,49 @@ fn build_import_table(
                     match b.exported.as_deref() {
                         Some(orig_name) if orig_name != "*" => {
                             let syms = export_graph.lookup(idx, &target_files, orig_name);
+                            let py_reexport = file.language == "python"
+                                && (barrel || orig_name != b.local);
+                            if py_reexport {
+                                for &tfid in &target_files {
+                                    if tfid != file.file_id
+                                        && let Some(&tfnid) = idx.file_node_by_file.get(&tfid)
+                                    {
+                                        bindings.symbol_export_edges.push((tfnid, line));
+                                    }
+                                }
+                            }
                             for &snid in &syms {
                                 bindings.symbol_import_edges.push((snid, line));
-                                if is_reexport_line {
+                                if is_reexport_line || py_reexport {
                                     bindings.symbol_export_edges.push((snid, line));
                                 }
                             }
                             if !syms.is_empty() {
-                                bindings
-                                    .named_bindings
-                                    .entry(b.local.clone())
-                                    .or_default()
-                                    .extend(syms);
+                                if let Some((lo, hi)) = b.scope_lines {
+                                    bindings
+                                        .scoped_named_bindings
+                                        .push((lo, hi, b.local.clone(), syms));
+                                } else {
+                                    bindings
+                                        .named_bindings
+                                        .entry(b.local.clone())
+                                        .or_default()
+                                        .extend(syms);
+                                }
                             } else {
                                 let ns_files = export_graph.lookup_namespace(&target_files, orig_name);
                                 if !ns_files.is_empty() {
-                                    bindings
-                                        .namespace_bindings
-                                        .entry(b.local.clone())
-                                        .or_default()
-                                        .extend(ns_files);
+                                    if let Some((lo, hi)) = b.scope_lines {
+                                        bindings
+                                            .scoped_namespace_bindings
+                                            .push((lo, hi, b.local.clone(), ns_files));
+                                    } else {
+                                        bindings
+                                            .namespace_bindings
+                                            .entry(b.local.clone())
+                                            .or_default()
+                                            .extend(ns_files);
+                                    }
                                 }
                             }
                             if file.language == "python"
@@ -2743,13 +2876,23 @@ fn build_import_table(
                             }
                         }
                         Some(_) => {
-                            // Namespace binding (`import * as ns`, `import('./h').then(m => ...)`,
-                            // `(await import('./h')).fn()`): bind module namespace only, never `"default"`.
-                            bindings
-                                .namespace_bindings
-                                .entry(b.local.clone())
-                                .or_default()
-                                .extend(target_files.iter().copied());
+                            // Namespace binding (`import * as ns`, `const m = await import('./h')`,
+                            // `import('./h').then(m => ...)`, `(await import('./h')).fn()`):
+                            // bind module namespace only, never `"default"`.
+                            if let Some((lo, hi)) = b.scope_lines {
+                                bindings.scoped_namespace_bindings.push((
+                                    lo,
+                                    hi,
+                                    b.local.clone(),
+                                    target_files.clone(),
+                                ));
+                            } else {
+                                bindings
+                                    .namespace_bindings
+                                    .entry(b.local.clone())
+                                    .or_default()
+                                    .extend(target_files.iter().copied());
+                            }
                         }
                         None => {
                             bindings
@@ -3299,9 +3442,9 @@ pub(crate) fn resolve_pass1(
         // 1a. Namespace-qualified call/reference (`auth.verify()` or `auth::verify()`)
         if let Some(recv) = eref.receiver.as_deref().filter(|_| !gate.is_rust_value()) {
             let recv_head = recv.split(['.', ':']).next().unwrap_or(recv);
-            let exact = bindings.namespace_bindings.get(recv);
+            let exact = bindings.lookup_namespace_at(recv, eref.line);
             if let Some(target_files) =
-                exact.or_else(|| bindings.namespace_bindings.get(recv_head))
+                exact.or_else(|| bindings.lookup_namespace_at(recv_head, eref.line))
             {
                 let mut cands = if let Some(eg) = export_graph {
                     eg.lookup(idx, target_files, &eref.target_name)
@@ -3330,7 +3473,7 @@ pub(crate) fn resolve_pass1(
             }
 
             // Receiver itself is an imported class/struct (`AuthService.verify()` or `AuthService::verify()`)
-            if let Some(bound_types) = bindings.named_bindings.get(recv) {
+            if let Some(bound_types) = bindings.lookup_named_at(recv, eref.line) {
                 for &type_nid in bound_types {
                     if let Some(member) = lookup_member_direct(idx, type_nid, &eref.target_name) {
                         let extra = if is_abstract_interface_kind(idx, type_nid) {
@@ -3347,7 +3490,7 @@ pub(crate) fn resolve_pass1(
         // 1b. Direct named import binding (`import { verify } from './auth'; verify()`)
         if eref.receiver.is_none()
             && file.source.call_shapes.of(&eref.target_name, eref.line) != Some(CallShape::OnSelf)
-            && let Some(bound_nids) = bindings.named_bindings.get(&eref.target_name)
+            && let Some(bound_nids) = bindings.lookup_named_at(&eref.target_name, eref.line)
         {
             let bound: Vec<NodeId> = bound_nids
                 .iter()
@@ -4963,8 +5106,25 @@ pub(crate) const fn pass5_kind_matches(edge_kind: EdgeKind, node_kind: NodeKind)
 // Pass 4 Helper: Contract -> NodeId Binding
 // ============================================================================
 
+/// True for filesystem-convention HTTP producer contracts whose `symbol_name` is an uppercase
+/// HTTP verb placeholder (`GET`, `POST`, ...) at file line 1 (e.g. Next.js `app/page.tsx`,
+/// `app/api/items/route.ts`, Astro, Nuxt, Expo). Their handler must live inside `contract.file_id`
+/// and never bind to an unrelated `GET` function in another file of the package.
+fn is_file_convention_verb_contract(contract: &EmittedContract) -> bool {
+    contract.contract_type == ContractKind::Http
+        && contract.role == ContractRole::Producer
+        && contract.line <= 1
+        && contract.symbol_name.as_deref().is_some_and(|s| {
+            matches!(
+                s,
+                "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "ANY"
+            )
+        })
+}
+
 fn resolve_route_handler_node(
     idx: &WorkspaceIndex<'_>,
+    export_graph: &ModuleExportGraph,
     bindings: Option<&FileImportBindings>,
     contract: &EmittedContract,
     pkg_id: PackageId,
@@ -4972,11 +5132,14 @@ fn resolve_route_handler_node(
 ) -> Option<NodeId> {
     let is_handler_sym = |nid: NodeId| -> bool {
         nid != route_nid
-            && idx
-                .node_by_id
-                .get(&nid)
-                .is_some_and(|s| !matches!(s.kind, NodeKind::File | NodeKind::Route))
+            && idx.node_by_id.get(&nid).is_some_and(|s| {
+                !matches!(
+                    s.kind,
+                    NodeKind::File | NodeKind::Route | NodeKind::Import | NodeKind::Export
+                )
+            })
     };
+    let file_convention_verb = is_file_convention_verb_contract(contract);
 
     if let Some(sym_name) = contract.symbol_name.as_deref() {
         let leaf = sym_name.rsplit(['.', ':']).next().unwrap_or(sym_name);
@@ -4988,22 +5151,24 @@ fn resolve_route_handler_node(
         {
             return Some(hit);
         }
-        // 2. Imported symbol via Pass 1 bindings (`import { handleCheckout } from './handlers'`)
-        if let Some(b) = bindings
-            && let Some(nids) = b.named_bindings.get(leaf)
-            && let Some(&hit) = nids.iter().find(|&&n| is_handler_sym(n))
-        {
-            return Some(hit);
-        }
-        // 3. Same-package symbol match
-        if let Some(nids) = idx.by_pkg_and_name.get(&(pkg_id, leaf.to_owned()))
-            && let Some(&hit) = nids.iter().find(|&&n| is_handler_sym(n))
-        {
-            return Some(hit);
+        if !file_convention_verb {
+            // 2. Imported symbol via Pass 1 bindings (`import { handleCheckout } from './handlers'`)
+            if let Some(b) = bindings
+                && let Some(nids) = b.named_bindings.get(leaf)
+                && let Some(&hit) = nids.iter().find(|&&n| is_handler_sym(n))
+            {
+                return Some(hit);
+            }
+            // 3. Same-package symbol match
+            if let Some(nids) = idx.by_pkg_and_name.get(&(pkg_id, leaf.to_owned()))
+                && let Some(&hit) = nids.iter().find(|&&n| is_handler_sym(n))
+            {
+                return Some(hit);
+            }
         }
     }
 
-    // 4. Closest enclosing non-file, non-route symbol spanning `contract.line`.
+    // 4. Closest enclosing non-file, non-route, non-import symbol spanning `contract.line`.
     if let Some(nids) = idx.nodes_by_file.get(&contract.file_id) {
         let mut best: Option<(u32, NodeId)> = None;
         for &nid in nids {
@@ -5028,13 +5193,23 @@ fn resolve_route_handler_node(
         if contract.line <= 1
             && contract.contract_type == ContractKind::Http
             && contract.role == ContractRole::Producer
-            && let Some(&def_nid) = nids.iter().find(|nid| {
-                idx.node_by_id
-                    .get(nid)
-                    .is_some_and(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
-            })
         {
-            return Some(def_nid);
+            if let Some(&def_nid) = nids.iter().find(|&&nid| {
+                is_handler_sym(nid)
+                    && idx
+                        .node_by_id
+                        .get(&nid)
+                        .is_some_and(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+            }) {
+                return Some(def_nid);
+            }
+            if let Some(def_nid) = export_graph
+                .lookup(idx, &[contract.file_id], "default")
+                .into_iter()
+                .find(|&nid| is_handler_sym(nid))
+            {
+                return Some(def_nid);
+            }
         }
     }
     None
@@ -5145,6 +5320,7 @@ impl<'a> RouteImports<'a> {
 /// than the route (`path("orders/", views.orders)`), and then it, not the route table, is the node.
 fn resolve_contract_endpoint(
     idx: &WorkspaceIndex<'_>,
+    export_graph: &ModuleExportGraph,
     imports: &RouteImports<'_>,
     stored: Option<&StoredContractNodes>,
     contract: &EmittedContract,
@@ -5152,7 +5328,7 @@ fn resolve_contract_endpoint(
     let is_http_route =
         contract.contract_type == ContractKind::Http && contract.role == ContractRole::Producer;
     if !is_http_route {
-        return resolve_contract_node(idx, contract);
+        return resolve_contract_node(idx, export_graph, contract);
     }
     let site = (contract.file_id, contract.line, contract.key.clone());
     stored
@@ -5161,7 +5337,7 @@ fn resolve_contract_endpoint(
             is_handler_node(idx, nid) && idx.node_by_id[&nid].file_id != contract.file_id
         })
         .or_else(|| resolve_handler_in_other_file(idx, imports, contract))
-        .or_else(|| resolve_contract_node(idx, contract))
+        .or_else(|| resolve_contract_node(idx, export_graph, contract))
 }
 
 fn is_handler_node(idx: &WorkspaceIndex<'_>, nid: NodeId) -> bool {
@@ -5179,6 +5355,9 @@ fn resolve_handler_in_other_file(
     imports: &RouteImports<'_>,
     contract: &EmittedContract,
 ) -> Option<NodeId> {
+    if is_file_convention_verb_contract(contract) {
+        return None;
+    }
     let name = contract.symbol_name.as_deref()?;
     let mut parts = name.rsplit(['.', ':']).filter(|s| !s.is_empty());
     let leaf = parts.next()?;
@@ -5231,13 +5410,24 @@ fn resolve_handler_in_other_file(
     }
 }
 
-fn resolve_contract_node(idx: &WorkspaceIndex<'_>, contract: &EmittedContract) -> Option<NodeId> {
-    // 1. Exact symbol name match in the contract's file.
+fn resolve_contract_node(
+    idx: &WorkspaceIndex<'_>,
+    export_graph: &ModuleExportGraph,
+    contract: &EmittedContract,
+) -> Option<NodeId> {
+    // 1. Exact non-plumbing symbol name match in the contract's file.
     if let Some(sym_name) = contract.symbol_name.as_deref()
         && let Some(nids) = idx
             .by_file_and_name
             .get(&(contract.file_id, sym_name.to_owned()))
-        && let Some(&first) = nids.first()
+        && let Some(&first) = nids.iter().find(|&&nid| {
+            idx.node_by_id.get(&nid).is_some_and(|s| {
+                !matches!(
+                    s.kind,
+                    NodeKind::File | NodeKind::Route | NodeKind::Import | NodeKind::Export
+                )
+            })
+        })
     {
         return Some(first);
     }
@@ -5267,13 +5457,32 @@ fn resolve_contract_node(idx: &WorkspaceIndex<'_>, contract: &EmittedContract) -
         if contract.line <= 1
             && contract.contract_type == ContractKind::Http
             && contract.role == ContractRole::Producer
-            && let Some(&def_nid) = nids.iter().find(|nid| {
-                idx.node_by_id
-                    .get(nid)
-                    .is_some_and(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
-            })
         {
-            return Some(def_nid);
+            if let Some(&def_nid) = nids.iter().find(|nid| {
+                idx.node_by_id.get(nid).is_some_and(|s| {
+                    (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0
+                        && !matches!(
+                            s.kind,
+                            NodeKind::File | NodeKind::Route | NodeKind::Import | NodeKind::Export
+                        )
+                })
+            }) {
+                return Some(def_nid);
+            }
+            if let Some(def_nid) = export_graph
+                .lookup(idx, &[contract.file_id], "default")
+                .into_iter()
+                .find(|nid| {
+                    idx.node_by_id.get(nid).is_some_and(|s| {
+                        !matches!(
+                            s.kind,
+                            NodeKind::File | NodeKind::Route | NodeKind::Import | NodeKind::Export
+                        )
+                    })
+                })
+            {
+                return Some(def_nid);
+            }
         }
     }
 

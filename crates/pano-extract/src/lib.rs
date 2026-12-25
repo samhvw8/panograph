@@ -117,7 +117,9 @@ use pano_core::{
 use pano_grammars::{DocFormat, LanguageId};
 use rayon::prelude::*;
 pub use ts_query::{QUERY_MATCH_LIMIT, TsQueryError, TsQuerySet};
-pub use facts_extract::{extract_js_default_export_name, populate_js_module_surface};
+pub use facts_extract::{
+    extract_js_default_export_name, populate_js_module_surface, populate_py_module_surface,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

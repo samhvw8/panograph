@@ -491,6 +491,10 @@ pub struct ImportBinding {
     pub module: String,
     /// Name in the module; `None` for a default, namespace or whole-module import.
     pub exported: Option<String>,
+    /// Optional 1-based inclusive `(start_line, end_line)` lexical scope for callback-local
+    /// bindings (e.g. `import('./m').then(m => m.run())`); `None` means file-wide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_lines: Option<(u32, u32)>,
 }
 
 /// A route declaration read from the syntax tree.
