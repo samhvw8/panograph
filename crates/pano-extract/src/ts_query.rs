@@ -1519,6 +1519,10 @@ impl<'t> Doc<'t> {
     /// and record cross-file wrapper mounts/calls so calls like `request(\`/things/${id}\`)` link
     /// to the server route without leaving an uninstantiated `/api{p1}` orphan on the wrapper.
     fn expand_http_wrappers(&self, language: &str, out: &mut Collected) {
+        if language == "python" {
+            self.expand_python_http_wrappers(out);
+            return;
+        }
         if !matches!(language, "typescript" | "tsx" | "javascript" | "jsx") {
             return;
         }
@@ -1575,11 +1579,15 @@ impl<'t> Doc<'t> {
 
         // 2. Discover thin HTTP wrapper definitions in this file (plain functions, `const`
         //    arrows, class/object methods, and object-literal arrow/function properties) plus
-        //    local `const inst = new ClassName(...)` bindings.
+        //    local `const inst = new ClassName(...)` bindings, class inheritance (`extends Base`),
+        //    and TypeScript injected fields/parameters (`constructor(private http: Client)`).
         let mut wrappers: HashMap<String, HttpWrapper> = HashMap::new();
         let mut method_wrappers: HashMap<(String, String), HttpWrapper> = HashMap::new();
         let mut this_wrappers: HashMap<String, HttpWrapper> = HashMap::new();
         let mut instance_of: HashMap<String, (String, bool, u32)> = HashMap::new();
+        let mut class_super: HashMap<String, (String, bool, u32)> = HashMap::new();
+        let mut field_types: HashMap<(Option<String>, String), String> = HashMap::new();
+        let mut param_types: HashMap<String, String> = HashMap::new();
         let mut owner_mounts: HashMap<String, (String, Option<String>, u32)> = HashMap::new();
         let mut suppressed_lines: HashSet<u32> = HashSet::new();
         let mut pending = vec![(self.root, true)];
@@ -1588,6 +1596,74 @@ impl<'t> Doc<'t> {
             let mut method_cand: Option<(Option<String>, String, Node<'t>, Node<'t>, bool, u32)> =
                 None;
             match node.kind() {
+                "class_declaration" | "abstract_class_declaration" => {
+                    if let Some(cname_n) = node.child_by_field_name("name") {
+                        let cname = self.text(cname_n).trim();
+                        if is_plain_name(cname) {
+                            let mut cw = node.walk();
+                            for ch in node.named_children(&mut cw) {
+                                if ch.kind() == "class_heritage" {
+                                    let mut hw = ch.walk();
+                                    for h in ch.named_children(&mut hw) {
+                                        if h.kind() == "extends_clause"
+                                            && let Some(sup_n) = h
+                                                .child_by_field_name("value")
+                                                .or_else(|| h.named_child(0))
+                                        {
+                                            let sup = self.text(unwrap_expression(sup_n)).trim();
+                                            let sup = sup
+                                                .split('<')
+                                                .next()
+                                                .unwrap_or(sup)
+                                                .trim();
+                                            if is_plain_name(sup) {
+                                                class_super.insert(
+                                                    cname.to_owned(),
+                                                    (sup.to_owned(), top_level, self.line_of(node)),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "public_field_definition" | "field_definition" => {
+                    if let (Some(name_n), Some(ty_n)) = (
+                        node.child_by_field_name("name"),
+                        node.child_by_field_name("type"),
+                    ) {
+                        let fname = self.text(name_n).trim();
+                        if let Some(ty) = extract_simple_ts_type(self.text(ty_n))
+                            && is_plain_name(fname)
+                        {
+                            let (owner, _) = self.enclosing_object_or_class_owner(node);
+                            field_types.insert((owner, fname.to_owned()), ty);
+                        }
+                    }
+                }
+                "required_parameter" | "optional_parameter" => {
+                    if let (Some(pat), Some(ty_n)) = (
+                        node.child_by_field_name("pattern"),
+                        node.child_by_field_name("type"),
+                    ) && let Some(ty) = extract_simple_ts_type(self.text(ty_n))
+                    {
+                        let pname = self.text(pat).trim();
+                        if is_plain_name(pname) {
+                            param_types.entry(pname.to_owned()).or_insert_with(|| ty.clone());
+                            let raw_param = self.text(node);
+                            let is_prop_param = raw_param.contains("private ")
+                                || raw_param.contains("public ")
+                                || raw_param.contains("protected ")
+                                || raw_param.contains("readonly ");
+                            if is_prop_param {
+                                let (owner, _) = self.enclosing_object_or_class_owner(node);
+                                field_types.insert((owner, pname.to_owned()), ty);
+                            }
+                        }
+                    }
+                }
                 "function_declaration" => {
                     if let (Some(name_n), Some(body)) = (
                         node.child_by_field_name("name"),
@@ -1775,8 +1851,25 @@ impl<'t> Doc<'t> {
             }
         }
 
-        // Emit cross-file `RouterMount` entries for exported wrapper classes/objects and their
-        // top-level `export const client = new ApiClient()` instances.
+        // Propagate local `owner_mounts` across same-file class inheritance (`class Api extends Base`).
+        for _ in 0..4 {
+            let mut added_any = false;
+            for (sub, (sup, is_top, line)) in &class_super {
+                if *is_top
+                    && !owner_mounts.contains_key(sub)
+                    && let Some((prefix, prefix_symbol, _)) = owner_mounts.get(sup).cloned()
+                {
+                    owner_mounts.insert(sub.clone(), (prefix, prefix_symbol, *line));
+                    added_any = true;
+                }
+            }
+            if !added_any {
+                break;
+            }
+        }
+
+        // Emit cross-file `RouterMount` entries for exported wrapper classes/objects, subclasses
+        // extending an imported base class, and top-level `export const client = new ApiClient()`.
         for (owner, (prefix, prefix_symbol, line)) in &owner_mounts {
             out.mounts.push(RouterMount {
                 pack_id: "http-clients".to_owned(),
@@ -1790,21 +1883,50 @@ impl<'t> Doc<'t> {
                 line: *line,
             });
         }
-        for (inst, (cls, is_top, line)) in &instance_of {
-            if *is_top
-                && let Some((prefix, prefix_symbol, _)) = owner_mounts.get(cls)
-            {
+        let mut delegated_classes: HashSet<String> = HashSet::new();
+        for (sub, (sup, is_top, line)) in &class_super {
+            if *is_top && !owner_mounts.contains_key(sub) {
+                delegated_classes.insert(sub.clone());
                 out.mounts.push(RouterMount {
                     pack_id: "http-clients".to_owned(),
                     rule_id: "http-wrapper".to_owned(),
-                    owner: None,
+                    owner: Some(sub.clone()),
                     owner_scope: None,
-                    target: inst.clone(),
+                    target: sup.clone(),
                     target_is_module: false,
-                    prefix: prefix.clone(),
-                    prefix_symbol: prefix_symbol.clone(),
+                    prefix: String::new(),
+                    prefix_symbol: None,
                     line: *line,
                 });
+            }
+        }
+        for (inst, (cls, is_top, line)) in &instance_of {
+            if *is_top {
+                if let Some((prefix, prefix_symbol, _)) = owner_mounts.get(cls) {
+                    out.mounts.push(RouterMount {
+                        pack_id: "http-clients".to_owned(),
+                        rule_id: "http-wrapper".to_owned(),
+                        owner: None,
+                        owner_scope: None,
+                        target: inst.clone(),
+                        target_is_module: false,
+                        prefix: prefix.clone(),
+                        prefix_symbol: prefix_symbol.clone(),
+                        line: *line,
+                    });
+                } else if imported_fns.contains(cls) || delegated_classes.contains(cls) {
+                    out.mounts.push(RouterMount {
+                        pack_id: "http-clients".to_owned(),
+                        rule_id: "http-wrapper".to_owned(),
+                        owner: Some(inst.clone()),
+                        owner_scope: None,
+                        target: cls.clone(),
+                        target_is_module: false,
+                        prefix: String::new(),
+                        prefix_symbol: None,
+                        line: *line,
+                    });
+                }
             }
         }
 
@@ -1818,6 +1940,8 @@ impl<'t> Doc<'t> {
             && method_wrappers.is_empty()
             && this_wrappers.is_empty()
             && imported_fns.is_empty()
+            && class_super.is_empty()
+            && field_types.is_empty()
         {
             return;
         }
@@ -1935,36 +2059,93 @@ impl<'t> Doc<'t> {
                     let obj = unwrap_expression(obj_raw);
                     let obj_name = self.text(obj).trim();
                     let prop_name = self.text(prop_raw).trim();
+                    let lookup_class_method = |start_cls: &str, mname: &str| -> Option<&HttpWrapper> {
+                        let mut cur = start_cls;
+                        for _ in 0..5 {
+                            if let Some(w) = method_wrappers.get(&(cur.to_owned(), mname.to_owned()))
+                            {
+                                return Some(w);
+                            }
+                            if let Some((sup, _, _)) = class_super.get(cur) {
+                                cur = sup.as_str();
+                            } else {
+                                break;
+                            }
+                        }
+                        None
+                    };
+                    let lookup_imported_ancestor = |start_cls: &str| -> Option<String> {
+                        let mut cur = start_cls;
+                        for _ in 0..5 {
+                            if imported_fns.contains(cur) {
+                                return Some(cur.to_owned());
+                            }
+                            if let Some((sup, _, _)) = class_super.get(cur) {
+                                cur = sup.as_str();
+                            } else {
+                                break;
+                            }
+                        }
+                        None
+                    };
+
+                    let mut resolved_cls_from_this_field: Option<String> = None;
+                    if obj.kind() == "member_expression"
+                        && let (Some(inner_obj), Some(inner_prop)) = (
+                            obj.child_by_field_name("object"),
+                            obj.child_by_field_name("property"),
+                        )
+                        && self.text(unwrap_expression(inner_obj)).trim() == "this"
+                    {
+                        let fname = self.text(inner_prop).trim();
+                        let (enclosing_cls, _) = self.enclosing_object_or_class_owner(node);
+                        resolved_cls_from_this_field = field_types
+                            .get(&(enclosing_cls, fname.to_owned()))
+                            .or_else(|| field_types.get(&(None, fname.to_owned())))
+                            .or_else(|| param_types.get(fname))
+                            .cloned();
+                    }
+
                     let matched_local = if obj_name == "this" {
                         let (owner, _) = self.enclosing_object_or_class_owner(node);
                         owner
-                            .and_then(|o| method_wrappers.get(&(o, prop_name.to_owned())))
+                            .as_deref()
+                            .and_then(|o| lookup_class_method(o, prop_name))
                             .or_else(|| this_wrappers.get(prop_name))
+                    } else if let Some(ref fcls) = resolved_cls_from_this_field {
+                        lookup_class_method(fcls, prop_name)
                     } else {
-                        method_wrappers
-                            .get(&(obj_name.to_owned(), prop_name.to_owned()))
-                            .or_else(|| {
-                                instance_of
-                                    .get(obj_name)
-                                    .and_then(|(cls, _, _)| {
-                                        method_wrappers.get(&(cls.clone(), prop_name.to_owned()))
-                                    })
-                            })
+                        lookup_class_method(obj_name, prop_name).or_else(|| {
+                            instance_of
+                                .get(obj_name)
+                                .map(|(cls, _, _)| cls.as_str())
+                                .or_else(|| param_types.get(obj_name).map(String::as_str))
+                                .and_then(|cls| lookup_class_method(cls, prop_name))
+                        })
                     };
                     if let Some(w) = matched_local {
                         emit_local_wrapper_call(w, args, node, out);
-                    } else if is_plain_name(obj_name)
-                        && !is_client_library(obj_name)
-                        && !self.http_client_vars.contains(obj_name)
-                        && let Some(arg0) = args.named_child(0)
-                    {
-                        let receiver_target = if imported_fns.contains(obj_name) {
-                            Some(obj_name.to_owned())
+                    } else if let Some(arg0) = args.named_child(0) {
+                        let receiver_target = if obj_name == "this" {
+                            let (owner, _) = self.enclosing_object_or_class_owner(node);
+                            owner.as_deref().and_then(lookup_imported_ancestor)
+                        } else if let Some(ref fcls) = resolved_cls_from_this_field {
+                            lookup_imported_ancestor(fcls)
+                        } else if is_plain_name(obj_name)
+                            && !is_client_library(obj_name)
+                            && !self.http_client_vars.contains(obj_name)
+                        {
+                            if imported_fns.contains(obj_name) {
+                                Some(obj_name.to_owned())
+                            } else {
+                                instance_of
+                                    .get(obj_name)
+                                    .map(|(cls, _, _)| cls.as_str())
+                                    .or_else(|| param_types.get(obj_name).map(String::as_str))
+                                    .and_then(lookup_imported_ancestor)
+                            }
                         } else {
-                            instance_of
-                                .get(obj_name)
-                                .filter(|(cls, _, _)| imported_fns.contains(cls))
-                                .map(|(cls, _, _)| cls.clone())
+                            None
                         };
                         if let Some(recv) = receiver_target {
                             let (sub_url, sub_sym) = self.client_url(arg0);
@@ -1998,6 +2179,549 @@ impl<'t> Doc<'t> {
                 stack.push(c);
             }
         }
+    }
+
+    /// Discover Python thin HTTP wrapper functions and class methods (`def req(p): return
+    /// requests.get(p)`, `class Api: def req(self, p): ...`, `class Sub(Base): ...`) and expand
+    /// same-file and cross-file wrapper calls (`req('/api/items')`, `self.req(...)`, `api.req(...)`).
+    fn expand_python_http_wrappers(&self, out: &mut Collected) {
+        struct PyHttpWrapper {
+            fixed_prefix: String,
+            prefix_symbol: Option<String>,
+            default_method: String,
+        }
+
+        // 1. Collect imported identifiers for cross-file wrapper/class calls.
+        let mut imported_fns: HashSet<String> = HashSet::new();
+        {
+            let mut rw = self.root.walk();
+            for child in self.root.named_children(&mut rw) {
+                if !matches!(child.kind(), "import_from_statement" | "import_statement") {
+                    continue;
+                }
+                let mut st = vec![child];
+                while let Some(n) = st.pop() {
+                    match n.kind() {
+                        "aliased_import" => {
+                            if let Some(alias) = n.child_by_field_name("alias") {
+                                let t = self.text(alias).trim();
+                                if is_plain_name(t) && !is_client_library(t) {
+                                    imported_fns.insert(t.to_owned());
+                                }
+                            }
+                        }
+                        "dotted_name" => {
+                            if n.parent().is_some_and(|p| {
+                                p.kind() == "import_from_statement"
+                                    && p.child_by_field_name("module_name")
+                                        .is_none_or(|m| m.id() != n.id())
+                            }) || n.parent().is_some_and(|p| p.kind() == "import_statement")
+                            {
+                                let t = self.text(n).trim();
+                                if let Some(head) = t.split('.').next()
+                                    && is_plain_name(head)
+                                    && !is_client_library(head)
+                                {
+                                    imported_fns.insert(head.to_owned());
+                                }
+                            }
+                        }
+                        _ => {
+                            let mut iw = n.walk();
+                            st.extend(n.named_children(&mut iw));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Discover Python wrapper functions, class methods, class inheritance, and `api = Api()`.
+        let mut wrappers: HashMap<String, PyHttpWrapper> = HashMap::new();
+        let mut method_wrappers: HashMap<(String, String), PyHttpWrapper> = HashMap::new();
+        let mut self_wrappers: HashMap<String, PyHttpWrapper> = HashMap::new();
+        let mut class_super: HashMap<String, (String, bool, u32)> = HashMap::new();
+        let mut instance_of: HashMap<String, (String, bool, u32)> = HashMap::new();
+        let mut owner_mounts: HashMap<String, (String, Option<String>, u32)> = HashMap::new();
+        let mut suppressed_lines: HashSet<u32> = HashSet::new();
+
+        let py_enclosing_class = |node: Node<'t>| -> (Option<String>, bool) {
+            let mut cur = node.parent();
+            while let Some(p) = cur {
+                if p.kind() == "class_definition" {
+                    let name = p
+                        .child_by_field_name("name")
+                        .map(|n| self.text(n).trim().to_owned())
+                        .filter(|n| is_plain_name(n));
+                    let is_top = p
+                        .parent()
+                        .is_some_and(|gp| matches!(gp.kind(), "module" | "decorated_definition"));
+                    return (name, is_top);
+                }
+                cur = p.parent();
+            }
+            (None, false)
+        };
+
+        let mut pending = vec![(self.root, true)];
+        while let Some((node, top_level)) = pending.pop() {
+            match node.kind() {
+                "class_definition" => {
+                    if let Some(cname_n) = node.child_by_field_name("name") {
+                        let cname = self.text(cname_n).trim();
+                        if is_plain_name(cname)
+                            && let Some(supers) = node.child_by_field_name("superclasses")
+                            && let Some(first_sup) = supers.named_child(0)
+                        {
+                            let sup = self.text(first_sup).trim();
+                            if is_plain_name(sup) {
+                                class_super.insert(
+                                    cname.to_owned(),
+                                    (sup.to_owned(), top_level, self.line_of(node)),
+                                );
+                            }
+                        }
+                    }
+                }
+                "assignment" => {
+                    if let (Some(left), Some(right)) = (
+                        node.child_by_field_name("left"),
+                        node.child_by_field_name("right"),
+                    ) && left.kind() == "identifier"
+                        && right.kind() == "call"
+                        && let Some(fn_n) = right.child_by_field_name("function")
+                    {
+                        let lname = self.text(left).trim();
+                        let cname = self.text(fn_n).trim();
+                        if is_plain_name(lname)
+                            && is_plain_name(cname)
+                            && cname.starts_with(|c: char| c.is_ascii_uppercase())
+                        {
+                            instance_of.insert(
+                                lname.to_owned(),
+                                (cname.to_owned(), top_level, self.line_of(node)),
+                            );
+                        }
+                    }
+                }
+                "function_definition" => {
+                    if let (Some(name_n), Some(params_n), Some(body)) = (
+                        node.child_by_field_name("name"),
+                        node.child_by_field_name("parameters"),
+                        node.child_by_field_name("body"),
+                    ) {
+                        let fn_name = self.text(name_n).trim();
+                        if is_plain_name(fn_name) && fn_name != "__init__" {
+                            let mut pnames = Vec::new();
+                            let mut pw = params_n.walk();
+                            for p in params_n.named_children(&mut pw) {
+                                let pid = match p.kind() {
+                                    "identifier" => Some(p),
+                                    "typed_parameter" | "default_parameter"
+                                    | "typed_default_parameter" => p.named_child(0),
+                                    _ => None,
+                                };
+                                if let Some(id) = pid
+                                    && id.kind() == "identifier"
+                                {
+                                    let t = self.text(id).trim();
+                                    if is_plain_name(t) {
+                                        pnames.push(t.to_owned());
+                                    }
+                                }
+                            }
+                            let (cls_owner, cls_top) = py_enclosing_class(node);
+                            let param0 = if cls_owner.is_some()
+                                && pnames.first().is_some_and(|p| p == "self" || p == "cls")
+                            {
+                                pnames.get(1)
+                            } else {
+                                pnames.first()
+                            };
+                            if let Some(p0) = param0
+                                && let Some((prefix, prefix_sym, method, inner_lines)) =
+                                    self.inspect_python_wrapper_body(body, p0)
+                            {
+                                suppressed_lines.extend(inner_lines);
+                                let wline = self.line_of(node);
+                                if let Some(ref owner) = cls_owner {
+                                    if cls_top {
+                                        owner_mounts.entry(owner.clone()).or_insert((
+                                            prefix.clone(),
+                                            prefix_sym.clone(),
+                                            wline,
+                                        ));
+                                    }
+                                    method_wrappers.insert(
+                                        (owner.clone(), fn_name.to_owned()),
+                                        PyHttpWrapper {
+                                            fixed_prefix: prefix.clone(),
+                                            prefix_symbol: prefix_sym.clone(),
+                                            default_method: method.clone(),
+                                        },
+                                    );
+                                    self_wrappers.insert(
+                                        fn_name.to_owned(),
+                                        PyHttpWrapper {
+                                            fixed_prefix: prefix,
+                                            prefix_symbol: prefix_sym,
+                                            default_method: method,
+                                        },
+                                    );
+                                } else {
+                                    if top_level {
+                                        out.mounts.push(RouterMount {
+                                            pack_id: "http-clients".to_owned(),
+                                            rule_id: "http-wrapper".to_owned(),
+                                            owner: None,
+                                            owner_scope: None,
+                                            target: fn_name.to_owned(),
+                                            target_is_module: false,
+                                            prefix: prefix.clone(),
+                                            prefix_symbol: prefix_sym.clone(),
+                                            line: wline,
+                                        });
+                                    }
+                                    wrappers.insert(
+                                        fn_name.to_owned(),
+                                        PyHttpWrapper {
+                                            fixed_prefix: prefix,
+                                            prefix_symbol: prefix_sym,
+                                            default_method: method,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let next_top = top_level
+                && matches!(
+                    node.kind(),
+                    "module" | "decorated_definition" | "expression_statement"
+                );
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                pending.push((c, next_top));
+            }
+        }
+
+        for _ in 0..4 {
+            let mut added_any = false;
+            for (sub, (sup, is_top, line)) in &class_super {
+                if *is_top
+                    && !owner_mounts.contains_key(sub)
+                    && let Some((prefix, prefix_sym, _)) = owner_mounts.get(sup).cloned()
+                {
+                    owner_mounts.insert(sub.clone(), (prefix, prefix_sym, *line));
+                    added_any = true;
+                }
+            }
+            if !added_any {
+                break;
+            }
+        }
+        for (owner, (prefix, prefix_sym, line)) in &owner_mounts {
+            out.mounts.push(RouterMount {
+                pack_id: "http-clients".to_owned(),
+                rule_id: "http-wrapper".to_owned(),
+                owner: None,
+                owner_scope: None,
+                target: owner.clone(),
+                target_is_module: false,
+                prefix: prefix.clone(),
+                prefix_symbol: prefix_sym.clone(),
+                line: *line,
+            });
+        }
+        let mut delegated_classes: HashSet<String> = HashSet::new();
+        for (sub, (sup, is_top, line)) in &class_super {
+            if *is_top && !owner_mounts.contains_key(sub) {
+                delegated_classes.insert(sub.clone());
+                out.mounts.push(RouterMount {
+                    pack_id: "http-clients".to_owned(),
+                    rule_id: "http-wrapper".to_owned(),
+                    owner: Some(sub.clone()),
+                    owner_scope: None,
+                    target: sup.clone(),
+                    target_is_module: false,
+                    prefix: String::new(),
+                    prefix_symbol: None,
+                    line: *line,
+                });
+            }
+        }
+        for (inst, (cls, is_top, line)) in &instance_of {
+            if *is_top {
+                if let Some((prefix, prefix_sym, _)) = owner_mounts.get(cls) {
+                    out.mounts.push(RouterMount {
+                        pack_id: "http-clients".to_owned(),
+                        rule_id: "http-wrapper".to_owned(),
+                        owner: None,
+                        owner_scope: None,
+                        target: inst.clone(),
+                        target_is_module: false,
+                        prefix: prefix.clone(),
+                        prefix_symbol: prefix_sym.clone(),
+                        line: *line,
+                    });
+                } else if imported_fns.contains(cls) || delegated_classes.contains(cls) {
+                    out.mounts.push(RouterMount {
+                        pack_id: "http-clients".to_owned(),
+                        rule_id: "http-wrapper".to_owned(),
+                        owner: Some(inst.clone()),
+                        owner_scope: None,
+                        target: cls.clone(),
+                        target_is_module: false,
+                        prefix: String::new(),
+                        prefix_symbol: None,
+                        line: *line,
+                    });
+                }
+            }
+        }
+
+        if !suppressed_lines.is_empty() {
+            out.client_calls
+                .retain(|c| !suppressed_lines.contains(&c.line));
+            out.suppressed_call_lines.extend(suppressed_lines);
+        }
+
+        if wrappers.is_empty()
+            && method_wrappers.is_empty()
+            && self_wrappers.is_empty()
+            && imported_fns.is_empty()
+        {
+            return;
+        }
+
+        let emit_py_local = |w: &PyHttpWrapper, args: Node<'t>, node: Node<'t>, out: &mut Collected| {
+            let Some(arg0) = args.named_child(0) else {
+                return;
+            };
+            let (sub_url, sub_sym) = self.client_url(arg0);
+            let Some(su) = sub_url else { return };
+            let (url, prefix_symbol) = match (&w.prefix_symbol, sub_sym) {
+                (Some(wsym), None) => (
+                    if w.fixed_prefix.is_empty() {
+                        su
+                    } else {
+                        join_route_path(&w.fixed_prefix, &su)
+                    },
+                    Some(wsym.clone()),
+                ),
+                (None, None) => (
+                    if w.fixed_prefix.is_empty() {
+                        su
+                    } else {
+                        join_route_path(&w.fixed_prefix, &su)
+                    },
+                    None,
+                ),
+                (None, Some(ssym)) if w.fixed_prefix.is_empty() => (su, Some(ssym)),
+                _ => (
+                    join_route_path(pano_contracts::escape::UNRESOLVED_PREFIX, &su),
+                    None,
+                ),
+            };
+            let valid = if prefix_symbol.is_some() {
+                url.is_empty() || url.starts_with('/') || is_http_target(&url)
+            } else {
+                is_http_target(&url)
+            };
+            if valid {
+                out.client_calls.push(HttpClientCall {
+                    pack_id: "http-clients".to_owned(),
+                    rule_id: "http-wrapper".to_owned(),
+                    method: w.default_method.clone(),
+                    url,
+                    prefix_symbol,
+                    receiver: None,
+                    confirmed: true,
+                    enclosing_symbol: self.enclosing_function(node),
+                    line: self.line_of(node),
+                });
+            }
+        };
+
+        let mut stack = vec![self.root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "call"
+                && let (Some(func), Some(args)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                )
+            {
+                if func.kind() == "identifier" {
+                    let fn_name = self.text(func).trim();
+                    if let Some(w) = wrappers.get(fn_name) {
+                        emit_py_local(w, args, node, out);
+                    } else if imported_fns.contains(fn_name)
+                        && let Some(arg0) = args.named_child(0)
+                    {
+                        let (sub_url, sub_sym) = self.client_url(arg0);
+                        if let Some(u) = sub_url
+                            && u.starts_with('/')
+                            && is_http_target(&u)
+                        {
+                            out.client_calls.push(HttpClientCall {
+                                pack_id: "http-clients".to_owned(),
+                                rule_id: "wrapper-call".to_owned(),
+                                method: "GET".to_owned(),
+                                url: u,
+                                prefix_symbol: sub_sym,
+                                receiver: Some(fn_name.to_owned()),
+                                confirmed: false,
+                                enclosing_symbol: self.enclosing_function(node),
+                                line: self.line_of(node),
+                            });
+                        }
+                    }
+                } else if func.kind() == "attribute"
+                    && let (Some(obj), Some(attr)) = (
+                        func.child_by_field_name("object"),
+                        func.child_by_field_name("attribute"),
+                    )
+                {
+                    let obj_name = self.text(obj).trim();
+                    let attr_name = self.text(attr).trim();
+                    let lookup_cls = |start_cls: &str, mname: &str| -> Option<&PyHttpWrapper> {
+                        let mut cur = start_cls;
+                        for _ in 0..5 {
+                            if let Some(w) =
+                                method_wrappers.get(&(cur.to_owned(), mname.to_owned()))
+                            {
+                                return Some(w);
+                            }
+                            if let Some((sup, _, _)) = class_super.get(cur) {
+                                cur = sup.as_str();
+                            } else {
+                                break;
+                            }
+                        }
+                        None
+                    };
+                    let lookup_imp = |start_cls: &str| -> Option<String> {
+                        let mut cur = start_cls;
+                        for _ in 0..5 {
+                            if imported_fns.contains(cur) {
+                                return Some(cur.to_owned());
+                            }
+                            if let Some((sup, _, _)) = class_super.get(cur) {
+                                cur = sup.as_str();
+                            } else {
+                                break;
+                            }
+                        }
+                        None
+                    };
+                    let matched_local = if obj_name == "self" || obj_name == "cls" {
+                        let (owner, _) = py_enclosing_class(node);
+                        owner
+                            .as_deref()
+                            .and_then(|o| lookup_cls(o, attr_name))
+                            .or_else(|| self_wrappers.get(attr_name))
+                    } else {
+                        lookup_cls(obj_name, attr_name).or_else(|| {
+                            instance_of
+                                .get(obj_name)
+                                .and_then(|(cls, _, _)| lookup_cls(cls, attr_name))
+                        })
+                    };
+                    if let Some(w) = matched_local {
+                        emit_py_local(w, args, node, out);
+                    } else if let Some(arg0) = args.named_child(0) {
+                        let receiver_target = if obj_name == "self" || obj_name == "cls" {
+                            let (owner, _) = py_enclosing_class(node);
+                            owner.as_deref().and_then(lookup_imp)
+                        } else if is_plain_name(obj_name) && !is_client_library(obj_name) {
+                            if imported_fns.contains(obj_name) {
+                                Some(obj_name.to_owned())
+                            } else {
+                                instance_of
+                                    .get(obj_name)
+                                    .and_then(|(cls, _, _)| lookup_imp(cls))
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(recv) = receiver_target {
+                            let (sub_url, sub_sym) = self.client_url(arg0);
+                            if let Some(u) = sub_url
+                                && u.starts_with('/')
+                                && is_http_target(&u)
+                            {
+                                let method =
+                                    http_verb(attr_name).unwrap_or_else(|| "GET".to_owned());
+                                out.client_calls.push(HttpClientCall {
+                                    pack_id: "http-clients".to_owned(),
+                                    rule_id: "wrapper-call".to_owned(),
+                                    method,
+                                    url: u,
+                                    prefix_symbol: sub_sym,
+                                    receiver: Some(recv),
+                                    confirmed: false,
+                                    enclosing_symbol: self.enclosing_function(node),
+                                    line: self.line_of(node),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                stack.push(c);
+            }
+        }
+    }
+
+    fn inspect_python_wrapper_body(
+        &self,
+        body: Node<'t>,
+        param0: &str,
+    ) -> Option<(String, Option<String>, String, Vec<u32>)> {
+        let mut stack = vec![body];
+        while let Some(node) = stack.pop() {
+            if node.id() != body.id() && node.kind() == "function_definition" {
+                continue;
+            }
+            if node.kind() == "call"
+                && let (Some(func), Some(args)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                )
+                && func.kind() == "attribute"
+                && let (Some(obj), Some(attr)) = (
+                    func.child_by_field_name("object"),
+                    func.child_by_field_name("attribute"),
+                )
+                && let Some(verb) = http_verb(self.text(attr).trim())
+            {
+                let obj_txt = self.text(obj).trim();
+                let obj_tail = obj_txt.rsplit('.').next().unwrap_or(obj_txt);
+                let is_py_http = matches!(
+                    obj_tail,
+                    "requests" | "httpx" | "client" | "session" | "api_client" | "http" | "aiohttp"
+                ) || self.http_client_vars.contains(obj_txt);
+                if is_py_http
+                    && let Some(url_arg) = args.named_child(0)
+                    && let Some((prefix, prefix_sym)) =
+                        self.wrapper_url_prefix(url_arg, param0)
+                {
+                    let mut lines = vec![self.line_of(node), self.line_of(func)];
+                    lines.sort_unstable();
+                    lines.dedup();
+                    return Some((prefix, prefix_sym, verb, lines));
+                }
+            }
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                stack.push(c);
+            }
+        }
+        None
     }
 
     /// Return the nearest enclosing class or `const <name> = { ... }` owner of `node` and whether
@@ -4017,6 +4741,19 @@ fn is_plain_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
         && s.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+}
+
+fn extract_simple_ts_type(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches(':').trim();
+    let head = trimmed
+        .split(['<', '|', '&', '[', '=', ',', ')', ';', ' ', '\t', '\n'])
+        .next()?
+        .trim();
+    let leaf = head.rsplit('.').next().unwrap_or(head).trim();
+    (!leaf.is_empty()
+        && leaf.starts_with(|c: char| c.is_ascii_uppercase())
+        && leaf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+        .then(|| leaf.to_owned())
 }
 
 /// Content of a quoted string in any supported language, or `None` when `text` is not one.

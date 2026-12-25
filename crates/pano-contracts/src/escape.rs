@@ -171,6 +171,7 @@ impl<'a> MountGraph<'a> {
     /// Record every mount. Mounts inside one file come first, because a cross-file mount of a
     /// whole module attaches only to the routers which that module does not mount itself.
     fn link(&mut self, mounts: &[Vec<RouterMount>]) {
+        let mut client_delegations: Vec<(usize, &RouterMount)> = Vec::new();
         for (fi, list) in mounts.iter().enumerate() {
             for m in list {
                 if is_own_prefix(m) {
@@ -181,15 +182,51 @@ impl<'a> MountGraph<'a> {
                         self.routers[fi].insert(m.target.clone());
                     }
                     self.own_prefix.insert(node, m.prefix.clone());
+                } else if m.pack_id == HTTP_CLIENT_PACK_ID {
+                    client_delegations.push((fi, m));
                 } else {
                     self.routers[fi].insert(owner_name(m.owner.as_deref(), m.owner_scope.as_deref()));
                 }
             }
         }
+        // Propagate HTTP client wrapper/base-URL mounts across subclassing (`class Api extends
+        // Base`) and exported singleton instances (`export const api = new Api()`).
+        for _ in 0..MAX_MOUNT_DEPTH {
+            let mut changed = false;
+            for &(fi, m) in &client_delegations {
+                let owner_key = owner_name(m.owner.as_deref(), m.owner_scope.as_deref());
+                if owner_key.is_empty() || self.clients[fi].contains(&owner_key) {
+                    continue;
+                }
+                let is_local =
+                    !m.target_is_module && self.binding(fi, head_of(&m.target)).is_none();
+                let target_nodes = if is_local && self.clients[fi].contains(&m.target) {
+                    vec![(fi, m.target.clone())]
+                } else {
+                    self.resolve(fi, &m.target, m.target_is_module, &self.clients, 0)
+                };
+                if let Some(target_node) = target_nodes
+                    .into_iter()
+                    .find(|(tf, tname)| self.clients[*tf].contains(tname))
+                {
+                    let base = self
+                        .own_prefix
+                        .get(&target_node)
+                        .map_or("", String::as_str);
+                    let combined = join_prefix(base, &m.prefix);
+                    self.clients[fi].insert(owner_key.clone());
+                    self.own_prefix.insert((fi, owner_key), combined);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut cross_file = Vec::new();
         for (fi, list) in mounts.iter().enumerate() {
             for m in list {
-                if is_own_prefix(m) {
+                if is_own_prefix(m) || m.pack_id == HTTP_CLIENT_PACK_ID {
                     continue;
                 }
                 let owner = (fi, owner_name(m.owner.as_deref(), m.owner_scope.as_deref()));

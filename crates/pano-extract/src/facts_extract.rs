@@ -1143,6 +1143,82 @@ fn extract_py_module_usefixtures(source: &str, attrs: &mut Vec<AttrFact>) {
     }
 }
 
+/// Compute the 1-based inclusive `(decl_line, block_close_line)` lexical scope of a JS/TS
+/// binding at `match_byte` when it sits inside a `{ ... }` block (function, method, or block).
+/// Returns `None` for top-level declarations at brace depth 0.
+fn enclosing_js_block_span(source: &str, match_byte: usize) -> Option<(u32, u32)> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut active_open: Option<usize> = None;
+    let mut quote: Option<u8> = None;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < bytes.len() {
+        if active_open.is_none() && i >= match_byte {
+            active_open = stack.last().copied();
+            active_open?;
+        }
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+        }
+        match b {
+            b'\'' | b'"' | b'`' => quote = Some(b),
+            b'{' => stack.push(i),
+            b'}' => {
+                if let Some(open_pos) = stack.pop()
+                    && active_open == Some(open_pos)
+                {
+                    let decl_line = line_number_at_byte(source, match_byte);
+                    let close_line = line_number_at_byte(source, i).max(decl_line);
+                    return Some((decl_line, close_line));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Compute the 1-based closing line of the `.then(...)` call starting at or after `search_from`.
 fn enclosing_then_end_line(source: &str, search_from: usize, fallback_line: u32) -> u32 {
     let bytes = source.as_bytes();
@@ -1305,6 +1381,7 @@ fn extract_js_dynamic_imports(
             .map(|m| m.as_str().trim().to_owned())
             .unwrap_or_else(|| "default".to_owned());
         let line = line_number_at_byte(source, full.start());
+        let scope = enclosing_js_block_span(source, full.start());
         if seen_imports.insert((line, module_path.clone())) {
             facts.imports.push(ImportFact {
                 module_path: module_path.clone(),
@@ -1318,7 +1395,7 @@ fn extract_js_dynamic_imports(
             local,
             module: module_path,
             exported: Some(exported),
-            scope_lines: None,
+            scope_lines: scope,
         });
     }
 
@@ -1356,10 +1433,11 @@ fn extract_js_dynamic_imports(
         let lhs = caps[1].trim();
         let module_path = caps[2].trim().to_owned();
         let line = line_number_at_byte(source, full.start());
+        let scope = enclosing_js_block_span(source, full.start());
         if !lhs.starts_with('{') && !lhs.is_empty() && !is_js_lhs_keyword(lhs) && !full.as_str().contains("await") {
             promise_vars.insert(lhs.to_owned(), module_path.clone());
         }
-        bind_js_dynamic_lhs(lhs, &module_path, line, None, facts, seen_imports);
+        bind_js_dynamic_lhs(lhs, &module_path, line, scope, facts, seen_imports);
     }
 
     // 2a. Saved promise from calling a loader function without `await`: `const p = load()`
@@ -1379,7 +1457,8 @@ fn extract_js_dynamic_imports(
             };
             promise_vars.insert(lhs.to_owned(), module_path.clone());
             let line = line_number_at_byte(source, full.start());
-            bind_js_dynamic_lhs(lhs, &module_path, line, None, facts, seen_imports);
+            let scope = enclosing_js_block_span(source, full.start());
+            bind_js_dynamic_lhs(lhs, &module_path, line, scope, facts, seen_imports);
         }
     }
 
@@ -1393,6 +1472,7 @@ fn extract_js_dynamic_imports(
             continue;
         }
         let line = line_number_at_byte(source, full.start());
+        let scope = enclosing_js_block_span(source, full.start());
         if seen_imports.insert((line, module_path.clone())) {
             facts.imports.push(ImportFact {
                 module_path: module_path.clone(),
@@ -1406,7 +1486,7 @@ fn extract_js_dynamic_imports(
             local,
             module: module_path,
             exported: Some(prop),
-            scope_lines: None,
+            scope_lines: scope,
         });
     }
 
@@ -1427,7 +1507,8 @@ fn extract_js_dynamic_imports(
                 continue;
             };
             let line = line_number_at_byte(source, full.start());
-            bind_js_dynamic_lhs(lhs, &module_path, line, None, facts, seen_imports);
+            let scope = enclosing_js_block_span(source, full.start());
+            bind_js_dynamic_lhs(lhs, &module_path, line, scope, facts, seen_imports);
         }
 
         // `const fn = (await p).foo` / `const fn = (await load()).foo`
@@ -1449,6 +1530,7 @@ fn extract_js_dynamic_imports(
                 continue;
             };
             let line = line_number_at_byte(source, full.start());
+            let scope = enclosing_js_block_span(source, full.start());
             if seen_imports.insert((line, module_path.clone())) {
                 facts.imports.push(ImportFact {
                     module_path: module_path.clone(),
@@ -1462,7 +1544,7 @@ fn extract_js_dynamic_imports(
                 local,
                 module: module_path,
                 exported: Some(prop),
-                scope_lines: None,
+                scope_lines: scope,
             });
         }
     }
@@ -1473,13 +1555,14 @@ fn extract_js_dynamic_imports(
         let lhs_elems = split_top_level_args(&caps[1]);
         let rhs_elems = split_top_level_args(&caps[2]);
         let line = line_number_at_byte(source, full.start());
+        let scope = enclosing_js_block_span(source, full.start());
         for (lhs_el, rhs_el) in lhs_elems.iter().zip(rhs_elems.iter()) {
             let Some(module_path) =
                 resolve_promise_all_rhs_module(rhs_el, &promise_vars, &loader_fns)
             else {
                 continue;
             };
-            bind_js_dynamic_lhs(lhs_el, &module_path, line, None, facts, seen_imports);
+            bind_js_dynamic_lhs(lhs_el, &module_path, line, scope, facts, seen_imports);
         }
     }
 
@@ -1748,26 +1831,44 @@ fn import_bindings(source: &str, is_js_like: bool, is_py: bool, is_rs: bool) -> 
     };
     if is_js_like {
         for caps in RE_JS_BINDINGS.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let is_require = caps.get(3).is_some();
             let (Some(spec), Some(module)) = (caps.get(1).or(caps.get(3)), caps.get(2).or(caps.get(4))) else {
                 continue;
+            };
+            let scope = if is_require {
+                enclosing_js_block_span(source, full.start())
+            } else {
+                None
             };
             let (default_part, named) = match spec.as_str().split_once('{') {
                 Some((d, n)) => (d, n.trim_end().trim_end_matches('}')),
                 None => (spec.as_str(), ""),
             };
+            let mut push_scoped = |local: &str, module: &str, exported: Option<&str>| {
+                let local = local.trim();
+                if !local.is_empty() {
+                    out.push(ImportBinding {
+                        local: local.to_owned(),
+                        module: module.trim().to_owned(),
+                        exported: exported.map(|e| e.trim().to_owned()),
+                        scope_lines: scope,
+                    });
+                }
+            };
             for name in default_part.split(',') {
                 let name = name.trim();
                 if let Some(ns) = name.strip_prefix("* as ") {
-                    push(ns, module.as_str(), Some("*"));
+                    push_scoped(ns, module.as_str(), Some("*"));
                 } else {
-                    push(name, module.as_str(), None);
+                    push_scoped(name, module.as_str(), None);
                 }
             }
             for item in named.split(',') {
                 let item = item.trim();
                 let item = item.strip_prefix("type ").unwrap_or(item);
                 let (name, local) = item.split_once(" as ").or_else(|| item.split_once(':')).unwrap_or((item, item));
-                push(local, module.as_str(), Some(name));
+                push_scoped(local, module.as_str(), Some(name));
             }
         }
     } else if is_py {

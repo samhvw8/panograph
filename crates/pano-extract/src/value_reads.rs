@@ -689,11 +689,28 @@ impl<'s, 't> Walk<'s, 't, '_> {
                 }
             }
             "variable_declarator" => {
+                if let (Some(name), Some(val)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                ) && name.kind() == "object_pattern"
+                {
+                    self.emit_js_destructured_reads(name, val);
+                }
                 if let Some(name) = node.child_by_field_name("name") {
                     self.js_pattern(name, &mut HashSet::new(), true);
                 }
                 self.field(node, "type");
                 self.field(node, "value");
+            }
+            "assignment_expression" => {
+                if let (Some(left), Some(right)) = (
+                    node.child_by_field_name("left"),
+                    node.child_by_field_name("right"),
+                ) && left.kind() == "object_pattern"
+                {
+                    self.emit_js_destructured_reads(left, right);
+                }
+                self.children(node);
             }
             "class_declaration" | "class" | "enum_declaration" | "internal_module" | "module" => {
                 for child in named(node) {
@@ -764,6 +781,54 @@ impl<'s, 't> Walk<'s, 't, '_> {
                 });
             }
             _ => self.children(node),
+        }
+    }
+
+    fn emit_js_destructured_reads(&mut self, pattern: Node<'t>, rhs: Node<'t>) {
+        let rhs_text = self.text(rhs).trim();
+        let is_path = !rhs_text.is_empty()
+            && rhs_text
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+        if !is_path {
+            return;
+        }
+        let head = rhs_text.split('.').next().unwrap_or(rhs_text);
+        if matches!(
+            head,
+            "console" | "Math" | "JSON" | "Object" | "Array" | "Promise" | "process" | "window"
+        ) {
+            return;
+        }
+        for child in named(pattern) {
+            let (prop_name, at_node) = match child.kind() {
+                "shorthand_property_identifier_pattern" => (self.text(child).trim(), child),
+                "object_assignment_pattern" => {
+                    if let Some(left) = child.child_by_field_name("left")
+                        && left.kind() == "shorthand_property_identifier_pattern"
+                    {
+                        (self.text(left).trim(), left)
+                    } else {
+                        continue;
+                    }
+                }
+                "pair_pattern" => {
+                    if let Some(key) = child.child_by_field_name("key")
+                        && matches!(
+                            key.kind(),
+                            "property_identifier" | "identifier" | "string"
+                        )
+                    {
+                        (self.text(key).trim().trim_matches(['"', '\'']), key)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            if !prop_name.is_empty() {
+                self.push(prop_name, Some(rhs_text.to_owned()), at_node);
+            }
         }
     }
 
