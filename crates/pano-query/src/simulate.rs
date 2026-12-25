@@ -745,6 +745,8 @@ struct SqlSite {
     line: u32,
     end_line: u32,
     names_column: bool,
+    /// `SELECT *` or `INSERT INTO t VALUES (..)`: uses every column without a name.
+    takes_all_columns: bool,
 }
 
 /// Collect every SQL and contract site hit by dropping `table.column`. The inner `Err` holds
@@ -813,6 +815,7 @@ fn simulate_drop_column(
                 .flatten()
                 .filter(|s| s.line <= cons.line && cons.line <= s.end_line)
                 .collect();
+            // `None`: the site does not say which columns it uses.
             let names_column = if statements.is_empty() {
                 // Not a SQL literal (ORM call, query builder): use metadata, then nearby source.
                 let meta = cons.meta_json.as_deref().unwrap_or("").to_ascii_lowercase();
@@ -830,26 +833,33 @@ fn simulate_drop_column(
                                 .any(|(_, txt)| contains_word(&txt.to_ascii_lowercase(), &col_low))
                         });
                 column_known |= explicit;
-                explicit || meta.is_empty()
+                if explicit {
+                    Some(true)
+                } else {
+                    meta.contains("\"column").then_some(false)
+                }
+            } else if statements.iter().any(|s| s.names_column) {
+                Some(true)
             } else {
-                statements.iter().any(|s| s.names_column)
+                (!statements.iter().any(|s| s.takes_all_columns)).then_some(false)
             };
             for s in statements {
                 covered.insert((cons.file_path.clone(), s.line));
             }
-            let (severity, reason) = if names_column {
-                (
+            let (severity, reason) = match names_column {
+                Some(true) => (
                     BreakSeverity::Breaking,
                     format!("SQL consumer references dropped column `{key}`"),
-                )
-            } else {
-                (
+                ),
+                // It names its columns, and the dropped one is not among them.
+                Some(false) => continue,
+                None => (
                     BreakSeverity::Warning,
                     format!(
-                        "SQL consumer uses table `{table_name}` but does not name `{}`; check `SELECT *` and positional inserts",
+                        "uses table `{table_name}` without naming its columns (`SELECT *`, positional insert or ORM call); check it for `{}`",
                         column.trim()
                     ),
-                )
+                ),
             };
             hits.push(DriftedContract {
                 contract_type: group.contract_type,
@@ -1014,8 +1024,31 @@ fn scan_sql_sites(text: &str, is_sql_file: bool, table: &str, column: &str) -> V
             line: line_of(start),
             end_line: line_of(end),
             names_column: contains_word(&low[start..end], column),
+            takes_all_columns: takes_all_columns(&low[start..end], leaf),
         })
         .collect()
+}
+
+/// True when a lowercase statement uses the columns of `table` by position: `SELECT *`, `t.*`,
+/// `RETURNING *`, or an `INSERT` without a column list.
+fn takes_all_columns(statement: &str, table: &str) -> bool {
+    let star = statement.match_indices('*').any(|(at, _)| {
+        let head = statement[..at].trim_end();
+        head.ends_with(['.', ','])
+            || ["select", "distinct", "all", "returning"]
+                .iter()
+                .any(|kw| word_offsets(head, kw).last().is_some_and(|k| k + kw.len() == head.len()))
+    });
+    let positional = || {
+        word_offsets(statement, "into").any(|at| {
+            let target = &statement[at + "into".len()..];
+            word_offsets(target, table).next().is_some_and(|t| {
+                let rest = target[t + table.len()..].trim_start_matches(['"', '`', ']', '\\', ' ', '\n', '\t', '\r']);
+                ["values", "select"].iter().any(|kw| rest.starts_with(kw))
+            })
+        })
+    };
+    star || positional()
 }
 
 /// True when the text before a name puts that name in table position.
@@ -1167,6 +1200,28 @@ from orders import total_cents
         assert_eq!(lines_naming(src, false, "orders", "total_cents"), [2, 7, 9, 10]);
         assert_eq!(lines_naming(src, false, "public.orders", "total_cents"), [2, 7, 9, 10]);
         assert_eq!(lines_naming(src, false, "audit.orders", "total_cents"), [7, 9, 10]);
+    }
+
+    #[test]
+    fn statements_that_use_columns_by_position_are_marked() {
+        for (sql, all) in [
+            ("select * from orders", true),
+            ("select distinct * from orders", true),
+            ("select o.* from orders o", true),
+            ("select id, * from orders", true),
+            ("insert into orders values (1, 2)", true),
+            ("insert into \"orders\"\n select 1, 2", true),
+            ("delete from orders where id = 1 returning *", true),
+            ("select id from orders", false),
+            ("select count(*) from orders", false),
+            ("select id, price * 2 from orders", false),
+            ("insert into orders (id) values (1)", false),
+        ] {
+            let text = format!("q = '{sql}'");
+            let sites = scan_sql_sites(&text, false, "orders", "status");
+            assert_eq!(sites.len(), 1, "{sql}");
+            assert_eq!(sites[0].takes_all_columns, all, "{sql}");
+        }
     }
 
     #[test]

@@ -7619,14 +7619,33 @@ impl QueryEngine {
         let seed_files: HashSet<FileId> = seed_details.iter().map(|d| d.file_id).collect();
         let mut contract_consumers = Vec::new();
         if let Ok(report) = self.contracts(&ContractQuery::default()) {
+            let (served, handler_nids) = self.http_routes_served_by(&seed_details, &report.groups);
+            // A handler stands for its own routes only, not for the other routes of its file.
+            let route_files: HashSet<FileId> = seed_details
+                .iter()
+                .filter(|d| !handler_nids.contains(&d.nid))
+                .map(|d| d.file_id)
+                .collect();
             for group in report.groups {
+                let is_http = group.contract_type == ContractKind::Http;
+                let is_served = is_http
+                    && split_http_method_and_path(&group.key).is_some_and(|(method, path)| {
+                        served
+                            .iter()
+                            .any(|(m, p)| *p == path && http_methods_match(m, &method))
+                    });
+                let files = if is_http { &route_files } else { &seed_files };
                 let touched_producer = group
                     .producers
                     .iter()
                     .chain(&group.schemas)
                     .find(|ep| {
-                        ep.nid.is_some_and(|n| seed_set.contains(&n))
-                            || seed_files.contains(&ep.file_id)
+                        if is_http && !is_served && !files.contains(&ep.file_id) {
+                            return false;
+                        }
+                        is_served
+                            || ep.nid.is_some_and(|n| seed_set.contains(&n))
+                            || files.contains(&ep.file_id)
                     });
                 if let Some(prod) = touched_producer {
                     for cons in &group.consumers {
@@ -7678,6 +7697,47 @@ impl QueryEngine {
             affected_tests: tia.affected_tests,
             warnings: Vec::new(),
         }
+    }
+
+    /// `(method, path)` of each HTTP route that a seed serves, and the seeds that serve one.
+    fn http_routes_served_by(
+        &self,
+        seeds: &[NodeDetail],
+        groups: &[ContractGroup],
+    ) -> (HashSet<(String, String)>, HashSet<NodeId>) {
+        let mut served = HashSet::new();
+        let mut handlers = HashSet::new();
+        for seed in seeds.iter().filter(|d| d.kind != NodeKind::File) {
+            let routes: Vec<NodeDetail> = self
+                .reverse_neighbors(seed.nid)
+                .into_iter()
+                .filter_map(|e| self.get_node_detail(e.peer))
+                .filter(|d| d.kind == NodeKind::Route)
+                .collect();
+            for group in groups.iter().filter(|g| g.contract_type == ContractKind::Http) {
+                let Some((method, path)) = split_http_method_and_path(&group.key) else {
+                    continue;
+                };
+                // In a group with method drift the producers serve another method than the key says.
+                let drifted = group
+                    .drift_reason
+                    .as_deref()
+                    .is_some_and(|r| r.starts_with("HTTP method drift"));
+                let serves = !drifted
+                    && group.producers.iter().any(|ep| {
+                        ep.nid == Some(seed.nid)
+                            || routes.iter().any(|r| {
+                                ep.nid == Some(r.nid)
+                                    || (ep.file_id == r.file_id && ep.line == r.start_line)
+                            })
+                    });
+                if serves {
+                    served.insert((method, path));
+                    handlers.insert(seed.nid);
+                }
+            }
+        }
+        (served, handlers)
     }
 
     // ========================================================================
@@ -8495,6 +8555,11 @@ pub(crate) fn split_http_method_and_path(key: &str) -> Option<(String, String)> 
         }
     }
     None
+}
+
+/// `ANY` stands for every method.
+fn http_methods_match(a: &str, b: &str) -> bool {
+    a == b || a == "ANY" || b == "ANY"
 }
 
 /// Produce a human-readable dynamic-dispatch label (`renders <Component>`,
