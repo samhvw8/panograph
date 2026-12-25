@@ -912,12 +912,11 @@ fn decode_emit_out(
         let is_exported = (vnode.flags & 0b11) == 0b11
             || (language == "rust"
                 && (vnode.visibility == 1
-                    || rust_lines
-                        .get(vnode.start_line.saturating_sub(1) as usize)
-                        .is_some_and(|l| {
-                            let t = l.trim_start();
-                            t.starts_with("pub ") || t.starts_with("pub(")
-                        })));
+                    || (kind != NodeKind::File
+                        && rust_declaration(&rust_lines, vnode.start_line, vnode.end_line)
+                            .is_some_and(|decl| {
+                                decl.starts_with("pub ") || decl.starts_with("pub(")
+                            }))));
         let decorators: Vec<String> = vnode
             .decorators
             .as_deref()
@@ -1219,6 +1218,56 @@ fn find_rust_cfg_test_line_ranges(content: &str) -> Vec<(u32, u32)> {
     ranges
 }
 
+/// The declaration in the 1-based lines `start..=end`, from its first word on. Steps over the
+/// attributes and comments in front of it.
+fn rust_declaration<'a>(lines: &[&'a str], start: u32, end: u32) -> Option<&'a str> {
+    let first = start.saturating_sub(1) as usize;
+    let last = (end.max(start) as usize).min(lines.len());
+    let mut in_comment = false;
+    // Open `[` of an attribute that goes on over several lines.
+    let mut open = 0usize;
+    for line in lines.get(first..last)? {
+        let mut rest = line.trim_start();
+        loop {
+            if in_comment {
+                let Some((_, after)) = rest.split_once("*/") else { break };
+                in_comment = false;
+                rest = after.trim_start();
+            } else if open > 0 || rest.starts_with("#[") {
+                let mut in_string = false;
+                let mut escaped = false;
+                let mut close = None;
+                for (i, c) in rest.char_indices() {
+                    match c {
+                        _ if escaped => escaped = false,
+                        '\\' if in_string => escaped = true,
+                        '"' => in_string = !in_string,
+                        '[' if !in_string => open += 1,
+                        ']' if !in_string => {
+                            open = open.saturating_sub(1);
+                            if open == 0 {
+                                close = Some(i + 1);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let Some(close) = close else { break };
+                rest = rest[close..].trim_start();
+            } else if let Some(after) = rest.strip_prefix("/*") {
+                in_comment = true;
+                rest = after;
+            } else if rest.is_empty() || rest.starts_with("//") {
+                break;
+            } else {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
 /// True when the Rust item at 1-based `start_line` is immediately preceded by a test attribute
 /// such as `#[test]`, `#[tokio::test]`, `#[crate::test]`, `#[async_std::test]`, or `#[rstest]`.
 fn has_rust_test_attr_above(lines: &[&str], start_line: u32) -> bool {
@@ -1323,4 +1372,33 @@ fn parse_warnings_json(raw: Option<&str>) -> Vec<String> {
             .collect();
     }
     vec![json.to_owned()]
+}
+
+#[cfg(test)]
+mod rust_declaration_tests {
+    use super::rust_declaration;
+
+    #[test]
+    fn a_declaration_is_found_behind_attributes_and_comments() {
+        let find = |src: &str| {
+            let lines: Vec<&str> = src.lines().collect();
+            rust_declaration(&lines, 1, lines.len() as u32).map(str::to_owned)
+        };
+        for front in [
+            "",
+            "#[must_use]\n",
+            "#[cfg(unix)] ",
+            "#[doc = \"a ] \\\" [\"]\n",
+            "#[allow(\n    dead_code,\n)]\n\n",
+            "/// Doc with pub fn.\n//! more\n",
+            "/* pub fn\n old */ #[inline]\n// note\n",
+        ] {
+            for decl in ["pub async fn f() {}", "pub(crate) const A: u8 = 1;", "fn pub_like() {}"] {
+                assert_eq!(find(&format!("{front}{decl}")).as_deref(), Some(decl), "{front:?}");
+            }
+        }
+        assert_eq!(find("#[open(\n"), None);
+        assert_eq!(rust_declaration(&[], 1, 3), None);
+        assert_eq!(rust_declaration(&["pub fn a() {}"], 5, 9), None);
+    }
 }
