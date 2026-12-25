@@ -111,6 +111,16 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
             ));
         }
     }
+    // Router mounts, client base URLs and prefix constants decide paths in other files.
+    for m in &file.file_facts.mounts {
+        contract_entries.push(format!(
+            "MT|{}|{:?}|{:?}|{}|{}|{}|{:?}",
+            m.pack_id, m.owner, m.owner_scope, m.target, m.target_is_module, m.prefix, m.prefix_symbol,
+        ));
+    }
+    for (name, value) in &file.file_facts.string_constants {
+        contract_entries.push(format!("SC_CONST|{name}|{value}"));
+    }
     contract_entries.sort();
     contract_entries.dedup();
 

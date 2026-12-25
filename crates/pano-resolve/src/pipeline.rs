@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use pano_contracts::{ContractEngine, ContractRole, EmittedContract, FileFacts, PackRegistry};
+use pano_contracts::{
+    ContractEngine, ContractRole, DependencySet, EmittedContract, FileFacts, PackRegistry,
+};
 use pano_core::{
     BatchNodeInput, ContractKind, EdgeFlags, EdgeKind, EffectiveConfig, FileId, IdNamespace,
     NodeId, NodeIdAllocator, NodeKind, PackageId, VersionEnvelope, candidate_node_id,
@@ -50,7 +52,7 @@ use crate::incremental::{
     FileInterfaceHash, build_cumulative_delta, compute_dirty_plan, compute_interface_hash,
 };
 use crate::passes::{
-    AllocatedSymbol, MAX_REEXPORT_DEPTH, PathOnlyIndex, ResolutionOutput, ResolutionStats,
+    AllocatedSymbol, MAX_REEXPORT_DEPTH, add_imported_dependencies, PathOnlyIndex, ResolutionOutput, ResolutionStats,
     ResolveScope, ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
     is_barrel_file, is_hard_negative_ref, is_test_file, package_inits, is_test_rel_path, is_type_node_kind,
     StoredContractNodes, exported_name, owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
@@ -59,6 +61,7 @@ use crate::passes::{
 use crate::receiver::{names_type, receiver_tail};
 use crate::source_facts::SourceFacts;
 use crate::synthesizers::keys::{self, ChangedSource};
+use crate::synthesizers::route_keys::{self, RoutePlan};
 use crate::synthesizers::{Anchors, add_uses, add_uses_to_files};
 use crate::{ResolveError, Result, hex_decode, hex_encode, language_name, language_to_u8};
 
@@ -79,6 +82,9 @@ const META_INTERFACE_HASHES: &str = "interface_hashes";
 const META_DELTA_TOUCHED_FILES: &str = "delta_touched_files";
 /// What each package could link when the edges were resolved ([`PackageLinks::fingerprint`]).
 const META_PACKAGE_LINKS: &str = "package_links";
+/// Framework packs that the workspace activates. Written together with the rows of
+/// [`route_keys`]; an index without it is from a version that did not track them.
+const META_ACTIVE_PACKS: &str = "active_packs";
 /// Inputs of the last worktree overlay, so that a sync without changes can stop early.
 const OVERLAY_STATE_FILE: &str = "overlay.state";
 
@@ -468,7 +474,14 @@ pub fn index_project(
                 db.upsert_node(&symbol_to_node_row(sym))?;
             }
 
-            insert_file_fts(&db, resolved, extra_nodes, &file_meta.source_bytes)?;
+            insert_file_fts(
+                &db,
+                resolved.file_id,
+                &resolved.rel_path,
+                &resolved.file_facts,
+                resolved.nodes.iter().chain(extra_nodes.iter().copied()).map(|n| n.name.as_str()),
+                &file_meta.source_bytes,
+            )?;
         }
 
         // Persist `nid_collisions` for exact incremental allocator replay.
@@ -498,6 +511,8 @@ pub fn index_project(
             &db,
             resolved_inputs.iter().map(|f| (f.file_id, f.source.synth.as_slice())),
         )?;
+        route_keys::persist_all(&db, resolved_inputs.iter().map(|f| &f.file_facts))?;
+        db.set_metadata(META_ACTIVE_PACKS, &serde_json::to_string(&resolution.active_pack_ids)?)?;
 
         tx.commit()?;
     }
@@ -630,6 +645,11 @@ pub fn sync_project(
     let _class = guard_write_access(&manifest.version_envelope, &current_env)?;
 
     let db = open_db_rw(&db_path)?;
+    let Some(active_packs) = load_active_packs(&db)? else {
+        drop(db);
+        drop(lock);
+        return full_index();
+    };
     let discovery = discover_repo(&canonical_root)?;
     let ignore_opts = IgnoreStackOptions::from_effective_config(config);
     let (ignore_stack, walk) = IgnoreStack::build_and_walk_filtered(
@@ -958,6 +978,26 @@ pub fn sync_project(
             }))
             .collect(),
     };
+    let changed_facts: Vec<FileFacts> = added_extracted
+        .iter()
+        .chain(&modified_extracted)
+        .map(|f| facts_with_id(&f.extracted, f.file_id))
+        .collect();
+    // The first or the last import of a framework turns its rules on or off for every file.
+    if framework_packs_changed(
+        &db,
+        &canonical_root,
+        &packages,
+        &changed_facts,
+        &deleted_fids,
+        &opts.extra_deps,
+        &active_packs,
+    )? {
+        drop(db);
+        drop(lock);
+        return full_index();
+    }
+
     let mut dirty_plan = compute_dirty_plan(
         &db,
         &workspace,
@@ -966,6 +1006,27 @@ pub fn sync_project(
         &deleted_fids,
         &interface_hashes,
     )?;
+
+    let mut reader = FileReader::new(&canonical_root, &queries, &workspace.files);
+    let route_plan = plan_routes(
+        &db,
+        route_keys::Change {
+            files: &workspace.files,
+            changed: changed_facts,
+            deleted: &deleted_fids,
+            moved_paths: added_extracted
+                .iter()
+                .map(|f| f.extracted.rel_path.as_str())
+                .chain(deleted_files.iter().map(|f| f.path.as_str()))
+                .collect(),
+            re_resolve: &dirty_plan.re_resolve_files,
+        },
+        &mut reader,
+        &packages,
+        &opts.extra_deps,
+        &active_packs,
+    )?;
+    dirty_plan.re_resolve_files.extend(&route_plan.dirty);
 
     let changed_sources: Vec<ChangedSource<'_>> = added_extracted
         .iter()
@@ -982,7 +1043,8 @@ pub fn sync_project(
         &changed_sources,
         &deleted_fids,
         &dirty_plan.re_resolve_files,
-        &dirty_plan.early_cutoff_files,
+        // The symbols of these files are what they were.
+        &dirty_plan.early_cutoff_files.union(&route_plan.dirty).copied().collect(),
     )?;
     dirty_plan.re_resolve_files.extend(&synth_plan.dirty);
 
@@ -1045,15 +1107,20 @@ pub fn sync_project(
     let re_resolve_set: HashSet<FileId> = dirty_plan.re_resolve_files.iter().copied().collect();
 
     // Unchanged files that must be resolved again (importers, callers, contract peers), and the
-    // ones that only lend their facts to the synthesizers.
+    // ones that only lend their facts to the synthesizers and to the contract engine.
+    let context: HashSet<FileId> = synth_plan
+        .context
+        .union(&route_plan.context)
+        .copied()
+        .filter(|f| !re_resolve_set.contains(f) && !removed_or_reextracted.contains(f))
+        .collect();
     let dependents = read_dependent_files(
-        &canonical_root,
-        &queries,
+        &mut reader,
         tracked_by_path.values().filter_map(|t| {
-            let context_only = synth_plan.context.contains(&t.file_id);
+            let context_only = context.contains(&t.file_id);
             ((context_only || re_resolve_set.contains(&t.file_id))
                 && !removed_or_reextracted.contains(&t.file_id))
-            .then_some((t.file_id, t.pkg_id, t.language, t.path.as_str(), context_only))
+            .then_some((t.file_id, context_only))
         }),
         &synth_plan.anchors,
     );
@@ -1116,7 +1183,9 @@ pub fn sync_project(
             &tracked_meta,
             &dirty_slice,
             &sliced_out,
+            &context,
             &opts.extra_deps,
+            &active_packs,
         )?;
         slice_inputs.extend(dirty_slice);
         slice_inputs.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -1131,6 +1200,8 @@ pub fn sync_project(
                 preserved_contracts: Some(&targeted_contracts),
                 stored_nodes: Some(&stored_nodes),
                 oversized_keys: Some(&synth_plan.oversized),
+                active_packs: &active_packs,
+                namesakes: &route_plan.namesakes,
             },
             &mut allocator,
         )?;
@@ -1175,6 +1246,8 @@ pub fn sync_project(
                 preserved_contracts: Some(&preserved_contracts),
                 stored_nodes: Some(&stored_nodes),
                 oversized_keys: Some(&synth_plan.oversized),
+                active_packs: &active_packs,
+                namesakes: &route_plan.namesakes,
             },
             &mut allocator,
         )?;
@@ -1230,6 +1303,7 @@ pub fn sync_project(
                 .prepare_cached("DELETE FROM files WHERE file_id = ?1")?;
             dstmt.execute(params![i64::from(tf.file_id.raw())])?;
             keys::forget(&db, tf.file_id)?;
+            route_keys::forget(&db, tf.file_id)?;
         }
 
         // 2. Update added & modified files and upsert their nodes WITHOUT deleting surviving
@@ -1297,7 +1371,14 @@ pub fn sync_project(
             }
 
             db.delete_file_content_fts_by_id(*fid)?;
-            insert_file_fts(&db, resolved, extra_nodes, &meta.source_bytes)?;
+            insert_file_fts(
+                &db,
+                *fid,
+                &resolved.rel_path,
+                &resolved.file_facts,
+                resolved.nodes.iter().chain(extra_nodes.iter().copied()).map(|n| n.name.as_str()),
+                &meta.source_bytes,
+            )?;
         }
         // Upsert any synthesized route nodes for untouched 1-hop re-resolved dependents.
         for (&fid, extra_nodes) in &synth_by_fid {
@@ -1306,6 +1387,23 @@ pub fn sync_project(
             }
             for sym in extra_nodes {
                 db.upsert_node(&symbol_to_node_row(sym))?;
+            }
+        }
+
+        // The routes of an unchanged file follow a prefix that is stated in another file.
+        for (fid, dep) in dependents.iter().filter(|(fid, _)| re_resolve_set.contains(fid)) {
+            let new_routes = synth_by_fid.get(fid).map_or(&[][..], Vec::as_slice);
+            if replace_synthesized_routes(&db, *fid, &dep.extracted, new_routes)? {
+                db.delete_file_content_fts_by_id(*fid)?;
+                let names = node_names(&db, *fid)?;
+                insert_file_fts(
+                    &db,
+                    *fid,
+                    &dep.extracted.rel_path,
+                    &dep.extracted.file_facts,
+                    names.iter().map(String::as_str),
+                    &dep.source,
+                )?;
             }
         }
 
@@ -1346,6 +1444,7 @@ pub fn sync_project(
                 .map(|f| (f.file_id, f.source.synth.as_slice()))
                 .chain(dependents.iter().map(|(&fid, d)| (fid, d.facts.synth.as_slice()))),
         )?;
+        route_keys::persist(&db, &route_plan.rows)?;
 
         if ignore_fp_changed {
             db.set_metadata("ignore_fingerprint", &new_ignore_fp_hex)?;
@@ -1674,7 +1773,7 @@ pub fn sync_worktree_overlay(
 
     // Extract ONLY changed/added worktree files in parallel!
     let queries = project_queries(&canonical_wt)?;
-    let wt_extracted: Vec<(FileId, PackageId, ExtractedFile, Vec<u8>)> = wt_changed_raw
+    let mut wt_extracted: Vec<(FileId, PackageId, ExtractedFile, Vec<u8>)> = wt_changed_raw
         .into_par_iter()
         .filter_map(|(rel_path, fid, bytes)| {
             let ext = extract_file_with_queries(&rel_path, &bytes, &queries).ok()?;
@@ -1682,6 +1781,63 @@ pub fn sync_worktree_overlay(
             Some((fid, pkg_id, ext, bytes))
         })
         .collect();
+
+    let changed_files = wt_extracted.len();
+
+    // A prefix, constant or base URL that changed here also moves the routes and calls of files
+    // that are the same as in main. The overlay then holds its own version of those files.
+    let main_packs = load_active_packs(&main_db)?;
+    let changed_paths: Vec<(FileId, PackageId, String, u8)> = wt_extracted
+        .iter()
+        .map(|(fid, pkg, ext, _)| (*fid, *pkg, ext.rel_path.clone(), language_to_u8(&ext.language)))
+        .collect();
+    let live_files: HashMap<FileId, (&str, PackageId, u8)> = main_files
+        .iter()
+        .filter(|(_, info)| !wt_deleted_fids.contains(&info.file_id))
+        .map(|(path, info)| (info.file_id, (path.as_str(), info.pkg_id, info.language)))
+        .chain(changed_paths.iter().map(|(f, pkg, path, lang)| (*f, (path.as_str(), *pkg, *lang))))
+        .collect();
+    let mut reader = FileReader::new(&canonical_wt, &queries, &live_files);
+    let route_plan = match &main_packs {
+        Some(active_packs) => {
+            let deleted: Vec<FileId> = wt_deleted_fids.iter().copied().collect();
+            let re_resolve: BTreeSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
+            let added = changed_paths.iter().map(|(_, _, path, _)| path.as_str());
+            plan_routes(
+                &main_db,
+                route_keys::Change {
+                    files: &live_files,
+                    changed: wt_extracted.iter().map(|(f, _, ext, _)| facts_with_id(ext, *f)).collect(),
+                    deleted: &deleted,
+                    moved_paths: added
+                        .filter(|path| !main_files.contains_key(*path))
+                        .chain(
+                            main_files
+                                .iter()
+                                .filter(|(_, info)| wt_deleted_fids.contains(&info.file_id))
+                                .map(|(path, _)| path.as_str()),
+                        )
+                        .collect(),
+                    re_resolve: &re_resolve,
+                },
+                &mut reader,
+                &packages,
+                &[],
+                active_packs,
+            )?
+        }
+        None => RoutePlan::default(),
+    };
+    let moved: Vec<FileId> = route_plan.dirty.iter().copied().collect();
+    reader.read(&moved);
+    for file in moved {
+        if let (Some((source, extracted)), Some(&(_, pkg_id, _))) =
+            (reader.read.remove(&file), live_files.get(&file))
+        {
+            wt_modified_fids.insert(file);
+            wt_extracted.push((file, pkg_id, extracted, source));
+        }
+    }
 
     // Allocate Bit-31 overlay `NodeId`s via `NodeIdAllocator::new_overlay()`.
     let mut overlay_alloc = NodeIdAllocator::new_overlay();
@@ -1717,18 +1873,15 @@ pub fn sync_worktree_overlay(
         .iter()
         .map(|(path, info)| (info.file_id, (path.as_str(), info.pkg_id, info.language)))
         .collect();
+    let context_fids: HashSet<FileId> = synth_plan
+        .context
+        .union(&route_plan.context)
+        .copied()
+        .filter(|f| !overlay_fids.contains(f) && !tombstoned_file_ids.contains(f))
+        .collect();
     let context = read_dependent_files(
-        &canonical_wt,
-        &queries,
-        main_files.iter().filter_map(|(path, info)| {
-            synth_plan.context.contains(&info.file_id).then_some((
-                info.file_id,
-                info.pkg_id,
-                info.language,
-                path.as_str(),
-                true,
-            ))
-        }),
+        &mut reader,
+        context_fids.iter().map(|&f| (f, true)),
         &synth_plan.anchors,
     );
     let mut linked_files = overlay_files.clone();
@@ -1748,7 +1901,9 @@ pub fn sync_worktree_overlay(
         &tracked_meta,
         &linked_files,
         &sliced_out,
+        &context_fids,
         &[],
+        main_packs.as_deref().unwrap_or_default(),
     )?;
     combined_files.extend(linked_files);
     combined_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -1763,6 +1918,8 @@ pub fn sync_worktree_overlay(
             preserved_contracts: Some(&preserved_contracts),
             stored_nodes: Some(&stored_nodes),
             oversized_keys: Some(&synth_plan.oversized),
+            active_packs: main_packs.as_deref().unwrap_or_default(),
+            namesakes: &route_plan.namesakes,
         },
         &mut overlay_alloc,
     )?;
@@ -1888,7 +2045,7 @@ pub fn sync_worktree_overlay(
         base_epoch: main_manifest.epoch,
         base_nonce: main_manifest.nonce,
         overlay_seq: next_seq,
-        changed_files: overlay_files.len(),
+        changed_files,
         deleted_files: wt_deleted_fids.len(),
         overlay_nodes: overlay_node_count,
         overlay_edges: overlay_edge_count,
@@ -2209,29 +2366,72 @@ fn persist_edge(db: &PanoDb, edge: &ResolvedEdge) -> Result<()> {
     Ok(())
 }
 
-fn insert_file_fts(
+/// Make the `Route` nodes of an unchanged file match `new_routes`. Routes that extraction itself
+/// finds (Next.js, SvelteKit) stay. Returns whether anything changed.
+fn replace_synthesized_routes(
     db: &PanoDb,
-    resolved: &ResolvedFileInput,
-    extra_nodes: &[&AllocatedSymbol],
+    file: FileId,
+    extracted: &ExtractedFile,
+    new_routes: &[&AllocatedSymbol],
+) -> Result<bool> {
+    let file_id = i64::from(file.raw());
+    let kept: HashSet<&str> = extracted
+        .nodes
+        .iter()
+        .filter(|n| n.kind == NodeKind::Route)
+        .map(|n| n.qualified_name.as_str())
+        .chain(new_routes.iter().map(|n| n.qualified_name.as_str()))
+        .collect();
+    let stored: HashMap<String, u32> = db
+        .conn()
+        .prepare_cached("SELECT qualified_name, nid FROM nodes WHERE file_id = ?1 AND kind = ?2")?
+        .query_map(params![file_id, NodeKind::Route as u8], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut changed = new_routes.iter().any(|n| !stored.contains_key(&n.qualified_name));
+    for (_, nid) in stored.iter().filter(|(name, _)| !kept.contains(name.as_str())) {
+        db.conn().prepare_cached("DELETE FROM nodes WHERE nid = ?1")?.execute(params![nid])?;
+        changed = true;
+    }
+    for sym in new_routes {
+        db.upsert_node(&symbol_to_node_row(sym))?;
+    }
+    if changed {
+        db.conn()
+            .prepare_cached(
+                "UPDATE files SET node_count = (SELECT COUNT(*) FROM nodes WHERE file_id = ?1)
+                 WHERE file_id = ?1",
+            )?
+            .execute(params![file_id])?;
+    }
+    Ok(changed)
+}
+
+fn node_names(db: &PanoDb, file: FileId) -> Result<Vec<String>> {
+    let names = db
+        .conn()
+        .prepare_cached("SELECT name FROM nodes WHERE file_id = ?1 ORDER BY nid")?
+        .query_map(params![i64::from(file.raw())], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(names)
+}
+
+fn insert_file_fts<'n>(
+    db: &PanoDb,
+    file: FileId,
+    rel_path: &str,
+    facts: &FileFacts,
+    names: impl Iterator<Item = &'n str>,
     source_bytes: &[u8],
 ) -> Result<()> {
-    validate_repo_rel_path(&resolved.rel_path)?;
-    let imports = resolved
-        .file_facts
+    validate_repo_rel_path(rel_path)?;
+    let imports = facts
         .imports
         .iter()
         .map(|i| i.module_path.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    let split_names = resolved
-        .nodes
-        .iter()
-        .map(|n| n.name.as_str())
-        .chain(extra_nodes.iter().map(|n| n.name.as_str()))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let literals = resolved
-        .file_facts
+    let split_names = names.collect::<Vec<_>>().join(" ");
+    let literals = facts
         .literals
         .iter()
         .map(|l| l.value.as_str())
@@ -2244,8 +2444,8 @@ fn insert_file_fts(
         .take(8_192)
         .collect::<String>();
     db.insert_file_content_fts_with_id(
-        resolved.file_id,
-        &resolved.rel_path,
+        file,
+        rel_path,
         &imports,
         &split_names,
         &body_preview,
@@ -2452,7 +2652,9 @@ fn load_snapshot_slice_for_dirty_files(
     tracked_meta: &HashMap<FileId, (&str, PackageId, u8)>,
     dirty_files: &[ResolvedFileInput],
     excluded_fids: &HashSet<FileId>,
+    context: &HashSet<FileId>,
     extra_deps: &[String],
+    active_packs: &[String],
 ) -> Result<(Vec<ResolvedFileInput>, Vec<EmittedContract>, StoredContractNodes)> {
     let path_index = PathOnlyIndex::build(
         repo_root,
@@ -2545,6 +2747,8 @@ fn load_snapshot_slice_for_dirty_files(
     // For Go multi-file package directory imports (`targets.len() > 8`), load ONLY the single
     // canonical package anchor file node here and let Step 3 (`lookup_exact`) materialize the
     // specific called symbols (avoids loading 190 sibling `.go` files on a 1-file Go edit!).
+    let dirty_paths: HashMap<FileId, &str> =
+        dirty_files.iter().map(|f| (f.file_id, f.rel_path.as_str())).collect();
     let mut imported_fids: HashSet<FileId> = HashSet::new();
     let mut barrel_queue: VecDeque<(FileId, usize)> = VecDeque::new();
     let mut enqueue_import_targets = |caller_lang: &str, caller_fid: FileId, targets: Vec<FileId>| {
@@ -2561,7 +2765,11 @@ fn load_snapshot_slice_for_dirty_files(
             return;
         }
         if caller_lang == "python" {
-            for path in targets.iter().filter_map(|f| tracked_meta.get(f)).map(|&(p, _, _)| p) {
+            // A target can be new in this sync, and then only `dirty_files` has its path.
+            let path_of = |f| {
+                dirty_paths.get(f).copied().or_else(|| tracked_meta.get(f).map(|&(p, _, _)| p))
+            };
+            for path in targets.iter().filter_map(path_of) {
                 for fid in package_inits(path).filter_map(|p| path_index.file_by_path.get(&p)) {
                     if !excluded_fids.contains(fid) && imported_fids.insert(*fid) {
                         barrel_queue.push_back((*fid, MAX_REEXPORT_DEPTH));
@@ -2937,7 +3145,10 @@ fn load_snapshot_slice_for_dirty_files(
     let mut targeted_contracts: Vec<EmittedContract> = Vec::new();
     let mut stored_nodes = StoredContractNodes::new();
     {
-        let deps = discover_dependencies(repo_root, packages, dirty_files, extra_deps);
+        let mut deps = discover_dependencies(repo_root, packages, dirty_files, extra_deps);
+        for pack in active_packs {
+            deps.enable_pack(pack);
+        }
         let mut engine = ContractEngine::with_defaults()?;
         let _ = engine.load_project_packs(repo_root)?;
         let dirty_facts: Vec<FileFacts> =
@@ -3031,10 +3242,14 @@ fn load_snapshot_slice_for_dirty_files(
                 }
             }
             for (contract, opt_nid) in raw_peers {
-                if excluded_fids.contains(&contract.file_id) {
+                // The nodes of a context file are loaded already; its contracts stay as stored.
+                let is_context = context.contains(&contract.file_id);
+                if excluded_fids.contains(&contract.file_id) && !is_context {
                     continue;
                 }
-                peer_contract_fids.insert(contract.file_id);
+                if !is_context {
+                    peer_contract_fids.insert(contract.file_id);
+                }
                 if let Some(cnid) = opt_nid {
                     if contract.role == ContractRole::Producer {
                         let site = (contract.file_id, contract.line, contract.key.clone());
@@ -3146,10 +3361,154 @@ fn load_snapshot_slice_for_dirty_files(
 struct DependentFile {
     pkg_id: PackageId,
     lang_code: u8,
+    source: Vec<u8>,
     extracted: ExtractedFile,
     facts: SourceFacts,
-    /// Needed as input of the synthesizers only; its own edges stay as they are.
+    /// Needed as input of the synthesizers and the contract engine only; its own edges stay as
+    /// they are.
     context_only: bool,
+}
+
+/// Reads and extracts unchanged files, each at most once.
+struct FileReader<'a> {
+    repo_root: &'a Path,
+    queries: &'a Arc<TsQuerySet>,
+    files: &'a HashMap<FileId, (&'a str, PackageId, u8)>,
+    read: HashMap<FileId, (Vec<u8>, ExtractedFile)>,
+}
+
+impl<'a> FileReader<'a> {
+    fn new(
+        repo_root: &'a Path,
+        queries: &'a Arc<TsQuerySet>,
+        files: &'a HashMap<FileId, (&'a str, PackageId, u8)>,
+    ) -> Self {
+        Self { repo_root, queries, files, read: HashMap::new() }
+    }
+
+    fn read(&mut self, wanted: &[FileId]) {
+        let missing: Vec<(FileId, &str)> = wanted
+            .iter()
+            .filter(|f| !self.read.contains_key(f))
+            .filter_map(|f| Some((*f, self.files.get(f)?.0)))
+            .collect();
+        let read: Vec<_> = missing
+            .into_par_iter()
+            .filter_map(|(file, rel_path)| {
+                let source = fs::read(self.repo_root.join(rel_path)).ok()?;
+                let extracted = extract_file_with_queries(rel_path, &source, self.queries).ok()?;
+                Some((file, (source, extracted)))
+            })
+            .collect();
+        self.read.extend(read);
+    }
+
+    fn facts(&mut self, wanted: &[FileId]) -> Vec<FileFacts> {
+        self.read(wanted);
+        wanted
+            .iter()
+            .filter_map(|f| Some(facts_with_id(&self.read.get(f)?.1, *f)))
+            .collect()
+    }
+}
+
+fn facts_with_id(extracted: &ExtractedFile, file: FileId) -> FileFacts {
+    FileFacts { file_id: file, ..extracted.file_facts.clone() }
+}
+
+/// `None` when the index was written by a version that did not record them.
+fn load_active_packs(db: &PanoDb) -> Result<Option<Vec<String>>> {
+    let raw = db.get_metadata(META_ACTIVE_PACKS)?;
+    Ok(raw.map(|text| serde_json::from_str(&text)).transpose()?)
+}
+
+/// Whether the change activates a framework pack or takes away its last reason to be active.
+fn framework_packs_changed(
+    db: &PanoDb,
+    repo_root: &Path,
+    packages: &[DiscoveredPackage],
+    changed: &[FileFacts],
+    deleted: &[FileId],
+    extra_deps: &[String],
+    active: &[String],
+) -> Result<bool> {
+    let mut registry = PackRegistry::with_builtins()?;
+    registry.load_from_repo(repo_root)?;
+    let packs_of = |deps: &DependencySet| -> BTreeSet<String> {
+        registry.active_packs(deps).iter().map(|p| p.id.clone()).collect()
+    };
+    let active: BTreeSet<String> = active.iter().cloned().collect();
+
+    let mut now = DependencySet::new();
+    for facts in changed {
+        add_imported_dependencies(&mut now, facts.imports.iter().map(|i| i.module_path.as_str()));
+    }
+    if !packs_of(&now).is_subset(&active) {
+        return Ok(true);
+    }
+
+    let touched: HashSet<u32> =
+        changed.iter().map(|f| f.file_id).chain(deleted.iter().copied()).map(FileId::raw).collect();
+    let mut before = DependencySet::new();
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT reference_name FROM unresolved_refs
+         WHERE file_id = ?1 AND status = 1 AND name_tail GLOB 'module:*'",
+    )?;
+    for file in &touched {
+        let modules = stmt
+            .query_map(params![file], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        add_imported_dependencies(&mut before, modules.iter().map(String::as_str));
+    }
+    let now_active = packs_of(&now);
+    let dropped: Vec<String> = packs_of(&before)
+        .into_iter()
+        .filter(|p| active.contains(p) && !now_active.contains(p))
+        .collect();
+    if dropped.is_empty() {
+        return Ok(false);
+    }
+    // Another file or a manifest can still ask for the pack.
+    let mut rest = discover_dependencies(repo_root, packages, &[], extra_deps);
+    let mut stmt = db.conn().prepare_cached(
+        "SELECT DISTINCT file_id, reference_name FROM unresolved_refs
+         WHERE status = 1 AND name_tail GLOB 'module:*'",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (file, module) = row?;
+        if !touched.contains(&file) {
+            add_imported_dependencies(&mut rest, std::iter::once(module.as_str()));
+        }
+    }
+    let rest = packs_of(&rest);
+    Ok(dropped.iter().any(|p| !rest.contains(p)))
+}
+
+/// Run [`route_keys::plan`] with the contract engine of the repository.
+fn plan_routes(
+    db: &PanoDb,
+    change: route_keys::Change<'_>,
+    reader: &mut FileReader<'_>,
+    packages: &[DiscoveredPackage],
+    extra_deps: &[String],
+    active_packs: &[String],
+) -> Result<RoutePlan> {
+    let mut engine = ContractEngine::with_defaults()?;
+    engine.load_project_packs(reader.repo_root)?;
+    let mut deps = discover_dependencies(reader.repo_root, packages, &[], extra_deps);
+    for pack in active_packs {
+        deps.enable_pack(pack);
+    }
+    for facts in &change.changed {
+        add_imported_dependencies(&mut deps, facts.imports.iter().map(|i| i.module_path.as_str()));
+    }
+    route_keys::plan(
+        db,
+        change,
+        |files| reader.facts(files),
+        |facts| engine.evaluate(facts, &deps).contracts,
+    )
 }
 
 /// The `ts_query` rules for `repo_root`: the built-in packs and `.panograph/frameworks/*.toml`.
@@ -3161,18 +3520,24 @@ fn project_queries(repo_root: &Path) -> Result<Arc<TsQuerySet>> {
     Ok(Arc::new(TsQuerySet::for_project(&registry)?))
 }
 
-fn read_dependent_files<'a>(
-    repo_root: &Path,
-    queries: &Arc<TsQuerySet>,
-    files: impl Iterator<Item = (FileId, PackageId, u8, &'a str, bool)>,
+/// Take `files` (id, whether it is context only) out of the reader.
+fn read_dependent_files(
+    reader: &mut FileReader<'_>,
+    files: impl Iterator<Item = (FileId, bool)>,
     anchors: &Anchors,
 ) -> HashMap<FileId, DependentFile> {
-    let files: Vec<_> = files.collect();
-    files
-        .into_par_iter()
-        .filter_map(|(file_id, pkg_id, lang_code, rel_path, context_only)| {
-            let source = fs::read(repo_root.join(rel_path)).ok()?;
-            let extracted = extract_file_with_queries(rel_path, &source, queries).ok()?;
+    let files: Vec<(FileId, bool)> = files.collect();
+    let ids: Vec<FileId> = files.iter().map(|&(f, _)| f).collect();
+    reader.read(&ids);
+    let read: Vec<_> = files
+        .into_iter()
+        .filter_map(|(f, context_only)| {
+            let &(_, pkg_id, lang_code) = reader.files.get(&f)?;
+            Some((f, pkg_id, lang_code, reader.read.remove(&f)?, context_only))
+        })
+        .collect();
+    read.into_par_iter()
+        .filter_map(|(file_id, pkg_id, lang_code, (source, extracted), context_only)| {
             let mut facts = SourceFacts::collect(&extracted.language, &source);
             add_uses(&extracted.language, &source, anchors, &mut facts.synth);
             Some((
@@ -3180,6 +3545,7 @@ fn read_dependent_files<'a>(
                 DependentFile {
                     pkg_id,
                     lang_code,
+                    source,
                     extracted,
                     facts,
                     context_only,
@@ -3373,7 +3739,7 @@ fn load_untouched_files_from_db(
 
     // Load `Extends`/`Implements` edges (`kind IN (4, 5)`) so Pass 2 hierarchy across untouched
     // base types stays intact during incremental & worktree overlay resolution!
-    let mut hierarchy_refs_by_file: HashMap<FileId, Vec<ExtractedRef>> = HashMap::new();
+    let mut refs_by_file: HashMap<FileId, Vec<ExtractedRef>> = HashMap::new();
     {
         let mut stmt = conn.prepare(
             "SELECT e.src, src_n.file_id, dst_n.name, e.kind, e.callsite_line
@@ -3397,7 +3763,7 @@ fn load_untouched_files_from_db(
                 continue;
             }
             if let Some(kind) = EdgeKind::from_u8(kind_u8) {
-                hierarchy_refs_by_file
+                refs_by_file
                     .entry(fid)
                     .or_default()
                     .push(ExtractedRef {
@@ -3409,6 +3775,37 @@ fn load_untouched_files_from_db(
                         col: 0,
                         flags: EdgeFlags::NONE,
                     });
+            }
+        }
+    }
+
+    // What an untouched barrel file imports is what its importers can reach through it.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT e.src, src_f.file_id, src_f.path, dst_f.path, e.callsite_line
+             FROM edges e
+             JOIN nodes src_n ON e.src = src_n.nid
+             JOIN files src_f ON src_f.file_id = src_n.file_id
+             JOIN nodes dst_n ON e.dst = dst_n.nid
+             JOIN files dst_f ON dst_f.file_id = dst_n.file_id
+             WHERE e.kind = ?1 AND src_n.kind = ?2 AND src_f.file_id <> dst_f.file_id",
+        )?;
+        let rows = stmt.query_map(params![EdgeKind::Imports as u8, NodeKind::File as u8], |r| {
+            let from = (NodeId(r.get(0)?), FileId(r.get(1)?), r.get::<_, String>(2)?);
+            Ok((from, r.get::<_, String>(3)?, r.get::<_, u32>(4)?))
+        })?;
+        for row in rows {
+            let ((src, fid, path), target_name, line) = row?;
+            if !excluded_fids.contains(&fid) && is_barrel_file(&path) {
+                refs_by_file.entry(fid).or_default().push(ExtractedRef {
+                    from_key: src.raw().to_string(),
+                    target_name,
+                    receiver: None,
+                    edge_kind: EdgeKind::Exports,
+                    line,
+                    col: 0,
+                    flags: EdgeFlags::NONE,
+                });
             }
         }
     }
@@ -3460,7 +3857,7 @@ fn load_untouched_files_from_db(
                 .map(|s| (s.local_key.clone(), s.nid))
                 .collect();
             let is_test_file = is_test_file(&rel_path, &syms);
-            let refs = hierarchy_refs_by_file.remove(&fid).unwrap_or_default();
+            let refs = refs_by_file.remove(&fid).unwrap_or_default();
             let lang_str = language_name(lang_code);
             out.push(ResolvedFileInput {
                 file_id: fid,

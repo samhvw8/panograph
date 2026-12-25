@@ -366,8 +366,19 @@ pub fn discover_dependencies(
     // Also harvest imported top-level package names from extracted `FileFacts.imports`
     // so repos without external manifests (or single-file microservices) still activate packs.
     for file in files {
-        for imp in &file.file_facts.imports {
-            let raw = imp.module_path.trim().trim_matches('"').trim_matches('\'');
+        add_imported_dependencies(&mut deps, file.file_facts.imports.iter().map(|i| i.module_path.as_str()));
+    }
+
+    deps
+}
+
+/// Add the packages behind the module paths `modules`.
+pub(crate) fn add_imported_dependencies<'m>(
+    deps: &mut DependencySet,
+    modules: impl Iterator<Item = &'m str>,
+) {
+        for module in modules {
+            let raw = module.trim().trim_matches('"').trim_matches('\'');
             if raw.is_empty() || raw.starts_with('.') || raw.starts_with('/') {
                 continue;
             }
@@ -387,9 +398,6 @@ pub fn discover_dependencies(
                 }
             }
         }
-    }
-
-    deps
 }
 
 /// Run the full deterministic 5-pass typed resolution pipeline across `files`.
@@ -424,8 +432,7 @@ pub fn resolve_workspace(
         &ResolveScope {
             target_files,
             preserved_contracts,
-            stored_nodes: None,
-            oversized_keys: None,
+            ..ResolveScope::default()
         },
         &mut allocator,
     )
@@ -447,6 +454,11 @@ pub(crate) struct ResolveScope<'a> {
     /// Synthesizer keys that too many files share; `None` when the run sees every file and can
     /// count them itself.
     pub(crate) oversized_keys: Option<&'a HashSet<String>>,
+    /// Framework packs that the whole workspace activates. A run over a part of it sees only a
+    /// part of the imports that activate them.
+    pub(crate) active_packs: &'a [String],
+    /// Files, known by path only, that a module path in a router mount could mean.
+    pub(crate) namesakes: &'a [FileFacts],
 }
 
 pub(crate) fn resolve_workspace_with_allocator(
@@ -462,6 +474,8 @@ pub(crate) fn resolve_workspace_with_allocator(
         preserved_contracts,
         stored_nodes,
         oversized_keys,
+        active_packs,
+        namesakes,
     } = scope;
     let idx = WorkspaceIndex::build(repo_root, packages, files);
     let mut out = ResolutionOutput::default();
@@ -904,18 +918,26 @@ pub(crate) fn resolve_workspace_with_allocator(
     // ------------------------------------------------------------------------
     // Pass 4: Declarative Framework & Cross-Tier Contract Synthesis
     // ------------------------------------------------------------------------
-    let deps = discover_dependencies(repo_root, packages, files, extra_deps);
+    let mut deps = discover_dependencies(repo_root, packages, files, extra_deps);
+    for pack in active_packs {
+        deps.enable_pack(pack);
+    }
     let mut engine = ContractEngine::with_defaults()?;
     let _ = engine.load_project_packs(repo_root)?;
 
     let (all_emitted, contract_links, drift_warnings, active_packs) =
         if let (Some(dirty), Some(preserved)) = (target_files, preserved_contracts) {
-            let dirty_facts: Vec<FileFacts> = files
+            // A prefix, its constant and the base URL of a client can be stated in an unchanged
+            // file. Such files were read for their facts; their own contracts stay as stored.
+            let mut facts: Vec<FileFacts> = files
                 .iter()
-                .filter(|f| dirty.contains(&f.file_id))
+                .filter(|f| dirty.contains(&f.file_id) || !f.file_facts.is_bare())
                 .map(|f| f.file_facts.clone())
                 .collect();
-            let dirty_eval = engine.evaluate(&dirty_facts, &deps);
+            let read: HashSet<FileId> = facts.iter().map(|f| f.file_id).collect();
+            facts.extend(namesakes.iter().filter(|f| !read.contains(&f.file_id)).cloned());
+            let mut dirty_eval = engine.evaluate(&facts, &deps);
+            dirty_eval.contracts.retain(|c| dirty.contains(&c.file_id));
             let mut combined: Vec<EmittedContract> = preserved
                 .iter()
                 .filter(|c| !dirty.contains(&c.file_id))
@@ -986,6 +1008,7 @@ pub(crate) fn resolve_workspace_with_allocator(
     // Persist `ContractRecord` rows (for target files when incremental, or all files when full)
     // and materialize `NodeKind::Route` nodes for HTTP `Producer` contracts (Express, Elysia,
     // FastAPI, Flask, Gin, Axum, Spring, custom TOML packs).
+    let mut route_nodes = StoredContractNodes::new();
     for c in &all_emitted {
         if !should_resolve_file(c.file_id, target_files) {
             continue;
@@ -1101,6 +1124,7 @@ pub(crate) fn resolve_workspace_with_allocator(
                     nid = handler_nid
                         .filter(|n| idx.node_by_id.get(n).is_some_and(|s| s.file_id == c.file_id))
                         .or(Some(route_nid));
+                    route_nodes.extend(nid.map(|n| ((c.file_id, c.line, c.key.clone()), n)));
                 }
             }
         }
@@ -1131,8 +1155,14 @@ pub(crate) fn resolve_workspace_with_allocator(
     // Emit cross-tier `ContractLink` edges (`EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED`).
     for link in &contract_links {
         let imports = RouteImports::of(link.from.file_id, &import_table, &file_meta_by_id);
+        // A route without a named handler is its own endpoint, not the file around it.
+        let route = route_nodes.get(&(link.from.file_id, link.from.line, link.from.key.clone()));
+        let is_file = |n: &NodeId| idx.file_node_by_file.get(&link.from.file_id) == Some(n);
         let Some(from_contract_nid) =
             resolve_contract_endpoint(&idx, &imports, stored_nodes, &link.from)
+                .filter(|n| !is_file(n))
+                .or_else(|| route.copied())
+                .or_else(|| resolve_contract_node(&idx, &link.from))
         else {
             continue;
         };

@@ -584,6 +584,23 @@ impl FileFacts {
         }
     }
 
+    /// True when nothing was extracted, as for a file that is known by its path only.
+    #[must_use]
+    pub fn is_bare(&self) -> bool {
+        self.imports.is_empty()
+            && self.attrs.is_empty()
+            && self.calls.is_empty()
+            && self.tags.is_empty()
+            && self.schemas.is_empty()
+            && self.literals.is_empty()
+            && self.import_bindings.is_empty()
+            && self.routes.is_empty()
+            && self.client_calls.is_empty()
+            && self.mounts.is_empty()
+            && self.topic_events.is_empty()
+            && self.string_constants.is_empty()
+    }
+
     /// Append a call and the literal-argument mask that belongs to it.
     pub fn push_call(&mut self, call: CallFact, literal_args: u32) {
         self.call_literal_args.resize(self.calls.len(), 0);

@@ -7,6 +7,7 @@
 //! - [`NextProxyMatcherPack`] — Next.js `middleware.ts` / `proxy.ts` `config.matcher` route consumers
 //! - [`CicsPack`], [`CFnPtrPack`], [`LiquidPack`] — stateful mainframe, C callback, and Liquid template packs
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pano_core::{ContractKind, FileId};
@@ -127,6 +128,8 @@ const MAX_MOUNT_DEPTH: usize = 8;
 
 struct MountGraph<'a> {
     files: &'a [FileFacts],
+    /// Files that a module path led to.
+    reached: RefCell<BTreeSet<usize>>,
     /// Normalized path of each file.
     paths: Vec<String>,
     path_to_index: BTreeMap<String, usize>,
@@ -153,6 +156,7 @@ impl<'a> MountGraph<'a> {
         }
         Self {
             files,
+            reached: RefCell::default(),
             paths,
             path_to_index,
             modules,
@@ -169,7 +173,7 @@ impl<'a> MountGraph<'a> {
     fn link(&mut self, mounts: &[Vec<RouterMount>]) {
         for (fi, list) in mounts.iter().enumerate() {
             for m in list {
-                if m.owner.is_none() && m.owner_scope.is_none() && !m.target_is_module {
+                if is_own_prefix(m) {
                     let node = (fi, m.target.clone());
                     if m.pack_id == HTTP_CLIENT_PACK_ID {
                         self.clients[fi].insert(m.target.clone());
@@ -185,7 +189,7 @@ impl<'a> MountGraph<'a> {
         let mut cross_file = Vec::new();
         for (fi, list) in mounts.iter().enumerate() {
             for m in list {
-                if m.owner.is_none() && m.owner_scope.is_none() && !m.target_is_module {
+                if is_own_prefix(m) {
                     continue;
                 }
                 let owner = (fi, owner_name(m.owner.as_deref(), m.owner_scope.as_deref()));
@@ -244,21 +248,32 @@ impl<'a> MountGraph<'a> {
     }
 
     fn binding(&self, fi: usize, local: &str) -> Option<ImportBinding> {
-        let file = &self.files[fi];
-        if let Some(b) = file.import_bindings.iter().find(|b| b.local == local) {
-            return Some(b.clone());
-        }
-        if !file.import_bindings.is_empty() {
-            return None;
-        }
-        file.imports.iter().find_map(|imp| {
-            let exported = imp.imported_names.iter().find(|n| *n == local);
-            (exported.is_some() || imp.alias.as_deref() == Some(local)).then(|| ImportBinding {
-                local: local.to_owned(),
-                module: imp.module_path.clone(),
-                exported: exported.cloned(),
+        binding_of(&self.files[fi], local)
+    }
+
+    /// Mounts of every file, with the constants in their prefixes replaced by the paths they hold.
+    fn stated_mounts(&self) -> Vec<Vec<RouterMount>> {
+        let resolve = |fi: usize, m: &mut RouterMount| {
+            let Some(symbol) = m.prefix_symbol.take() else {
+                return true;
+            };
+            let path = match self.constant(fi, &symbol, 0) {
+                Some(path) => path,
+                None if keeps_unresolved_prefix(&m.pack_id) => UNRESOLVED_PREFIX.to_owned(),
+                None => return false,
+            };
+            m.prefix = join_prefix(&m.prefix, &path);
+            true
+        };
+        self.files
+            .iter()
+            .enumerate()
+            .map(|(fi, f)| {
+                let mut list = mounts_of(f);
+                list.retain_mut(|m| resolve(fi, m));
+                list
             })
-        })
+            .collect()
     }
 
     /// Router (or client) nodes that `target`, as written in file `fi`, refers to.
@@ -358,6 +373,12 @@ impl<'a> MountGraph<'a> {
     }
 
     fn module_file(&self, fi: usize, module: &str) -> Option<usize> {
+        let found = self.find_module(fi, module);
+        self.reached.borrow_mut().extend(found);
+        found
+    }
+
+    fn find_module(&self, fi: usize, module: &str) -> Option<usize> {
         let from = &self.paths[fi];
         if is_js_ts_language(&self.files[fi].language) {
             if let Some(i) = resolve_relative_js_import(from, module, &self.path_to_index) {
@@ -599,6 +620,152 @@ fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
     out
 }
 
+/// Mounts of one file as written.
+fn mounts_of(file: &FileFacts) -> Vec<RouterMount> {
+    if file.mounts.is_empty() && file.routes.is_empty() && file.client_calls.is_empty() {
+        mounts_from_calls(file)
+    } else {
+        file.mounts.clone()
+    }
+}
+
+/// True for the prefix or base URL that a router or client states about itself.
+fn is_own_prefix(m: &RouterMount) -> bool {
+    m.owner.is_none() && m.owner_scope.is_none() && !m.target_is_module
+}
+
+fn binding_of(file: &FileFacts, local: &str) -> Option<ImportBinding> {
+    if let Some(b) = file.import_bindings.iter().find(|b| b.local == local) {
+        return Some(b.clone());
+    }
+    if !file.import_bindings.is_empty() {
+        return None;
+    }
+    file.imports.iter().find_map(|imp| {
+        let exported = imp.imported_names.iter().find(|n| *n == local);
+        (exported.is_some() || imp.alias.as_deref() == Some(local)).then(|| ImportBinding {
+            local: local.to_owned(),
+            module: imp.module_path.clone(),
+            exported: exported.cloned(),
+        })
+    })
+}
+
+/// What one file contributes to the routes and client calls of other files, and what it takes
+/// from them. An incremental run derives from it which unchanged files it has to read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoutingProfile {
+    /// Mounts that change paths outside this file, with the imports they use. Lines are 0.
+    pub mounts: Vec<RouterMount>,
+    pub mount_imports: Vec<ImportBinding>,
+    /// Base URLs of the HTTP clients declared here. Lines are 0.
+    pub clients: Vec<RouterMount>,
+    /// True when a mount applies to every router of its framework (`setGlobalPrefix`).
+    pub is_global: bool,
+    /// True when the file calls an HTTP client through a variable.
+    pub calls_client: bool,
+    /// Every segment of the module paths that lead out of this file.
+    pub modules: BTreeSet<String>,
+    /// Names that are looked up in those modules.
+    pub names: BTreeSet<String>,
+}
+
+impl RoutingProfile {
+    #[must_use]
+    pub fn of(file: &FileFacts) -> Self {
+        let mut out = Self::default();
+        let mut stated = mounts_of(file);
+        for m in &mut stated {
+            m.line = 0;
+        }
+        out.is_global = stated.iter().any(|m| m.target == GLOBAL_MOUNT_TARGET);
+        let mounts_others = out.is_global || stated.iter().any(|m| !is_own_prefix(m));
+        for m in &stated {
+            let target = (!is_own_prefix(m)).then_some(m.target.as_str());
+            if m.target_is_module {
+                out.add_module(file, &m.target);
+            }
+            for name in target.into_iter().chain(m.prefix_symbol.as_deref()) {
+                let binding = out.add_name(file, name);
+                if mounts_others {
+                    out.mount_imports.extend(binding);
+                }
+            }
+        }
+        for receiver in file.client_calls.iter().filter_map(|c| c.receiver.as_deref()) {
+            out.calls_client = true;
+            out.add_name(file, receiver);
+        }
+        out.clients = stated.iter().filter(|m| m.pack_id == HTTP_CLIENT_PACK_ID).cloned().collect();
+        if mounts_others {
+            out.mounts = stated;
+        }
+        out
+    }
+
+    /// Imports of `file` that other files can look up here because they ask for one of `names`.
+    /// The profile then also covers what those imports lead to.
+    pub fn pass_on(&mut self, file: &FileFacts, names: &BTreeSet<String>) -> Vec<ImportBinding> {
+        names.iter().filter_map(|name| self.add_name(file, name)).collect()
+    }
+
+    /// Record that `name`, as written in `file`, can lead to another module.
+    fn add_name(&mut self, file: &FileFacts, name: &str) -> Option<ImportBinding> {
+        let head = head_of(name);
+        let tail = name[head.len()..].trim_start_matches(['.', ':']);
+        let Some(binding) = binding_of(file, head) else {
+            if let Some((module, item)) = name.rsplit_once("::") {
+                self.add_module(file, module);
+                self.names.insert(item.to_owned());
+            }
+            return None;
+        };
+        self.add_module(file, &binding.module);
+        for found in binding.exported.iter().map(String::as_str).chain([head_of(tail)]) {
+            if !found.is_empty() {
+                // `from app.routers import orders` may name a module or a variable.
+                self.modules.extend(module_words(found));
+                self.names.insert(found.to_owned());
+            }
+        }
+        Some(binding)
+    }
+
+    fn add_module(&mut self, file: &FileFacts, module: &str) {
+        self.modules.extend(module_words(module));
+        // `.` and `./index` name the directory of the importing file or one above it.
+        let directory = file.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        self.modules.extend(directory.split('/').map(str::to_owned));
+    }
+}
+
+fn module_words(module: &str) -> impl Iterator<Item = String> + '_ {
+    module.split(['.', '/', ':']).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The word that every module path to the file `path` contains: a file is a possible target of a
+/// [`RoutingProfile`] only when this word is one of its `modules`.
+#[must_use]
+pub fn module_word(path: &str) -> &str {
+    let last = module_segments(path).pop().unwrap_or("");
+    last.rsplit('.').next().unwrap_or(last)
+}
+
+/// Files that the mounts, prefix constants and client calls of `files` lead to.
+#[must_use]
+pub fn routing_targets(files: &[FileFacts]) -> BTreeSet<FileId> {
+    let mut graph = MountGraph::new(files);
+    let mounts = graph.stated_mounts();
+    graph.link(&mounts);
+    for (fi, file) in files.iter().enumerate() {
+        for receiver in file.client_calls.iter().filter_map(|c| c.receiver.as_deref()) {
+            graph.resolve(fi, receiver, false, &graph.clients, 0);
+        }
+    }
+    let reached = graph.reached.borrow();
+    reached.iter().map(|&i| files[i].file_id).collect()
+}
+
 /// Router variable that a contract was registered on, from the fact it came from.
 fn contract_owner(file: &FileFacts, c: &EmittedContract) -> (Option<String>, Option<String>) {
     if let Some(r) = file
@@ -642,30 +809,7 @@ impl CustomFrameworkPack for RouterMountPack {
     ) -> EscapeHatchOutput {
         let mut out = EscapeHatchOutput::default();
         let mut graph = MountGraph::new(files);
-        let mounts: Vec<Vec<RouterMount>> = files
-            .iter()
-            .enumerate()
-            .map(|(fi, f)| {
-                let mut list = if f.mounts.is_empty() && f.routes.is_empty() && f.client_calls.is_empty() {
-                    mounts_from_calls(f)
-                } else {
-                    f.mounts.clone()
-                };
-                list.retain_mut(|m| {
-                    let Some(symbol) = m.prefix_symbol.take() else {
-                        return true;
-                    };
-                    let path = match graph.constant(fi, &symbol, 0) {
-                        Some(path) => path,
-                        None if keeps_unresolved_prefix(&m.pack_id) => UNRESOLVED_PREFIX.to_owned(),
-                        None => return false,
-                    };
-                    m.prefix = join_prefix(&m.prefix, &path);
-                    true
-                });
-                list
-            })
-            .collect();
+        let mounts = graph.stated_mounts();
         if mounts.iter().all(Vec::is_empty) && files.iter().all(|f| f.client_calls.is_empty()) {
             return out;
         }

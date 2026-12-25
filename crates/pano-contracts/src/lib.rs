@@ -22,8 +22,8 @@ pub const FRAMEWORK_DSL_VERSION: u32 = pano_core::CURRENT_FRAMEWORK_DSL_VER;
 pub use escape::{
     CFnPtrPack, CicsPack, ContractKeyRewrite, CustomFrameworkPack, EscapeHatchOutput,
     LiquidPack, MigrationStep, MigrationStepKind,
-    NextProxyMatcherPack, RouterMountPack, SqlMigrationTimelinePack, TableMigrationTimeline,
-    default_escape_hatches,
+    NextProxyMatcherPack, RouterMountPack, RoutingProfile, SqlMigrationTimelinePack,
+    TableMigrationTimeline, default_escape_hatches, module_word, routing_targets,
 };
 pub use facts::{
     AttrFact, CallFact, EnvAccessRole, EnvKeyOnly, EnvSanitizeError, ExtractedRoute, FileFacts,

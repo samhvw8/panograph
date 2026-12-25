@@ -23,6 +23,7 @@ pub(crate) mod keys;
 pub(crate) mod link;
 pub mod object_literal_stores;
 pub mod parameter_flow;
+pub(crate) mod route_keys;
 pub(crate) mod scan;
 pub mod swift_objc_bridge;
 
