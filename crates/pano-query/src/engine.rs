@@ -3946,12 +3946,7 @@ impl QueryEngine {
                 continue;
             }
 
-            let base_label = format_contract_hop_label(group.contract_type, &group.key);
-            let label = if group.status == ContractStatus::Drift {
-                format!("{base_label} (drift)")
-            } else {
-                base_label
-            };
+            let label = contract_group_hop_label(group);
 
             'pair: for f_ep in from_eps.iter().take(3) {
                 let Some(src_rec) = self.resolve_contract_endpoint_node(f_ep) else {
@@ -4263,7 +4258,7 @@ impl QueryEngine {
                     {
                         continue;
                     }
-                    let label = format_contract_hop_label(group.contract_type, &group.key);
+                    let label = contract_group_hop_label(group);
                     let from_file = self
                         .files
                         .get(&src_rec.file_id)
@@ -8321,6 +8316,18 @@ fn parse_edge_annotation(
         channel,
         registered_at: effective_reg,
         metadata_json,
+    }
+}
+
+/// Hop label of a whole contract group, with `(drift)` when its two sides disagree.
+///
+/// A drifted pair has no CSR edge, so every flow that crosses one gets its label here.
+fn contract_group_hop_label(group: &ContractGroup) -> String {
+    let label = format_contract_hop_label(group.contract_type, &group.key);
+    if group.status == ContractStatus::Drift {
+        format!("{label} (drift)")
+    } else {
+        label
     }
 }
 
