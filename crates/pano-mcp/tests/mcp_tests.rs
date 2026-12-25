@@ -2070,3 +2070,149 @@ async fn qa_v15_mcp_json_max_chars_bounds_and_conftest_sync() {
     let t3 = tests_for("plain_helper");
     assert!(!t3.contains("test_x") && t3.contains("test_in_c"), "P0-1 OFF live MCP: {t3}");
 }
+
+#[tokio::test]
+async fn qa_v16_mcp_strict_max_chars_and_http_session_404() {
+    // 1. P2-3: Strict max_chars enforcement in JSON (512 and 22000) and tree/raw (1500).
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("hot.ts"), "export function hot(a: number) { return a; }\n").unwrap();
+    let mut callers = String::from("import { hot } from './hot';\n");
+    for i in 1..=150 {
+        callers.push_str(&format!("export function c{i}() {{ return hot({i}); }}\n"));
+    }
+    fs::write(root.join("u.ts"), callers).unwrap();
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+
+    let state = probe_state(&root);
+    let cases = [
+        ("auto", "hot <-1", Some(0usize)),
+        ("flow", "c1 ~> hot", None),
+        ("read", "u.ts", Some(150usize)),
+        ("map", "*", None),
+    ];
+    for (mode, query, lim) in cases {
+        for fmt in ["json", "tree", "raw"] {
+            for mc in [512usize, 1500usize, 22000usize] {
+                let mut args = json!({
+                    "query": query,
+                    "mode": mode,
+                    "format": fmt,
+                    "max_chars": mc,
+                });
+                if let Some(l) = lim {
+                    args["limit"] = json!(l);
+                }
+                let res = state.dispatch_tool("pano_query", args, "s-strict");
+                assert!(!res.is_error, "{mode}/{fmt}/{mc}: {}", res.content[0].text);
+                let raw = &res.content[0].text;
+                assert!(
+                    raw.len() <= mc,
+                    "P2-3 {mode}/{fmt} max_chars={mc} exceeded budget: got {} bytes",
+                    raw.len()
+                );
+                if fmt == "json" {
+                    let v: Value = serde_json::from_str(raw).unwrap_or_else(|e| {
+                        panic!("P2-3 {mode}/json/{mc} invalid JSON ({e}): {raw}")
+                    });
+                    assert_eq!(v["schema_version"], json!("pano.v1"), "{v}");
+                    if mode == "auto" && (mc == 512 || mc == 22000) {
+                        assert_eq!(v["truncated"], json!(true), "{v}");
+                        assert!(!v["warnings"].as_array().unwrap().is_empty(), "{v}");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. P2-9: Streamable HTTP /mcp returns 404 for unknown or terminated Mcp-Session-Id.
+    let http_state = Arc::new(McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.clone()),
+        max_repos: 8,
+        auto_sync: false,
+        effective_config: default_effective_config(),
+    }));
+    let handle = bind_http_server(
+        Arc::clone(&http_state),
+        HttpServerConfig {
+            listen_addr: "127.0.0.1:0".to_string(),
+            allow_remote: false,
+            token: None,
+            ..HttpServerConfig::default()
+        },
+    )
+    .await
+    .expect("bind loopback");
+    let addr = handle.local_addr();
+
+    let ping = br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let unknown_post = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Mcp-Session-Id", "mcp-does-not-exist"),
+        ],
+        ping,
+    )
+    .await;
+    assert_eq!(unknown_post.status, 404, "unknown session POST must 404");
+
+    let unknown_get = raw_http_request(
+        addr,
+        "GET",
+        "/mcp",
+        &[("Mcp-Session-Id", "mcp-does-not-exist")],
+        &[],
+    )
+    .await;
+    assert_eq!(unknown_get.status, 404, "unknown session GET must 404");
+
+    let unknown_del = raw_http_request(
+        addr,
+        "DELETE",
+        "/mcp",
+        &[("Mcp-Session-Id", "mcp-does-not-exist")],
+        &[],
+    )
+    .await;
+    assert_eq!(unknown_del.status, 404, "unknown session DELETE must 404");
+
+    // Create a valid session, delete it, then verify subsequent POST/GET/DELETE return 404.
+    let init = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[("Content-Type", "application/json")],
+        br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
+    )
+    .await;
+    assert_eq!(init.status, 200);
+    let sid = init.header("mcp-session-id").expect("sid").to_string();
+
+    let del = raw_http_request(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid)], &[]).await;
+    assert_eq!(del.status, 200);
+    assert_eq!(del.json()["closed"], json!(true));
+
+    let post_after = raw_http_request(
+        addr,
+        "POST",
+        "/mcp",
+        &[
+            ("Content-Type", "application/json"),
+            ("Mcp-Session-Id", &sid),
+        ],
+        ping,
+    )
+    .await;
+    assert_eq!(post_after.status, 404, "terminated session POST must 404");
+
+    let get_after = raw_http_request(addr, "GET", "/mcp", &[("Mcp-Session-Id", &sid)], &[]).await;
+    assert_eq!(get_after.status, 404, "terminated session GET must 404");
+
+    let del_after = raw_http_request(addr, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid)], &[]).await;
+    assert_eq!(del_after.status, 404, "terminated session DELETE must 404");
+
+    handle.shutdown().await;
+}

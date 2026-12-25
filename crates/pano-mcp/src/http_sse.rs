@@ -637,11 +637,37 @@ async fn handle_post_mcp(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    let session_id = incoming_sid.unwrap_or_else(|| {
-        let sid = state.next_session_id("mcp");
-        let _ = state.ensure_stream_session(&sid);
-        sid
-    });
+    let session_id = match incoming_sid {
+        Some(sid) => {
+            let exists = {
+                let sessions = state
+                    .stream_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                sessions.contains_key(&sid)
+            };
+            if !exists {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32001,
+                            "message": format!("Session '{sid}' not found or terminated")
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            sid
+        }
+        None => {
+            let sid = state.next_session_id("mcp");
+            let _ = state.ensure_stream_session(&sid);
+            sid
+        }
+    };
 
     let val: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
@@ -704,14 +730,40 @@ async fn handle_post_mcp(
 async fn handle_get_mcp(
     State(state): State<Arc<HttpAppState>>,
     headers: HeaderMap,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let session_id = headers
+) -> Response {
+    let incoming_sid = headers
         .get(HEADER_MCP_SESSION_ID)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| state.next_session_id("mcp"));
+        .map(str::to_string);
+    let session_id = match incoming_sid {
+        Some(sid) => {
+            let exists = {
+                let sessions = state
+                    .stream_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                sessions.contains_key(&sid)
+            };
+            if !exists {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {
+                            "code": -32001,
+                            "message": format!("Session '{sid}' not found or terminated")
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            sid
+        }
+        None => state.next_session_id("mcp"),
+    };
 
     let last_event_id = parse_last_event_id(&headers);
     let mut rx = state.ensure_stream_session(&session_id);
@@ -770,11 +822,13 @@ async fn handle_get_mcp(
         }
     });
 
-    Sse::new(UnboundedReceiverStream::new(out_rx)).keep_alive(
-        KeepAlive::new()
-            .interval(state.heartbeat_interval)
-            .text("ping"),
-    )
+    Sse::new(UnboundedReceiverStream::new(out_rx))
+        .keep_alive(
+            KeepAlive::new()
+                .interval(state.heartbeat_interval)
+                .text("ping"),
+        )
+        .into_response()
 }
 
 async fn handle_delete_mcp(
@@ -797,10 +851,16 @@ async fn handle_delete_mcp(
         false
     };
 
+    let status = if existed {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+
     (
-        StatusCode::OK,
+        status,
         Json(json!({
-            "closed": true,
+            "closed": existed,
             "existed": existed,
             "session_id": session_id
         })),

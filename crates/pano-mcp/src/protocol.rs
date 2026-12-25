@@ -909,7 +909,7 @@ impl McpServerState {
             .unwrap_or(DEFAULT_MAX_CHARS)
             .clamp(MIN_QUERY_CHARS, MAX_QUERY_CHARS);
 
-        match mode.as_str() {
+        let mut tool_res = match mode.as_str() {
             "auto" => {
                 let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
                 let find_opts = FindOptions {
@@ -949,8 +949,14 @@ impl McpServerState {
                 } else {
                     WireFormat::Tree
                 };
+                let warnings_bytes: usize = warnings.iter().map(|w| w.len() + 8).sum();
+                let pack_max_chars = if input.max_chars.is_some() {
+                    max_chars.saturating_sub(128 + warnings_bytes).max(256)
+                } else {
+                    max_chars
+                };
                 let base_opts = KnapsackOptions {
-                    max_chars,
+                    max_chars: pack_max_chars,
                     format: wire_format,
                     read_hint: ReadHint::Mcp,
                     ..KnapsackOptions::default()
@@ -1010,6 +1016,7 @@ impl McpServerState {
                     &to,
                     current_epoch,
                     &missing,
+                    max_chars,
                 ))
             }
             "read" => {
@@ -1058,12 +1065,24 @@ impl McpServerState {
                         let mut out = format!(
                             "READ: {file_path}:{start_line}-{end_line} (snapshot={current_epoch})\n"
                         );
-                        for (line_no, line) in &lines {
+                        for (idx, (line_no, line)) in lines.iter().enumerate() {
                             let entry = format!("{line_no}\t{line}\n");
-                            if out.len() + entry.len() > max_chars {
-                                out.push_str(&format!(
-                                    "... [truncated at L{line_no} — pano_query mode=read offset={line_no}]\n"
-                                ));
+                            let footer = format!(
+                                "... [truncated at L{line_no} — pano_query mode=read offset={line_no}]\n"
+                            );
+                            let needs_footer_room = idx + 1 < lines.len();
+                            if out.len() + entry.len() > max_chars
+                                || (needs_footer_room
+                                    && out.len() + entry.len() + footer.len() > max_chars)
+                            {
+                                if out.len() + footer.len() <= max_chars {
+                                    out.push_str(&footer);
+                                } else {
+                                    let short_footer = format!("... [truncated at L{line_no}]\n");
+                                    if out.len() + short_footer.len() <= max_chars {
+                                        out.push_str(&short_footer);
+                                    }
+                                }
                                 break;
                             }
                             out.push_str(&entry);
@@ -1090,7 +1109,15 @@ impl McpServerState {
             other => ToolCallResult::recoverable(format!(
                 "Unknown pano_query mode '{other}'. Valid modes: auto, flow, read, map."
             )),
+        };
+        if let Some(budget) = input.max_chars {
+            for c in &mut tool_res.content {
+                if c.text.len() > budget {
+                    c.text = cap_text_to_max_chars(&c.text, budget);
+                }
+            }
         }
+        tool_res
     }
 
     fn exec_pano_query_envelope(
@@ -1162,7 +1189,7 @@ impl McpServerState {
                     ..FindOptions::default()
                 };
                 let mut res: FindResult = engine.find(&effective_query, &opts)?;
-                if let Some(budget) = input.max_chars {
+                let trim_warn = input.max_chars.and_then(|budget| {
                     trim_find_result_to_json_budget(
                         &mut res,
                         budget,
@@ -1171,12 +1198,16 @@ impl McpServerState {
                         epoch,
                         &freshness,
                         &warnings,
-                    );
-                }
+                    )
+                });
                 let is_truncated = res.omitted_matches > 0
                     || res.omitted_neighbors > 0
-                    || res.omitted_flows > 0;
-                let extra_warnings = res.warnings.clone();
+                    || res.omitted_flows > 0
+                    || trim_warn.is_some();
+                let mut extra_warnings = res.warnings.clone();
+                if let Some(w) = trim_warn {
+                    extra_warnings.push(w);
+                }
                 (
                     "query",
                     serde_json::to_value(res)?,
@@ -1197,6 +1228,9 @@ impl McpServerState {
         .with_truncated(is_truncated);
         for w in warnings.into_iter().chain(extra_warnings) {
             env = env.with_warning(w);
+        }
+        if let Some(budget) = input.max_chars {
+            enforce_envelope_json_budget(&mut env, budget);
         }
         Ok(env)
     }
@@ -2198,31 +2232,33 @@ fn measure_find_envelope_len(
     base_warnings: &[String],
     extra_warning: Option<&str>,
 ) -> usize {
-    let Ok(data) = serde_json::to_value(res) else {
-        return usize::MAX;
-    };
-    let is_truncated = res.omitted_matches > 0
-        || res.omitted_neighbors > 0
-        || res.omitted_flows > 0
-        || extra_warning.is_some();
-    let mut env = PanoEnvelope::new(
-        "query",
-        Some(query.to_owned()),
-        repo_root.to_owned(),
-        epoch,
-        freshness.clone(),
-        data,
-    )
-    .with_truncated(is_truncated);
-    for w in base_warnings.iter().chain(res.warnings.iter()) {
-        env = env.with_warning(w.clone());
+    match serde_json::to_value(res) {
+        Ok(data) => {
+            let is_truncated = res.omitted_matches > 0
+                || res.omitted_neighbors > 0
+                || res.omitted_flows > 0
+                || extra_warning.is_some();
+            let mut env = PanoEnvelope::new(
+                "query",
+                Some(query.to_owned()),
+                repo_root.to_owned(),
+                epoch,
+                freshness.clone(),
+                data,
+            )
+            .with_truncated(is_truncated);
+            for w in base_warnings.iter().chain(res.warnings.iter()) {
+                env = env.with_warning(w.clone());
+            }
+            if let Some(w) = extra_warning {
+                env = env.with_warning(w.to_owned());
+            }
+            serde_json::to_string(&env)
+                .map(|s| s.len())
+                .unwrap_or(usize::MAX)
+        }
+        Err(_) => usize::MAX,
     }
-    if let Some(w) = extra_warning {
-        env = env.with_warning(w.to_owned());
-    }
-    serde_json::to_string(&env)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX)
 }
 
 fn trim_find_result_to_json_budget(
@@ -2233,21 +2269,22 @@ fn trim_find_result_to_json_budget(
     epoch: u64,
     freshness: &Freshness,
     base_warnings: &[String],
-) {
+) -> Option<String> {
     if measure_find_envelope_len(res, query, repo_root, epoch, freshness, base_warnings, None)
         <= budget
     {
-        return;
+        return None;
     }
 
     let orig_neighbors = res.neighbors.clone();
     let orig_matches = res.matches.clone();
     let base_omitted_neighbors = res.omitted_neighbors;
     let base_omitted_matches = res.omitted_matches;
+    let mut trimmed_any = false;
 
     let trim_warning = |om_m: usize, om_n: usize| -> String {
         format!(
-            "JSON output trimmed to max_chars={budget} (omitted {om_m} match(es), {om_n} neighbor(s); raise max_chars up to {MAX_QUERY_CHARS} or omit max_chars for full JSON)."
+            "JSON trimmed to max_chars={budget} (omitted {om_m} match(es), {om_n} neighbor(s))."
         )
     };
 
@@ -2283,11 +2320,50 @@ fn trim_find_result_to_json_budget(
         res.neighbors.clear();
         res.neighbors.extend_from_slice(&orig_neighbors[..best]);
         res.omitted_neighbors = base_omitted_neighbors + (orig_neighbors.len() - best);
+        if best < orig_neighbors.len() {
+            trimmed_any = true;
+        }
     }
 
-    // 2. If still over budget with 0 neighbors, trim matches down to at least 1 match.
+    // 2. If still over budget, trim auxiliary sections before dropping matches.
+    let w_aux = trim_warning(res.omitted_matches, res.omitted_neighbors);
+    if measure_find_envelope_len(
+        res,
+        query,
+        repo_root,
+        epoch,
+        freshness,
+        base_warnings,
+        Some(&w_aux),
+    ) > budget
+    {
+        if !res.flows.is_empty() {
+            res.omitted_flows = res.omitted_flows.saturating_add(res.flows.len());
+            res.flows.clear();
+            trimmed_any = true;
+        }
+        if !res.contracts.is_empty() {
+            res.contracts.clear();
+            trimmed_any = true;
+        }
+        if !res.affected_tests.is_empty() {
+            res.affected_tests.clear();
+            trimmed_any = true;
+        }
+        if !res.literal_hits.is_empty() {
+            res.literal_hits.clear();
+            trimmed_any = true;
+        }
+        if !res.dynamic_boundaries.is_empty() {
+            res.dynamic_boundaries.clear();
+            trimmed_any = true;
+        }
+    }
+
+    // 3. If still over budget with 0 neighbors, trim matches (down to 1, then compact fields,
+    //    then 0 if the budget is too small to hold even a single match + envelope).
     let w_after_n = trim_warning(res.omitted_matches, res.omitted_neighbors);
-    if orig_matches.len() > 1
+    if !orig_matches.is_empty()
         && measure_find_envelope_len(
             res,
             query,
@@ -2328,11 +2404,180 @@ fn trim_find_result_to_json_budget(
         res.matches.clear();
         res.matches.extend_from_slice(&orig_matches[..best]);
         res.omitted_matches = base_omitted_matches + (orig_matches.len() - best);
+        if best < orig_matches.len() {
+            trimmed_any = true;
+        }
+
+        // If 1 match still exceeds a tight budget (e.g. max_chars=512), strip verbose
+        // optional metadata on that match first, and drop it if even that exceeds budget.
+        let w_one = trim_warning(res.omitted_matches, res.omitted_neighbors);
+        if measure_find_envelope_len(
+            res,
+            query,
+            repo_root,
+            epoch,
+            freshness,
+            base_warnings,
+            Some(&w_one),
+        ) > budget
+        {
+            for m in &mut res.matches {
+                m.detail.docstring = None;
+                m.detail.decorators = None;
+                m.detail.signature = None;
+                m.match_reasons.clear();
+            }
+            trimmed_any = true;
+            if measure_find_envelope_len(
+                res,
+                query,
+                repo_root,
+                epoch,
+                freshness,
+                base_warnings,
+                Some(&w_one),
+            ) > budget
+            {
+                res.matches.clear();
+                res.omitted_matches = base_omitted_matches + orig_matches.len();
+            }
+        }
     }
 
-    if res.neighbors.len() < orig_neighbors.len() || res.matches.len() < orig_matches.len() {
-        res.warnings
-            .push(trim_warning(res.omitted_matches, res.omitted_neighbors));
+    if trimmed_any {
+        Some(trim_warning(res.omitted_matches, res.omitted_neighbors))
+    } else {
+        None
+    }
+}
+
+fn cap_text_to_max_chars(text: &str, budget: usize) -> String {
+    if text.len() <= budget {
+        return text.to_owned();
+    }
+    let mut cut = budget.min(text.len());
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(nl) = text[..cut].rfind('\n')
+        && nl > 0
+    {
+        return text[..=nl].to_owned();
+    }
+    text[..cut].to_owned()
+}
+
+fn trim_json_array_key(env: &mut PanoEnvelope<Value>, key: &str, budget: usize) -> bool {
+    let Some(orig) = env
+        .data
+        .as_object()
+        .and_then(|o| o.get(key))
+        .and_then(Value::as_array)
+        .cloned()
+    else {
+        return false;
+    };
+    if orig.is_empty() {
+        return false;
+    }
+    let mut lo = 0usize;
+    let mut hi = orig.len();
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(obj) = env.data.as_object_mut() {
+            obj.insert(key.to_owned(), Value::Array(orig[..mid].to_vec()));
+        }
+        let len = serde_json::to_string(env).map(|s| s.len()).unwrap_or(usize::MAX);
+        if len <= budget {
+            best = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if let Some(obj) = env.data.as_object_mut() {
+        obj.insert(key.to_owned(), Value::Array(orig[..best].to_vec()));
+    }
+    best < orig.len()
+}
+
+fn enforce_envelope_json_budget(env: &mut PanoEnvelope<Value>, budget: usize) {
+    let cur_len = |e: &PanoEnvelope<Value>| {
+        serde_json::to_string(e)
+            .map(|s| s.len())
+            .unwrap_or(usize::MAX)
+    };
+    if cur_len(env) <= budget {
+        return;
+    }
+
+    env.truncated = true;
+    if env.warnings.is_empty() {
+        env.warnings
+            .push(format!("JSON trimmed to max_chars={budget}."));
+    }
+
+    // 1. Trim mode-specific arrays inside `data` (flow / map / read).
+    for key in ["dynamic_boundaries", "paths", "cycles", "files", "packages", "lines"] {
+        if cur_len(env) <= budget {
+            return;
+        }
+        let _ = trim_json_array_key(env, key, budget);
+    }
+    if cur_len(env) <= budget {
+        return;
+    }
+
+    // 2. Micro-budget fallback (e.g. max_chars=512 where full empty arrays + long repo_root
+    //    exceed budget): compact empty/secondary fields in `data` and shorten the trim warning.
+    env.warnings = vec![format!("Trimmed to max_chars={budget}.")];
+    if let Some(obj) = env.data.as_object_mut() {
+        obj.retain(|k, v| {
+            matches!(
+                k.as_str(),
+                "matches"
+                    | "omitted_matches"
+                    | "omitted_neighbors"
+                    | "paths"
+                    | "packages"
+                    | "files"
+                    | "lines"
+            ) && !(v.as_array().is_some_and(Vec::is_empty)
+                && !matches!(k.as_str(), "matches" | "paths" | "lines"))
+        });
+    }
+    if cur_len(env) <= budget {
+        return;
+    }
+
+    // 3. Final safety net for pathologically long `selector` or `repo_root` under tiny budgets.
+    env.data = json!({});
+    if cur_len(env) <= budget {
+        return;
+    }
+    if let Some(sel) = env.selector.as_mut()
+        && sel.len() > 24
+    {
+        let mut cut = 21.min(sel.len());
+        while cut > 0 && !sel.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        sel.truncate(cut);
+        sel.push_str("...");
+    }
+    if cur_len(env) <= budget {
+        return;
+    }
+    if env.repo_root.len() > 40 {
+        let tail_start = env.repo_root.len().saturating_sub(36);
+        let mut start = tail_start;
+        while start < env.repo_root.len() && !env.repo_root.is_char_boundary(start) {
+            start += 1;
+        }
+        env.repo_root = format!("...{}", &env.repo_root[start..]);
     }
 }
 
@@ -2431,16 +2676,27 @@ fn format_flow_text(
     to: &str,
     epoch: u64,
     missing: &[String],
+    max_chars: usize,
 ) -> String {
     let mut out = format!(
         "FLOW ({from} ~> {to}, snapshot={epoch}): {} path(s)\n",
         res.paths.len()
     );
-    if !missing.is_empty() {
-        out.push_str(&format!("MISSING: {}\n", missing.join(", ")));
+    let mut push_line = |line: &str| -> bool {
+        if out.len() + line.len() > max_chars {
+            if out.len() + 16 <= max_chars {
+                out.push_str("... [truncated]\n");
+            }
+            return false;
+        }
+        out.push_str(line);
+        true
+    };
+    if !missing.is_empty() && !push_line(&format!("MISSING: {}\n", missing.join(", "))) {
+        return out;
     }
     if res.paths.is_empty() {
-        out.push_str(&format!(
+        let _ = push_line(&format!(
             "{NO_PATH_PREFIX} from `{from}` to `{to}` within {} hop(s)\n",
             FlowOptions::default().max_hops
         ));
@@ -2458,7 +2714,9 @@ fn format_flow_text(
         } else {
             format!(" {}", tags.join(" "))
         };
-        out.push_str(&format!("Path #{}{tag_str}:\n", idx + 1));
+        if !push_line(&format!("Path #{}{tag_str}:\n", idx + 1)) {
+            return out;
+        }
         for hop in &p.hops {
             let via = hop
                 .via
@@ -2470,7 +2728,7 @@ fn format_flow_text(
                 .as_deref()
                 .map(|g| format!(" when={g}"))
                 .unwrap_or_default();
-            out.push_str(&format!(
+            if !push_line(&format!(
                 "  {} ({}:{}) --[{}]--> {} ({}:{}){via}{guard}\n",
                 hop.from_name,
                 hop.from_file,
@@ -2479,16 +2737,22 @@ fn format_flow_text(
                 hop.to_name,
                 hop.to_file,
                 hop.to_line
-            ));
+            )) {
+                return out;
+            }
         }
     }
     if !res.dynamic_boundaries.is_empty() {
-        out.push_str("BOUNDARIES (where the graph stops):\n");
+        if !push_line("BOUNDARIES (where the graph stops):\n") {
+            return out;
+        }
         for b in &res.dynamic_boundaries {
-            out.push_str(&format!(
+            if !push_line(&format!(
                 "  - {}:{} {} ({})\n",
                 b.file_path, b.line, b.at_symbol, b.reason
-            ));
+            )) {
+                return out;
+            }
         }
     }
     out
