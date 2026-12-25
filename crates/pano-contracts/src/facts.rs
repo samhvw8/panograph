@@ -435,10 +435,26 @@ pub struct FileFacts {
     /// Edges the syntax implies but no call expression states (JSX render, template handlers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub call_hints: Vec<SynthesizedCallHint>,
+    /// Uses of module-level variables that no local declaration hides (Python, TS/JS, Go).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_reads: Vec<ValueRead>,
     /// Top-level constants that hold one URL path (`API_PREFIX = "/api"`), so that a router mount
     /// in another file can name its prefix. No other string is kept here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub string_constants: BTreeMap<String, String>,
+}
+
+/// One use of a variable that the function around it does not declare.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValueRead {
+    /// Extraction key of the function, or of the file for module-level code.
+    pub from_key: String,
+    pub name: String,
+    /// Imported module in front of the name (`cfg` in `cfg.LIMIT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver: Option<String>,
+    pub line: u32,
+    pub col: u16,
 }
 
 /// One imported binding with its alias resolved.
@@ -550,6 +566,7 @@ impl Default for FileFacts {
             mounts: Vec::new(),
             topic_events: Vec::new(),
             call_hints: Vec::new(),
+            value_reads: Vec::new(),
             string_constants: BTreeMap::new(),
         }
     }

@@ -100,6 +100,7 @@ mod tree;
 mod ts_query;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod tsjs;
+mod value_reads;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 mod vbnet;
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
@@ -982,9 +983,12 @@ fn decode_emit_out(
     warnings.append(&mut found.warnings);
     let mut file_facts =
         facts_extract::extract_code_facts(rel_path, language, content, &nodes, &refs);
+    let reads = std::mem::take(&mut found.value_reads);
     found.append_to(&mut file_facts);
     routes::append_file_route_facts(rel_path, language, content, &mut file_facts);
     append_synthesized_refs(&file_facts, &nodes, &mut refs);
+    file_facts.value_reads = value_reads::attribute(reads, &nodes);
+    drop_repeated_value_refs(&file_facts, &mut refs);
     routes::append_framework_routes(
         rel_path,
         language,
@@ -1044,6 +1048,26 @@ fn append_synthesized_refs(facts: &FileFacts, nodes: &[ExtractedNode], refs: &mu
             flags: EdgeFlags::SYNTHESIZED,
         });
     }
+}
+
+/// A walker reports a constant that a function reads without its line. The value reads of the file
+/// hold the same fact with the line.
+fn drop_repeated_value_refs(facts: &FileFacts, refs: &mut Vec<ExtractedRef>) {
+    if facts.value_reads.is_empty() {
+        return;
+    }
+    let known: HashSet<(&str, &str)> = facts
+        .value_reads
+        .iter()
+        .filter(|r| r.receiver.is_none())
+        .map(|r| (r.from_key.as_str(), r.name.as_str()))
+        .collect();
+    refs.retain(|r| {
+        r.line != 0
+            || r.receiver.is_some()
+            || r.edge_kind != EdgeKind::References
+            || !known.contains(&(r.from_key.as_str(), r.target_name.as_str()))
+    });
 }
 
 fn map_edge_kind(raw: u8) -> (EdgeKind, EdgeFlags) {

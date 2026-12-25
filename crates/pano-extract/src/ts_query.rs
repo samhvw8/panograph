@@ -275,6 +275,7 @@ pub(crate) struct Collected {
     call_hints: Vec<SynthesizedCallHint>,
     /// Top-level names of the file. `None` marks a name with no single string value.
     constants: BTreeMap<String, Option<String>>,
+    pub(crate) value_reads: Vec<crate::value_reads::Read>,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -390,6 +391,14 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
         };
         run_rules(&set, &doc, &active.rel_path, language, &mut active.out);
         doc.path_constants(language, &mut active.out.constants);
+        let source = crate::value_reads::Source {
+            root: doc.root,
+            text: &|n| doc.text(n),
+            line: &|n| doc.line_of(n),
+            // A tree of UTF-16 text counts two bytes per unit; node spans count units.
+            col: &|n| n.start_position().column / if doc.map.is_some() { 2 } else { 1 },
+        };
+        crate::value_reads::collect(&source, language, &mut active.out.value_reads);
     });
 }
 
@@ -1132,6 +1141,10 @@ impl<'t> Doc<'t> {
                 // Another file may define the constant; `RouterMountPack` sees all files.
                 None => match self.constant_name(node) {
                     Some(name) => (String::new(), Some(name)),
+                    None if self.text(node).trim() == "None" => (String::new(), None),
+                    None if pano_contracts::escape::keeps_unresolved_prefix(&rule.pack_id) => {
+                        (pano_contracts::escape::UNRESOLVED_PREFIX.to_owned(), None)
+                    }
                     None => return,
                 },
             },

@@ -29,6 +29,7 @@ pub use facts::{
     AttrFact, CallFact, EnvAccessRole, EnvKeyOnly, EnvSanitizeError, ExtractedRoute, FileFacts,
     HttpClientCall, ImportBinding, ImportFact, JsxOrTemplateTagFact, LiteralFact, LiteralKind,
     RouterMount, SchemaFact, SchemaFactKind, SynthesizedCallHint, TopicEvent,
+    ValueRead,
 };
 pub use matcher::{
     ContractEngine, ContractLink, ContractLinkKind, DriftKind, DriftWarning, EmittedContract,
