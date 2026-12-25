@@ -105,6 +105,31 @@ impl WorkspaceTsAliases {
         Self { maps }
     }
 
+    /// Deterministic blake3 hex digest of the resolved alias rules (including transitive `extends`).
+    pub(crate) fn fingerprint(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"ts-aliases-v1");
+        for m in &self.maps {
+            hasher.update(b"\x1e");
+            hasher.update(m.root_rel.as_bytes());
+            hasher.update(b"\x1f");
+            hasher.update(m.base_url_rel.as_bytes());
+            hasher.update(&[u8::from(m.declares_base_url)]);
+            for p in &m.patterns {
+                hasher.update(b"\x1d");
+                hasher.update(p.prefix.as_bytes());
+                hasher.update(b"\x1f");
+                hasher.update(p.suffix.as_bytes());
+                hasher.update(&[u8::from(p.has_wildcard)]);
+                for rep in &p.replacements {
+                    hasher.update(b"\x1c");
+                    hasher.update(rep.as_bytes());
+                }
+            }
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
     /// Expand an import specifier into repo-relative POSIX candidate paths using:
     /// 1. Matching `tsconfig.json` / `jsconfig.json` `compilerOptions.paths` & `baseUrl`.
     /// 2. Built-in SvelteKit (`$lib/*`, `$app/*`) and Vite/TS (`@/*`, `~/*`) conventions.

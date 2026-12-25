@@ -47,6 +47,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::aliases::WorkspaceTsAliases;
 use crate::package_links::PackageLinks;
 use crate::impact::{WorkspaceFiles, affected_files};
 use crate::incremental::{
@@ -83,6 +84,9 @@ const META_INTERFACE_HASHES: &str = "interface_hashes";
 const META_DELTA_TOUCHED_FILES: &str = "delta_touched_files";
 /// What each package could link when the edges were resolved ([`PackageLinks::fingerprint`]).
 const META_PACKAGE_LINKS: &str = "package_links";
+/// Combined fingerprint of packages, links, `tsconfig`/`jsconfig` aliases, and manifest-declared
+/// framework packs (`package.json`, `Cargo.toml`, `pyproject.toml`, `.panograph/frameworks/*.toml`).
+const META_WORKSPACE_CONFIG: &str = "workspace_config_fingerprint";
 /// Framework packs that the workspace activates. Written together with the rows of
 /// [`route_keys`]; an index without it is from a version that did not track them.
 const META_ACTIVE_PACKS: &str = "active_packs";
@@ -504,10 +508,13 @@ pub fn index_project(
         db.set_metadata("base_commit_oid", &commit_oid_str)?;
         db.set_metadata(META_INTERFACE_HASHES, &serde_json::to_string(&iface_map)?)?;
         db.set_metadata(META_DELTA_TOUCHED_FILES, "[]")?;
+        let (_ws_pkgs, ws_cfg_fp) =
+            compute_workspace_config_fingerprint(&canonical_root, &walk.files, &opts.extra_deps)?;
         db.set_metadata(
             META_PACKAGE_LINKS,
             &PackageLinks::load(&canonical_root, &packages).fingerprint(),
         )?;
+        db.set_metadata(META_WORKSPACE_CONFIG, &ws_cfg_fp)?;
         keys::persist(
             &db,
             resolved_inputs.iter().map(|f| (f.file_id, f.source.synth.as_slice())),
@@ -793,6 +800,17 @@ pub fn sync_project(
         }
     }
 
+    // Config/manifest/alias/pack edits (`tsconfig.json`, `jsconfig.json`, `package.json`,
+    // `Cargo.toml`, `pyproject.toml`, `.panograph/frameworks/*.toml`) can change module aliases,
+    // package labels, or active framework packs even when zero indexed source files changed.
+    let (packages, ws_cfg_fp) =
+        compute_workspace_config_fingerprint(&canonical_root, &walk.files, &opts.extra_deps)?;
+    if db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(ws_cfg_fp.as_str()) {
+        drop(db);
+        drop(lock);
+        return full_index();
+    }
+
     // Fast `<1 ms` no-op path!
     if deleted_files.is_empty()
         && pending_added.is_empty()
@@ -818,19 +836,6 @@ pub fn sync_project(
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         });
     }
-
-    // Reuse persisted packages from `panograph.db` on modified-only syncs (avoids a full
-    // filesystem package scan); re-discover only when files are added/deleted or DB is empty.
-    let packages = if pending_added.is_empty() && deleted_files.is_empty() && !opts.force_compact {
-        let cached = load_packages_from_db(&db)?;
-        if cached.is_empty() {
-            normalize_packages(&canonical_root, discover_packages(&canonical_root)?)
-        } else {
-            cached
-        }
-    } else {
-        normalize_packages(&canonical_root, discover_packages(&canonical_root)?)
-    };
 
     // A manifest edit can allow or forbid edges between any two files of the packages.
     let links_fp = PackageLinks::load(&canonical_root, &packages).fingerprint();
@@ -1649,15 +1654,8 @@ pub fn sync_worktree_overlay(
         }
     }
 
-    // Reuse main's persisted packages from `main_db` (zero extra disk walk!) unless DB is empty.
-    let packages = {
-        let cached = load_packages_from_db(&main_db)?;
-        if cached.is_empty() {
-            normalize_packages(&canonical_wt, discover_packages(&canonical_wt)?)
-        } else {
-            cached
-        }
-    };
+    let (packages, wt_ws_cfg_fp) =
+        compute_workspace_config_fingerprint(&canonical_wt, &walk.files, &[])?;
 
     // Stat every supported file once. The files that match main's record need no more work, and
     // the others decide, without a read, whether anything changed since the last overlay.
@@ -1688,20 +1686,14 @@ pub fn sync_worktree_overlay(
     let state_hash = {
         let mut deleted: Vec<u32> = wt_deleted_fids.iter().map(|f| f.raw()).collect();
         deleted.sort_unstable();
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"wt-overlay-v3");
-        hasher.update(&serde_json::to_vec(&(
-            main_manifest.epoch,
-            main_manifest.nonce,
-            main_manifest.delta_seq,
-            &VersionEnvelope::current(),
+        compute_worktree_state_hash(
+            &main_manifest,
             &wt_discovery.head_oid,
-            hex_encode(&ignore_stack.fingerprint_loaded_sources()),
-            framework_pack_stats(&canonical_wt),
-            manifest_stats(&canonical_wt, &packages),
-        ))?);
-        hasher.update(&serde_json::to_vec(&(&deleted, &wt_stats))?);
-        hasher.finalize().to_hex().to_string()
+            &hex_encode(&ignore_stack.fingerprint_loaded_sources()),
+            &wt_ws_cfg_fp,
+            &deleted,
+            &wt_stats,
+        )?
     };
     if overlay_path.exists()
         && meta_path.exists()
@@ -1800,9 +1792,27 @@ pub fn sync_worktree_overlay(
 
     let changed_files = wt_extracted.len();
 
-    // A prefix, constant or base URL that changed here also moves the routes and calls of files
-    // that are the same as in main. The overlay then holds its own version of those files.
     let main_packs = load_active_packs(&main_db)?;
+    let config_changed =
+        main_db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(wt_ws_cfg_fp.as_str());
+    let deleted_vec: Vec<FileId> = wt_deleted_fids.iter().copied().collect();
+    let changed_facts_check: Vec<FileFacts> = wt_extracted
+        .iter()
+        .map(|(f, _, ext, _)| facts_with_id(ext, *f))
+        .collect();
+    let packs_changed = match &main_packs {
+        Some(active) => framework_packs_changed(
+            &main_db,
+            &canonical_wt,
+            &packages,
+            &changed_facts_check,
+            &deleted_vec,
+            &[],
+            active,
+        )?,
+        None => true,
+    };
+
     let changed_paths: Vec<(FileId, PackageId, String, u8)> = wt_extracted
         .iter()
         .map(|(fid, pkg, ext, _)| (*fid, *pkg, ext.rel_path.clone(), language_to_u8(&ext.language)))
@@ -1814,39 +1824,52 @@ pub fn sync_worktree_overlay(
         .chain(changed_paths.iter().map(|(f, pkg, path, lang)| (*f, (path.as_str(), *pkg, *lang))))
         .collect();
     let mut reader = FileReader::new(&canonical_wt, &queries, &live_files);
-    let route_plan = match &main_packs {
-        Some(active_packs) => {
-            let deleted: Vec<FileId> = wt_deleted_fids.iter().copied().collect();
-            let re_resolve: BTreeSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
-            let added = changed_paths.iter().map(|(_, _, path, _)| path.as_str());
-            plan_routes(
-                &main_db,
-                route_keys::Change {
-                    files: &live_files,
-                    changed: wt_extracted.iter().map(|(f, _, ext, _)| facts_with_id(ext, *f)).collect(),
-                    deleted: &deleted,
-                    moved_paths: added
-                        .filter(|path| !main_files.contains_key(*path))
-                        .chain(
-                            main_files
-                                .iter()
-                                .filter(|(_, info)| wt_deleted_fids.contains(&info.file_id))
-                                .map(|(path, _)| path.as_str()),
-                        )
-                        .collect(),
-                    re_resolve: &re_resolve,
-                },
-                &mut reader,
-                &packages,
-                &[],
-                active_packs,
-            )?
-        }
-        None => RoutePlan::default(),
-    };
-    // Expand unchanged worktree files whose edges can change because of added, modified, or
-    // deleted files relative to `main` (same `impact::affected_files` rules as normal `sync`).
+
+    let (route_plan, effective_packs): (RoutePlan, Vec<String>) = if config_changed || packs_changed
     {
+        // Workspace config (`tsconfig`/`jsconfig`, `package.json`, `Cargo.toml`, `pyproject.toml`)
+        // or active framework packs (`import 'next/server'`, etc.) changed in this worktree:
+        // re-extract and re-resolve all live worktree files into `overlay.cg` so aliases, package
+        // labels, and framework contracts match a fresh `pano index` while `main` stays read-only.
+        let already_in_wt: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
+        let remaining_fids: Vec<FileId> = live_files
+            .keys()
+            .copied()
+            .filter(|f| !already_in_wt.contains(f))
+            .collect();
+        reader.read(&remaining_fids);
+        for fid in remaining_fids {
+            if let Some((source, extracted)) = reader.read.remove(&fid) {
+                let pkg_id = assign_package_id(&packages, &extracted.rel_path);
+                if main_files.contains_key(&extracted.rel_path) {
+                    wt_modified_fids.insert(fid);
+                }
+                wt_extracted.push((fid, pkg_id, extracted, source));
+            }
+        }
+        for (_, pkg_id, ext, _) in &mut wt_extracted {
+            *pkg_id = assign_package_id(&packages, &ext.rel_path);
+        }
+        let mut reg = PackRegistry::with_builtins()?;
+        reg.load_from_repo(&canonical_wt)?;
+        let mut deps = discover_dependencies(&canonical_wt, &packages, &[], &[]);
+        for (_, _, ext, _) in &wt_extracted {
+            add_imported_dependencies(
+                &mut deps,
+                ext.file_facts.imports.iter().map(|i| i.module_path.as_str()),
+            );
+        }
+        let wt_active: Vec<String> = reg
+            .active_packs(&deps)
+            .into_iter()
+            .map(|p| p.id.clone())
+            .collect();
+        (RoutePlan::default(), wt_active)
+    } else {
+        // 1. Expand unchanged worktree files whose edges can change because of added, modified, or
+        //    deleted files relative to `main` FIRST (matching `sync_project`), so `plan_routes`
+        //    below sees every re-resolved file (e.g. a route caller behind a cross-file wrapper)
+        //    and loads its wrapper/mount provider files into `route_plan.context`!
         let wt_workspace = WorkspaceFiles {
             repo_root: &canonical_wt,
             packages: &packages,
@@ -1861,7 +1884,6 @@ pub fn sync_worktree_overlay(
                 wt_added_refs.push((*fid, ext));
             }
         }
-        let deleted_vec: Vec<FileId> = wt_deleted_fids.iter().copied().collect();
         let affected = affected_files(
             &main_db,
             &wt_workspace,
@@ -1870,17 +1892,14 @@ pub fn sync_worktree_overlay(
             &deleted_vec,
         )?;
         let already_in_wt: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
-        let mut extra_dirty: Vec<FileId> = route_plan
-            .dirty
-            .iter()
-            .copied()
-            .chain(affected)
+        let mut extra_affected: Vec<FileId> = affected
+            .into_iter()
             .filter(|f| live_files.contains_key(f) && !already_in_wt.contains(f))
             .collect();
-        extra_dirty.sort_unstable();
-        extra_dirty.dedup();
-        reader.read(&extra_dirty);
-        for file in extra_dirty {
+        extra_affected.sort_unstable();
+        extra_affected.dedup();
+        reader.read(&extra_affected);
+        for file in extra_affected {
             if let (Some((source, extracted)), Some(&(_, pkg_id, _))) =
                 (reader.read.remove(&file), live_files.get(&file))
             {
@@ -1888,7 +1907,63 @@ pub fn sync_worktree_overlay(
                 wt_extracted.push((file, pkg_id, extracted, source));
             }
         }
-    }
+
+        // 2. Plan cross-file route/wrapper context on the expanded `re_resolve` set. If
+        //    `plan_routes` marks additional consumer files dirty, include them and refresh
+        //    `route_plan.context` once so every re-resolved consumer has its wrapper files.
+        let active_packs = main_packs.clone().unwrap_or_default();
+        let run_plan = |extracted: &[(FileId, PackageId, ExtractedFile, Vec<u8>)],
+                        reader: &mut FileReader<'_>|
+         -> Result<RoutePlan> {
+            let re_resolve: BTreeSet<FileId> = extracted.iter().map(|f| f.0).collect();
+            let added = changed_paths.iter().map(|(_, _, path, _)| path.as_str());
+            plan_routes(
+                &main_db,
+                route_keys::Change {
+                    files: &live_files,
+                    changed: extracted.iter().map(|(f, _, ext, _)| facts_with_id(ext, *f)).collect(),
+                    deleted: &deleted_vec,
+                    moved_paths: added
+                        .filter(|path| !main_files.contains_key(*path))
+                        .chain(
+                            main_files
+                                .iter()
+                                .filter(|(_, info)| wt_deleted_fids.contains(&info.file_id))
+                                .map(|(path, _)| path.as_str()),
+                        )
+                        .collect(),
+                    re_resolve: &re_resolve,
+                },
+                reader,
+                &packages,
+                &[],
+                &active_packs,
+            )
+        };
+        let mut plan = run_plan(&wt_extracted, &mut reader)?;
+        let already_in_wt: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
+        let mut extra_route_dirty: Vec<FileId> = plan
+            .dirty
+            .iter()
+            .copied()
+            .filter(|f| live_files.contains_key(f) && !already_in_wt.contains(f))
+            .collect();
+        extra_route_dirty.sort_unstable();
+        extra_route_dirty.dedup();
+        if !extra_route_dirty.is_empty() {
+            reader.read(&extra_route_dirty);
+            for file in extra_route_dirty {
+                if let (Some((source, extracted)), Some(&(_, pkg_id, _))) =
+                    (reader.read.remove(&file), live_files.get(&file))
+                {
+                    wt_modified_fids.insert(file);
+                    wt_extracted.push((file, pkg_id, extracted, source));
+                }
+            }
+            plan = run_plan(&wt_extracted, &mut reader)?;
+        }
+        (plan, active_packs)
+    };
 
     // Allocate Bit-31 overlay `NodeId`s via `NodeIdAllocator::new_overlay()`.
     let mut overlay_alloc = NodeIdAllocator::new_overlay();
@@ -1954,7 +2029,7 @@ pub fn sync_worktree_overlay(
         &sliced_out,
         &context_fids,
         &[],
-        main_packs.as_deref().unwrap_or_default(),
+        &effective_packs,
     )?;
     combined_files.extend(linked_files);
     combined_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
@@ -1969,7 +2044,7 @@ pub fn sync_worktree_overlay(
             preserved_contracts: Some(&preserved_contracts),
             stored_nodes: Some(&stored_nodes),
             oversized_keys: Some(&synth_plan.oversized),
-            active_packs: main_packs.as_deref().unwrap_or_default(),
+            active_packs: &effective_packs,
             namesakes: &route_plan.namesakes,
         },
         &mut overlay_alloc,
@@ -2149,6 +2224,7 @@ pub fn sync_worktree_overlay(
         contracts: resolution.contracts,
         edge_meta: overlay_edge_meta,
         unresolved_refs: overlay_unresolved_refs,
+        packages: config_changed.then(|| to_package_records(&packages)),
     };
     overlay_meta.write_atomic(&meta_path)?;
 
@@ -2246,7 +2322,8 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
         let ignore_stack =
             IgnoreStack::from_effective_config(&canonical_root, discovery.common_dir(), config)?;
         let walk = ignore_stack.walk_files()?;
-        let packages = discover_packages(&canonical_root)?;
+        let (_packages, wt_ws_cfg_fp) =
+            compute_workspace_config_fingerprint(&canonical_root, &walk.files, &[])?;
 
         let mut wt_seen_paths: HashSet<&str> = HashSet::with_capacity(walk.files.len());
         let mut wt_stats: Vec<(&str, i64, i64)> = Vec::new();
@@ -2266,6 +2343,7 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
                 _ => wt_stats.push((rel_path, file_size, mtime_ns)),
             }
         }
+        wt_stats.sort_unstable();
         let mut deleted: Vec<u32> = main_files
             .iter()
             .filter(|(rel, _)| !wt_seen_paths.contains(rel.as_str()))
@@ -2279,6 +2357,11 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
         let wt_manifest_path = wt_pano.join(WORKTREE_MANIFEST_FILE);
         let state_path = wt_pano.join(OVERLAY_STATE_FILE);
         if !overlay_path.is_file() {
+            if main_db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref()
+                != Some(wt_ws_cfg_fp.as_str())
+            {
+                return Ok(true);
+            }
             if !deleted.is_empty() {
                 return Ok(true);
             }
@@ -2302,21 +2385,14 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
             return Ok(false);
         }
 
-        let state_hash = {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&serde_json::to_vec(&(
-                main_manifest.epoch,
-                main_manifest.nonce,
-                main_manifest.delta_seq,
-                &VersionEnvelope::current(),
-                &discovery.head_oid,
-                hex_encode(&ignore_stack.fingerprint_loaded_sources()),
-                framework_pack_stats(&canonical_root),
-                manifest_stats(&canonical_root, &packages),
-            ))?);
-            hasher.update(&serde_json::to_vec(&(&deleted, &wt_stats))?);
-            hasher.finalize().to_hex().to_string()
-        };
+        let state_hash = compute_worktree_state_hash(
+            &main_manifest,
+            &discovery.head_oid,
+            &hex_encode(&ignore_stack.fingerprint_loaded_sources()),
+            &wt_ws_cfg_fp,
+            &deleted,
+            &wt_stats,
+        )?;
         let expected_delta_rel = main_manifest
             .delta_graph_filename()
             .map(|n| format!("base/{n}"));
@@ -2351,6 +2427,11 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
         return Ok(true);
     }
     let walk = ignore_stack.walk_files()?;
+    let (_packages, ws_cfg_fp) =
+        compute_workspace_config_fingerprint(&canonical_root, &walk.files, &[])?;
+    if db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(ws_cfg_fp.as_str()) {
+        return Ok(true);
+    }
     let tracked_by_path = load_files(&db)?;
 
     let mut seen_count = 0usize;
@@ -2396,44 +2477,124 @@ struct OverlayState {
     tombstoned_nodes: usize,
 }
 
-/// Path, size and time of the manifests that the resolver reads. They are not indexed files.
-fn manifest_stats(root: &Path, packages: &[DiscoveredPackage]) -> Vec<(PathBuf, u64, i64)> {
-    let dirs: BTreeSet<&str> =
-        packages.iter().map(|p| p.root_path.as_str()).chain([""]).collect();
-    let names = [
-        "Cargo.toml",
-        "go.mod",
-        "jsconfig.json",
-        "package.json",
-        "pnpm-workspace.yaml",
-        "pyproject.toml",
-        "requirements.txt",
-        "tsconfig.base.json",
-        "tsconfig.json",
-    ];
-    dirs.into_iter()
-        .flat_map(|dir| names.map(|name| Path::new(dir).join(name)))
-        .filter_map(|rel| {
-            let meta = fs::metadata(root.join(&rel)).ok()?;
-            Some((rel, meta.len(), metadata_mtime_ns(&meta)))
+fn to_package_records(packages: &[DiscoveredPackage]) -> Vec<PackageRecord> {
+    packages
+        .iter()
+        .map(|pkg| PackageRecord {
+            pkg_id: pkg.id,
+            name: pkg.name.clone(),
+            root_path: pkg.root_path.clone(),
+            ecosystem: pkg.ecosystem.as_str().to_owned(),
+            manifest_rel: pkg.manifest_rel.clone(),
+            flags: 0,
         })
         .collect()
 }
 
-/// Name, size and time of the framework packs of the project, which change what is extracted.
-fn framework_pack_stats(root: &Path) -> Vec<(String, u64, i64)> {
-    let mut out: Vec<_> = fs::read_dir(root.join(".panograph/frameworks"))
+/// Deterministic semantic fingerprint of everything outside indexed source files that affects
+/// package assignment, alias resolution, or framework contract extraction:
+/// discovered packages (`Cargo.toml`/`package.json`/`pyproject.toml`/`go.mod`), inter-package
+/// links, resolved `tsconfig.json`/`jsconfig.json` path aliases (including transitive `extends`),
+/// manifest-declared framework packs, and repo-local `.panograph/frameworks/*.toml`.
+fn compute_workspace_config_fingerprint(
+    repo_root: &Path,
+    walked_files: &[String],
+    extra_deps: &[String],
+) -> Result<(Vec<DiscoveredPackage>, String)> {
+    let packages = normalize_packages(repo_root, discover_packages(repo_root)?);
+    let links_fp = PackageLinks::load(repo_root, &packages).fingerprint();
+    let aliases_fp = WorkspaceTsAliases::load(
+        repo_root,
+        &packages,
+        walked_files.iter().map(String::as_str),
+    )
+    .fingerprint();
+
+    let mut registry = PackRegistry::with_builtins()?;
+    let _ = registry.load_from_repo(repo_root)?;
+    let deps = discover_dependencies(repo_root, &packages, &[], extra_deps);
+    let mut active_pack_ids: Vec<String> = registry
+        .active_packs(&deps)
+        .into_iter()
+        .map(|p| p.id.clone())
+        .collect();
+    active_pack_ids.sort();
+    active_pack_ids.dedup();
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"workspace-config-v1");
+    for pkg in &packages {
+        hasher.update(b"\x1e");
+        hasher.update(&pkg.id.raw().to_le_bytes());
+        hasher.update(b"\x1f");
+        // A manifest-less fallback package takes its name from the checkout directory basename
+        // (e.g. `main` vs `wt-feature`); normalize it so linked worktrees do not falsely trigger
+        // `config_changed` on every edit.
+        let stable_name = if pkg.manifest_rel.is_empty() && pkg.ecosystem == PackageEcosystem::Generic {
+            "<generic-root>"
+        } else {
+            pkg.name.as_str()
+        };
+        hasher.update(stable_name.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(pkg.ecosystem.as_str().as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(pkg.root_path.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(pkg.manifest_rel.as_bytes());
+    }
+    hasher.update(b"\x1d");
+    hasher.update(links_fp.as_bytes());
+    hasher.update(b"\x1d");
+    hasher.update(aliases_fp.as_bytes());
+    hasher.update(b"\x1d");
+    for pid in &active_pack_ids {
+        hasher.update(pid.as_bytes());
+        hasher.update(b"\x1f");
+    }
+    let mut pack_files: Vec<(String, Vec<u8>)> = fs::read_dir(repo_root.join(".panograph/frameworks"))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
-            let meta = entry.metadata().ok()?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            Some((name, meta.len(), metadata_mtime_ns(&meta)))
+            let path = entry.path();
+            let bytes = fs::read(&path).ok()?;
+            Some((entry.file_name().to_string_lossy().into_owned(), bytes))
         })
         .collect();
-    out.sort_unstable();
-    out
+    pack_files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, bytes) in pack_files {
+        hasher.update(b"\x1c");
+        hasher.update(name.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(blake3::hash(&bytes).as_bytes());
+    }
+    Ok((packages, hasher.finalize().to_hex().to_string()))
+}
+
+/// Shared state hash for `sync_worktree_overlay` and `has_unsynced_changes` so a freshly synced
+/// linked worktree always reports `fresh` in `pano status`.
+fn compute_worktree_state_hash(
+    main_manifest: &CurrentManifest,
+    head_oid: &Option<String>,
+    ignore_fp_hex: &str,
+    ws_cfg_fp: &str,
+    deleted_sorted: &[u32],
+    wt_stats_sorted: &[(&str, i64, i64)],
+) -> Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"wt-overlay-v4");
+    hasher.update(&serde_json::to_vec(&(
+        main_manifest.epoch,
+        main_manifest.nonce,
+        main_manifest.delta_seq,
+        &VersionEnvelope::current(),
+        head_oid,
+        ignore_fp_hex,
+        ws_cfg_fp,
+    ))?);
+    hasher.update(&serde_json::to_vec(&(deleted_sorted, wt_stats_sorted))?);
+    Ok(hasher.finalize().to_hex().to_string())
 }
 
 /// Open the active [`StackedGraph`] for a main checkout (`current.manifest` + optional `delta.cg`)
@@ -2894,35 +3055,6 @@ fn load_delta_touched_files(db: &PanoDb) -> Result<BTreeSet<FileId>> {
 }
 
 type AllocatorSeedState = (HashSet<u32>, HashMap<[u8; 16], NodeId>);
-
-fn load_packages_from_db(db: &PanoDb) -> Result<Vec<DiscoveredPackage>> {
-    let mut stmt = db.conn().prepare_cached(
-        "SELECT pkg_id, name, root_path, ecosystem, manifest_rel FROM packages ORDER BY pkg_id ASC",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        let eco_str: String = r.get(3)?;
-        let ecosystem = match eco_str.as_str() {
-            "cargo" => PackageEcosystem::Cargo,
-            "pnpm" => PackageEcosystem::Pnpm,
-            "npm" => PackageEcosystem::Npm,
-            "go" => PackageEcosystem::Go,
-            "python" => PackageEcosystem::Python,
-            _ => PackageEcosystem::Generic,
-        };
-        Ok(DiscoveredPackage {
-            id: PackageId(r.get::<_, u32>(0)?),
-            name: r.get(1)?,
-            root_path: r.get(2)?,
-            ecosystem,
-            manifest_rel: r.get(4)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
-}
 
 /// O(dirty) allocator seeding for the Salsa early-cutoff path:
 /// loads `nid_collisions` (typically 0 rows) and probes mmap `base_snap` + `prior_delta` ONLY
@@ -3611,11 +3743,49 @@ fn load_snapshot_slice_for_dirty_files(
 
     // 4. Materialize supertypes (BFS <= 4 hops) and direct `Contains` members ONLY for imported
     // types and type/receiver seeds (never fanning out across unrelated Pass 5 flood hits!).
+    // Also follow `Instantiates`/`TypeOf` edges from imported variables/constants (`export const
+    // api = new Api()`) so cross-file singleton calls resolve inherited methods on incremental syncs.
     let mut type_queue: VecDeque<(NodeId, usize)> = VecDeque::new();
     let mut visited_types: HashSet<NodeId> = HashSet::new();
+    let mut imported_var_edges: Vec<(FileId, NodeId, NodeId, EdgeKind, u32)> = Vec::new();
     for (&nid, (rec, _)) in &materialized_nodes {
         if imported_fids.contains(&rec.file_id) && is_type_node_kind(rec.kind) && visited_types.insert(nid) {
             type_queue.push_back((nid, 0));
+        } else if imported_fids.contains(&rec.file_id)
+            && matches!(
+                rec.kind,
+                NodeKind::Variable | NodeKind::Constant | NodeKind::Property | NodeKind::Field
+            )
+        {
+            for (peer, kind, line) in forward_neighbors_live(nid) {
+                if matches!(kind, EdgeKind::Instantiates | EdgeKind::TypeOf) {
+                    imported_var_edges.push((rec.file_id, nid, peer, kind, line));
+                }
+            }
+        }
+    }
+    for (vfid, vnid, peer, kind, line) in imported_var_edges {
+        if let Some(trec) = get_live_node(peer)
+            && is_type_node_kind(trec.kind)
+        {
+            extra_refs_by_file
+                .entry(vfid)
+                .or_default()
+                .push(ExtractedRef {
+                    from_key: vnid.raw().to_string(),
+                    target_name: trec.name.clone(),
+                    receiver: None,
+                    edge_kind: kind,
+                    line,
+                    col: 0,
+                    flags: EdgeFlags::NONE,
+                });
+            materialized_nodes
+                .entry(peer)
+                .or_insert_with(|| (trec, reverse_contains_parent(peer)));
+            if visited_types.insert(peer) {
+                type_queue.push_back((peer, 0));
+            }
         }
     }
     for seed in type_seeds {

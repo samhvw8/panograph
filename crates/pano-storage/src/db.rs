@@ -877,7 +877,7 @@ impl PanoDb {
 }
 
 /// Package row stored in `packages`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackageRecord {
     pub pkg_id: PackageId,
     pub name: String,

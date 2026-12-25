@@ -127,6 +127,8 @@ pub struct OverlayMeta {
     pub edge_meta: Vec<OverlayEdgeMeta>,
     #[serde(default)]
     pub unresolved_refs: Vec<crate::db::UnresolvedRefRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packages: Option<Vec<crate::db::PackageRecord>>,
 }
 
 impl OverlayMeta {

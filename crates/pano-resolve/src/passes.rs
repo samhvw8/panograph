@@ -698,6 +698,11 @@ pub(crate) fn resolve_workspace_with_allocator(
     // ------------------------------------------------------------------------
     // Passes 0 -> 1 -> 2 -> 3 -> 5 per reference in target files
     // ------------------------------------------------------------------------
+    let all_type_hints: HashMap<FileId, FileTypeHints> = files
+        .iter()
+        .map(|f| (f.file_id, extract_file_receiver_type_hints(f)))
+        .collect();
+    let var_type_nids = build_var_type_nids(&idx, files, &import_table, &all_type_hints);
     let mut unresolved_dedup: BTreeSet<(NodeId, u8, u32, String)> = BTreeSet::new();
 
     for file in files {
@@ -705,7 +710,7 @@ pub(crate) fn resolve_workspace_with_allocator(
             continue;
         }
         let bindings = import_table.get(&file.file_id);
-        let type_hints = extract_file_receiver_type_hints(file);
+        let type_hints = &all_type_hints[&file.file_id];
 
         for read in &file.file_facts.value_reads {
             let Some(from_nid) = resolve_from_nid(file, &idx, &read.from_key) else {
@@ -719,7 +724,8 @@ pub(crate) fn resolve_workspace_with_allocator(
                 bindings,
                 &export_graph,
                 &supertypes,
-                &type_hints,
+                type_hints,
+                &var_type_nids,
                 read,
                 from_nid,
                 caller_is_test,
@@ -785,7 +791,7 @@ pub(crate) fn resolve_workspace_with_allocator(
                     .is_some_and(|n| n.is_test);
 
             // `LIMIT.load()` also reads `LIMIT`. Languages with `value_reads` report it there.
-            if let Some(dst) = receiver_variable(&idx, file, &type_hints, eref, from_nid) {
+            if let Some(dst) = receiver_variable(&idx, file, type_hints, eref, from_nid) {
                 insert_edge(ResolvedEdge {
                     src: from_nid,
                     dst,
@@ -806,10 +812,34 @@ pub(crate) fn resolve_workspace_with_allocator(
                 bindings,
                 Some(&export_graph),
                 &supertypes,
-                &type_hints,
+                type_hints,
+                Some(&var_type_nids),
                 eref,
                 from_nid,
             ) {
+                if let Some(recv) = eref.receiver.as_deref()
+                    && let Some(bound) = bindings.and_then(|b| b.lookup_named_at(recv, eref.line))
+                {
+                    for &bnid in bound {
+                        if bnid != dst_nid
+                            && bnid != from_nid
+                            && var_type_nids.contains_key(&bnid)
+                        {
+                            insert_edge(ResolvedEdge {
+                                src: from_nid,
+                                dst: bnid,
+                                kind: EdgeKind::References,
+                                callsite_line: eref.line,
+                                col: eref.col,
+                                flags: EdgeFlags::NONE,
+                                confidence: 100,
+                                pass: 1,
+                                meta: None,
+                            });
+                            break;
+                        }
+                    }
+                }
                 if dst_nid != from_nid || eref.edge_kind == EdgeKind::Calls {
                     if insert_edge(ResolvedEdge {
                         src: from_nid,
@@ -828,13 +858,40 @@ pub(crate) fn resolve_workspace_with_allocator(
                 }
             }
 
+            // P2-7: An explicit named import from a resolved in-repo module that does not
+            // export that name must stay unresolved instead of guessing an unrelated symbol.
+            if eref.receiver.is_none()
+                && file.source.call_shapes.of(&eref.target_name, eref.line)
+                    != Some(CallShape::OnSelf)
+                && bindings.is_some_and(|b| b.is_missing_named(&eref.target_name, eref.line))
+            {
+                out.stats.unresolved_count += 1;
+                let ref_name = full_ref_name(eref);
+                let dedup_key = (from_nid, eref.edge_kind as u8, eref.line, ref_name.clone());
+                if unresolved_dedup.insert(dedup_key) {
+                    out.unresolved_refs.push(UnresolvedOutcome {
+                        from_nid,
+                        file_id: file.file_id,
+                        language: file.lang_code,
+                        reference_kind: eref.edge_kind as u8,
+                        line: eref.line,
+                        col: eref.col,
+                        status: 1,
+                        reference_name: ref_name,
+                        name_tail: eref.target_name.clone(),
+                        candidates: None,
+                    });
+                }
+                continue;
+            }
+
             // --- Pass 2: Receiver / Type & Hierarchy Resolution (confidence = 90..=95) ---
             if let Some((dst_nid, conf, extra_flags)) = resolve_pass2(
                 &idx,
                 file,
                 bindings,
                 &supertypes,
-                &type_hints,
+                type_hints,
                 eref,
                 from_nid,
             ) {
@@ -856,7 +913,7 @@ pub(crate) fn resolve_workspace_with_allocator(
 
             // --- Pass 3: Same-File & Same-Package Exact Match (confidence = 80..=90) ---
             if let Some((dst_nid, conf)) =
-                resolve_pass3(&idx, file, bindings, &type_hints, eref, from_nid, caller_is_test)
+                resolve_pass3(&idx, file, bindings, type_hints, eref, from_nid, caller_is_test)
             {
                 if insert_edge(ResolvedEdge {
                     src: from_nid,
@@ -876,7 +933,7 @@ pub(crate) fn resolve_workspace_with_allocator(
 
             // --- Pass 5: Package-Scope Gated Global Fallback ---
             // (Pass 4 cross-tier contracts run globally right below.)
-            match resolve_pass5(&idx, file, bindings, &type_hints, eref, from_nid, caller_is_test) {
+            match resolve_pass5(&idx, file, bindings, type_hints, eref, from_nid, caller_is_test) {
                 Pass5Outcome::Resolved { dst, confidence } => {
                     if insert_edge(ResolvedEdge {
                         src: from_nid,
@@ -1980,6 +2037,10 @@ pub(crate) struct FileImportBindings {
     symbol_export_edges: Vec<(NodeId, u32)>,
     /// Local names that come from outside the repository (`strings`, `os`, `Path`).
     external: HashSet<String>,
+    /// Local names explicitly imported from a resolved in-repo module that does not export them.
+    missing_named: HashSet<String>,
+    /// Scoped missing named imports `(start_line, end_line, local_name)`.
+    scoped_missing_named: Vec<(u32, u32, String)>,
 }
 
 impl FileImportBindings {
@@ -1988,37 +2049,52 @@ impl FileImportBindings {
         recv.split(['.', ':']).next().is_some_and(|head| self.external.contains(head))
     }
 
+    /// True when `name` at `line` is bound to an explicit named import from a resolved in-repo
+    /// module that does not export that name (and has no overriding resolved binding).
+    fn is_missing_named(&self, name: &str, line: u32) -> bool {
+        if self.lookup_named_at(name, line).is_some()
+            || self.lookup_namespace_at(name, line).is_some()
+        {
+            return false;
+        }
+        self.missing_named.contains(name)
+            || self
+                .scoped_missing_named
+                .iter()
+                .any(|&(lo, hi, ref local)| lo <= line && line <= hi && local == name)
+    }
+
     /// Look up namespace target files for `name` at `line`, preferring the tightest enclosing
-    /// callback-scoped binding (`.then(m => ...)`) over file-wide `namespace_bindings`.
+    /// scoped binding (minimum `hi`, then maximum `lo`) over file-wide `namespace_bindings`.
     fn lookup_namespace_at(&self, name: &str, line: u32) -> Option<&[FileId]> {
-        let mut best: Option<(u32, &[FileId])> = None;
+        let mut best: Option<(u32, u32, &[FileId])> = None;
         for (lo, hi, local, fids) in &self.scoped_namespace_bindings {
             if *lo <= line && line <= *hi && local == name {
-                let span = hi.saturating_sub(*lo);
-                if best.is_none_or(|(bspan, _)| span < bspan) {
-                    best = Some((span, fids.as_slice()));
+                let better = best.is_none_or(|(bhi, blo, _)| (*hi, std::cmp::Reverse(*lo)) < (bhi, std::cmp::Reverse(blo)));
+                if better {
+                    best = Some((*hi, *lo, fids.as_slice()));
                 }
             }
         }
-        if let Some((_, fids)) = best {
+        if let Some((_, _, fids)) = best {
             return Some(fids);
         }
         self.namespace_bindings.get(name).map(Vec::as_slice)
     }
 
     /// Look up named import `NodeId`s for `name` at `line`, preferring the tightest enclosing
-    /// callback-scoped binding (`.then(({ a }) => ...)`) over file-wide `named_bindings`.
+    /// scoped binding (minimum `hi`, then maximum `lo`) over file-wide `named_bindings`.
     fn lookup_named_at(&self, name: &str, line: u32) -> Option<&[NodeId]> {
-        let mut best: Option<(u32, &[NodeId])> = None;
+        let mut best: Option<(u32, u32, &[NodeId])> = None;
         for (lo, hi, local, nids) in &self.scoped_named_bindings {
             if *lo <= line && line <= *hi && local == name {
-                let span = hi.saturating_sub(*lo);
-                if best.is_none_or(|(bspan, _)| span < bspan) {
-                    best = Some((span, nids.as_slice()));
+                let better = best.is_none_or(|(bhi, blo, _)| (*hi, std::cmp::Reverse(*lo)) < (bhi, std::cmp::Reverse(blo)));
+                if better {
+                    best = Some((*hi, *lo, nids.as_slice()));
                 }
             }
         }
-        if let Some((_, nids)) = best {
+        if let Some((_, _, nids)) = best {
             return Some(nids);
         }
         self.named_bindings.get(name).map(Vec::as_slice)
@@ -2926,7 +3002,8 @@ fn build_import_table(
                                     bindings.symbol_export_edges.push((snid, line));
                                 }
                             }
-                            if !syms.is_empty() {
+                            let syms_empty = syms.is_empty();
+                            if !syms_empty {
                                 if let Some((lo, hi)) = b.scope_lines {
                                     bindings
                                         .scoped_named_bindings
@@ -2954,6 +3031,7 @@ fn build_import_table(
                                     }
                                 }
                             }
+                            let mut found_py_sub = false;
                             if file.language == "python"
                                 && let Some(sub_files) = resolve_import_specifier(
                                     idx,
@@ -2961,6 +3039,7 @@ fn build_import_table(
                                     &format!("{}.{orig_name}", b.module),
                                 )
                             {
+                                found_py_sub = true;
                                 record_file_import_targets(
                                     idx,
                                     file,
@@ -2974,6 +3053,29 @@ fn build_import_table(
                                     .entry(b.local.clone())
                                     .or_default()
                                     .extend(sub_files);
+                            }
+                            if syms_empty
+                                && !found_py_sub
+                                && export_graph.lookup_namespace(&target_files, orig_name).is_empty()
+                                && !b.local.starts_with("__import(")
+                                && !idx
+                                    .by_file_and_name
+                                    .get(&(file.file_id, b.local.clone()))
+                                    .is_some_and(|nids| {
+                                        nids.iter().any(|n| {
+                                            idx.node_by_id
+                                                .get(n)
+                                                .is_some_and(|s| s.kind != NodeKind::Import)
+                                        })
+                                    })
+                            {
+                                if let Some((lo, hi)) = b.scope_lines {
+                                    bindings
+                                        .scoped_missing_named
+                                        .push((lo, hi, b.local.clone()));
+                                } else {
+                                    bindings.missing_named.insert(b.local.clone());
+                                }
                             }
                         }
                         Some(_) => {
@@ -2996,11 +3098,20 @@ fn build_import_table(
                             }
                         }
                         None => {
-                            bindings
-                                .namespace_bindings
-                                .entry(b.local.clone())
-                                .or_default()
-                                .extend(target_files.iter().copied());
+                            if let Some((lo, hi)) = b.scope_lines {
+                                bindings.scoped_namespace_bindings.push((
+                                    lo,
+                                    hi,
+                                    b.local.clone(),
+                                    target_files.clone(),
+                                ));
+                            } else {
+                                bindings
+                                    .namespace_bindings
+                                    .entry(b.local.clone())
+                                    .or_default()
+                                    .extend(target_files.iter().copied());
+                            }
                             if !b.local.starts_with("__import(") {
                                 let syms = if is_js_ts_family(file.lang_code) {
                                     export_graph.lookup(idx, &target_files, "default")
@@ -3011,11 +3122,17 @@ fn build_import_table(
                                     for &snid in &syms {
                                         bindings.symbol_import_edges.push((snid, line));
                                     }
-                                    bindings
-                                        .named_bindings
-                                        .entry(b.local.clone())
-                                        .or_default()
-                                        .extend(syms);
+                                    if let Some((lo, hi)) = b.scope_lines {
+                                        bindings
+                                            .scoped_named_bindings
+                                            .push((lo, hi, b.local.clone(), syms));
+                                    } else {
+                                        bindings
+                                            .named_bindings
+                                            .entry(b.local.clone())
+                                            .or_default()
+                                            .extend(syms);
+                                    }
                                 }
                             }
                         }
@@ -3500,6 +3617,7 @@ pub(crate) fn resolve_pass1(
     export_graph: Option<&ModuleExportGraph>,
     supertypes: &HashMap<NodeId, Vec<NodeId>>,
     type_hints: &FileTypeHints,
+    var_type_nids: Option<&HashMap<NodeId, Vec<NodeId>>>,
     eref: &ExtractedRef,
     from_nid: NodeId,
 ) -> Option<(NodeId, EdgeFlags)> {
@@ -3581,16 +3699,44 @@ pub(crate) fn resolve_pass1(
                 }
             }
 
-            // Receiver itself is an imported class/struct (`AuthService.verify()` or `AuthService::verify()`)
+            // Receiver itself is an imported class/struct (`AuthService.verify()` or
+            // `AuthService::verify()`) or an imported typed/instantiated singleton variable
+            // (`export const api = new Api(); api.req()`).
             if let Some(bound_types) = bindings.lookup_named_at(recv, eref.line) {
                 for &type_nid in bound_types {
-                    if let Some(member) = lookup_member_direct(idx, type_nid, &eref.target_name) {
+                    if let Some(member) = lookup_member_direct(idx, type_nid, &eref.target_name)
+                        .or_else(|| {
+                            find_member_in_supertypes(idx, supertypes, type_nid, &eref.target_name)
+                        })
+                    {
                         let extra = if is_abstract_interface_kind(idx, type_nid) {
                             EdgeFlags::DYNAMIC
                         } else {
                             EdgeFlags::NONE
                         };
                         return Some((member, extra));
+                    }
+                    if let Some(inferred_types) = var_type_nids.and_then(|m| m.get(&type_nid)) {
+                        for &inferred_nid in inferred_types {
+                            if let Some(member) =
+                                lookup_member_direct(idx, inferred_nid, &eref.target_name)
+                                    .or_else(|| {
+                                        find_member_in_supertypes(
+                                            idx,
+                                            supertypes,
+                                            inferred_nid,
+                                            &eref.target_name,
+                                        )
+                                    })
+                            {
+                                let extra = if is_abstract_interface_kind(idx, inferred_nid) {
+                                    EdgeFlags::DYNAMIC
+                                } else {
+                                    EdgeFlags::NONE
+                                };
+                                return Some((member, extra));
+                            }
+                        }
                     }
                 }
             }
@@ -3616,6 +3762,7 @@ pub(crate) fn resolve_pass1(
         // 1c. Unqualified reference matching a unique exported symbol in an explicitly imported file
         if eref.receiver.is_none()
             && !bindings.imported_files.is_empty()
+            && !bindings.is_missing_named(&eref.target_name, eref.line)
             && implicit_own_member(idx, file, supertypes, eref, from_nid).is_none()
             // A definition of the file itself hides what the imported files export.
             && !idx
@@ -3755,7 +3902,11 @@ pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> File
     for sym in &file.nodes {
         if let Some(sig) = sym.signature.as_deref() {
             if matches!(sym.kind, NodeKind::Function | NodeKind::Method) {
-                for (param, ty) in parse_param_types_from_signature(sig) {
+                let is_ts_ctor = is_js_ts_family(file.lang_code) && sym.name == "constructor";
+                for (param, ty, is_field_prop) in parse_param_types_with_field_flags(sig) {
+                    if is_ts_ctor && is_field_prop {
+                        hints.fields.insert(param.clone(), ty.clone());
+                    }
                     hints
                         .scoped
                         .insert((sym.name.clone(), param.clone()), ty.clone());
@@ -3764,6 +3915,9 @@ pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> File
             } else if matches!(sym.kind, NodeKind::Field | NodeKind::Property | NodeKind::Variable)
                 && let Some(ty) = parse_type_annotation_from_decl(sig)
             {
+                if matches!(sym.kind, NodeKind::Field | NodeKind::Property) {
+                    hints.fields.insert(sym.name.clone(), ty.clone());
+                }
                 hints.declared.insert(sym.name.clone());
                 hints.file_wide.insert(sym.name.clone(), ty);
             }
@@ -4300,6 +4454,103 @@ enum ValueTarget {
     NoVariable,
 }
 
+/// Map exported/module variables & constants (`export const api = new Api()`) to their inferred
+/// class/struct/interface `NodeId`s so cross-file member calls and value reads resolve inherited
+/// methods cleanly.
+fn build_var_type_nids(
+    idx: &WorkspaceIndex<'_>,
+    files: &[ResolvedFileInput],
+    import_table: &HashMap<FileId, FileImportBindings>,
+    all_type_hints: &HashMap<FileId, FileTypeHints>,
+) -> HashMap<NodeId, Vec<NodeId>> {
+    let mut out: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+    for file in files {
+        let Some(hints) = all_type_hints.get(&file.file_id) else {
+            continue;
+        };
+        let bindings = import_table.get(&file.file_id);
+        for sym in &file.nodes {
+            if !matches!(
+                sym.kind,
+                NodeKind::Variable | NodeKind::Constant | NodeKind::Property | NodeKind::Field
+            ) {
+                continue;
+            }
+            let mut type_names: Vec<String> = Vec::new();
+            if let Some(t) = hints.file_wide.get(&sym.name) {
+                type_names.push(t.clone());
+            }
+            if let Some(t) = hints.fields.get(&sym.name)
+                && !type_names.iter().any(|x| x == t)
+            {
+                type_names.push(t.clone());
+            }
+            for eref in &file.refs {
+                if !matches!(eref.edge_kind, EdgeKind::Instantiates | EdgeKind::TypeOf) {
+                    continue;
+                }
+                let matches_sym = eref.from_key == sym.qualified_name
+                    || eref.from_key == sym.name
+                    || (eref.line >= sym.start_line && eref.line <= sym.end_line);
+                if matches_sym && !type_names.iter().any(|x| x == &eref.target_name) {
+                    type_names.push(eref.target_name.clone());
+                }
+            }
+            if type_names.is_empty() {
+                continue;
+            }
+            let mut nids: Vec<NodeId> = Vec::new();
+            for raw_ty in &type_names {
+                let clean_ty = raw_ty
+                    .split(['<', '|', '&', '[', ' '])
+                    .next()
+                    .unwrap_or(raw_ty)
+                    .trim();
+                if clean_ty.is_empty() {
+                    continue;
+                }
+                let mut resolved: Vec<NodeId> = Vec::new();
+                if let Some(same) = idx.by_file_and_name.get(&(file.file_id, clean_ty.to_owned())) {
+                    resolved.extend(same.iter().copied().filter(|n| {
+                        idx.node_by_id
+                            .get(n)
+                            .is_some_and(|s| is_type_node_kind(s.kind))
+                    }));
+                }
+                if resolved.is_empty()
+                    && let Some(bound) =
+                        bindings.and_then(|b| b.lookup_named_at(clean_ty, sym.start_line))
+                {
+                    resolved.extend(bound.iter().copied().filter(|n| {
+                        idx.node_by_id
+                            .get(n)
+                            .is_some_and(|s| is_type_node_kind(s.kind))
+                    }));
+                }
+                if resolved.is_empty()
+                    && let Some(pkg_cands) =
+                        idx.by_pkg_and_name.get(&(file.pkg_id, clean_ty.to_owned()))
+                {
+                    resolved.extend(pkg_cands.iter().copied().filter(|n| {
+                        idx.node_by_id
+                            .get(n)
+                            .is_some_and(|s| is_type_node_kind(s.kind))
+                    }));
+                }
+                for n in resolved {
+                    if !nids.contains(&n) {
+                        nids.push(n);
+                    }
+                }
+            }
+            if !nids.is_empty() {
+                out.insert(sym.nid, nids);
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_value_read(
     idx: &WorkspaceIndex<'_>,
@@ -4308,6 +4559,7 @@ fn resolve_value_read(
     export_graph: &ModuleExportGraph,
     supertypes: &HashMap<NodeId, Vec<NodeId>>,
     type_hints: &FileTypeHints,
+    var_type_nids: &HashMap<NodeId, Vec<NodeId>>,
     read: &ValueRead,
     from_nid: NodeId,
     caller_is_test: bool,
@@ -4544,7 +4796,8 @@ fn resolve_value_read(
                     }));
                 }
                 if owner_nids.is_empty()
-                    && let Some(bound) = bindings.and_then(|b| b.named_bindings.get(clean_ty))
+                    && let Some(bound) =
+                        bindings.and_then(|b| b.lookup_named_at(clean_ty, read.line))
                 {
                     owner_nids.extend(bound.iter().copied().filter(|n| {
                         idx.node_by_id
@@ -4563,6 +4816,12 @@ fn resolve_value_read(
                     }));
                 }
             }
+        } else if let Some(bound) = bindings.and_then(|b| b.lookup_named_at(recv, read.line)) {
+            for &bnid in bound {
+                if let Some(types) = var_type_nids.get(&bnid) {
+                    owner_nids.extend(types.iter().copied());
+                }
+            }
         }
         for owner_nid in owner_nids {
             if let Some(member_nid) = lookup_type_member(owner_nid, &read.name, true) {
@@ -4577,15 +4836,17 @@ fn resolve_value_read(
     }
     let exported = exported_name(&file.file_facts.import_bindings, &read.name);
     if let Some(bound) = bindings.and_then(|b| {
-        b.named_bindings
-            .get(&read.name)
-            .or_else(|| b.named_bindings.get(exported))
+        b.lookup_named_at(&read.name, read.line)
+            .or_else(|| b.lookup_named_at(exported, read.line))
     }) {
         return bound
             .iter()
             .copied()
             .find(|&n| is_variable(n))
             .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 1));
+    }
+    if bindings.is_some_and(|b| b.is_missing_named(&read.name, read.line)) {
+        return ValueTarget::Missing;
     }
     if file.language == "go" {
         // All files of a directory share their package-level names.
@@ -6223,13 +6484,51 @@ fn is_pascal_type_name(name: &str) -> bool {
         && name.chars().any(|c| c.is_ascii_lowercase())
 }
 
-fn parse_param_types_from_signature(sig: &str) -> Vec<(String, String)> {
+fn is_type_annotation_ident(name: &str, generic_params: &HashSet<&str>) -> bool {
+    if name.is_empty() || name == "Self" || generic_params.contains(name) {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase() && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn generic_type_params_before_paren(sig: &str, open: usize) -> HashSet<&str> {
+    let mut out = HashSet::new();
+    let prefix = &sig[..open];
+    let Some(lt) = prefix.find('<') else {
+        return out;
+    };
+    let Some(gt) = prefix.rfind('>') else {
+        return out;
+    };
+    if gt <= lt {
+        return out;
+    }
+    for part in prefix[lt + 1..gt].split(',') {
+        let ident = part
+            .trim()
+            .split([':', '=', ' '])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !ident.is_empty() {
+            out.insert(ident);
+        }
+    }
+    out
+}
+
+fn parse_param_types_with_field_flags(sig: &str) -> Vec<(String, String, bool)> {
     let Some(open) = sig.find('(') else {
         return Vec::new();
     };
     let Some(close) = sig[open..].find(')').map(|i| open + i) else {
         return Vec::new();
     };
+    let generic_params = generic_type_params_before_paren(sig, open);
     let inner = &sig[open + 1..close];
     let mut out = Vec::new();
     for raw_param in inner.split(',') {
@@ -6239,12 +6538,16 @@ fn parse_param_types_from_signature(sig: &str) -> Vec<(String, String)> {
         }
         // `name: Type` (TS, Rust, Python, Kotlin, Swift)
         if let Some((lhs, rhs)) = p.split_once(':') {
+            let lhs_tokens: Vec<&str> = lhs.split_whitespace().collect();
+            let is_field_prop = lhs_tokens.iter().any(|tok| {
+                matches!(*tok, "private" | "public" | "protected" | "readonly")
+            });
             let name = lhs.trim().trim_end_matches('?').split_whitespace().last();
             let ty = extract_core_type_ident(rhs);
             if let (Some(n), Some(t)) = (name, ty)
-                && is_pascal_type_name(t)
+                && is_type_annotation_ident(t, &generic_params)
             {
-                out.push((n.to_owned(), t.to_owned()));
+                out.push((n.to_owned(), t.to_owned(), is_field_prop));
             }
             continue;
         }
@@ -6257,22 +6560,31 @@ fn parse_param_types_from_signature(sig: &str) -> Vec<(String, String)> {
                 && is_pascal_type_name(ty)
                 && !is_pascal_type_name(name)
             {
-                out.push((name.to_owned(), ty.to_owned()));
+                out.push((name.to_owned(), ty.to_owned(), false));
             } else if let (Some(name), Some(ty)) = (t0, t1)
                 && is_pascal_type_name(ty)
                 && !is_pascal_type_name(name)
             {
-                out.push((name.to_owned(), ty.to_owned()));
+                out.push((name.to_owned(), ty.to_owned(), false));
             }
         }
     }
     out
 }
 
+#[cfg(test)]
+fn parse_param_types_from_signature(sig: &str) -> Vec<(String, String)> {
+    parse_param_types_with_field_flags(sig)
+        .into_iter()
+        .map(|(n, t, _)| (n, t))
+        .collect()
+}
+
 fn parse_type_annotation_from_decl(sig: &str) -> Option<String> {
     let rhs = sig.split_once(':')?.1;
     let ty = extract_core_type_ident(rhs)?;
-    if is_pascal_type_name(ty) {
+    let empty = HashSet::new();
+    if is_type_annotation_ident(ty, &empty) {
         Some(ty.to_owned())
     } else {
         None
@@ -6937,6 +7249,26 @@ fn synthesize_pytest_fixture_edges(
             .collect()
     }
 
+    fn parse_fixture_name_from_decorator(dec: &str) -> Option<String> {
+        let clean = dec.trim().trim_start_matches('@');
+        let (head, rest) = clean.split_once('(')?;
+        if head.trim().rsplit('.').next() != Some("fixture") {
+            return None;
+        }
+        let inner = rest.trim().trim_end_matches(')');
+        for part in inner.split(',') {
+            if let Some((k, v)) = part.split_once('=')
+                && k.trim() == "name"
+            {
+                let name = v.trim().trim_matches(['"', '\'']).trim();
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+        None
+    }
+
     let mut fixtures_by_name: HashMap<String, Vec<FixtureInfo<'_>>> = HashMap::new();
     let mut fixture_nids: HashSet<NodeId> = HashSet::new();
 
@@ -6951,13 +7283,24 @@ fn synthesize_pytest_fixture_edges(
             if !matches!(sym.kind, NodeKind::Function | NodeKind::Method) {
                 continue;
             }
-            let attr_match = file.file_facts.attrs.iter().find(|a| {
-                let leaf = a.name.rsplit('.').next().unwrap_or(&a.name);
-                leaf == "fixture"
-                    && (a.target_symbol.as_deref() == Some(sym.name.as_str())
-                        || (a.line <= sym.start_line
-                            && sym.start_line.saturating_sub(a.line) <= 12))
-            });
+            let attr_match = file
+                .file_facts
+                .attrs
+                .iter()
+                .filter(|a| a.name.rsplit('.').next().unwrap_or(&a.name) == "fixture")
+                .find(|a| a.target_symbol.as_deref() == Some(sym.name.as_str()))
+                .or_else(|| {
+                    file.file_facts
+                        .attrs
+                        .iter()
+                        .filter(|a| {
+                            a.name.rsplit('.').next().unwrap_or(&a.name) == "fixture"
+                                && a.target_symbol.is_none()
+                                && a.line <= sym.start_line
+                                && sym.start_line.saturating_sub(a.line) <= 4
+                        })
+                        .max_by_key(|a| a.line)
+                });
             let dec_match = sym.decorators.iter().any(|d| {
                 let clean = d.trim().trim_start_matches('@');
                 let head = clean.split('(').next().unwrap_or(clean).trim();
@@ -6985,6 +7328,11 @@ fn synthesize_pytest_fixture_edges(
                         .map(|(_, v)| v.trim_matches(['"', '\'']).to_owned())
                 })
                 .filter(|n| !n.is_empty())
+                .or_else(|| {
+                    sym.decorators
+                        .iter()
+                        .find_map(|d| parse_fixture_name_from_decorator(d))
+                })
                 .unwrap_or_else(|| sym.name.clone());
             fixture_nids.insert(sym.nid);
             fixtures_by_name
