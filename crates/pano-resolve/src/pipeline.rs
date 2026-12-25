@@ -62,6 +62,18 @@ use crate::synthesizers::keys::{self, ChangedSource};
 use crate::synthesizers::{Anchors, add_uses, add_uses_to_files};
 use crate::{ResolveError, Result, hex_decode, hex_encode, language_name, language_to_u8};
 
+/// Create the index directory, with a `.gitignore` that keeps it out of `git status`.
+///
+/// A `.gitignore` that exists stays as it is: the user can choose to commit part of the directory.
+fn ensure_pano_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let ignore = dir.join(".gitignore");
+    if !ignore.exists() {
+        fs::write(&ignore, "*\n")?;
+    }
+    Ok(())
+}
+
 /// Maximum number of dirty files before `sync_project` compacts into `graph.<epoch+1>.cg`.
 pub const MAX_INCREMENTAL_DIRTY_FILES: usize = 32;
 
@@ -79,6 +91,8 @@ const META_INTERFACE_HASHES: &str = "interface_hashes";
 const META_DELTA_TOUCHED_FILES: &str = "delta_touched_files";
 /// What each package could link when the edges were resolved ([`PackageLinks::fingerprint`]).
 const META_PACKAGE_LINKS: &str = "package_links";
+/// Inputs of the last worktree overlay, so that a sync without changes can stop early.
+const OVERLAY_STATE_FILE: &str = "overlay.state";
 
 /// Options controlling [`index_project`].
 #[derive(Debug, Clone)]
@@ -225,7 +239,7 @@ pub fn index_project(
     let started = Instant::now();
     let canonical_root = fs::canonicalize(repo_root)?;
     let panograph_dir = canonical_root.join(".panograph");
-    fs::create_dir_all(&panograph_dir)?;
+    ensure_pano_dir(&panograph_dir)?;
 
     let _lock = WriteLock::acquire(&panograph_dir)?;
 
@@ -621,6 +635,7 @@ pub fn sync_project(
         return full_index();
     }
 
+    ensure_pano_dir(&panograph_dir)?;
     let lock = WriteLock::acquire(&panograph_dir)?;
     let manifest = CurrentManifest::read_from(&manifest_path)?;
     let current_env = VersionEnvelope::current();
@@ -1475,14 +1490,13 @@ pub fn sync_worktree_overlay(
 
     let main_pano = canonical_main.join(".panograph");
     let wt_pano = canonical_wt.join(".panograph");
-    fs::create_dir_all(&wt_pano)?;
+    ensure_pano_dir(&wt_pano)?;
 
     // Acquire write lock strictly on the worktree directory (main stays 100% read-only!).
     let _wt_lock = WriteLock::acquire(&wt_pano)?;
 
     let main_manifest = CurrentManifest::read_from(&main_pano.join(CURRENT_MANIFEST_FILE))?;
     let pinned_base_path = pin_worktree_base(&main_pano, &wt_pano, main_manifest.epoch)?;
-    let base_snap = CgSnapshot::open_fast(&pinned_base_path)?;
 
     // Open main's `panograph.db` strictly read-only.
     let main_db = open_db_ro(&main_pano.join("panograph.db"), &RoOpenOptions::default())?;
@@ -1490,7 +1504,7 @@ pub fn sync_worktree_overlay(
     // Discover worktree checkout and single-pass filtered walk of supported worktree files.
     let wt_discovery = discover_repo(&canonical_wt)?;
     let ignore_opts = IgnoreStackOptions::from_effective_config(config);
-    let (_ignore_stack, walk) = IgnoreStack::build_and_walk_filtered(
+    let (ignore_stack, walk) = IgnoreStack::build_and_walk_filtered(
         &canonical_wt,
         wt_discovery.common_dir(),
         ignore_opts,
@@ -1550,37 +1564,88 @@ pub fn sync_worktree_overlay(
         }
     };
 
-    // Pre-filter by `is_supported_path` BEFORE `fs::metadata` / `fs::read`, then stat + hash
-    // supported files in parallel via `rayon`!
-    enum WtScanOutcome {
-        Unchanged,
-        Modified(String, FileId, Vec<u8>),
-        Added(String, Vec<u8>),
-    }
+    // Stat every supported file once. The files that match main's record need no more work, and
+    // the others decide, without a read, whether anything changed since the last overlay.
     let supported_wt_paths: Vec<&str> = walk
         .files
         .iter()
         .map(String::as_str)
         .filter(|p| is_supported_path(p))
         .collect();
-
-    let scan_outcomes: Vec<WtScanOutcome> = supported_wt_paths
+    let mut wt_stats: Vec<(&str, i64, i64)> = supported_wt_paths
         .par_iter()
-        .map(|&rel_path| {
-            let abs = canonical_wt.join(rel_path);
-            let Ok(meta) = fs::metadata(&abs) else {
-                return WtScanOutcome::Unchanged;
-            };
-            if !meta.is_file() {
-                return WtScanOutcome::Unchanged;
-            }
+        .filter_map(|&rel_path| {
+            let meta = fs::metadata(canonical_wt.join(rel_path)).ok().filter(fs::Metadata::is_file)?;
             let mtime_ns = metadata_mtime_ns(&meta);
-            let file_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+            let is_mains = main_files
+                .get(rel_path)
+                .is_some_and(|info| mtime_ns == info.modified_at && size == info.size);
+            (!is_mains).then_some((rel_path, size, mtime_ns))
+        })
+        .collect();
+    wt_stats.sort_unstable();
+
+    let overlay_path = wt_pano.join("overlay.cg");
+    let wt_manifest_path = wt_pano.join(WORKTREE_MANIFEST_FILE);
+    let state_path = wt_pano.join(OVERLAY_STATE_FILE);
+    let state_hash = {
+        let mut deleted: Vec<u32> = wt_deleted_fids.iter().map(|f| f.raw()).collect();
+        deleted.sort_unstable();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&serde_json::to_vec(&(
+            main_manifest.epoch,
+            main_manifest.nonce,
+            main_manifest.delta_seq,
+            &VersionEnvelope::current(),
+            &wt_discovery.head_oid,
+            hex_encode(&ignore_stack.fingerprint_loaded_sources()),
+            framework_pack_stats(&canonical_wt),
+            manifest_stats(&canonical_wt, &packages),
+        ))?);
+        hasher.update(&serde_json::to_vec(&(&deleted, &wt_stats))?);
+        hasher.finalize().to_hex().to_string()
+    };
+    if overlay_path.exists()
+        && let Ok(wt_manifest) = WorktreeManifest::read_from(&wt_manifest_path)
+        && (wt_manifest.base_epoch, wt_manifest.base_nonce)
+            == (main_manifest.epoch, main_manifest.nonce)
+        && let Some(state) = fs::read(&state_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<OverlayState>(&raw).ok())
+        && state.hash == state_hash
+        && state.overlay_seq == wt_manifest.overlay_seq
+    {
+        return Ok(OverlayReport {
+            worktree_root: canonical_wt,
+            main_root: canonical_main,
+            base_epoch: main_manifest.epoch,
+            base_nonce: main_manifest.nonce,
+            overlay_seq: state.overlay_seq,
+            changed_files: 0,
+            deleted_files: 0,
+            overlay_nodes: state.overlay_nodes,
+            overlay_edges: state.overlay_edges,
+            tombstoned_nodes: state.tombstoned_nodes,
+            pinned_base_path,
+            overlay_path,
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+    let base_snap = CgSnapshot::open_fast(&pinned_base_path)?;
+
+    // Read and hash only the files whose stat differs from main's record.
+    enum WtScanOutcome {
+        Unchanged,
+        Modified(String, FileId, Vec<u8>),
+        Added(String, Vec<u8>),
+    }
+    let scan_outcomes: Vec<WtScanOutcome> = wt_stats
+        .par_iter()
+        .map(|&(rel_path, file_size, _)| {
+            let abs = canonical_wt.join(rel_path);
             match main_files.get(rel_path) {
                 Some(info) => {
-                    if mtime_ns == info.modified_at && file_size == info.size {
-                        return WtScanOutcome::Unchanged;
-                    }
                     let Ok(bytes) = fs::read(&abs) else {
                         return WtScanOutcome::Unchanged;
                     };
@@ -1715,7 +1780,6 @@ pub fn sync_worktree_overlay(
     )?;
 
     // Determine next `overlay_seq`.
-    let wt_manifest_path = wt_pano.join(WORKTREE_MANIFEST_FILE);
     let prev_seq = if wt_manifest_path.exists() {
         WorktreeManifest::read_from(&wt_manifest_path)
             .map(|m| m.overlay_seq)
@@ -1802,7 +1866,10 @@ pub fn sync_worktree_overlay(
     }
 
     let overlay_graph = builder.build();
-    let overlay_path = wt_pano.join("overlay.cg");
+    // Without a state file the next sync does the full work, also after a crash between the writes.
+    if state_path.exists() {
+        fs::remove_file(&state_path)?;
+    }
     overlay_graph.write_atomic(&overlay_path)?;
 
     let wt_manifest = WorktreeManifest {
@@ -1816,6 +1883,16 @@ pub fn sync_worktree_overlay(
         pinned_base_rel: format!("base/graph.{}.cg", main_manifest.epoch),
     };
     wt_manifest.write_atomic(&wt_manifest_path)?;
+    let state = OverlayState {
+        hash: state_hash,
+        overlay_seq: next_seq,
+        overlay_nodes: overlay_node_count,
+        overlay_edges: overlay_edge_count,
+        tombstoned_nodes: tombstoned_nids.len(),
+    };
+    let staged = wt_pano.join(format!("{OVERLAY_STATE_FILE}.tmp"));
+    fs::write(&staged, serde_json::to_vec(&state)?)?;
+    fs::rename(&staged, &state_path)?;
 
     Ok(OverlayReport {
         worktree_root: canonical_wt,
@@ -1832,6 +1909,57 @@ pub fn sync_worktree_overlay(
         overlay_path,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Contents of [`OVERLAY_STATE_FILE`].
+#[derive(Debug, Serialize, Deserialize)]
+struct OverlayState {
+    /// Hash of everything that the overlay depends on.
+    hash: String,
+    overlay_seq: u32,
+    overlay_nodes: usize,
+    overlay_edges: usize,
+    tombstoned_nodes: usize,
+}
+
+/// Path, size and time of the manifests that the resolver reads. They are not indexed files.
+fn manifest_stats(root: &Path, packages: &[DiscoveredPackage]) -> Vec<(PathBuf, u64, i64)> {
+    let dirs: BTreeSet<&str> =
+        packages.iter().map(|p| p.root_path.as_str()).chain([""]).collect();
+    let names = [
+        "Cargo.toml",
+        "go.mod",
+        "jsconfig.json",
+        "package.json",
+        "pnpm-workspace.yaml",
+        "pyproject.toml",
+        "requirements.txt",
+        "tsconfig.base.json",
+        "tsconfig.json",
+    ];
+    dirs.into_iter()
+        .flat_map(|dir| names.map(|name| Path::new(dir).join(name)))
+        .filter_map(|rel| {
+            let meta = fs::metadata(root.join(&rel)).ok()?;
+            Some((rel, meta.len(), metadata_mtime_ns(&meta)))
+        })
+        .collect()
+}
+
+/// Name, size and time of the framework packs of the project, which change what is extracted.
+fn framework_pack_stats(root: &Path) -> Vec<(String, u64, i64)> {
+    let mut out: Vec<_> = fs::read_dir(root.join(".panograph/frameworks"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            Some((name, meta.len(), metadata_mtime_ns(&meta)))
+        })
+        .collect();
+    out.sort_unstable();
+    out
 }
 
 /// Open the active [`StackedGraph`] for a main checkout (`current.manifest` + optional `delta.cg`)
