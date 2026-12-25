@@ -202,6 +202,11 @@ impl<'s, 't> Walk<'s, 't, '_> {
                         "lexical_declaration" | "variable_declaration" => {
                             self.js_declarators(decl, &mut names);
                         }
+                        "enum_declaration" | "class_declaration" => {
+                            if let Some(id) = decl.child_by_field_name("name") {
+                                names.insert(self.text(id));
+                            }
+                        }
                         "import_statement" => self.js_imports(decl),
                         _ => {}
                     }
@@ -341,7 +346,11 @@ impl<'s, 't> Walk<'s, 't, '_> {
         let is_callee = node.parent().is_some_and(|p| {
             matches!(p.kind(), "call" | "call_expression") && is_field(p, "function", node)
         });
-        if is_path && !is_callee && self.imported.contains(head) && !self.is_hidden(head) {
+        if is_path
+            && !is_callee
+            && (self.imported.contains(head) || self.module.contains(head))
+            && !self.is_hidden(head)
+        {
             let receiver = receiver.to_owned();
             self.push(self.text(member), Some(receiver), member);
         }
@@ -519,10 +528,14 @@ impl<'s, 't> Walk<'s, 't, '_> {
         let mut pending = named(body);
         while let Some(node) = pending.pop() {
             match node.kind() {
-                "function_definition" | "class_definition" => {
+                "function_definition" => {
                     if !is_module {
                         names.extend(node.child_by_field_name("name").map(|n| self.text(n)));
                     }
+                    continue;
+                }
+                "class_definition" => {
+                    names.extend(node.child_by_field_name("name").map(|n| self.text(n)));
                     continue;
                 }
                 "lambda" => continue,

@@ -1570,3 +1570,276 @@ fn a_worktree_shows_its_own_signatures_and_the_state_of_its_index() {
     assert!(health(&mut mcp, at).contains("worktree_overlay: true"));
     assert!(!health(&mut mcp, repo.root().to_str().unwrap()).contains("worktree_overlay"));
 }
+
+#[test]
+fn worktree_overlay_keeps_contracts_signature_callers_missing_and_cold_mcp() {
+    let repo = repo_of(&[
+        (
+            "api/server.js",
+            "const app = require('express')();\nfunction getOrders(req, res) { res.json([]); }\napp.get('/api/orders', getOrders);\n",
+        ),
+        (
+            "web/client.ts",
+            "export const loadOrders = () => fetch('/api/orders');\n",
+        ),
+        (
+            "lib/core.py",
+            "def compute(x):\n    return x + 1\n",
+        ),
+        (
+            "lib/caller.py",
+            "from core import compute\ndef run():\n    return compute(1)\n",
+        ),
+        (
+            "lib/gone.py",
+            "def deleted_in_wt():\n    return 42\n",
+        ),
+    ]);
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    git(&repo.root(), &["init", "-q", "-b", "main"]);
+    fs::write(repo.root().join(".gitignore"), ".panograph/\n").unwrap();
+    git(&repo.root(), &["add", "-A"]);
+    git(&repo.root(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    let linked = repo.dir.path().join("linked-wt");
+    git(&repo.root(), &["worktree", "add", "-q", "-b", "wt-feat", linked.to_str().unwrap()]);
+    let at = linked.to_str().unwrap();
+
+    // Index main checkout only; linked worktree has NO overlay yet.
+    assert!(repo.pano(&["index"]).status.success());
+
+    // P1-7: Cold MCP open on linked worktree with zero prior CLI sync must succeed!
+    let mut mcp = Mcp::start(&repo);
+    let (is_err, cold_out) =
+        mcp.call("pano_query", json!({ "query": "compute", "project_path": at }));
+    assert!(!is_err && cold_out.contains("def compute"), "cold MCP worktree failed: {cold_out}");
+
+    // Now edit linked worktree:
+    // 1. Add a route + client in worktree (P0-1)
+    fs::write(
+        linked.join("api/server.js"),
+        "const app = require('express')();\nfunction getOrders(req, res) { res.json([]); }\nfunction getInvoices(req, res) { res.json([]); }\napp.get('/api/orders', getOrders);\napp.get('/api/invoices', getInvoices);\n",
+    )
+    .unwrap();
+    fs::write(
+        linked.join("web/client.ts"),
+        "export const loadOrders = () => fetch('/api/orders');\nexport const loadInvoices = () => fetch('/api/invoices');\n",
+    )
+    .unwrap();
+    // 2. Change arity/signature of `compute` in worktree while `lib/caller.py` is untouched (P0-2)
+    fs::write(
+        linked.join("lib/core.py"),
+        "def compute(x, y=0):\n    return x + y\n",
+    )
+    .unwrap();
+    // 3. Delete `lib/gone.py` in worktree and add a main-only file in main (P1-8)
+    fs::remove_file(linked.join("lib/gone.py")).unwrap();
+    fs::write(repo.root().join("lib/main_only.py"), "def only_in_main():\n    return 99\n").unwrap();
+    let _ = repo.ok(&["find", "only_in_main"]); // triggers main delta sync
+
+    // Verify P0-1: new worktree contract links `loadInvoices` -> `getInvoices`.
+    let blast_inv = repo.ok(&["-C", at, "blast", "getInvoices"]);
+    assert!(blast_inv.contains("loadInvoices"), "worktree contract missing: {blast_inv}");
+    let sim_inv = repo.ok(&["-C", at, "simulate", "getInvoices", "--sim", "change_route", "--to", "/api/v2/invoices"]);
+    assert!(sim_inv.contains("breaking=true") && sim_inv.contains("loadInvoices"), "worktree simulate missed contract: {sim_inv}");
+
+    // Verify P0-2: untouched base caller `run` survives signature/arity edit in worktree.
+    let blast_compute = repo.ok(&["-C", at, "blast", "compute"]);
+    assert!(blast_compute.contains("run"), "worktree signature edit dropped incoming caller: {blast_compute}");
+
+    // Verify P1-8: deleted file and main-only delta file are MISSING in worktree.
+    let miss_del = repo.ok(&["-C", at, "find", "deleted_in_wt"]);
+    assert!(miss_del.contains("MISSING: deleted_in_wt"), "deleted worktree symbol leaked: {miss_del}");
+    let miss_main = repo.ok(&["-C", at, "find", "only_in_main"]);
+    assert!(miss_main.contains("MISSING: only_in_main"), "main-only delta symbol leaked into worktree: {miss_main}");
+}
+
+#[test]
+fn ts_client_constant_url_prefixes_link_to_prefixed_route_only() {
+    let repo = repo_of(&[
+        (
+            "api/server.js",
+            "const app = require('express')();\nfunction getItem(req, res) { res.json({}); }\nfunction getApiItem(req, res) { res.json({}); }\nfunction getApiUsers(req, res) { res.json({}); }\nfunction getApiOrders(req, res) { res.json({}); }\napp.get('/items/:id', getItem);\napp.get('/api/v1/items/:id', getApiItem);\napp.get('/api/v1/users', getApiUsers);\napp.get('/api/v1/orders', getApiOrders);\n",
+        ),
+        (
+            "web/config.ts",
+            "export const API_BASE = '/api/v1';\nexport const USERS_URL = '/api/v1/users';\n",
+        ),
+        (
+            "web/same_file.ts",
+            "const BASE = '/api/v1';\nexport const loadSame = (id: number) => fetch(`${BASE}/items/${id}`);\n",
+        ),
+        (
+            "web/imported.ts",
+            "import axios from 'axios';\nimport { API_BASE, USERS_URL } from './config';\nconst api = axios.create({ baseURL: API_BASE });\nexport const loadImported = (id: number) => fetch(`${API_BASE}/items/${id}`);\nexport const loadUsers = () => fetch(USERS_URL);\nexport const loadOrders = () => api.get('/orders');\n",
+        ),
+    ]);
+    let blast_unprefixed = repo.ok(&["blast", "getItem"]);
+    assert!(
+        !blast_unprefixed.contains("loadSame") && !blast_unprefixed.contains("loadImported"),
+        "prefixed client falsely linked to /items/:id:\n{blast_unprefixed}"
+    );
+    let blast_prefixed = repo.ok(&["blast", "getApiItem"]);
+    assert!(
+        blast_prefixed.contains("loadSame") && blast_prefixed.contains("loadImported"),
+        "prefixed clients missing on getApiItem:\n{blast_prefixed}"
+    );
+    let blast_users = repo.ok(&["blast", "getApiUsers"]);
+    assert!(blast_users.contains("loadUsers"), "bare constant fetch(USERS_URL) missing:\n{blast_users}");
+    let blast_orders = repo.ok(&["blast", "getApiOrders"]);
+    assert!(blast_orders.contains("loadOrders"), "axios.create({{ baseURL: API_BASE }}) missing:\n{blast_orders}");
+}
+
+#[test]
+fn simulate_includes_test_callers_warns_on_optional_param_and_catches_route_collision() {
+    let repo = repo_of(&[
+        ("pkg/util.py", "def only_tested(a):\n    return a\n"),
+        ("tests/test_util.py", "from pkg.util import only_tested\ndef test_it():\n    assert only_tested(1) == 1\n"),
+        (
+            "api/server.js",
+            "const app = require('express')();\nfunction getA(req, res) { res.json({}); }\nfunction getB(req, res) { res.json({}); }\napp.get('/a', getA);\napp.get('/b', getB);\n",
+        ),
+        ("web/client.ts", "export const callA = () => fetch('/a');\n"),
+    ]);
+
+    // P1-2: test-only caller must make remove and rename breaking=true.
+    let sim_rm = repo.ok(&["simulate", "only_tested", "--sim", "remove"]);
+    assert!(sim_rm.contains("breaking=true") && sim_rm.contains("test_it"), "{sim_rm}");
+    let sim_rn = repo.ok(&["simulate", "only_tested", "--sim", "rename", "--to", "renamed_fn"]);
+    assert!(sim_rn.contains("breaking=true") && sim_rn.contains("test_it"), "{sim_rn}");
+
+    // P2-1: adding an optional trailing parameter is Warning (breaking=false), and changing a
+    // handler signature does not invent HTTP contract drift.
+    let sim_opt = repo.ok(&["simulate", "only_tested", "--sim", "change_sig", "--to", "def only_tested(a, b=None)"]);
+    assert!(sim_opt.contains("breaking=false"), "optional param should warn, not break: {sim_opt}");
+    let sim_handler_sig = repo.ok(&["simulate", "getA", "--sim", "change_sig", "--to", "function getA(req, res, next)"]);
+    let sim_part = &sim_handler_sig[sim_handler_sig.find("SIMULATION").unwrap_or(0)..];
+    assert!(!sim_part.contains("DRIFTED CONTRACTS") && !sim_part.contains("callA"), "{sim_handler_sig}");
+
+    // P2-2: moving `/a` onto existing `/b` detects a route collision (`breaking=true`).
+    let sim_col = repo.ok(&["simulate", "/a", "--sim", "change_route", "--to", "/b"]);
+    assert!(sim_col.contains("breaking=true") && sim_col.contains("COLLISION"), "{sim_col}");
+}
+
+#[test]
+fn enum_member_and_class_attribute_references_across_rust_ts_and_python() {
+    let repo = repo_of(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub enum Mode { Fast, Slow(u8) }\npub enum SchemaName { Default, Custom }\npub struct Other;\nimpl Default for Other { fn default() -> Self { Other } }\npub fn pick() -> Mode { Mode::Fast }\npub fn check_macro(m: Mode) -> bool { matches!(m, Mode::Fast) }\npub fn schema_ref() -> SchemaName { SchemaName::Default }\n",
+        ),
+        (
+            "web/colors.ts",
+            "export enum Color { Red = 'red', Blue = 'blue' }\nexport function paint() { return Color.Red; }\n",
+        ),
+        (
+            "web/use_color.ts",
+            "import { Color } from './colors';\nexport function accent() { return Color.Red; }\n",
+        ),
+        (
+            "py/kinds.py",
+            "class Kind:\n    A = 'a'\n    B = 'b'\n",
+        ),
+        (
+            "py/use_kind.py",
+            "from kinds import Kind\ndef pick_kind():\n    return Kind.A\n",
+        ),
+    ]);
+
+    // Rust unit enum variant references (direct + inside matches! macro)
+    let sim_fast = repo.ok(&["simulate", "Mode::Fast", "--sim", "remove"]);
+    assert!(
+        sim_fast.contains("breaking=true") && sim_fast.contains("pick") && sim_fast.contains("check_macro"),
+        "{sim_fast}"
+    );
+    // SchemaName::Default links to schema_ref and NEVER to `impl Default for Other`.
+    let blast_default = repo.ok(&["blast", "SchemaName::Default"]);
+    assert!(blast_default.contains("schema_ref"), "{blast_default}");
+    assert!(!blast_default.contains("Other"), "impl Default falsely linked to SchemaName::Default: {blast_default}");
+
+    // TypeScript Color.Red (same-file + cross-file)
+    let sim_red = repo.ok(&["simulate", "Color.Red", "--sim", "remove"]);
+    assert!(
+        sim_red.contains("breaking=true") && sim_red.contains("paint") && sim_red.contains("accent"),
+        "{sim_red}"
+    );
+
+    // Python Kind.A -> removing Kind must report pick_kind as breaking=true
+    let sim_kind = repo.ok(&["simulate", "Kind", "--sim", "remove"]);
+    assert!(sim_kind.contains("breaking=true") && sim_kind.contains("pick_kind"), "{sim_kind}");
+}
+
+#[test]
+fn python_ts_cjs_aliased_multiline_and_subdir_imports_flag_callers() {
+    let repo = repo_of(&[
+        ("util.py", "def helper():\n    return 1\n"),
+        (
+            "b.py",
+            "from util import (\n    helper as h2,\n)\n\ndef py_caller():\n    return h2()\n",
+        ),
+        ("backend/pkg/__init__.py", ""),
+        ("backend/pkg/util.py", "def sub_helper():\n    return 2\n"),
+        (
+            "backend/pkg/reg.py",
+            "from pkg.util import sub_helper\n\ndef reg_caller():\n    return sub_helper()\n",
+        ),
+        ("web/t.ts", "export function tsHelper() { return 1; }\n"),
+        (
+            "web/use_t.ts",
+            "import { tsHelper as h } from './t';\nexport function tsCaller() { return h(); }\n",
+        ),
+        ("web/j.js", "function jsHelper() { return 1; }\nmodule.exports = { jsHelper };\n"),
+        (
+            "web/use_j.js",
+            "const { jsHelper: j } = require('./j');\nfunction cjsCaller() { return j(); }\n",
+        ),
+    ]);
+
+    let sim_py = repo.ok(&["simulate", "helper", "--sim", "remove"]);
+    assert!(sim_py.contains("breaking=true") && sim_py.contains("py_caller"), "{sim_py}");
+    let sim_sub = repo.ok(&["simulate", "sub_helper", "--sim", "remove"]);
+    assert!(sim_sub.contains("breaking=true") && sim_sub.contains("reg_caller"), "{sim_sub}");
+    let sim_ts = repo.ok(&["simulate", "tsHelper", "--sim", "remove"]);
+    assert!(sim_ts.contains("breaking=true") && sim_ts.contains("tsCaller"), "{sim_ts}");
+    let sim_cjs = repo.ok(&["simulate", "jsHelper", "--sim", "remove"]);
+    assert!(sim_cjs.contains("breaking=true") && sim_cjs.contains("cjsCaller"), "{sim_cjs}");
+}
+
+#[test]
+fn check_impl_subtypes_missing_and_no_sync_json_freshness() {
+    let repo = repo_of(&[
+        (
+            "m.py",
+            "class Repo:\n    def load(self):\n        pass\n\nclass UserRepo(Repo):\n    def load(self):\n        return 1\n",
+        ),
+        ("src/a.rs", "pub fn alpha() -> i32 { 1 }\n"),
+    ]);
+
+    // P1-5 / P0-3: UserRepo must appear as a subtype of Repo, not a target.
+    let impl_out = repo.ok(&["check", "--impl", "Repo"]);
+    assert!(
+        impl_out.contains("1 target(s)") && impl_out.contains("1 subtype(s)") && impl_out.contains("UserRepo"),
+        "{impl_out}"
+    );
+
+    // P2-7: check --impl on a missing symbol exits 1 and reports MISSING:.
+    let miss_impl = repo.pano(&["check", "--impl", "NoSuchBaseTrait"]);
+    assert!(!miss_impl.status.success(), "expected exit 1 on missing --impl target");
+    let miss_impl_txt = text(&miss_impl);
+    assert!(miss_impl_txt.contains("MISSING: NoSuchBaseTrait"), "{miss_impl_txt}");
+
+    // P2-4 & P2-5: find on a missing bare symbol prints MISSING: and 0 unrelated bodies.
+    let miss_find = repo.ok(&["find", "NoSuchSymbolXyz"]);
+    assert!(miss_find.contains("MISSING: NoSuchSymbolXyz"), "{miss_find}");
+    assert!(!miss_find.contains("pub fn alpha"), "unrelated body leaked: {miss_find}");
+
+    // P1-6: --no-sync --json reports freshness.mode = "not_synced".
+    let j = repo.json(&["find", "--no-sync", "alpha"]);
+    assert_eq!(j["freshness"]["mode"], "not_synced", "{j}");
+}

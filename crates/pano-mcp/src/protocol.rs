@@ -27,10 +27,10 @@ use pano_query::{
 };
 use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
 use pano_query::knapsack::ReadHint;
-use pano_resolve::{SyncMode, SyncOptions, sync_project};
-use pano_storage::manifest::CurrentManifest;
+use pano_resolve::{SyncMode, SyncOptions, sync_project, sync_worktree_overlay};
+use pano_storage::manifest::{CURRENT_MANIFEST_FILE, CurrentManifest, WORKTREE_MANIFEST_FILE, WorktreeManifest};
 use pano_storage::{StorageError, open_db_rw};
-use pano_workspace::discover_repo;
+use pano_workspace::{GitCheckout, discover_repo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -286,72 +286,134 @@ impl RepoPool {
         let mut warnings = Vec::new();
         let mut sync_freshness: Option<Freshness> = None;
 
-        // Auto-sync ONLY when an existing `.panograph/current.manifest` + `panograph.db` exist.
+        // Auto-sync ONLY when an existing `.panograph/current.manifest` + `panograph.db` exist
+        // (or a linked worktree whose main checkout has `.panograph/current.manifest`).
         // Never auto-index an unindexed repo (indexing is explicitly user-initiated).
         let pano_dir = canonical.join(".panograph");
-        let manifest_path = pano_dir.join("current.manifest");
+        let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);
+        let wt_manifest_path = pano_dir.join(WORKTREE_MANIFEST_FILE);
         let db_path = pano_dir.join("panograph.db");
-        if self.auto_sync && manifest_path.is_file() && db_path.is_file() {
-            let eff = load_effective_config(
-                Some(&canonical),
-                &EnvOverrides::default(),
-                &CliOverrides::default(),
-            )
-            .map(|l| l.effective)
-            .unwrap_or_else(|_| self.default_config.clone());
-
-            match sync_project(&canonical, &eff, &SyncOptions::default()) {
-                Ok(report) => {
-                    if matches!(
-                        report.mode,
-                        SyncMode::IncrementalDelta | SyncMode::Compacted
-                    ) {
+        let linked_main = discover_repo(&canonical)
+            .ok()
+            .and_then(|d| match d.checkout {
+                GitCheckout::LinkedWorktree { main_root, .. }
+                    if main_root
+                        .join(".panograph")
+                        .join(CURRENT_MANIFEST_FILE)
+                        .is_file() =>
+                {
+                    Some(main_root)
+                }
+                _ => None,
+            });
+        if self.auto_sync {
+            if let Some(main_root) = &linked_main {
+                let eff = load_effective_config(
+                    Some(&canonical),
+                    &EnvOverrides::default(),
+                    &CliOverrides::default(),
+                )
+                .map(|l| l.effective)
+                .unwrap_or_else(|_| self.default_config.clone());
+                match sync_worktree_overlay(&canonical, main_root, &eff) {
+                    Ok(report) => {
+                        let dirty = (report.changed_files + report.deleted_files) as u32;
+                        if dirty > 0 {
+                            sync_freshness = Some(Freshness {
+                                mode: FreshnessMode::Synced,
+                                sync_ms: report.elapsed_ms as f64,
+                                dirty_files_synced: dirty,
+                                read_only: false,
+                                legacy_compat: false,
+                                worktree_overlay: true,
+                            });
+                        }
+                    }
+                    Err(pano_resolve::ResolveError::Storage(StorageError::LockHeld { .. })) => {
+                        warnings.push(
+                            "writer lock busy; serving latest committed snapshot without blocking"
+                                .to_string(),
+                        );
                         sync_freshness = Some(Freshness {
-                            mode: FreshnessMode::Synced,
-                            sync_ms: report.elapsed_ms as f64,
-                            dirty_files_synced: (report.added_files
-                                + report.modified_files
-                                + report.deleted_files)
-                                as u32,
-                            read_only: false,
-                            legacy_compat: false,
-                            worktree_overlay: false,
+                            mode: FreshnessMode::Stale,
+                            worktree_overlay: true,
+                            ..Freshness::default()
                         });
                     }
+                    Err(pano_resolve::ResolveError::Storage(StorageError::ReadOnly(_))) => {
+                        sync_freshness = Some(Freshness {
+                            mode: FreshnessMode::ReadOnly,
+                            read_only: true,
+                            worktree_overlay: true,
+                            ..Freshness::default()
+                        });
+                    }
+                    Err(err) => {
+                        warnings.push(format!("worktree overlay sync skipped: {err}"));
+                    }
                 }
-                Err(pano_resolve::ResolveError::Storage(StorageError::LockHeld { .. })) => {
-                    warnings.push(
-                        "writer lock busy; serving latest committed snapshot without blocking"
-                            .to_string(),
-                    );
-                    sync_freshness = Some(Freshness {
-                        mode: FreshnessMode::Stale,
-                        ..Freshness::default()
-                    });
-                }
-                Err(pano_resolve::ResolveError::Storage(StorageError::ReadOnly(_))) => {
-                    sync_freshness = Some(Freshness {
-                        mode: FreshnessMode::ReadOnly,
-                        read_only: true,
-                        ..Freshness::default()
-                    });
-                }
-                Err(pano_resolve::ResolveError::Io(ref io_err))
-                    if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
-                {
-                    sync_freshness = Some(Freshness {
-                        mode: FreshnessMode::ReadOnly,
-                        read_only: true,
-                        ..Freshness::default()
-                    });
-                }
-                Err(err) => {
-                    warnings.push(format!("auto-sync skipped: {err}"));
+            } else if manifest_path.is_file() && db_path.is_file() {
+                let eff = load_effective_config(
+                    Some(&canonical),
+                    &EnvOverrides::default(),
+                    &CliOverrides::default(),
+                )
+                .map(|l| l.effective)
+                .unwrap_or_else(|_| self.default_config.clone());
+
+                match sync_project(&canonical, &eff, &SyncOptions::default()) {
+                    Ok(report) => {
+                        if matches!(
+                            report.mode,
+                            SyncMode::IncrementalDelta | SyncMode::Compacted
+                        ) {
+                            sync_freshness = Some(Freshness {
+                                mode: FreshnessMode::Synced,
+                                sync_ms: report.elapsed_ms as f64,
+                                dirty_files_synced: (report.added_files
+                                    + report.modified_files
+                                    + report.deleted_files)
+                                    as u32,
+                                read_only: false,
+                                legacy_compat: false,
+                                worktree_overlay: false,
+                            });
+                        }
+                    }
+                    Err(pano_resolve::ResolveError::Storage(StorageError::LockHeld { .. })) => {
+                        warnings.push(
+                            "writer lock busy; serving latest committed snapshot without blocking"
+                                .to_string(),
+                        );
+                        sync_freshness = Some(Freshness {
+                            mode: FreshnessMode::Stale,
+                            ..Freshness::default()
+                        });
+                    }
+                    Err(pano_resolve::ResolveError::Storage(StorageError::ReadOnly(_))) => {
+                        sync_freshness = Some(Freshness {
+                            mode: FreshnessMode::ReadOnly,
+                            read_only: true,
+                            ..Freshness::default()
+                        });
+                    }
+                    Err(pano_resolve::ResolveError::Io(ref io_err))
+                        if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        sync_freshness = Some(Freshness {
+                            mode: FreshnessMode::ReadOnly,
+                            read_only: true,
+                            ..Freshness::default()
+                        });
+                    }
+                    Err(err) => {
+                        warnings.push(format!("auto-sync skipped: {err}"));
+                    }
                 }
             }
         }
 
-        let (disk_epoch, disk_delta_seq) = read_manifest_marker(&manifest_path);
+        let (disk_epoch, disk_delta_seq) = read_manifest_marker(&manifest_path, &wt_manifest_path);
         let now_tick = self.tick.fetch_add(1, Ordering::Relaxed);
 
         {
@@ -454,14 +516,20 @@ impl RepoPool {
     }
 }
 
-fn read_manifest_marker(manifest_path: &Path) -> (u64, u32) {
-    if !manifest_path.is_file() {
-        return (0, 0);
+fn read_manifest_marker(manifest_path: &Path, wt_manifest_path: &Path) -> (u64, u32) {
+    if manifest_path.is_file() {
+        return match CurrentManifest::read_from(manifest_path) {
+            Ok(m) => (m.epoch, m.delta_seq),
+            Err(_) => (0, 0),
+        };
     }
-    match CurrentManifest::read_from(manifest_path) {
-        Ok(m) => (m.epoch, m.delta_seq),
-        Err(_) => (0, 0),
+    if wt_manifest_path.is_file() {
+        return match WorktreeManifest::read_from(wt_manifest_path) {
+            Ok(m) => (m.base_epoch, m.overlay_seq),
+            Err(_) => (0, 0),
+        };
     }
+    (0, 0)
 }
 
 /// Shared MCP server state reused across `stdio`, HTTP/SSE, `/v1/query`, and `pano daemon`.

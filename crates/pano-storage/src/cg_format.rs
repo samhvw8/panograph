@@ -1168,6 +1168,19 @@ impl CgSnapshot {
             .collect()
     }
 
+    /// Return the distinct set of `FileId`s present in this snapshot.
+    #[must_use]
+    pub fn all_file_ids(&self) -> std::collections::HashSet<FileId> {
+        self.yoke
+            .get()
+            .nodes_soa
+            .file_id
+            .as_slice()
+            .iter()
+            .map(|v| FileId(v.to_native()))
+            .collect()
+    }
+
     /// Zero-string-allocation scan returning every `NodeId` whose `file_id` matches `pred`.
     #[must_use]
     pub fn nids_matching_files<F: Fn(FileId) -> bool>(&self, pred: F) -> Vec<NodeId> {

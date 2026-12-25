@@ -577,8 +577,9 @@ impl<'t> Doc<'t> {
             .then(|| text.to_owned())
     }
 
-    /// Value of a string-like node: a literal, a template (with its `${x}` holes), a
-    /// concatenation, a Ruby symbol, or an identifier bound to a string in the same file.
+    /// Value of a string-like node: a literal, a template (with same-file constant holes
+    /// expanded), a concatenation, a Ruby symbol, or an identifier bound to a string in the same
+    /// file.
     fn literal(&self, node: Node<'t>) -> Option<String> {
         let kind = node.kind();
         let text = self.text(node).trim();
@@ -587,6 +588,14 @@ impl<'t> Doc<'t> {
             || matches!(kind, "line_str_text" | "template_literal")
         {
             return Some(text.to_owned());
+        }
+        if kind == "template_string" {
+            let (url, prefix_sym) = self.template_string_parts(node);
+            if prefix_sym.is_none() {
+                return url;
+            }
+            // Fall through to raw unquote only if a non-client caller expects the raw template.
+            return unquote(text).map(str::to_owned);
         }
         if let Some(inner) = unquote(text) {
             // `"a" + b + "c"` also starts and ends with a quote.
@@ -627,6 +636,111 @@ impl<'t> Doc<'t> {
             return string_constant(self.source, text);
         }
         None
+    }
+
+    /// Split a JS/TS `template_string` into `(url, leading_prefix_symbol)`.
+    ///
+    /// Substitutes same-file string constants (`${BASE}`) inline; when the leading hole is an
+    /// unresolved identifier or member expression (`${API_BASE}/items/${id}`), returns the
+    /// remaining path with `prefix_symbol = Some("API_BASE")` so `RouterMountPack` can resolve it
+    /// across files.
+    fn template_string_parts(&self, node: Node<'t>) -> (Option<String>, Option<String>) {
+        let mut out = String::new();
+        let mut prefix_symbol: Option<String> = None;
+        let mut walk = node.walk();
+        let mut at_start = true;
+        for child in node.named_children(&mut walk) {
+            match child.kind() {
+                "string_fragment" => {
+                    let frag = self.text(child);
+                    if !frag.is_empty() {
+                        at_start = false;
+                        out.push_str(frag);
+                    }
+                }
+                "template_substitution" => {
+                    let inner = child.named_child(0);
+                    if let Some(expr) = inner {
+                        if let Some(val) = self.literal(expr) {
+                            out.push_str(&val);
+                            at_start = false;
+                            continue;
+                        }
+                        if at_start
+                            && prefix_symbol.is_none()
+                            && let Some(sym) = self.constant_name(expr)
+                        {
+                            prefix_symbol = Some(sym);
+                            at_start = false;
+                            continue;
+                        }
+                    }
+                    out.push_str(self.text(child));
+                    at_start = false;
+                }
+                _ => {
+                    out.push_str(self.text(child));
+                    at_start = false;
+                }
+            }
+        }
+        (Some(out), prefix_symbol)
+    }
+
+    /// Resolve a client URL expression into `(url, optional_cross_file_prefix_symbol)`.
+    fn client_url(&self, node: Node<'t>) -> (Option<String>, Option<String>) {
+        let kind = node.kind();
+        if kind == "template_string" {
+            return self.template_string_parts(node);
+        }
+        if matches!(
+            kind,
+            "binary_expression" | "binary_operator" | "binary" | "additive_expression"
+        ) {
+            let mut parts = Vec::new();
+            let mut stack = vec![node];
+            while let Some(cur) = stack.pop() {
+                if matches!(
+                    cur.kind(),
+                    "binary_expression" | "binary_operator" | "binary" | "additive_expression"
+                ) {
+                    let mut walk = cur.walk();
+                    let children: Vec<_> = cur.named_children(&mut walk).collect();
+                    for c in children.into_iter().rev() {
+                        stack.push(c);
+                    }
+                } else {
+                    parts.push(cur);
+                }
+            }
+            if let Some((&first, rest)) = parts.split_first()
+                && self.literal(first).is_none()
+                && let Some(sym) = self.constant_name(first)
+            {
+                let mut joined = String::new();
+                let mut known = false;
+                for &part in rest {
+                    match self.literal(part) {
+                        Some(s) => {
+                            known = true;
+                            joined.push_str(&s);
+                        }
+                        None => joined.push_str("${expr}"),
+                    }
+                }
+                if known {
+                    return (Some(joined), Some(sym));
+                }
+            }
+            return (self.literal(node), None);
+        }
+        if let Some(lit) = self.literal(node) {
+            return (Some(lit), None);
+        }
+        if let Some(sym) = self.constant_name(node) {
+            return (Some(String::new()), Some(sym));
+        }
+        (None, None)
     }
 
     /// A scope whose prefix is not a constant is dropped: its routes keep the path they state.
@@ -824,8 +938,8 @@ impl<'t> Doc<'t> {
                 let Some(at) = m.first("client.url") else {
                     return;
                 };
-                let Some(url) = self
-                    .literal(at)
+                let (raw_url, prefix_symbol) = self.client_url(at);
+                let Some(url) = raw_url
                     .map(|u| {
                         if rule.pack_id == "expo" {
                             clean_route_path("expo", &u)
@@ -833,7 +947,13 @@ impl<'t> Doc<'t> {
                             u
                         }
                     })
-                    .filter(|u| is_http_target(u))
+                    .filter(|u| {
+                        if prefix_symbol.is_some() {
+                            u.is_empty() || u.starts_with('/') || is_http_target(u)
+                        } else {
+                            is_http_target(u)
+                        }
+                    })
                 else {
                     return;
                 };
@@ -854,6 +974,7 @@ impl<'t> Doc<'t> {
                     rule_id,
                     method: bound.or_else(from_options).unwrap_or_else(default),
                     url,
+                    prefix_symbol,
                     receiver,
                     confirmed,
                     enclosing_symbol: self.enclosing_function(at),
@@ -1130,17 +1251,18 @@ impl<'t> Doc<'t> {
         };
         let (prefix, prefix_symbol) = match m.first("mount.prefix") {
             // A prefix that is not a constant is unknown, not empty: mounting without it would
-            // state a wrong path. A client base URL may be unknown; its paths still hold.
+            // state a wrong path. A client base URL may be an imported constant (`API_BASE`);
+            // otherwise its paths still hold.
             Some(node) => match self.literal(node) {
                 Some(p) => (p, None),
-                None if rule.spec.emit == TsQueryEmitKind::Mount
-                    && rule.pack_id == "http-clients" =>
-                {
-                    (String::new(), None)
-                }
                 // Another file may define the constant; `RouterMountPack` sees all files.
                 None => match self.constant_name(node) {
                     Some(name) => (String::new(), Some(name)),
+                    None if rule.spec.emit == TsQueryEmitKind::Mount
+                        && rule.pack_id == "http-clients" =>
+                    {
+                        (String::new(), None)
+                    }
                     None if self.text(node).trim() == "None" => (String::new(), None),
                     None if pano_contracts::escape::keeps_unresolved_prefix(&rule.pack_id) => {
                         (pano_contracts::escape::UNRESOLVED_PREFIX.to_owned(), None)
@@ -1261,7 +1383,12 @@ impl<'t> Doc<'t> {
                     .child_by_field_name(value)
                     .filter(|_| always && constant)
                     .and_then(|v| self.plain_string(v))
-                    .filter(|v| v.starts_with('/') && v.len() <= MAX_NAME_LEN);
+                    .filter(|v| {
+                        (v.starts_with('/')
+                            || ((v.starts_with("http://") || v.starts_with("https://"))
+                                && !v.contains('@')))
+                            && v.len() <= MAX_NAME_LEN
+                    });
                 match out.get(name) {
                     Some(known) if *known == value => {}
                     Some(_) => {

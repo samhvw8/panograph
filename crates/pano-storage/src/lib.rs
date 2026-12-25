@@ -35,8 +35,8 @@ pub use legacy_v18::{
     is_legacy_v18_db,
 };
 pub use manifest::{
-    CurrentManifest, ShadowRebuildSession, WorktreeManifest, WriteLock, ensure_index_dir,
-    gc_old_snapshots, guard_write_access, pin_worktree_base,
+    CurrentManifest, OVERLAY_META_FILE, OverlayMeta, ShadowRebuildSession, WorktreeManifest,
+    WriteLock, ensure_index_dir, gc_old_snapshots, guard_write_access, pin_worktree_base,
 };
 pub use migrate::{
     MigrateOptions, MigrateOutcome, MigrationRunner, SqliteMigrationStep, backup_file_timestamped,

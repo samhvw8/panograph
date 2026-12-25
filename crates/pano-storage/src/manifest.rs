@@ -12,7 +12,7 @@ use crate::cg_format::{
     CgSnapshot, CgSnapshotBuilder, SnapshotBuildInput, atomic_write_bytes,
     atomic_write_manifest_bytes,
 };
-use crate::db::{PanoDb, open_db_rw};
+use crate::db::{ContractRecord, PanoDb, open_db_rw};
 use crate::migrate::backup_file_timestamped;
 use crate::{Result, StorageError};
 
@@ -21,6 +21,9 @@ pub const CURRENT_MANIFEST_FILE: &str = "current.manifest";
 
 /// Canonical linked-worktree manifest file name inside `<wt>/.panograph/`.
 pub const WORKTREE_MANIFEST_FILE: &str = "worktree.manifest";
+
+/// Canonical linked-worktree overlay metadata (tombstoned files, added paths, contracts).
+pub const OVERLAY_META_FILE: &str = "overlay.meta.json";
 
 /// Canonical single-writer OS `flock` path inside `.panograph/`.
 pub const WRITE_LOCK_FILE: &str = "write.lock";
@@ -88,6 +91,34 @@ impl WorktreeManifest {
     /// Atomically write `worktree.manifest`.
     pub fn write_atomic(&self, path: &Path) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(self)?;
+        atomic_write_manifest_bytes(path, &bytes)
+    }
+}
+
+/// Overlay sidecar metadata persisted at `<wt>/.panograph/overlay.meta.json` alongside `overlay.cg`.
+///
+/// Tracks which `main` files were modified or deleted in the worktree, the paths of newly added
+/// worktree files, and the freshly evaluated contracts for overlay files so `QueryEngine` in a
+/// linked worktree reflects exact worktree contracts and file visibility without mutating `main`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayMeta {
+    pub base_epoch: u64,
+    pub overlay_seq: u32,
+    pub tombstoned_file_ids: Vec<u32>,
+    pub added_files: Vec<(u32, String)>,
+    pub contracts: Vec<ContractRecord>,
+}
+
+impl OverlayMeta {
+    /// Read an `overlay.meta.json` file.
+    pub fn read_from(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Atomically write `overlay.meta.json`.
+    pub fn write_atomic(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec(self)?;
         atomic_write_manifest_bytes(path, &bytes)
     }
 }

@@ -921,7 +921,7 @@ pub struct EdgeRow {
 }
 
 /// Cross-boundary contract row stored in `contracts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContractRecord {
     pub file_id: FileId,
     pub contract_type: ContractKind,

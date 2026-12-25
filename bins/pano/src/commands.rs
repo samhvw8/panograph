@@ -112,7 +112,9 @@ fn open_repo_engine(
     .map_err(|e| e.to_string())?;
 
     let mut freshness = engine.freshness();
-    if did_auto_sync {
+    if !allow_auto_sync && !freshness.read_only && !freshness.legacy_compat {
+        freshness.mode = FreshnessMode::NotSynced;
+    } else if did_auto_sync {
         freshness.mode = FreshnessMode::Synced;
         freshness.sync_ms = sync_ms;
         freshness.dirty_files_synced = dirty_synced;
@@ -804,8 +806,15 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
         implementations,
     };
 
+    let missing_impl_warning = report
+        .implementations
+        .as_ref()
+        .filter(|im| im.targets.is_empty())
+        .and(args.impl_symbol.as_ref())
+        .map(|symbol| engine.missing_report(std::slice::from_ref(symbol)).trim_end().to_owned());
+
     if wants_json(cli) {
-        let env = PanoEnvelope::new(
+        let mut env = PanoEnvelope::new(
             "check",
             Some("audit".to_string()),
             opened.repo_root.display().to_string(),
@@ -813,7 +822,18 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             opened.freshness,
             report,
         );
-        return Ok(emit_json(&env));
+        if let Some(warning) = &missing_impl_warning {
+            env.warnings.push(warning.clone());
+        }
+        let code = emit_json(&env);
+        if code != ExitCode::SUCCESS {
+            return Ok(code);
+        }
+        return Ok(if missing_impl_warning.is_some() {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        });
     }
 
     let limit = if args.limit == 0 {
@@ -923,6 +943,9 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
         }
     }
 
+    if missing_impl_warning.is_some() {
+        return Ok(ExitCode::from(1));
+    }
     Ok(ExitCode::SUCCESS)
 }
 

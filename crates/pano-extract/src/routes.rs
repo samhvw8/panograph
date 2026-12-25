@@ -258,6 +258,7 @@ fn navigation(pack_id: &str, url: &str, symbol: Option<&str>, line: u32) -> Http
         rule_id: format!("{pack_id}-template-links"),
         method: "GET".to_owned(),
         url: url.to_owned(),
+        prefix_symbol: None,
         receiver: None,
         confirmed: true,
         enclosing_symbol: symbol.map(str::to_owned),

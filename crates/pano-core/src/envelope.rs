@@ -13,6 +13,8 @@ pub enum FreshnessMode {
     Fresh,
     /// Incremental `delta.cg` auto-sync ran before answering.
     Synced,
+    /// Caller passed `--no-sync`; working tree was not checked against the snapshot.
+    NotSynced,
     /// Single-writer `flock` was busy; served prior immutable snapshot without blocking.
     Stale,
     /// Repository is read-only (`0444`/`0555`) or legacy `.codegraph/` RO fallback.

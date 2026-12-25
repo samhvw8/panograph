@@ -26,11 +26,11 @@ use pano_storage::cg_format::{
     NODE_FLAG_ABSTRACT, NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED, NODE_FLAG_GENERATED,
     NODE_FLAG_TEST,
 };
-use pano_storage::manifest::{CURRENT_MANIFEST_FILE, WORKTREE_MANIFEST_FILE};
+use pano_storage::manifest::{CURRENT_MANIFEST_FILE, OVERLAY_META_FILE, WORKTREE_MANIFEST_FILE};
 use pano_storage::{
     AdjacentEdge, BitmapTag, CgSnapshot, CurrentManifest, DbOpenMode, DeltaGraph,
-    LegacyNodeRecord, LegacyV18Store, NodeRecord, PanoDb, RoOpenOptions, StackedGraph,
-    WorktreeManifest, open_db_ro,
+    LegacyNodeRecord, LegacyV18Store, NodeRecord, OverlayMeta, PanoDb, RoOpenOptions,
+    StackedGraph, WorktreeManifest, open_db_ro,
 };
 use roaring::RoaringBitmap;
 use rusqlite::OptionalExtension;
@@ -582,6 +582,25 @@ struct D1Backend {
     epoch: u64,
     /// Extra live node lookup for delta/overlay additions not in base FSTs.
     delta_nodes: Vec<NodeRecord>,
+    /// Overlay sidecar metadata (contracts, tombstoned files, added paths) for linked worktrees.
+    overlay_meta: Option<OverlayMeta>,
+    /// Files modified or deleted in the worktree (their `main_db` rows are stale).
+    overlay_tombstoned_files: HashSet<FileId>,
+    /// Files present in the worktree overlay (modified or newly added in the worktree).
+    overlay_added_files: HashSet<FileId>,
+    /// Distinct `FileId`s present in the pinned `base` snapshot (worktree mode only).
+    base_file_ids: Option<HashSet<FileId>>,
+}
+
+impl D1Backend {
+    /// True if `fid`'s rows in `main_db` (`contracts`, `file_content_fts`) are live in this view.
+    fn is_live_main_file(&self, fid: FileId) -> bool {
+        if !self.is_worktree_overlay {
+            return true;
+        }
+        !self.overlay_tombstoned_files.contains(&fid)
+            && self.base_file_ids.as_ref().is_none_or(|b| b.contains(&fid))
+    }
 }
 
 /// Read-only legacy `v18` backend. Opening loads only `files` metadata; nodes, edges and
@@ -673,6 +692,15 @@ impl QueryEngine {
             return Self::open_d1(root, pano_dir, has_wt, opts);
         }
 
+        // Clean linked worktree that has not written an overlay yet: open main's base snapshot
+        // read-only as a zero-overlay worktree view without requiring a prior CLI run.
+        if let Ok(disc) = pano_workspace::discover_repo(&root)
+            && let pano_workspace::GitCheckout::LinkedWorktree { main_root, .. } = disc.checkout
+            && main_root.join(".panograph").join(CURRENT_MANIFEST_FILE).is_file()
+        {
+            return Self::open_d1(root, pano_dir, true, opts);
+        }
+
         let legacy_db = root.join(".codegraph").join("codegraph.db");
         if let Some(store) = LegacyV18Store::open_if_legacy(&legacy_db, &opts.ro_options)? {
             return Self::open_legacy_v18(root, legacy_db, store, opts);
@@ -689,56 +717,78 @@ impl QueryEngine {
         is_worktree: bool,
         opts: EngineOpenOptions,
     ) -> Result<Self> {
-        let (stacked, db_path, epoch, is_worktree_overlay) = if is_worktree {
-            let wt_manifest = WorktreeManifest::read_from(&pano_dir.join(WORKTREE_MANIFEST_FILE))?;
-            let base_path = pano_dir.join(&wt_manifest.pinned_base_rel);
-            let base = CgSnapshot::open_for_queries(&base_path)?;
-            let epoch = base.header().snapshot_epoch;
-            let overlay_path = pano_dir.join("overlay.cg");
-            let overlay = if overlay_path.exists() {
-                Some(DeltaGraph::open(&overlay_path)?)
-            } else {
-                None
-            };
-            let stacked = StackedGraph::new(base, None, overlay)?;
-            let overlay_db = pano_dir.join("overlay.db");
-            let main_worktree_db = pano_workspace::discover_repo(&root)
-                .ok()
-                .and_then(|disc| match disc.checkout {
-                    pano_workspace::GitCheckout::LinkedWorktree { main_root, .. } => {
-                        let candidate = main_root.join(".panograph").join("panograph.db");
-                        candidate.exists().then_some(candidate)
-                    }
-                    _ => None,
+        let (stacked, db_path, epoch, is_worktree_overlay, overlay_meta, base_file_ids) =
+            if is_worktree {
+                let wt_manifest_path = pano_dir.join(WORKTREE_MANIFEST_FILE);
+                let main_root_opt = pano_workspace::discover_repo(&root)
+                    .ok()
+                    .and_then(|disc| match disc.checkout {
+                        pano_workspace::GitCheckout::LinkedWorktree { main_root, .. } => {
+                            Some(main_root)
+                        }
+                        _ => None,
+                    });
+                let (base_path, overlay, overlay_meta) = if wt_manifest_path.exists() {
+                    let wt_manifest = WorktreeManifest::read_from(&wt_manifest_path)?;
+                    let base_path = pano_dir.join(&wt_manifest.pinned_base_rel);
+                    let overlay_path = pano_dir.join("overlay.cg");
+                    let overlay = if overlay_path.exists() {
+                        Some(DeltaGraph::open(&overlay_path)?)
+                    } else {
+                        None
+                    };
+                    let meta = OverlayMeta::read_from(&pano_dir.join(OVERLAY_META_FILE)).ok();
+                    (base_path, overlay, meta)
+                } else {
+                    let main_root = main_root_opt.clone().ok_or_else(|| QueryError::NotIndexed {
+                        repo_root: root.display().to_string(),
+                    })?;
+                    let main_pano = main_root.join(".panograph");
+                    let main_manifest =
+                        CurrentManifest::read_from(&main_pano.join(CURRENT_MANIFEST_FILE))?;
+                    let base_path = main_pano
+                        .join("snapshots")
+                        .join(main_manifest.base_graph_filename());
+                    (base_path, None, None)
+                };
+                let base = CgSnapshot::open_for_queries(&base_path)?;
+                let epoch = base.header().snapshot_epoch;
+                let base_fids = base.all_file_ids();
+                let stacked = StackedGraph::new(base, None, overlay)?;
+                let overlay_db = pano_dir.join("overlay.db");
+                let main_worktree_db = main_root_opt.and_then(|main_root| {
+                    let candidate = main_root.join(".panograph").join("panograph.db");
+                    candidate.exists().then_some(candidate)
                 });
-            let base_db = base_path
-                .parent()
-                .and_then(Path::parent)
-                .map(|p| p.join("panograph.db"))
-                .unwrap_or_else(|| pano_dir.join("panograph.db"));
-            let chosen_db = if overlay_db.exists() {
-                overlay_db
-            } else if pano_dir.join("panograph.db").exists() {
-                pano_dir.join("panograph.db")
-            } else if let Some(main_db) = main_worktree_db {
-                main_db
+                let base_db = base_path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("panograph.db"))
+                    .unwrap_or_else(|| pano_dir.join("panograph.db"));
+                let chosen_db = if overlay_db.exists() {
+                    overlay_db
+                } else if pano_dir.join("panograph.db").exists() {
+                    pano_dir.join("panograph.db")
+                } else if let Some(main_db) = main_worktree_db {
+                    main_db
+                } else {
+                    base_db
+                };
+                (stacked, chosen_db, epoch, true, overlay_meta, Some(base_fids))
             } else {
-                base_db
+                let manifest = CurrentManifest::read_from(&pano_dir.join(CURRENT_MANIFEST_FILE))?;
+                let snapshots_dir = pano_dir.join("snapshots");
+                let base = CgSnapshot::open_for_queries(
+                    &snapshots_dir.join(manifest.base_graph_filename()),
+                )?;
+                let epoch = base.header().snapshot_epoch;
+                let delta = match manifest.delta_graph_filename() {
+                    Some(name) => Some(DeltaGraph::open(&snapshots_dir.join(name))?),
+                    None => None,
+                };
+                let stacked = StackedGraph::new(base, delta, None)?;
+                (stacked, pano_dir.join("panograph.db"), epoch, false, None, None)
             };
-            (stacked, chosen_db, epoch, true)
-        } else {
-            let manifest = CurrentManifest::read_from(&pano_dir.join(CURRENT_MANIFEST_FILE))?;
-            let snapshots_dir = pano_dir.join("snapshots");
-            let base =
-                CgSnapshot::open_for_queries(&snapshots_dir.join(manifest.base_graph_filename()))?;
-            let epoch = base.header().snapshot_epoch;
-            let delta = match manifest.delta_graph_filename() {
-                Some(name) => Some(DeltaGraph::open(&snapshots_dir.join(name))?),
-                None => None,
-            };
-            let stacked = StackedGraph::new(base, delta, None)?;
-            (stacked, pano_dir.join("panograph.db"), epoch, false)
-        };
 
         let db = open_db_ro(&db_path, &opts.ro_options)?;
         let is_read_only = matches!(
@@ -769,6 +819,50 @@ impl QueryEngine {
 
         let packages = load_d1_packages(&db)?;
         let (mut files, mut file_path_to_id) = load_d1_files(&db)?;
+
+        let mut overlay_tombstoned_files: HashSet<FileId> = HashSet::new();
+        let mut overlay_added_files: HashSet<FileId> = HashSet::new();
+        if is_worktree_overlay {
+            if let Some(meta) = &overlay_meta {
+                for &raw in &meta.tombstoned_file_ids {
+                    overlay_tombstoned_files.insert(FileId(raw));
+                }
+                for (raw, rel) in &meta.added_files {
+                    let fid = FileId(*raw);
+                    overlay_added_files.insert(fid);
+                    files.entry(fid).or_insert_with(|| {
+                        let rel_path = normalize_rel_path(rel);
+                        let is_test = path_looks_like_test(&rel_path);
+                        let is_generated = path_looks_like_generated(&rel_path);
+                        file_path_to_id.insert(rel_path.clone(), fid);
+                        FileEntry {
+                            file_id: fid,
+                            path: rel_path,
+                            pkg_id: PackageId::ROOT,
+                            language: 0,
+                            language_name: String::new(),
+                            size: 0,
+                            node_count: 0,
+                            flags: 0,
+                            is_test,
+                            is_generated,
+                        }
+                    });
+                }
+            }
+            // Hide files deleted in the worktree AND files present only in main's uncommitted
+            // delta (absent from the pinned base snapshot and absent from the worktree overlay).
+            files.retain(|fid, _| {
+                if overlay_added_files.contains(fid) {
+                    return true;
+                }
+                if overlay_tombstoned_files.contains(fid) {
+                    return false;
+                }
+                base_file_ids.as_ref().is_none_or(|b| b.contains(fid))
+            });
+            file_path_to_id.retain(|_, fid| files.contains_key(fid));
+        }
 
         // Merge newly added worktree/delta files (present in `overlay.cg` / `delta.cg`
         // `NodeKind::File` records, not yet in main's read-only `panograph.db`).
@@ -817,6 +911,10 @@ impl QueryEngine {
                 is_read_only,
                 epoch,
                 delta_nodes,
+                overlay_meta,
+                overlay_tombstoned_files,
+                overlay_added_files,
+                base_file_ids,
             })),
             files,
             file_path_to_id,
@@ -1726,7 +1824,9 @@ impl QueryEngine {
         }) else {
             return Vec::new();
         };
-        rows.filter_map(std::result::Result::ok).collect()
+        rows.filter_map(std::result::Result::ok)
+            .filter(|u| d1.is_live_main_file(u.file_id))
+            .collect()
     }
 
     /// Load all persisted contracts directly from `panograph.db` (zero disk scans).
@@ -1771,7 +1871,52 @@ impl QueryEngine {
         }) else {
             return Vec::new();
         };
-        rows.filter_map(std::result::Result::ok).collect()
+        let mut out: Vec<PersistedContract> = rows
+            .filter_map(std::result::Result::ok)
+            .filter(|c| d1.is_live_main_file(c.file_id))
+            .collect();
+        if let Some(meta) = &d1.overlay_meta {
+            let start_pk = out.iter().map(|c| c.contract_pk).max().unwrap_or(0) + 1;
+            for (next_pk, c) in (start_pk..).zip(&meta.contracts) {
+                out.push(PersistedContract {
+                    contract_pk: next_pk,
+                    file_id: c.file_id,
+                    file_path: self
+                        .files
+                        .get(&c.file_id)
+                        .map(|f| f.path.clone())
+                        .unwrap_or_default(),
+                    contract_type: c.contract_type,
+                    key: c.key.clone(),
+                    role: ContractRole::from_u8(c.role).unwrap_or(ContractRole::Producer),
+                    seq_order: c.seq_order,
+                    line: c.line,
+                    pkg_id: c.pkg_id,
+                    nid: c.nid,
+                    confidence: c.confidence,
+                    flags: c.flags,
+                    source_tag: c.source_tag.clone(),
+                    meta_json: c.meta_json.clone(),
+                });
+            }
+            out.sort_by(|a, b| {
+                (
+                    a.contract_type as u8,
+                    &a.key,
+                    a.seq_order.unwrap_or(0),
+                    a.file_id,
+                    a.line,
+                )
+                    .cmp(&(
+                        b.contract_type as u8,
+                        &b.key,
+                        b.seq_order.unwrap_or(0),
+                        b.file_id,
+                        b.line,
+                    ))
+            });
+        }
+        out
     }
 
     fn legacy_route_contracts(&self) -> Vec<PersistedContract> {
@@ -2461,7 +2606,7 @@ impl QueryEngine {
                                 break;
                             }
                             let fid = FileId(row.0 as u32);
-                            if !seen_files.insert(fid) {
+                            if !d1.is_live_main_file(fid) || !seen_files.insert(fid) {
                                 continue;
                             }
                             if let Some((ln, snippet, enclosing)) =
@@ -2495,6 +2640,41 @@ impl QueryEngine {
                                 });
                             }
                         }
+                    }
+                }
+            }
+
+            // Scan modified/added worktree overlay files on disk (main's FTS5 does not have
+            // their updated contents).
+            if d1.is_worktree_overlay && hits.len() < limit {
+                let mut overlay_fids: Vec<FileId> =
+                    d1.overlay_added_files.iter().copied().collect();
+                overlay_fids.sort_unstable();
+                for fid in overlay_fids {
+                    if hits.len() >= limit {
+                        break;
+                    }
+                    if !seen_files.insert(fid) {
+                        continue;
+                    }
+                    let Some(fentry) = self.files.get(&fid) else {
+                        continue;
+                    };
+                    if let Some((ln, snippet, enclosing)) =
+                        self.resolve_literal_in_file(fid, needle)
+                    {
+                        let nid = enclosing
+                            .as_ref()
+                            .map(|r| r.nid)
+                            .or_else(|| self.file_node_id_for_file(fid));
+                        hits.push(LiteralHit {
+                            file_id: fid,
+                            file_path: fentry.path.clone(),
+                            nid,
+                            symbol_name: enclosing.map(|r| r.qualified_name),
+                            line: ln,
+                            snippet,
+                        });
                     }
                 }
             }
@@ -2782,7 +2962,7 @@ impl QueryEngine {
                         continue;
                     };
                     let fid = FileId(id);
-                    if self.files.contains_key(&fid) {
+                    if d1.is_live_main_file(fid) && self.files.contains_key(&fid) {
                         out.push((fid, score));
                     }
                 }
@@ -3799,9 +3979,15 @@ impl QueryEngine {
             && literal_hits.is_empty()
             && is_plain_identifier(only)
             && !self.is_part_of_a_name(only)
-            && self.search_literals(only, 1).is_empty()
         {
-            missing_symbols.push((*only).to_string());
+            let has_live_literal = self.search_literals(only, 4).into_iter().any(|h| {
+                !self.files.get(&h.file_id).is_some_and(|f| f.is_test)
+                    && h.snippet.contains(only)
+            });
+            if !has_live_literal {
+                missing_symbols.push((*only).to_string());
+                ranked.clear();
+            }
         }
 
         let top_nids: Vec<NodeId> = ranked.iter().take(10).map(|m| m.detail.nid).collect();
@@ -5599,9 +5785,7 @@ impl QueryEngine {
                                 continue;
                             }
                             let n_low = rec.name.to_ascii_lowercase();
-                            let q_low = rec.qualified_name.to_ascii_lowercase();
                             if n_low.contains(&lower)
-                                || q_low.contains(&lower)
                                 || (!snake.is_empty() && n_low.contains(&snake))
                                 || (!compact.is_empty() && n_low.contains(&compact))
                             {
@@ -8707,11 +8891,46 @@ impl QueryEngine {
     /// Compute type hierarchy ancestors (`extends`/`implements`/`overrides` forward)
     /// and subtypes/implementors (`extends`/`implements`/`overrides` reverse).
     pub fn implementations(&self, symbol: &str) -> Result<TypeHierarchyResult> {
-        let seed_nids = self.lookup_symbol_nodes(symbol);
-        let targets: Vec<NodeDetail> = seed_nids
+        let all_candidates = self.lookup_symbol_nodes(symbol);
+        let suffix = format!("::{symbol}");
+        let is_type = |k: NodeKind| {
+            matches!(
+                k,
+                NodeKind::Class
+                    | NodeKind::Interface
+                    | NodeKind::Trait
+                    | NodeKind::Struct
+                    | NodeKind::Protocol
+                    | NodeKind::Enum
+                    | NodeKind::TypeAlias
+            )
+        };
+        let exact_case: Vec<NodeDetail> = all_candidates
             .iter()
             .filter_map(|&n| self.get_node_detail(n))
+            .filter(|d| d.name == symbol || d.qualified_name == symbol || d.qualified_name.ends_with(&suffix))
             .collect();
+        let exact_ci: Vec<NodeDetail> = if exact_case.is_empty() {
+            let sym_low = symbol.to_ascii_lowercase();
+            let suf_low = suffix.to_ascii_lowercase();
+            all_candidates
+                .iter()
+                .filter_map(|&n| self.get_node_detail(n))
+                .filter(|d| {
+                    let n_low = d.name.to_ascii_lowercase();
+                    let q_low = d.qualified_name.to_ascii_lowercase();
+                    n_low == sym_low || q_low == sym_low || q_low.ends_with(&suf_low)
+                })
+                .collect()
+        } else {
+            exact_case
+        };
+        let targets: Vec<NodeDetail> = if exact_ci.iter().any(|d| is_type(d.kind)) {
+            exact_ci.into_iter().filter(|d| is_type(d.kind)).collect()
+        } else {
+            exact_ci
+        };
+        let seed_nids: Vec<NodeId> = targets.iter().map(|d| d.nid).collect();
 
         let ancestors = self.walk_hierarchy(&seed_nids, true);
         let subtypes = self.walk_hierarchy(&seed_nids, false);

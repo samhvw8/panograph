@@ -1444,6 +1444,11 @@ impl<'t> Walker<'t> {
         {
             return;
         }
+        if parent.kind() == "struct_expression"
+            && parent.child_by_field_name("name").map(|f| f.start_byte()) == Some(node.start_byte())
+        {
+            return;
+        }
         let Some(member) = node.child_by_field_name("name") else { return };
         let mut recv = node.child_by_field_name("path");
         if let Some(r) = recv {
@@ -1461,7 +1466,11 @@ impl<'t> Walker<'t> {
         }
         if capitalized_re().is_match(&text) {
             let owner = self.top_row();
-            self.push_ref_at(owner, &text, edge_kind_index("references").unwrap(), recv);
+            let ref_kind = edge_kind_index("references").unwrap();
+            self.push_ref_at(owner, &text, ref_kind, recv);
+            let member_name = self.text(member);
+            let qualified = format!("{text}::{member_name}");
+            self.push_ref_at(owner, &qualified, ref_kind, member);
         }
     }
 
@@ -2524,7 +2533,7 @@ fn macro_parse_chain<'t>(tokens: &[Node<'t>], mut i: usize, in_pattern: bool, sr
         let is_struct = following.map(|f| f.kind() == "token_tree" && macro_group_delim(*f) == "{").unwrap_or(false);
         let called = following.map(|f| f.kind() == "token_tree" && macro_group_delim(*f) == "(").unwrap_or(false);
         if (in_pattern || (!called && !is_struct)) && segs.len() >= 2 {
-            let member = segs[segs.len() - 1].0;
+            let (member, member_node) = segs[segs.len() - 1];
             let (recv_text, recv_node) = segs[segs.len() - 2];
             if member.starts_with(|c: char| c.is_ascii_uppercase())
                 && recv_text != "Self"
@@ -2532,6 +2541,11 @@ fn macro_parse_chain<'t>(tokens: &[Node<'t>], mut i: usize, in_pattern: bool, sr
                 && recv_node.kind() == "identifier"
             {
                 out.push(MacroRef { name: recv_text.to_string(), kind: "references", at: recv_node });
+                out.push(MacroRef {
+                    name: format!("{recv_text}::{member}"),
+                    kind: "references",
+                    at: member_node,
+                });
             }
         }
     }

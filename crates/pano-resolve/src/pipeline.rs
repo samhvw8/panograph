@@ -30,12 +30,13 @@ use pano_extract::{
     extract_file_with_queries, is_supported_path,
 };
 use pano_storage::cg_format::{NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
-use pano_storage::manifest::{CURRENT_MANIFEST_FILE, WORKTREE_MANIFEST_FILE};
+use pano_storage::manifest::{CURRENT_MANIFEST_FILE, OVERLAY_META_FILE, WORKTREE_MANIFEST_FILE};
 use pano_storage::{
     CgSnapshot, CgSnapshotBuilder, CsrEdgeInput, CurrentManifest, DeltaGraph, DeltaGraphBuilder,
-    EdgeRow, FileRecord, NodeRecord, NodeRow, PackageRecord, PanoDb, PortablePackOptions,
-    RoOpenOptions, StackedGraph, WorktreeManifest, WriteLock, ensure_index_dir, gc_old_snapshots,
-    guard_write_access, open_db_ro, open_db_rw, pack_portable_snapshot, pin_worktree_base,
+    EdgeRow, FileRecord, NodeRecord, NodeRow, OverlayMeta, PackageRecord, PanoDb,
+    PortablePackOptions, RoOpenOptions, StackedGraph, WorktreeManifest, WriteLock,
+    ensure_index_dir, gc_old_snapshots, guard_write_access, open_db_ro, open_db_rw,
+    pack_portable_snapshot, pin_worktree_base,
 };
 use pano_workspace::{
     DiscoveredPackage, IgnoreStack, IgnoreStackOptions, PackageEcosystem, discover_packages,
@@ -1674,6 +1675,7 @@ pub fn sync_worktree_overlay(
     wt_stats.sort_unstable();
 
     let overlay_path = wt_pano.join("overlay.cg");
+    let meta_path = wt_pano.join(OVERLAY_META_FILE);
     let wt_manifest_path = wt_pano.join(WORKTREE_MANIFEST_FILE);
     let state_path = wt_pano.join(OVERLAY_STATE_FILE);
     let state_hash = {
@@ -1694,6 +1696,7 @@ pub fn sync_worktree_overlay(
         hasher.finalize().to_hex().to_string()
     };
     if overlay_path.exists()
+        && meta_path.exists()
         && let Ok(wt_manifest) = WorktreeManifest::read_from(&wt_manifest_path)
         && (wt_manifest.base_epoch, wt_manifest.base_nonce)
             == (main_manifest.epoch, main_manifest.nonce)
@@ -1938,28 +1941,36 @@ pub fn sync_worktree_overlay(
     let mut builder =
         DeltaGraphBuilder::new_overlay(main_manifest.epoch, main_manifest.nonce, next_seq);
 
-    // Map `(file_id, kind, qualified_name, arity) -> overlay NodeId` to re-wire surviving base callers.
+    // Map `(file_id, kind, qualified_name, arity) -> overlay NodeId` (exact) and
+    // `(file_id, kind, qualified_name) -> Option<NodeId>` (unique fallback when signature/arity
+    // changed in the worktree) so surviving base callers stay wired across signature edits.
     let mut overlay_sym_lookup: HashMap<(FileId, NodeKind, String, u8), NodeId> = HashMap::new();
+    let mut overlay_sym_by_qname: HashMap<(FileId, NodeKind, String), Option<NodeId>> =
+        HashMap::new();
+    let mut record_overlay_sym = |sym: &AllocatedSymbol| {
+        overlay_sym_lookup.insert(
+            (sym.file_id, sym.kind, sym.qualified_name.clone(), sym.arity),
+            sym.nid,
+        );
+        overlay_sym_by_qname
+            .entry((sym.file_id, sym.kind, sym.qualified_name.clone()))
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(sym.nid));
+    };
     let mut overlay_node_count = 0usize;
     for file in &overlay_files {
         for sym in &file.nodes {
             debug_assert!(sym.nid.is_overlay(), "worktree overlay node must have Bit-31 set");
             builder.add_node(sym.to_node_record());
             overlay_node_count += 1;
-            overlay_sym_lookup.insert(
-                (sym.file_id, sym.kind, sym.qualified_name.clone(), sym.arity),
-                sym.nid,
-            );
+            record_overlay_sym(sym);
         }
     }
     for sym in &resolution.synthesized_nodes {
         debug_assert!(sym.nid.is_overlay(), "worktree overlay route node must have Bit-31 set");
         builder.add_node(sym.to_node_record());
         overlay_node_count += 1;
-        overlay_sym_lookup.insert(
-            (sym.file_id, sym.kind, sym.qualified_name.clone(), sym.arity),
-            sym.nid,
-        );
+        record_overlay_sym(sym);
     }
 
     // Zero-alloc scan of base `file_id` column: materialize ONLY tombstoned base nodes!
@@ -1968,12 +1979,21 @@ pub fn sync_worktree_overlay(
     for base_node in base_snap.node_records_matching_files(|fid| tombstoned_file_ids.contains(&fid)) {
         builder.tombstone(base_node.nid);
         tombstoned_nids.insert(base_node.nid);
-        if let Some(&new_overlay_nid) = overlay_sym_lookup.get(&(
-            base_node.file_id,
-            base_node.kind,
-            base_node.qualified_name.clone(),
-            base_node.arity,
-        )) {
+        let new_overlay = overlay_sym_lookup
+            .get(&(
+                base_node.file_id,
+                base_node.kind,
+                base_node.qualified_name.clone(),
+                base_node.arity,
+            ))
+            .copied()
+            .or_else(|| {
+                overlay_sym_by_qname
+                    .get(&(base_node.file_id, base_node.kind, base_node.qualified_name.clone()))
+                    .copied()
+                    .flatten()
+            });
+        if let Some(new_overlay_nid) = new_overlay {
             base_to_overlay_rewire.push((base_node.nid, new_overlay_nid));
         }
     }
@@ -2016,6 +2036,23 @@ pub fn sync_worktree_overlay(
         fs::remove_file(&state_path)?;
     }
     overlay_graph.write_atomic(&overlay_path)?;
+
+    let mut tombstoned_fids_sorted: Vec<u32> =
+        tombstoned_file_ids.iter().map(|f| f.raw()).collect();
+    tombstoned_fids_sorted.sort_unstable();
+    let mut added_files: Vec<(u32, String)> = overlay_files
+        .iter()
+        .map(|f| (f.file_id.raw(), f.rel_path.clone()))
+        .collect();
+    added_files.sort_unstable();
+    let overlay_meta = OverlayMeta {
+        base_epoch: main_manifest.epoch,
+        overlay_seq: next_seq,
+        tombstoned_file_ids: tombstoned_fids_sorted,
+        added_files,
+        contracts: resolution.contracts,
+    };
+    overlay_meta.write_atomic(&meta_path)?;
 
     let wt_manifest = WorktreeManifest {
         base_epoch: main_manifest.epoch,
@@ -2828,6 +2865,27 @@ fn load_snapshot_slice_for_dirty_files(
                 file.pkg_id,
                 &imp.module_path,
             ) {
+                enqueue_import_targets(&file.language, file.file_id, targets);
+            }
+        }
+        for b in &file.file_facts.import_bindings {
+            if let Some(targets) = path_index.resolve_specifier(
+                &file.rel_path,
+                &file.language,
+                file.pkg_id,
+                &b.module,
+            ) {
+                enqueue_import_targets(&file.language, file.file_id, targets);
+            }
+            if file.language == "python"
+                && let Some(orig) = b.exported.as_deref().filter(|n| *n != "*")
+                && let Some(targets) = path_index.resolve_specifier(
+                    &file.rel_path,
+                    &file.language,
+                    file.pkg_id,
+                    &format!("{}.{orig}", b.module),
+                )
+            {
                 enqueue_import_targets(&file.language, file.file_id, targets);
             }
         }

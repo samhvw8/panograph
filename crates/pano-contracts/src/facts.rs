@@ -494,6 +494,10 @@ pub struct HttpClientCall {
     /// Upper-case HTTP verb; `ANY` when the options argument is dynamic.
     pub method: String,
     pub url: String,
+    /// Imported or cross-file constant that precedes `url` (`BASE` in `` `${BASE}/items/${id}` ``
+    /// or `USERS` in `fetch(USERS)`). Resolved by `RouterMountPack`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_symbol: Option<String>,
     /// Client variable the call is made on (`api` in `api.get(...)`).
     pub receiver: Option<String>,
     /// False when `receiver` is an import that counts as a client only if the module it comes

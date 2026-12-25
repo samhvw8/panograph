@@ -208,9 +208,6 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                         continue;
                     }
                     if let Some(caller) = engine.get_node_detail(edge.peer) {
-                        if caller.is_test {
-                            continue;
-                        }
                         broken_callers.push(BrokenCaller {
                             nid: caller.nid,
                             name: caller.name,
@@ -264,9 +261,6 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                         continue;
                     }
                     if let Some(caller) = engine.get_node_detail(edge.peer) {
-                        if caller.is_test {
-                            continue;
-                        }
                         let (severity, note) = consumer_severity(
                             edge.flags.contains(EdgeFlags::CROSS_TIER)
                                 && dynamic.contains(&caller.nid),
@@ -319,7 +313,11 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             for target in &resolved_targets {
                 let arity_changed = target.arity != 255 && new_arity != 255 && target.arity != new_arity;
                 let sig_changed = target.signature.as_deref() != Some(new_sig.as_str());
-                let severity = if arity_changed || sig_changed {
+                let optional_only =
+                    is_backward_compatible_sig_addition(target.signature.as_deref(), new_sig);
+                let severity = if optional_only {
+                    BreakSeverity::Warning
+                } else if arity_changed || sig_changed {
                     BreakSeverity::Breaking
                 } else {
                     BreakSeverity::Warning
@@ -329,15 +327,19 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                     if !matches!(
                         edge.kind,
                         EdgeKind::Calls | EdgeKind::Overrides | EdgeKind::Instantiates | EdgeKind::References
-                    ) || seed_set.contains(&edge.peer)
+                    ) || edge.flags.contains(EdgeFlags::CROSS_TIER)
+                        || seed_set.contains(&edge.peer)
                     {
                         continue;
                     }
                     if let Some(caller) = engine.get_node_detail(edge.peer) {
-                        if caller.is_test {
-                            continue;
-                        }
-                        let reason = if arity_changed {
+                        let reason = if optional_only {
+                            format!(
+                                "optional trailing parameter added to `{}` -> `{new_sig}` ({} site remains compatible)",
+                                target.qualified_name,
+                                edge.kind.as_str()
+                            )
+                        } else if arity_changed {
                             format!(
                                 "arity change on `{}` ({} -> {} params) breaks {} site",
                                 target.qualified_name,
@@ -375,7 +377,12 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 &seed_set,
                 &format!("signature of `{symbol}` changed to `{new_sig}`"),
                 BreakSeverity::Warning,
-                |_| true,
+                |group| {
+                    matches!(
+                        group.contract_type,
+                        ContractKind::Grpc | ContractKind::GraphQl
+                    )
+                },
                 |_| true,
                 &mut drifted_contracts,
             )?;
@@ -423,7 +430,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             served.extend(split_http_method_and_path(&new_key).map(|(_, path)| path));
 
             let mut touched_nids = BTreeSet::new();
-            for group in groups {
+            for group in &groups {
                 touched_nids.extend(group.producers.iter().filter_map(|prod| prod.nid));
                 if !moved.contains(group.key.as_str()) {
                     continue;
@@ -462,6 +469,25 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                             });
                         }
                     }
+                }
+            }
+
+            let moved_keys: HashSet<&str> = groups.iter().map(|g| g.key.as_str()).collect();
+            for other in &report.groups {
+                if moved_keys.contains(other.key.as_str()) || !route_matches(other, new_route) {
+                    continue;
+                }
+                for prod in &other.producers {
+                    name_collisions.push(NameCollision {
+                        existing_nid: prod.nid.unwrap_or(NodeId::INVALID),
+                        existing_qualified_name: format!(
+                            "{} ({})",
+                            route_label(other),
+                            prod.symbol_name.as_deref().unwrap_or(&prod.file_path)
+                        ),
+                        file_path: prod.file_path.clone(),
+                        line: prod.line,
+                    });
                 }
             }
 
@@ -524,6 +550,88 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
         elapsed_us,
         summary,
     })
+}
+
+/// True when `new_sig` keeps every existing parameter in order and only appends trailing
+/// optional or variadic parameters (e.g. `def f(a)` -> `def f(a, b=None)`, `f(a: number)` ->
+/// `f(a: number, b?: string)`).
+fn is_backward_compatible_sig_addition(old_sig: Option<&str>, new_sig: &str) -> bool {
+    let Some(old_sig) = old_sig else {
+        return false;
+    };
+    let (Some(old_params), Some(new_params)) =
+        (extract_param_list(old_sig), extract_param_list(new_sig))
+    else {
+        return false;
+    };
+    if new_params.len() <= old_params.len() {
+        return false;
+    }
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    for (o, n) in old_params.iter().zip(new_params.iter()) {
+        if norm(o) != norm(n) {
+            return false;
+        }
+    }
+    new_params[old_params.len()..].iter().all(|p| {
+        let trimmed = p.trim();
+        let before_colon = trimmed.split(':').next().unwrap_or(trimmed).trim();
+        trimmed.contains('=')
+            || before_colon.ends_with('?')
+            || trimmed.starts_with('*')
+            || trimmed.starts_with("...")
+    })
+}
+
+fn extract_param_list(sig: &str) -> Option<Vec<String>> {
+    let open = sig.find('(')?;
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, ch) in sig[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let inner = sig[open + 1..close?].trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut params = Vec::new();
+    let mut cur = String::new();
+    let mut nesting = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '(' | '[' | '{' | '<' => {
+                nesting += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' | '>' => {
+                nesting = nesting.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if nesting == 0 => {
+                let p = cur.trim();
+                if !p.is_empty() {
+                    params.push(p.to_owned());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        params.push(tail.to_owned());
+    }
+    Some(params)
 }
 
 /// HTTP paths that keep a handler after an edit. `gone` marks the producers that the edit takes

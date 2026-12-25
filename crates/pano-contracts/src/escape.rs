@@ -259,6 +259,7 @@ impl<'a> MountGraph<'a> {
             };
             let path = match self.constant(fi, &symbol, 0) {
                 Some(path) => path,
+                None if m.pack_id == HTTP_CLIENT_PACK_ID => String::new(),
                 None if keeps_unresolved_prefix(&m.pack_id) => UNRESOLVED_PREFIX.to_owned(),
                 None => return false,
             };
@@ -692,9 +693,15 @@ impl RoutingProfile {
                 }
             }
         }
-        for receiver in file.client_calls.iter().filter_map(|c| c.receiver.as_deref()) {
-            out.calls_client = true;
-            out.add_name(file, receiver);
+        for call in &file.client_calls {
+            if let Some(receiver) = call.receiver.as_deref() {
+                out.calls_client = true;
+                out.add_name(file, receiver);
+            }
+            if let Some(sym) = call.prefix_symbol.as_deref() {
+                out.calls_client = true;
+                out.add_name(file, sym);
+            }
         }
         out.clients = stated.iter().filter(|m| m.pack_id == HTTP_CLIENT_PACK_ID).cloned().collect();
         if mounts_others {
@@ -758,8 +765,13 @@ pub fn routing_targets(files: &[FileFacts]) -> BTreeSet<FileId> {
     let mounts = graph.stated_mounts();
     graph.link(&mounts);
     for (fi, file) in files.iter().enumerate() {
-        for receiver in file.client_calls.iter().filter_map(|c| c.receiver.as_deref()) {
-            graph.resolve(fi, receiver, false, &graph.clients, 0);
+        for call in &file.client_calls {
+            if let Some(receiver) = call.receiver.as_deref() {
+                graph.resolve(fi, receiver, false, &graph.clients, 0);
+            }
+            if let Some(sym) = call.prefix_symbol.as_deref() {
+                let _ = graph.constant(fi, sym, 0);
+            }
         }
     }
     let reached = graph.reached.borrow();
@@ -891,11 +903,43 @@ impl CustomFrameworkPack for RouterMountPack {
         let producer_lines: BTreeSet<(usize, u32)> =
             producers.iter().map(|(fi, c, _, _)| (*fi, c.line)).collect();
 
-        // Client calls: add the base URL of the client they are made on.
+        // Client calls: resolve cross-file URL prefix constants and add client base URLs.
         let mut from_imported_clients = Vec::new();
         for (fi, file) in files.iter().enumerate() {
             for call in &file.client_calls {
+                let resolved_url = match &call.prefix_symbol {
+                    Some(sym) => match graph.constant(fi, sym, 0) {
+                        Some(prefix) => join_prefix(&prefix, &call.url),
+                        // If an imported constant could not be resolved to a path, never drop a
+                        // known prefix and link to an unprefixed route; allow only non-imported
+                        // origin parameters with a concrete route path (e.g. `${origin}/api/x`).
+                        None if !call.url.is_empty()
+                            && crate::matcher::is_plausible_http_route_path(&call.url)
+                            && binding_of(file, head_of(sym)).is_none() =>
+                        {
+                            call.url.clone()
+                        }
+                        None => continue,
+                    },
+                    None => call.url.clone(),
+                };
+                if !crate::matcher::is_plausible_http_route_path(&resolved_url) {
+                    continue;
+                }
+                let deferred_by_prefix = call.prefix_symbol.is_some();
                 let Some(receiver) = &call.receiver else {
+                    if deferred_by_prefix {
+                        from_imported_clients.push(EmittedContract {
+                            file_id: file.file_id,
+                            contract_type: ContractKind::Http,
+                            key: http_contract_key(&call.method, &resolved_url),
+                            role: ContractRole::Consumer,
+                            seq_order: None,
+                            line: call.line,
+                            symbol_name: call.enclosing_symbol.clone(),
+                            framework_id: call.pack_id.clone(),
+                        });
+                    }
                     continue;
                 };
                 let client = graph
@@ -906,7 +950,7 @@ impl CustomFrameworkPack for RouterMountPack {
                 let contract = EmittedContract {
                     file_id: file.file_id,
                     contract_type: ContractKind::Http,
-                    key: http_contract_key(&call.method, &call.url),
+                    key: http_contract_key(&call.method, &resolved_url),
                     role: ContractRole::Consumer,
                     seq_order: None,
                     line: call.line,
@@ -914,10 +958,15 @@ impl CustomFrameworkPack for RouterMountPack {
                     framework_id: call.pack_id.clone(),
                 };
                 match base {
-                    Some(base) if call.confirmed => compose(&contract, vec![base]),
+                    Some(base) if call.confirmed && !deferred_by_prefix => {
+                        compose(&contract, vec![base]);
+                    }
                     Some(base) => {
-                        let key = http_contract_key(&call.method, &join_prefix(&base, &call.url));
+                        let key = http_contract_key(&call.method, &join_prefix(&base, &resolved_url));
                         from_imported_clients.push(EmittedContract { key, ..contract });
+                    }
+                    None if deferred_by_prefix && call.confirmed => {
+                        from_imported_clients.push(contract);
                     }
                     // A client that is built elsewhere: its base URL is unknown, its paths are not.
                     None if !call.confirmed

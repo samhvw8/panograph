@@ -536,12 +536,12 @@ fn eval_ts_query_facts(pack: &FrameworkPack, file: &FileFacts, out: &mut Vec<Emi
             r.handler.clone().or_else(|| r.owner_scope.clone()),
         );
     }
-    // Calls on an unconfirmed receiver wait for `RouterMountPack`, which can see the module
-    // that declares the client.
+    // Calls on an unconfirmed receiver or with an unresolved cross-file prefix constant wait for
+    // `RouterMountPack`, which can see every file in the workspace.
     for c in file
         .client_calls
         .iter()
-        .filter(|c| c.confirmed && c.pack_id == pack.id)
+        .filter(|c| c.confirmed && c.prefix_symbol.is_none() && c.pack_id == pack.id)
     {
         push(
             ContractKind::Http,
@@ -797,6 +797,9 @@ fn eval_builder_call_route(
     out: &mut Vec<EmittedContract>,
 ) {
     for call in &file.calls {
+        if role == ContractRole::Consumer && file.client_calls.iter().any(|c| c.line == call.line) {
+            continue;
+        }
         if !matches_receiver(call.receiver.as_deref(), receivers) {
             continue;
         }

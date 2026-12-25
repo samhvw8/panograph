@@ -54,11 +54,11 @@ An `ANY` client matches a route of any verb. The edge metadata then says `http::
 
 A drifted pair has no edge in the graph. Flow output still shows the hop and marks it `(drift)`, to **each** handler of the path.
 
-## Router prefixes
+## Router prefixes and client URL constants
 
-The prefix of a router mount (FastAPI, Flask, Express, Django) can be a string, a constant of the same file, or an imported constant: `app.include_router(router, prefix=API_PREFIX)`.
+The prefix of a router mount (FastAPI, Flask, Express, Django) or HTTP client base URL (`axios.create({ baseURL: API_BASE })`) can be a string, a constant of the same file, or an imported constant: `app.include_router(router, prefix=API_PREFIX)`. Client calls (`fetch(\`${BASE}/items/${id}\`)`, `fetch(USERS)`) expand same-file string constants inline and defer cross-file `HttpClientCall.prefix_symbol` constants to `RouterMountPack` so prefixed client calls link only to the matching prefixed route (and legacy `BuilderCallRoute` regex rules skip consumer lines already handled by `ts_query`).
 
-- `FileFacts.string_constants` holds **only** top-level constants whose value is a URL path. Other strings, such as secrets, never reach the facts.
+- `FileFacts.string_constants` holds **only** top-level constants whose value is a URL path or credential-free `http(s)://` base URL. Other strings, such as secrets, never reach the facts.
 - A prefix that cannot be resolved (`get_prefix()`, `os.environ["P"]`) is unknown. Its text never becomes part of a path. FastAPI and Flask routes then keep a marker: `GET /{unresolved_prefix}/orders`. Without it, `/orders` would state a path that the server does not serve. Other frameworks have no marker, because an expression in front of an Express router can also be a middleware.
 - **Incremental sync (`route_keys.rs`):** every file participating in router mounts, client base URLs (`axios.create({ baseURL })`), or imported prefix constants records a digest row in `project_metadata`. `pano sync` and linked-worktree overlays read the unchanged mount/constant context files, re-evaluate cross-file route contracts, replace stale synthesized `NodeKind::Route` nodes, and re-resolve only files whose computed HTTP contracts changed (plus consumers of moved paths). Editing a handler, a mount file, an imported prefix constant, or a client yields the same contracts and links as a fresh `pano index`.
 

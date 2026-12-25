@@ -1502,15 +1502,24 @@ impl<'a> WorkspaceIndex<'a> {
                 }
 
                 // Owner-to-member containment map
-                if matches!(
-                    sym.kind,
-                    NodeKind::Method
-                        | NodeKind::Field
-                        | NodeKind::Property
-                        | NodeKind::Constant
-                        | NodeKind::EnumMember
-                        | NodeKind::Function
-                ) {
+                let is_type_member_var = sym.kind == NodeKind::Variable
+                    && sym
+                        .parent_key
+                        .as_deref()
+                        .and_then(|pk| file.local_key_map.get(pk))
+                        .and_then(|n| node_by_id.get(n))
+                        .is_some_and(|parent| is_type_node_kind(parent.kind));
+                if is_type_member_var
+                    || matches!(
+                        sym.kind,
+                        NodeKind::Method
+                            | NodeKind::Field
+                            | NodeKind::Property
+                            | NodeKind::Constant
+                            | NodeKind::EnumMember
+                            | NodeKind::Function
+                    )
+                {
                     if let Some(pk) = sym.parent_key.as_deref()
                         && let Some(&parent_nid) = file.local_key_map.get(pk)
                     {
@@ -2114,7 +2123,8 @@ fn build_import_table(
             }
         }
 
-        // 3. Rust `use crate::parallel as par`.
+        // 3. Single-pass `import_bindings` (handles Rust aliases, multiline Python
+        //    `from util import (\n helper as h2,\n)`, Python/TS aliases, and CJS destructuring).
         if file.language == "rust" {
             for b in &file.file_facts.import_bindings {
                 let Some(name) = b.exported.as_deref().filter(|e| *e != b.local) else {
@@ -2130,6 +2140,128 @@ fn build_import_table(
                     if !syms.is_empty() {
                         bindings.named_bindings.entry(b.local.clone()).or_default().extend(syms);
                     }
+                }
+            }
+        } else if file.language == "python" || is_js_ts_family(file.lang_code) {
+            let barrel = is_barrel_file(&file.rel_path);
+            for b in &file.file_facts.import_bindings {
+                let line = file
+                    .file_facts
+                    .imports
+                    .iter()
+                    .find(|imp| imp.module_path == b.module)
+                    .map(|imp| imp.line)
+                    .or_else(|| {
+                        file.refs
+                            .iter()
+                            .find(|r| r.edge_kind == EdgeKind::Imports && r.target_name == b.module)
+                            .map(|r| r.line)
+                    })
+                    .unwrap_or(1);
+                let is_reexport_line = barrel
+                    || file
+                        .refs
+                        .iter()
+                        .any(|r| r.edge_kind == EdgeKind::Exports && r.line == line)
+                    || file
+                        .nodes
+                        .iter()
+                        .any(|n| n.kind == NodeKind::Export && n.start_line == line);
+                if let Some(target_files) = resolve_import_specifier(idx, file, &b.module) {
+                    record_file_import_targets(
+                        idx,
+                        file,
+                        &target_files,
+                        line,
+                        &mut bindings,
+                        &mut seen_files,
+                    );
+                    match b.exported.as_deref() {
+                        Some(orig_name) if orig_name != "*" => {
+                            let syms = lookup_exported_with_reexports(
+                                idx,
+                                &reexport_targets,
+                                &target_files,
+                                orig_name,
+                            );
+                            for &snid in &syms {
+                                bindings.symbol_import_edges.push((snid, line));
+                                if is_reexport_line {
+                                    bindings.symbol_export_edges.push((snid, line));
+                                }
+                            }
+                            if !syms.is_empty() {
+                                bindings
+                                    .named_bindings
+                                    .entry(b.local.clone())
+                                    .or_default()
+                                    .extend(syms);
+                            }
+                            if file.language == "python"
+                                && let Some(sub_files) = resolve_import_specifier(
+                                    idx,
+                                    file,
+                                    &format!("{}.{orig_name}", b.module),
+                                )
+                            {
+                                record_file_import_targets(
+                                    idx,
+                                    file,
+                                    &sub_files,
+                                    line,
+                                    &mut bindings,
+                                    &mut seen_files,
+                                );
+                                bindings
+                                    .namespace_bindings
+                                    .entry(b.local.clone())
+                                    .or_default()
+                                    .extend(sub_files);
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            bindings
+                                .namespace_bindings
+                                .entry(b.local.clone())
+                                .or_default()
+                                .extend(target_files.iter().copied());
+                            let syms = lookup_exported_with_reexports(
+                                idx,
+                                &reexport_targets,
+                                &target_files,
+                                &b.local,
+                            );
+                            if !syms.is_empty() {
+                                for &snid in &syms {
+                                    bindings.symbol_import_edges.push((snid, line));
+                                }
+                                bindings
+                                    .named_bindings
+                                    .entry(b.local.clone())
+                                    .or_default()
+                                    .extend(syms);
+                            }
+                        }
+                    }
+                } else if file.language == "python"
+                    && let Some(orig_name) = b.exported.as_deref().filter(|n| *n != "*")
+                    && let Some(sub_files) =
+                        resolve_import_specifier(idx, file, &format!("{}.{orig_name}", b.module))
+                {
+                    record_file_import_targets(
+                        idx,
+                        file,
+                        &sub_files,
+                        line,
+                        &mut bindings,
+                        &mut seen_files,
+                    );
+                    bindings
+                        .namespace_bindings
+                        .entry(b.local.clone())
+                        .or_default()
+                        .extend(sub_files);
                 }
             }
         }
@@ -2447,6 +2579,25 @@ fn resolve_import_specifier(
             matched.sort();
             matched.dedup();
             return Some(matched);
+        }
+    }
+
+    // 5b. Python module imports (both dotted `pkg.util` and single-segment `util`) walking
+    //     ancestor directories of `caller.rel_path` (e.g. `backend/pkg/reg.py` -> `backend/pkg/util.py`).
+    if caller.language == "python" && !spec.starts_with('.') && !spec.contains('/') {
+        let slashed = spec.replace('.', "/");
+        let mut dir = caller_dir;
+        loop {
+            for base in [dir.to_owned(), join_prefix(dir, "src")] {
+                let candidate = join_prefix(&base, &slashed);
+                if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                    return Some(fids);
+                }
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_posix_dir(dir);
         }
     }
 
@@ -3429,10 +3580,56 @@ fn resolve_value_read(
     from_nid: NodeId,
     caller_is_test: bool,
 ) -> ValueTarget {
-    let is_variable = |nid: NodeId| {
+    let is_visible = |nid: NodeId| {
         nid != from_nid
-            && idx.module_variables.contains(&nid)
             && (caller_is_test || idx.node_by_id.get(&nid).is_some_and(|s| !s.is_test))
+    };
+    let is_variable = |nid: NodeId| {
+        is_visible(nid)
+            && (idx.module_variables.contains(&nid)
+                || idx
+                    .node_by_id
+                    .get(&nid)
+                    .is_some_and(|s| matches!(s.kind, NodeKind::Enum | NodeKind::Class)))
+    };
+    let is_member_value = |nid: NodeId| {
+        is_visible(nid)
+            && idx.node_by_id.get(&nid).is_some_and(|s| {
+                matches!(
+                    s.kind,
+                    NodeKind::EnumMember
+                        | NodeKind::Property
+                        | NodeKind::Constant
+                        | NodeKind::Variable
+                        | NodeKind::Field
+                )
+            })
+    };
+    let lookup_type_member = |owner_nid: NodeId, member_name: &str| -> Option<NodeId> {
+        if let Some(nids) = idx
+            .members_by_owner
+            .get(&owner_nid)
+            .and_then(|m| m.get(member_name))
+            && let Some(found) = nids.iter().copied().filter(|&n| is_member_value(n)).min()
+        {
+            return Some(found);
+        }
+        let owner_sym = idx.node_by_id.get(&owner_nid)?;
+        idx.members_by_owner_name
+            .get(&owner_sym.name)
+            .and_then(|m| m.get(member_name))
+            .and_then(|nids| {
+                nids.iter()
+                    .copied()
+                    .filter(|&n| {
+                        is_member_value(n)
+                            && idx
+                                .node_by_id
+                                .get(&n)
+                                .is_some_and(|s| s.file_id == owner_sym.file_id)
+                    })
+                    .min()
+            })
     };
     let named = |fid: FileId| {
         idx.by_file_and_name
@@ -3448,6 +3645,61 @@ fn resolve_value_read(
     };
 
     if let Some(recv) = read.receiver.as_deref() {
+        // 1. Same-file `Enum.Member` or `Class.Attr` (e.g. TS `Color.Red`, Python `Kind.A`).
+        if let Some(same_file_owners) = idx.by_file_and_name.get(&(file.file_id, recv.to_owned())) {
+            for &owner_nid in same_file_owners {
+                if idx
+                    .node_by_id
+                    .get(&owner_nid)
+                    .is_some_and(|s| matches!(s.kind, NodeKind::Enum | NodeKind::Class))
+                {
+                    return lookup_type_member(owner_nid, &read.name)
+                        .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 3));
+                }
+            }
+        }
+        // 2. Imported `Enum.Member` or `Class.Attr` via named import (`import { Color }`, `from m import Kind`).
+        let recv_exported = exported_name(&file.file_facts.import_bindings, recv);
+        if let Some(bound_owners) = bindings.and_then(|b| {
+            b.named_bindings
+                .get(recv)
+                .or_else(|| b.named_bindings.get(recv_exported))
+        }) {
+            for &owner_nid in bound_owners {
+                if idx
+                    .node_by_id
+                    .get(&owner_nid)
+                    .is_some_and(|s| matches!(s.kind, NodeKind::Enum | NodeKind::Class))
+                {
+                    return lookup_type_member(owner_nid, &read.name)
+                        .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 1));
+                }
+            }
+        }
+        // 3. Qualified module + Enum/Class member (`m.Kind.A` -> namespace `m`, owner `Kind`, member `A`).
+        if let Some((ns_part, owner_name)) = recv.rsplit_once('.')
+            && let Some(ns_files) = bindings.and_then(|b| {
+                let tail = ns_part.rsplit('.').next().unwrap_or(ns_part);
+                b.namespace_bindings
+                    .get(ns_part)
+                    .or_else(|| b.namespace_bindings.get(tail))
+            })
+        {
+            for &fid in ns_files {
+                if let Some(owners) = idx.by_file_and_name.get(&(fid, owner_name.to_owned())) {
+                    for &owner_nid in owners {
+                        if idx
+                            .node_by_id
+                            .get(&owner_nid)
+                            .is_some_and(|s| matches!(s.kind, NodeKind::Enum | NodeKind::Class))
+                        {
+                            return lookup_type_member(owner_nid, &read.name)
+                                .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 1));
+                        }
+                    }
+                }
+            }
+        }
         let tail = recv.rsplit('.').next().unwrap_or(recv);
         let Some(files) = bindings
             .and_then(|b| b.namespace_bindings.get(recv).or_else(|| b.namespace_bindings.get(tail)))
@@ -3465,7 +3717,11 @@ fn resolve_value_read(
         return ValueTarget::Variable(n, 3);
     }
     let exported = exported_name(&file.file_facts.import_bindings, &read.name);
-    if let Some(bound) = bindings.and_then(|b| b.named_bindings.get(exported)) {
+    if let Some(bound) = bindings.and_then(|b| {
+        b.named_bindings
+            .get(&read.name)
+            .or_else(|| b.named_bindings.get(exported))
+    }) {
         return bound
             .iter()
             .copied()
@@ -4651,15 +4907,6 @@ fn is_type_target(
     eref: &ExtractedRef,
     nid: NodeId,
 ) -> bool {
-    let is_supertype = matches!(eref.edge_kind, EdgeKind::Extends | EdgeKind::Implements);
-    if !is_supertype
-        && !matches!(
-            eref.edge_kind,
-            EdgeKind::TypeOf | EdgeKind::Instantiates | EdgeKind::Returns
-        )
-    {
-        return true;
-    }
     let Some(sym) = idx.node_by_id.get(&nid) else {
         return false;
     };
@@ -4669,6 +4916,12 @@ fn is_type_target(
             .is_some_and(|bound| bound.contains(&nid))
     };
     if sym.kind == NodeKind::EnumMember {
+        if !matches!(
+            eref.edge_kind,
+            EdgeKind::Instantiates | EdgeKind::References | EdgeKind::Calls
+        ) {
+            return false;
+        }
         let names_enum = |owner: &str| {
             file.file_facts.import_bindings.iter().any(|b| b.local == owner)
                 || file.refs.iter().any(|r| {
@@ -4676,10 +4929,28 @@ fn is_type_target(
                         || r.receiver.as_deref().and_then(receiver_tail) == Some(owner)
                 })
         };
-        return eref.edge_kind == EdgeKind::Instantiates
-            && (sym.file_id == file.file_id
-                || is_imported()
-                || owner_name_from_qname(&sym.qualified_name, &sym.name).is_some_and(names_enum));
+        let enum_owner = owner_name_from_qname(&sym.qualified_name, &sym.name);
+        if let Some(recv_tail) = eref.receiver.as_deref().and_then(receiver_tail) {
+            let unaliased = exported_name(&file.file_facts.import_bindings, recv_tail);
+            return enum_owner.is_some_and(|o| o == recv_tail || o == unaliased)
+                && (sym.file_id == file.file_id
+                    || is_imported()
+                    || names_enum(recv_tail)
+                    || names_enum(unaliased));
+        }
+        return sym.file_id == file.file_id
+            || is_imported()
+            || (eref.edge_kind == EdgeKind::Instantiates
+                && enum_owner.is_some_and(names_enum));
+    }
+    let is_supertype = matches!(eref.edge_kind, EdgeKind::Extends | EdgeKind::Implements);
+    if !is_supertype
+        && !matches!(
+            eref.edge_kind,
+            EdgeKind::TypeOf | EdgeKind::Instantiates | EdgeKind::Returns
+        )
+    {
+        return true;
     }
     if !is_supertype || file.language != "rust" {
         return true;
@@ -5389,6 +5660,23 @@ impl<'a> PathOnlyIndex<'a> {
                 matched.sort();
                 matched.dedup();
                 return Some(matched);
+            }
+        }
+
+        if caller_language == "python" && !spec.starts_with('.') && !spec.contains('/') {
+            let slashed = spec.replace('.', "/");
+            let mut dir = caller_dir;
+            loop {
+                for base in [dir.to_owned(), join_prefix(dir, "src")] {
+                    let candidate = join_prefix(&base, &slashed);
+                    if let Some(fids) = self.probe(&candidate) {
+                        return Some(fids);
+                    }
+                }
+                if dir.is_empty() {
+                    break;
+                }
+                dir = parent_posix_dir(dir);
             }
         }
 
