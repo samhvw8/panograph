@@ -197,7 +197,7 @@ fn an_inline_test_module_does_not_hide_the_production_code_next_to_it() {
     let dir = TempDir::new().expect("tempdir");
     write_file(dir.path(), "Cargo.toml", "[workspace]\nmembers = [\"a\", \"b\"]\n");
     write_file(dir.path(), "a/Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\n");
-    write_file(dir.path(), "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n");
+    write_file(dir.path(), "b/Cargo.toml", "[package]\nname = \"b\"\nversion = \"0.1.0\"\n[dependencies]\na = { path = \"../a\" }\n");
     write_file(
         dir.path(),
         "a/src/lib.rs",
@@ -210,7 +210,7 @@ mod tests {
 }
 ",
     );
-    write_file(dir.path(), "b/src/lib.rs", "pub fn report() -> u32 { compute_total() }\n");
+    write_file(dir.path(), "b/src/lib.rs", "use a::*;\npub fn report() -> u32 { compute_total() }\n");
     let graph = index(dir.path());
     assert!(caller_names(&graph, "compute_total").contains("report"));
 }

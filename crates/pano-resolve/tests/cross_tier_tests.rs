@@ -184,8 +184,8 @@ fn a_router_prefix_in_an_imported_constant_links_the_client() {
 }
 
 #[test]
-fn a_prefix_that_no_file_states_leaves_the_path_as_it_is() {
-    for prefix in ["get_prefix()", "UNKNOWN_VAR", "settings.API_PREFIX"] {
+fn a_prefix_that_no_file_states_stays_visible_in_the_path() {
+    for prefix in ["get_prefix()", "UNKNOWN_VAR", "settings.API_PREFIX", "os.environ.get(\"P\", \"/x\")"] {
         let main = format!(
             "from fastapi import FastAPI\nfrom api.orders import router\nfrom api.config import settings\n\napp = FastAPI()\napp.include_router(router, prefix={prefix})\n"
         );
@@ -196,7 +196,7 @@ fn a_prefix_that_no_file_states_leaves_the_path_as_it_is() {
         ]);
         assert_eq!(
             http_keys(dir.path(), 0),
-            set(&["http::GET::/orders/recent"]),
+            set(&["http::GET::/{unresolved_prefix}/orders/recent"]),
             "prefix={prefix}"
         );
     }
@@ -344,4 +344,32 @@ fn go_handlers_of_the_same_directory_and_of_an_imported_package_are_reached() {
         &["save -> CreateOrder", "load -> ListBills"],
         &["save -> Routes", "load -> Routes"],
     );
+}
+
+#[test]
+fn a_method_drift_names_every_producer_of_the_path() {
+    let router = "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/orders\")\n\n@router.get(\"\")\ndef list_orders():\n    return []\n\n@router.post(\"\")\ndef create_order():\n    return 1\n";
+    let client = "export function saveOrder() {\n  return fetch('/orders', { method: 'PUT' });\n}\n";
+    let facts: Vec<_> = [("api/orders.py", router), ("web/client.ts", client)]
+        .iter()
+        .enumerate()
+        .map(|(i, (path, text))| {
+            let mut facts = pano_extract::extract_file(path, text.as_bytes()).expect("extract").file_facts;
+            facts.file_id = pano_core::FileId(u32::try_from(i + 1).expect("small"));
+            facts
+        })
+        .collect();
+    let deps = pano_contracts::DependencySet::from_deps(["fastapi"]);
+    let report = pano_contracts::ContractEngine::with_defaults()
+        .expect("engine")
+        .evaluate(&facts, &deps);
+    let drift: Vec<_> = report
+        .drift_warnings
+        .iter()
+        .filter(|w| w.key == "http::PUT::/orders")
+        .collect();
+    assert_eq!(drift.len(), 1, "{:?}", report.drift_warnings);
+    let named: BTreeSet<_> =
+        drift[0].contracts.iter().filter_map(|c| c.symbol_name.as_deref()).collect();
+    assert_eq!(named, BTreeSet::from(["create_order", "list_orders", "saveOrder"]));
 }

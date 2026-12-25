@@ -9,6 +9,7 @@ pub(crate) mod aliases;
 pub mod impact;
 pub mod incremental;
 pub(crate) mod lexer;
+pub(crate) mod package_links;
 pub mod passes;
 pub mod pipeline;
 pub mod receiver;

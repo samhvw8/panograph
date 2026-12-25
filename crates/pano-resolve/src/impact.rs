@@ -21,7 +21,10 @@ use crate::passes::{
     owner_name_from_qname, parent_posix_dir, pass5_kind_matches, path_container_names,
     pick_go_package_anchor, shares_types, split_last_path_symbol,
 };
-use crate::receiver::{is_common_method_name, is_initials_of, is_own_type_receiver, names_type, receiver_tail};
+use crate::package_links::PackageLinks;
+use crate::receiver::{
+    is_common_method_name, is_initials_of, is_own_type_receiver, names_type, receiver_tail, share_last_word,
+};
 use crate::{Result, language_name, language_to_u8};
 
 /// Path, package and language of every file that is live after the change.
@@ -60,6 +63,8 @@ struct Other {
     kind: NodeKind,
     exported: bool,
     test: bool,
+    /// Member of a type, or local to a function.
+    nested: bool,
 }
 
 /// The file and kind of a stored reference that mentions a changed name.
@@ -128,7 +133,15 @@ pub(crate) fn affected_files(
         symbols.extend(differing);
     }
 
+    out.extend(q.users_of_changed_inits(workspace, &symbols, added, deleted)?);
+    for s in symbols.iter().filter(|s| is_type_node_kind(s.kind)) {
+        for fid in q.files_waiting_for_base(&s.name)? {
+            out.insert(fid);
+            out.extend(q.descendant_files(fid)?);
+        }
+    }
     out.extend(q.newly_satisfied_imports(workspace, added, &symbols)?);
+    out.extend(q.importers_of_changed_modules(workspace, added, deleted)?);
     let (package_importers, new_anchor) = q.go_package_importers(workspace, added)?;
     if new_anchor {
         out.extend(package_importers.iter().copied());
@@ -139,6 +152,7 @@ pub(crate) fn affected_files(
     for s in &symbols {
         by_name.entry(&s.name).or_default().push(s);
     }
+    let links = PackageLinks::load(workspace.repo_root, workspace.packages);
     let mut owner_users: HashMap<String, HashSet<FileId>> = HashMap::new();
     for (name, syms) in by_name {
         let others = q.others(name)?;
@@ -146,7 +160,11 @@ pub(crate) fn affected_files(
             if let Some(owner) = s.owner()
                 && !owner_users.contains_key(owner)
             {
-                owner_users.insert(owner.to_owned(), q.files_using_type(owner)?);
+                let mut users = HashSet::new();
+                for name in q.type_and_descendants(owner)? {
+                    users.extend(q.files_using_type(&name)?);
+                }
+                owner_users.insert(owner.to_owned(), users);
             }
             if is_type_node_kind(s.kind)
                 && others.iter().any(|o| is_type_node_kind(o.kind) && o.pkg == s.pkg)
@@ -161,6 +179,7 @@ pub(crate) fn affected_files(
             owner_users: &owner_users,
             symbols: &symbols,
             workspace,
+            links: &links,
         };
         for (mention, receiver) in q.unresolved(name)? {
             if !out.contains(&mention.file)
@@ -190,6 +209,7 @@ struct Rules<'a> {
     owner_users: &'a HashMap<String, HashSet<FileId>>,
     symbols: &'a [Changed],
     workspace: &'a WorkspaceFiles<'a>,
+    links: &'a PackageLinks,
 }
 
 impl Rules<'_> {
@@ -204,18 +224,21 @@ impl Rules<'_> {
             .is_some_and(|files| files.contains(&m.file))
     }
 
-    /// At least two exported definitions exist next to the changed ones, so the name was
-    /// ambiguous before the change and still is after it.
+    /// At least two definitions that a plain mention reaches exist next to the changed ones, so
+    /// the name was ambiguous before the change and still is after it.
     fn stays_ambiguous(&self, s: &Changed, m: &Mention) -> bool {
         let same_pkg = s.pkg == m.pkg;
         self.others
             .iter()
             .filter(|o| {
                 o.exported
+                    && (s.exported || !is_js_ts_family(m.lang))
                     && !o.test
+                    && !o.nested
                     && same_family(o.lang, m.lang)
                     && pass5_kind_matches(m.kind, o.kind)
                     && (!same_pkg || o.pkg == m.pkg)
+                    && self.links.can_link(m.pkg, o.pkg, m.lang, m.test)
             })
             .nth(1)
             .is_some()
@@ -249,7 +272,18 @@ impl Rules<'_> {
     }
 
     fn needs_receiver(&self, m: &Mention) -> bool {
-        matches!(m.kind, EdgeKind::Calls | EdgeKind::References) && is_common_method_name(self.name)
+        matches!(m.kind, EdgeKind::Calls | EdgeKind::References)
+    }
+
+    /// The manifests let the caller reach `s`, in test code at least.
+    fn can_link(&self, s: &Changed, m: &Mention) -> bool {
+        self.links.can_link(m.pkg, s.pkg, m.lang, true)
+    }
+
+    /// Languages in which a bare call can reach an inherited method.
+    fn has_bare_methods(m: &Mention) -> bool {
+        !is_js_ts_family(m.lang)
+            && !["rust", "go", "python"].iter().any(|l| language_to_u8(l) == m.lang)
     }
 
     fn alters_unresolved(&self, s: &Changed, m: &Mention, receiver: Option<&str>) -> bool {
@@ -264,22 +298,24 @@ impl Rules<'_> {
         if names_owner || self.uses_owner(s, m) {
             return true;
         }
-        if self.needs_receiver(m) {
-            return s.kind != NodeKind::Method
-                && match receiver {
-                    None => {
-                        !self.stays_ambiguous(s, m)
-                            || self.importers.contains(&m.file)
-                            || self.is_next_to(s, m)
-                    }
-                    Some(r) if is_own_type_receiver(r) => false,
-                    Some(_) => {
-                        self.importers.contains(&m.file)
-                            || tail.is_some_and(|t| self.names_container(t, s))
-                    }
-                };
+        let imports = self.importers.contains(&m.file);
+        if !imports && !self.can_link(s, m) {
+            return false;
         }
-        self.importers.contains(&m.file)
+        if self.needs_receiver(m) {
+            let is_common = is_common_method_name(self.name);
+            if s.kind == NodeKind::Method {
+                return !is_common && Self::has_bare_methods(m);
+            }
+            return match receiver {
+                None => !self.stays_ambiguous(s, m) || imports || self.is_next_to(s, m),
+                Some(r) if is_own_type_receiver(r) => false,
+                Some(_) => {
+                    !is_common || imports || tail.is_some_and(|t| self.names_container(t, s))
+                }
+            };
+        }
+        imports
             || (is_type_node_kind(s.kind) && s.pkg == m.pkg)
             || !self.stays_ambiguous(s, m)
     }
@@ -302,8 +338,21 @@ impl Rules<'_> {
         if self.uses_owner(s, m) {
             return true;
         }
-        if self.needs_receiver(m) && (s.kind == NodeKind::Method || target.owner.is_some()) {
+        if !self.can_link(s, m) {
             return false;
+        }
+        if self.needs_receiver(m) {
+            let is_common = is_common_method_name(self.name);
+            if s.kind == NodeKind::Method {
+                // The receiver that named the target can name the owner of `s` as well.
+                return match (s.owner(), target.owner.as_deref()) {
+                    (Some(a), Some(b)) => share_last_word(a, b),
+                    _ => !is_common && Self::has_bare_methods(m),
+                };
+            }
+            if target.owner.is_some() {
+                return !is_common && package_reaches;
+            }
         }
         package_reaches
             && (is_type_node_kind(s.kind)
@@ -435,6 +484,15 @@ impl Queries<'_> {
         Ok(waiting.intersection(&reached).copied().collect())
     }
 
+    /// Files with a type that extends or implements a `type_name` that nothing defined so far.
+    fn files_waiting_for_base(&self, type_name: &str) -> Result<Vec<FileId>> {
+        self.files(
+            "SELECT DISTINCT file_id FROM unresolved_refs
+             WHERE status = 1 AND name_tail = ?1 AND reference_kind IN (?2, ?3)",
+            &[&type_name, &(EdgeKind::Extends as u8), &(EdgeKind::Implements as u8)],
+        )
+    }
+
     /// Files whose types extend or implement, directly or not, a type of `fid`.
     fn descendant_files(&self, fid: FileId) -> Result<BTreeSet<FileId>> {
         let mut out = BTreeSet::new();
@@ -459,6 +517,36 @@ impl Queries<'_> {
         Ok(out)
     }
 
+    /// `type_name` and the names of the types that inherit its members, whether the base resolved
+    /// or not.
+    fn type_and_descendants(&self, type_name: &str) -> Result<BTreeSet<String>> {
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT s.name FROM nodes d
+             JOIN edges e ON e.dst = d.nid AND e.kind IN (?3, ?4) JOIN nodes s ON s.nid = e.src
+             WHERE lower(d.name) = ?1 AND d.name = ?2
+             UNION
+             SELECT n.name FROM unresolved_refs u JOIN nodes n ON n.nid = u.from_nid
+             WHERE u.status = 1 AND u.name_tail = ?2 AND u.reference_kind IN (?3, ?4)",
+        )?;
+        let mut out = BTreeSet::from([type_name.to_owned()]);
+        let mut queue = VecDeque::from([type_name.to_owned()]);
+        while let Some(name) = queue.pop_front() {
+            let args = params![
+                name.to_ascii_lowercase(),
+                name,
+                EdgeKind::Extends as u8,
+                EdgeKind::Implements as u8
+            ];
+            for next in stmt.query_map(args, |r| r.get::<_, String>(0))? {
+                let next = next?;
+                if out.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn files_using_type(&self, type_name: &str) -> Result<HashSet<FileId>> {
         let mut out: HashSet<FileId> = self
             .files(
@@ -469,11 +557,93 @@ impl Queries<'_> {
             )?
             .into_iter()
             .collect();
+        // The type can also be a receiver only (`Type.make()`).
         out.extend(self.files(
-            "SELECT DISTINCT file_id FROM unresolved_refs WHERE status = 1 AND name_tail = ?1",
-            &[&type_name],
+            "SELECT DISTINCT file_id FROM unresolved_refs WHERE status = 1 AND name_tail IN (?1, ?2)",
+            &[&type_name, &format!("module:{type_name}")],
+        )?);
+        out.extend(self.files(
+            "SELECT DISTINCT file_id FROM unresolved_refs
+             WHERE status = 1 AND reference_name >= ?1 AND reference_name < ?2",
+            &[&format!("{type_name}."), &format!("{type_name}/")],
+        )?);
+        out.extend(self.files_into_members_of(type_name)?);
+        // An `impl` block can sit in another file than its type.
+        out.extend(self.files(
+            "SELECT DISTINCT file_id FROM nodes WHERE qualified_name >= ?1 AND qualified_name < ?2",
+            &[&format!("{type_name}::"), &format!("{type_name}:;")],
         )?);
         Ok(out)
+    }
+
+    /// Files that import something from the package of an `__init__.py` that came, went, or
+    /// started or stopped to import modules itself.
+    fn users_of_changed_inits(
+        &self,
+        workspace: &WorkspaceFiles<'_>,
+        symbols: &[Changed],
+        added: &[(FileId, &ExtractedFile)],
+        deleted: &[FileId],
+    ) -> Result<BTreeSet<FileId>> {
+        let mut paths: BTreeSet<String> = added.iter().map(|(_, e)| e.rel_path.clone()).collect();
+        for &fid in deleted {
+            paths.extend(self.stored_path(fid)?);
+        }
+        for s in symbols.iter().filter(|s| s.kind == NodeKind::Import) {
+            paths.extend(workspace.files.get(&s.file).map(|&(p, _, _)| p.to_owned()));
+        }
+        let mut out = BTreeSet::new();
+        for path in paths.iter().filter(|p| p.ends_with("/__init__.py")) {
+            let dir = format!("{}/", parent_posix_dir(path));
+            for (&fid, _) in workspace.files.iter().filter(|(_, (p, _, _))| p.starts_with(&dir)) {
+                out.extend(self.files_importing(fid)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Python files with an import that no file answers, but whose first segment is the name of a
+    /// file or folder that came or went: the import stops or starts to be one of the repository.
+    fn importers_of_changed_modules(
+        &self,
+        workspace: &WorkspaceFiles<'_>,
+        added: &[(FileId, &ExtractedFile)],
+        deleted: &[FileId],
+    ) -> Result<BTreeSet<FileId>> {
+        let mut paths: BTreeSet<String> = added.iter().map(|(_, e)| e.rel_path.clone()).collect();
+        for &fid in deleted {
+            paths.extend(self.stored_path(fid)?);
+        }
+        let heads: HashSet<&str> = paths
+            .iter()
+            .flat_map(|p| p.split('/'))
+            .map(|part| part.strip_suffix(".py").unwrap_or(part))
+            .collect();
+        let mut out = BTreeSet::new();
+        if heads.is_empty() {
+            return Ok(out);
+        }
+        let python = language_to_u8("python");
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT DISTINCT file_id, name_tail FROM unresolved_refs
+             WHERE status = 1 AND name_tail >= 'module:' AND name_tail < 'module;'",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((FileId(r.get(0)?), r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (fid, tail) = row?;
+            let head = tail.trim_start_matches("module:").split('.').next().unwrap_or("");
+            if heads.contains(head) && workspace.files.get(&fid).is_some_and(|f| f.2 == python) {
+                out.insert(fid);
+            }
+        }
+        Ok(out)
+    }
+
+    fn stored_path(&self, fid: FileId) -> Result<Option<String>> {
+        let mut stmt =
+            self.db.conn().prepare_cached("SELECT path FROM files WHERE file_id = ?1")?;
+        let mut rows = stmt.query_map(params![i64::from(fid.raw())], |r| r.get(0))?;
+        Ok(rows.next().transpose()?)
     }
 
     /// Callers in other files of `T::member`: a second type `T` in the package can win.
@@ -488,11 +658,12 @@ impl Queries<'_> {
 
     fn others(&self, name: &str) -> Result<Vec<Other>> {
         let mut stmt = self.db.conn().prepare_cached(
-            "SELECT file_id, pkg_id, language, kind, flags FROM nodes
+            "SELECT file_id, pkg_id, language, kind, flags, qualified_name FROM nodes
              WHERE lower(name) = ?1 AND name = ?2 AND kind != 0",
         )?;
         let rows = stmt.query_map(params![name.to_ascii_lowercase(), name], |r| {
             let flags: u32 = r.get(4)?;
+            let qualified_name: String = r.get(5)?;
             Ok((
                 FileId(r.get(0)?),
                 Other {
@@ -501,6 +672,7 @@ impl Queries<'_> {
                     kind: NodeKind::from_u8(r.get(3)?).unwrap_or(NodeKind::Function),
                     exported: flags & NODE_FLAG_EXPORTED != 0,
                     test: flags & NODE_FLAG_TEST != 0,
+                    nested: owner_name_from_qname(&qualified_name, name).is_some(),
                 },
             ))
         })?;

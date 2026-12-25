@@ -368,6 +368,87 @@ const SYNTH_FILES: Slots = &[
     ),
 ];
 
+/// Fixtures whose edges depend on module-level variables, on what a package can link, on names
+/// from outside the repository, and on the functions that hold a definition.
+const GATE_FILES: Slots = &[
+    (
+        "py/pkg/__init__.py",
+        &["", "from pkg.conf import LIMIT\n"],
+    ),
+    (
+        "py/pkg/conf.py",
+        &[
+            "import logging\nlogger = logging.getLogger(__name__)\nLIMIT = 3\nSETTINGS = {'a': 1}\ndef f():\n    logger.info(LIMIT)\n    return SETTINGS['a']\n",
+            "LIMIT = 3\ndef logger():\n    pass\ndef g(SETTINGS):\n    return SETTINGS\n",
+        ],
+    ),
+    (
+        "py/pkg/use.py",
+        &[
+            "import pkg.conf as conf\nfrom pkg.conf import LIMIT, SETTINGS\ndef h():\n    return conf.LIMIT + LIMIT + SETTINGS['a']\n",
+            "from pkg.conf import *\nimport strings\ndef h():\n    strings.fetch_it()\n    return LIMIT\n",
+        ],
+    ),
+    (
+        "py/pkg/strings.py",
+        &["def fetch_it():\n    pass\n", "class Strings:\n    def fetch_it(self):\n        pass\n"],
+    ),
+    (
+        "py/run.py",
+        &["from pkg.conf import LIMIT as top\ndef main():\n    return top\n", "import pkg.use\n"],
+    ),
+    (
+        "svc/lim/a.go",
+        &["package lim\n\nvar limit = 3\n", "package lim\n\nfunc limit() int { return 1 }\n\nvar Max = 2\n"],
+    ),
+    (
+        "svc/lim/b.go",
+        &[
+            "package lim\n\nimport \"strings\"\n\nfunc Use(s string) int { if strings.Contains(s, \"x\") { return limit }; return Max }\n",
+            "package lim\n\nvar limit = 9\n\ntype Set struct{}\n\nfunc (s *Set) Contains(a string) bool { return limit > 0 }\n",
+        ],
+    ),
+    (
+        "svc/lim2/c.go",
+        &["package lim2\n\nimport \"example.com/svc/lim\"\n\nfunc Go() int { return lim.Max + lim.Use(\"a\") }\n"],
+    ),
+    (
+        "web/src/state.ts",
+        &[
+            "export const store = new Map();\nlet count = 0;\nexport function bump() { count += 1; store.set('a', count); }\n",
+            "export function store() {}\n",
+        ],
+    ),
+    (
+        "web/src/reader.ts",
+        &[
+            "import { store as cache } from './state';\nexport function read() { return cache.get('a'); }\n",
+            "import * as state from './state';\nexport function read() { state.bump(); return state.store; }\n",
+        ],
+    ),
+    (
+        "core/src/parallel.rs",
+        &[
+            "pub fn filter_them() {}\npub fn parent() {}\nfn outer() { fn inner_step() {} inner_step(); }\n",
+            "pub enum Outcome { Ok(u32), Skip }\npub fn filter_them() -> Outcome { Outcome::Ok(1) }\n",
+        ],
+    ),
+    (
+        "core/src/caller.rs",
+        &[
+            "pub fn a(v: &[u32], p: &Path) { v.iter().filter_them(); p.parent(); inner_step(); only_app(); }\n",
+            "use crate::parallel as par;\npub fn a() -> Result<u32, u32> { par::filter_them(); Ok(1) }\n",
+        ],
+    ),
+    (
+        "app/src/tool.rs",
+        &[
+            "pub fn only_app() {}\npub fn b() { filter_them(); parent(); }\npub struct Basket;\nimpl Basket { pub fn holds_it(&self) {} }\n",
+            "pub fn filter_them() {}\npub fn c(x: Vec<u32>, basket: &Basket) { x.holds_it(); basket.holds_it(); }\n",
+        ],
+    ),
+];
+
 fn write_workspace(root: &Path, files: Slots, versions: &[usize]) {
     write_file(root, "Cargo.toml", "[workspace]\nmembers = [\"core\", \"app\"]\n");
     write_file(root, "core/Cargo.toml", "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n");
@@ -439,6 +520,11 @@ proptest! {
     #[test]
     fn sync_ends_in_the_same_graph_as_a_fresh_index((start, steps) in steps_of(FILES)) {
         check_steps(FILES, start, steps)?;
+    }
+
+    #[test]
+    fn gated_edges_and_variable_reads_survive_a_sync((start, steps) in steps_of(GATE_FILES)) {
+        check_steps(GATE_FILES, start, steps)?;
     }
 
     #[test]

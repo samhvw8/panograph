@@ -144,10 +144,10 @@ impl<'a> LinkContext<'a> {
         if certain {
             return None;
         }
-        if let Some((nid, _)) = resolve_pass3(self.idx, file, &hints, &eref, from, is_test) {
+        if let Some((nid, _)) = resolve_pass3(self.idx, file, bindings, &hints, &eref, from, is_test) {
             return Some(nid);
         }
-        match resolve_pass5(self.idx, file, &hints, &eref, from, is_test) {
+        match resolve_pass5(self.idx, file, bindings, &hints, &eref, from, is_test) {
             Pass5Outcome::Resolved { dst, .. } => Some(dst),
             _ => None,
         }

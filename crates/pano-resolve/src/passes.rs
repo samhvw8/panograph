@@ -31,7 +31,7 @@ use std::path::Path;
 
 use pano_contracts::{
     ContractEngine, ContractLink, ContractLinkKind, ContractRole, DependencySet, DriftWarning,
-    EmittedContract, FileFacts, ImportBinding, analyze_contracts, parse_http_contract_key,
+    EmittedContract, FileFacts, ImportBinding, ValueRead, analyze_contracts, parse_http_contract_key,
 };
 use pano_core::{
     ContractKind, EdgeFlags, EdgeKind, FileId, IdNamespace, NodeId, NodeIdAllocator, NodeKind,
@@ -44,6 +44,7 @@ use pano_workspace::DiscoveredPackage;
 use serde::{Deserialize, Serialize};
 
 use crate::aliases::WorkspaceTsAliases;
+use crate::package_links::PackageLinks;
 use crate::receiver::{
     CallShape, is_common_method_name, is_initials_of, is_js_builtin, is_own_type_receiver, names_type, receiver_tail,
 };
@@ -282,7 +283,7 @@ pub struct ResolutionOutput {
 /// Returns `true` if the reference is deterministic noise (empty name, language keyword,
 /// primitive scalar type, or stdlib global singleton call) and should be dropped before Pass 1.
 #[must_use]
-pub fn is_hard_negative_ref(eref: &ExtractedRef) -> bool {
+pub fn is_hard_negative_ref(eref: &ExtractedRef, language: &str) -> bool {
     let target = eref.target_name.trim();
     if target.is_empty() || target.len() > 256 {
         return true;
@@ -301,7 +302,12 @@ pub fn is_hard_negative_ref(eref: &ExtractedRef) -> bool {
         return true;
     }
 
-    if is_language_keyword(target) {
+    if is_language_keyword(target, language) {
+        return true;
+    }
+
+    // `Ok(..)` is `Result::Ok`, whatever enum of the workspace has a variant of that name.
+    if language == "rust" && eref.receiver.is_none() && matches!(target, "Ok" | "Err" | "Some" | "None") {
         return true;
     }
 
@@ -603,7 +609,7 @@ pub(crate) fn resolve_workspace_with_allocator(
             if !matches!(eref.edge_kind, EdgeKind::Extends | EdgeKind::Implements) {
                 continue;
             }
-            if is_hard_negative_ref(eref) {
+            if is_hard_negative_ref(eref, &file.language) {
                 continue;
             }
             let Some(from_nid) = resolve_from_nid(file, &idx, &eref.from_key) else {
@@ -676,9 +682,60 @@ pub(crate) fn resolve_workspace_with_allocator(
         let bindings = import_table.get(&file.file_id);
         let type_hints = extract_file_receiver_type_hints(file);
 
+        for read in &file.file_facts.value_reads {
+            let Some(from_nid) = resolve_from_nid(file, &idx, &read.from_key) else {
+                continue;
+            };
+            let caller_is_test =
+                file.is_test_file || idx.node_by_id.get(&from_nid).is_some_and(|n| n.is_test);
+            match resolve_value_read(&idx, file, bindings, read, from_nid, caller_is_test) {
+                ValueTarget::Variable(dst, pass) => {
+                    if insert_edge(ResolvedEdge {
+                        src: from_nid,
+                        dst,
+                        kind: EdgeKind::References,
+                        callsite_line: read.line,
+                        col: read.col,
+                        flags: EdgeFlags::NONE,
+                        confidence: if pass == 1 { 100 } else { 90 },
+                        pass,
+                        meta: None,
+                    }) {
+                        if pass == 1 {
+                            out.stats.pass1_resolved += 1;
+                        } else {
+                            out.stats.pass3_resolved += 1;
+                        }
+                    }
+                }
+                ValueTarget::Missing => {
+                    let reference_name = match &read.receiver {
+                        Some(recv) => format!("{recv}.{}", read.name),
+                        None => read.name.clone(),
+                    };
+                    let kind = EdgeKind::References as u8;
+                    if unresolved_dedup.insert((from_nid, kind, read.line, reference_name.clone())) {
+                        out.unresolved_refs.push(UnresolvedOutcome {
+                            from_nid,
+                            file_id: file.file_id,
+                            language: file.lang_code,
+                            reference_kind: kind,
+                            line: read.line,
+                            col: read.col,
+                            status: 1,
+                            reference_name,
+                            name_tail: read.name.clone(),
+                            candidates: None,
+                        });
+                    }
+                }
+                ValueTarget::NoVariable => {}
+            }
+        }
+
         for eref in &file.refs {
             // --- Pass 0: Hard Negative Gate ---
-            if is_hard_negative_ref(eref) {
+            if is_hard_negative_ref(eref, &file.language) {
                 out.stats.pass0_filtered += 1;
                 continue;
             }
@@ -691,6 +748,21 @@ pub(crate) fn resolve_workspace_with_allocator(
                     .node_by_id
                     .get(&from_nid)
                     .is_some_and(|n| n.is_test);
+
+            // `LIMIT.load()` also reads `LIMIT`. Languages with `value_reads` report it there.
+            if let Some(dst) = receiver_variable(&idx, file, &type_hints, eref, from_nid) {
+                insert_edge(ResolvedEdge {
+                    src: from_nid,
+                    dst,
+                    kind: EdgeKind::References,
+                    callsite_line: eref.line,
+                    col: eref.col,
+                    flags: EdgeFlags::NONE,
+                    confidence: 90,
+                    pass: 3,
+                    meta: None,
+                });
+            }
 
             // --- Pass 1: Exact & Import-Directed Resolution (confidence = 100) ---
             if let Some((dst_nid, flags)) =
@@ -742,7 +814,7 @@ pub(crate) fn resolve_workspace_with_allocator(
 
             // --- Pass 3: Same-File & Same-Package Exact Match (confidence = 80..=90) ---
             if let Some((dst_nid, conf)) =
-                resolve_pass3(&idx, file, &type_hints, eref, from_nid, caller_is_test)
+                resolve_pass3(&idx, file, bindings, &type_hints, eref, from_nid, caller_is_test)
             {
                 if insert_edge(ResolvedEdge {
                     src: from_nid,
@@ -762,7 +834,7 @@ pub(crate) fn resolve_workspace_with_allocator(
 
             // --- Pass 5: Package-Scope Gated Global Fallback ---
             // (Pass 4 cross-tier contracts run globally right below.)
-            match resolve_pass5(&idx, file, &type_hints, eref, from_nid, caller_is_test) {
+            match resolve_pass5(&idx, file, bindings, &type_hints, eref, from_nid, caller_is_test) {
                 Pass5Outcome::Resolved { dst, confidence } => {
                     if insert_edge(ResolvedEdge {
                         src: from_nid,
@@ -1250,6 +1322,7 @@ pub(crate) fn resolve_workspace_with_allocator(
 // ============================================================================
 
 pub(crate) struct WorkspaceIndex<'a> {
+    repo_root: &'a Path,
     packages: &'a [DiscoveredPackage],
     ts_aliases: WorkspaceTsAliases,
     pkg_by_name: HashMap<String, PackageId>,
@@ -1269,11 +1342,49 @@ pub(crate) struct WorkspaceIndex<'a> {
     global_by_qname: HashMap<String, Vec<NodeId>>,
     members_by_owner: HashMap<NodeId, HashMap<String, Vec<NodeId>>>,
     members_by_owner_name: HashMap<String, HashMap<String, Vec<NodeId>>>,
+    /// Variables and constants declared outside every function and type.
+    module_variables: HashSet<NodeId>,
+    /// Innermost function that holds the definition of a symbol, for symbols inside functions.
+    holder_fn: HashMap<NodeId, NodeId>,
+    links: PackageLinks,
+    /// Packages whose build tool imports components and composables by name (Nuxt).
+    auto_import_pkgs: HashSet<PackageId>,
 }
 
 impl<'a> WorkspaceIndex<'a> {
+    /// `cand` is defined in the body of a function that `from` is not part of.
+    fn is_foreign_local(&self, cand: NodeId, from: NodeId) -> bool {
+        let Some(&holder) = self.holder_fn.get(&cand) else {
+            return false;
+        };
+        let mut cur = Some(from);
+        while let Some(nid) = cur {
+            if nid == holder {
+                return false;
+            }
+            cur = self.holder_fn.get(&nid).copied();
+        }
+        true
+    }
+
+    /// Can `file` use `cand` at all, going by the manifests? An import that resolved is proof.
+    fn can_link(
+        &self,
+        file: &ResolvedFileInput,
+        bindings: Option<&FileImportBindings>,
+        cand: &AllocatedSymbol,
+        caller_is_test: bool,
+    ) -> bool {
+        // Cargo builds these with the development dependencies.
+        let is_dev_code = || {
+            file.language == "rust"
+                && file.rel_path.split('/').any(|d| matches!(d, "examples" | "benches" | "tests"))
+        };
+        self.links.can_link(file.pkg_id, cand.pkg_id, file.lang_code, caller_is_test || is_dev_code())
+            || bindings.is_some_and(|b| b.imported_files.binary_search(&cand.file_id).is_ok())
+    }
     fn build(
-        repo_root: &Path,
+        repo_root: &'a Path,
         packages: &'a [DiscoveredPackage],
         files: &'a [ResolvedFileInput],
     ) -> Self {
@@ -1393,6 +1504,47 @@ impl<'a> WorkspaceIndex<'a> {
             }
         }
 
+        let mut holder_fn: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut module_variables: HashSet<NodeId> = HashSet::new();
+        for file in files {
+            for sym in &file.nodes {
+                if matches!(sym.kind, NodeKind::Variable | NodeKind::Constant) {
+                    let owner = sym
+                        .parent_key
+                        .as_deref()
+                        .and_then(|pk| file.local_key_map.get(pk))
+                        .and_then(|n| node_by_id.get(n))
+                        .map(|s| s.kind);
+                    let is_nested = match owner {
+                        Some(k) => {
+                            is_type_node_kind(k) || matches!(k, NodeKind::Function | NodeKind::Method)
+                        }
+                        // A snapshot slice can lack the owner.
+                        None => owner_name_from_qname(&sym.qualified_name, &sym.name).is_some(),
+                    };
+                    if !is_nested {
+                        module_variables.insert(sym.nid);
+                    }
+                }
+                let mut parent = sym.parent_key.as_deref();
+                for _ in 0..8 {
+                    let Some(owner) = parent
+                        .and_then(|pk| file.local_key_map.get(pk))
+                        .and_then(|n| node_by_id.get(n).copied())
+                    else {
+                        break;
+                    };
+                    if owner.nid != sym.nid
+                        && matches!(owner.kind, NodeKind::Function | NodeKind::Method)
+                    {
+                        holder_fn.insert(sym.nid, owner.nid);
+                        break;
+                    }
+                    parent = owner.parent_key.as_deref();
+                }
+            }
+        }
+
         // Link `members_by_owner_name` into `members_by_owner` for matching types in the same package.
         // Several files of one package can each declare a private type with the same name
         // (`struct Walker` per language walker), so a member that sits next to its own declaration
@@ -1452,6 +1604,7 @@ impl<'a> WorkspaceIndex<'a> {
         }
 
         Self {
+            repo_root,
             packages,
             ts_aliases,
             pkg_by_name,
@@ -1471,6 +1624,18 @@ impl<'a> WorkspaceIndex<'a> {
             global_by_qname,
             members_by_owner,
             members_by_owner_name,
+            module_variables,
+            holder_fn,
+            links: PackageLinks::load(repo_root, packages),
+            auto_import_pkgs: packages
+                .iter()
+                .filter(|p| {
+                    ["nuxt.config.ts", "nuxt.config.js", "nuxt.config.mjs"]
+                        .iter()
+                        .any(|f| repo_root.join(&p.root_path).join(f).exists())
+                })
+                .map(|p| p.id)
+                .collect(),
         }
     }
 }
@@ -1551,6 +1716,110 @@ pub(crate) struct FileImportBindings {
     symbol_import_edges: Vec<(NodeId, u32)>,
     /// Symbol-level `Exports` edges `(target_nid, line)` for barrel / local re-exports.
     symbol_export_edges: Vec<(NodeId, u32)>,
+    /// Local names that come from outside the repository (`strings`, `os`, `Path`).
+    external: HashSet<String>,
+}
+
+impl FileImportBindings {
+    /// `recv` starts with a name that the file imports from outside the repository.
+    fn is_external(&self, recv: &str) -> bool {
+        recv.split(['.', ':']).next().is_some_and(|head| self.external.contains(head))
+    }
+}
+
+/// Local names that `file` imports from outside the repository.
+///
+/// An import that merely could not be followed is not external: the module must be one that the
+/// repository cannot hold.
+fn external_names(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    in_repo: &mut HashMap<String, bool>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let facts = &file.file_facts;
+    let resolves = |module: &str| resolve_import_specifier(idx, file, module).is_some();
+    match file.language.as_str() {
+        "go" => {
+            for imp in &facts.imports {
+                let path = imp.module_path.trim_matches('"');
+                if path.is_empty() || path.starts_with('.') || resolves(path) {
+                    continue;
+                }
+                let name = imp.alias.clone().or_else(|| go_package_name(path).map(str::to_owned));
+                out.extend(name.filter(|n| !matches!(n.as_str(), "_" | ".")));
+            }
+        }
+        "rust" => {
+            for b in &facts.import_bindings {
+                let head = b.module.trim_start_matches("::").split("::").next().unwrap_or("");
+                if idx.links.is_external_crate(file.pkg_id, head) && !idx.pkg_by_name.contains_key(head) {
+                    out.insert(b.local.clone());
+                }
+            }
+        }
+        "python" => {
+            // Python finds a module next to the script that runs, or in a source root.
+            let mut dirs = vec![String::new(), "src".to_owned()];
+            let mut dir = parent_posix_dir(&file.rel_path);
+            while !dir.is_empty() {
+                dirs.push(dir.to_owned());
+                dirs.push(format!("{dir}/src"));
+                dir = parent_posix_dir(dir);
+            }
+            let mut check = |module: &str| {
+                let head = module.split('.').next().unwrap_or(module);
+                !head.is_empty()
+                    && !resolves(module)
+                    && !dirs.iter().any(|base| {
+                        *in_repo.entry(join_prefix(base, head)).or_insert_with(|| {
+                            let path = idx.repo_root.join(base).join(head);
+                            path.is_dir() || path.with_extension("py").is_file()
+                        })
+                    })
+            };
+            for b in &facts.import_bindings {
+                if check(&b.module) {
+                    out.insert(b.local.clone());
+                }
+            }
+            // `import os, logging` and `import os.path` bind the first segment.
+            for eref in file.refs.iter().filter(|r| r.edge_kind == EdgeKind::Imports) {
+                let is_from_import = facts.import_bindings.iter().any(|b| {
+                    b.exported.is_some() && (b.local == eref.target_name || b.module == eref.target_name)
+                });
+                if !is_from_import && check(&eref.target_name) {
+                    let head = eref.target_name.split('.').next().unwrap_or("");
+                    out.insert(head.to_owned());
+                }
+            }
+        }
+        _ if is_js_ts_family(file.lang_code) => {
+            for b in &facts.import_bindings {
+                let mut parts = b.module.splitn(3, '/');
+                let first = parts.next().unwrap_or("");
+                let name = match (first.starts_with('@'), parts.next()) {
+                    (true, Some(second)) => format!("{first}/{second}"),
+                    _ => first.to_owned(),
+                };
+                if idx.links.is_external_npm(&name) && !resolves(&b.module) {
+                    out.insert(b.local.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Name under which Go code uses an imported package: `yaml` for `gopkg.in/yaml.v3`.
+fn go_package_name(path: &str) -> Option<&str> {
+    let mut segments = path.rsplit('/');
+    let last = segments.next()?;
+    let is_version =
+        last.strip_prefix('v').is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+    let name = if is_version { segments.next().unwrap_or(last) } else { last };
+    Some(name.split('.').next().unwrap_or(name))
 }
 
 fn build_import_table(
@@ -1619,6 +1888,7 @@ fn build_import_table(
     }
 
     let mut table: HashMap<FileId, FileImportBindings> = HashMap::with_capacity(files.len());
+    let mut in_repo: HashMap<String, bool> = HashMap::new();
 
     for file in files {
         let mut bindings = FileImportBindings::default();
@@ -1812,6 +2082,27 @@ fn build_import_table(
             }
         }
 
+        // 3. Rust `use crate::parallel as par`.
+        if file.language == "rust" {
+            for b in &file.file_facts.import_bindings {
+                let Some(name) = b.exported.as_deref().filter(|e| *e != b.local) else {
+                    continue;
+                };
+                if let Some(targets) =
+                    resolve_import_specifier(idx, file, &format!("{}::{name}", b.module))
+                {
+                    bindings.namespace_bindings.entry(b.local.clone()).or_default().extend(targets);
+                }
+                if let Some(files) = resolve_module_prefix(idx, file, &b.module, name) {
+                    let syms = lookup_exported_with_reexports(idx, &reexport_targets, &files, name);
+                    if !syms.is_empty() {
+                        bindings.named_bindings.entry(b.local.clone()).or_default().extend(syms);
+                    }
+                }
+            }
+        }
+        bindings.external = external_names(idx, file, &mut in_repo);
+
         // Deduplicate binding lists deterministically.
         for v in bindings.named_bindings.values_mut() {
             v.sort();
@@ -1984,12 +2275,21 @@ fn resolve_module_prefix(
         .map(|&fid| vec![fid])
 }
 
+/// An import specifier without its quotes and without the alias of `use a::b as c`.
+fn clean_specifier(raw: &str) -> &str {
+    let spec = raw.trim().trim_matches('"').trim_matches('\'');
+    match spec.split_once(" as ") {
+        Some((path, _)) if !path.contains('{') => path.trim(),
+        _ => spec,
+    }
+}
+
 fn resolve_import_specifier(
     idx: &WorkspaceIndex<'_>,
     caller: &ResolvedFileInput,
     raw_spec: &str,
 ) -> Option<Vec<FileId>> {
-    let spec = raw_spec.trim().trim_matches('"').trim_matches('\'');
+    let spec = clean_specifier(raw_spec);
     if spec.is_empty() {
         return None;
     }
@@ -2175,6 +2475,44 @@ fn record_file_import_targets(
             bindings.file_import_edges.push((tfid, line));
         }
     }
+    if caller.language == "python" {
+        for &tfid in target_files {
+            let Some(path) = idx.path_by_file.get(&tfid) else { continue };
+            for init in package_inits(path) {
+                if let Some(&fid) = idx.file_by_path.get(&init)
+                    && fid != caller.file_id
+                    && runs_init(idx, &caller.rel_path, &init, fid)
+                {
+                    bindings.file_import_edges.push((fid, line));
+                }
+            }
+        }
+    }
+}
+
+/// The `__init__.py` files that Python runs before it loads `path`.
+pub(crate) fn package_inits(path: &str) -> impl Iterator<Item = String> + '_ {
+    let mut dir = if path.ends_with(".py") { parent_posix_dir(path) } else { "" };
+    std::iter::from_fn(move || {
+        if dir.is_empty() {
+            return None;
+        }
+        let init = format!("{dir}/__init__.py");
+        dir = parent_posix_dir(dir);
+        Some(init)
+    })
+}
+
+/// Code inside a package runs after its `__init__.py`. Reporting that as an import would make a
+/// cycle of every package whose `__init__.py` imports its own modules.
+fn runs_init(idx: &WorkspaceIndex<'_>, caller_path: &str, init: &str, init_fid: FileId) -> bool {
+    let is_inside = caller_path
+        .strip_prefix(parent_posix_dir(init))
+        .is_some_and(|rest| rest.starts_with('/'));
+    !is_inside
+        || !idx.nodes_by_file.get(&init_fid).into_iter().flatten().any(|n| {
+            idx.node_by_id.get(n).is_some_and(|s| s.kind == NodeKind::Import)
+        })
 }
 
 pub(crate) fn pick_go_package_anchor<'a, F>(
@@ -2259,7 +2597,7 @@ pub(crate) fn resolve_pass1(
     eref: &ExtractedRef,
     from_nid: NodeId,
 ) -> Option<(NodeId, EdgeFlags)> {
-    let gate = ReceiverGate::new(idx, file, type_hints, eref, from_nid);
+    let gate = ReceiverGate::new(idx, file, bindings, type_hints, eref, from_nid);
     // Direct `Imports` reference already handled via file/symbol import resolution.
     if eref.edge_kind == EdgeKind::Imports {
         if let Some(targets) = resolve_import_specifier(idx, file, &eref.target_name)
@@ -2304,7 +2642,7 @@ pub(crate) fn resolve_pass1(
 
     if let Some(bindings) = bindings {
         // 1a. Namespace-qualified call/reference (`auth.verify()` or `auth::verify()`)
-        if let Some(recv) = eref.receiver.as_deref() {
+        if let Some(recv) = eref.receiver.as_deref().filter(|_| !gate.is_rust_value()) {
             let recv_head = recv.split(['.', ':']).next().unwrap_or(recv);
             let exact = bindings.namespace_bindings.get(recv);
             if let Some(target_files) =
@@ -2359,6 +2697,14 @@ pub(crate) fn resolve_pass1(
         if eref.receiver.is_none()
             && !bindings.imported_files.is_empty()
             && implicit_own_member(idx, file, supertypes, eref, from_nid).is_none()
+            // A definition of the file itself hides what the imported files export.
+            && !idx
+                .by_file_and_name
+                .get(&(file.file_id, eref.target_name.clone()))
+                .into_iter()
+                .flatten()
+                .filter_map(|n| idx.node_by_id.get(n))
+                .any(|s| pass5_kind_matches(eref.edge_kind, s.kind) && gate.admits(s))
         {
             let mut imported_cands = Vec::new();
             for &tfid in &bindings.imported_files {
@@ -2389,6 +2735,7 @@ pub(crate) fn resolve_pass1(
             if let Some(cands) = idx.global_by_qname.get(&qname)
                 && cands.len() == 1
                 && cands[0] != from_nid
+                && idx.node_by_id.get(&cands[0]).is_some_and(|s| gate.is_reachable(s))
             {
                 return Some((cands[0], EdgeFlags::NONE));
             }
@@ -2397,6 +2744,7 @@ pub(crate) fn resolve_pass1(
         && let Some(cands) = idx.global_by_qname.get(&eref.target_name)
         && cands.len() == 1
         && cands[0] != from_nid
+        && idx.node_by_id.get(&cands[0]).is_some_and(|s| gate.is_reachable(s))
     {
         return Some((cands[0], EdgeFlags::NONE));
     }
@@ -2420,6 +2768,10 @@ pub(crate) struct FileTypeHints {
     /// `file_wide` names that are declared at file or class level. The other entries come from
     /// one function's locals and say nothing about a variable of the same name elsewhere.
     pub(crate) declared: HashSet<String>,
+    /// Every name and receiver that the file refers to.
+    pub(crate) mentions: HashSet<String>,
+    /// Names in the import statements of the file.
+    pub(crate) imports: HashSet<String>,
 }
 
 impl FileTypeHints {
@@ -2460,6 +2812,19 @@ impl FileTypeHints {
 
 pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> FileTypeHints {
     let mut hints = FileTypeHints::default();
+    for eref in &file.refs {
+        // `View::Tree` is a variant, and says nothing about a type `Tree`.
+        let of_type = eref.receiver.as_deref().and_then(receiver_tail);
+        if !of_type.is_some_and(|t| t.starts_with(char::is_uppercase)) {
+            hints.mentions.insert(eref.target_name.clone());
+        }
+        if let Some(recv) = &eref.receiver {
+            hints.mentions.insert(recv.clone());
+        }
+        if eref.edge_kind == EdgeKind::Imports {
+            hints.imports.insert(eref.target_name.clone());
+        }
+    }
 
     // 1. Parse parameter type annotations from function/method signatures
     //    e.g. `fn handle(svc: &UserService)`, `function run(repo: UserRepo)`, `func f(s *Store)`
@@ -2578,7 +2943,7 @@ fn implicit_own_member(
     let caller = idx.node_by_id.get(&from_nid)?;
     let own_type = find_enclosing_type_for_sym(idx, file, caller)?;
     let member = lookup_own_member(idx, own_type, &eref.target_name, from_nid).or_else(|| {
-        (shape == Some(CallShape::OnSelf))
+        (shape == Some(CallShape::OnSelf) || !is_js_ts_family(file.lang_code))
             .then(|| find_member_in_supertypes(idx, supertypes, own_type, &eref.target_name))
             .flatten()
     })?;
@@ -2600,89 +2965,259 @@ fn implicit_own_member(
     (!has_free_function).then_some(member)
 }
 
+/// `name` is a word of the signature, and not the default value of a parameter.
+fn declares_param(signature: &str, name: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    signature.match_indices(name).any(|(at, _)| {
+        let before = &signature[..at];
+        !before.ends_with(is_word)
+            && !signature[at + name.len()..].starts_with(is_word)
+            && !before.trim_end().ends_with('=')
+    })
+}
+
 /// Decides whether a candidate found **by name only** may receive the edge.
 ///
-/// A distinctive method name passes. A name that the standard libraries share (`map`, `get`,
-/// ...) passes only when the receiver names or is typed as the candidate's owner.
+/// First the candidate must be in reach: in a package that the caller links, and not inside the
+/// body of another function. Then the call site must point at it. A bare call reaches functions, a
+/// call on a module reaches the functions of that module, and a call on a value reaches a method
+/// only when something says that the value has the type of the method: its declared type, its name,
+/// or, for a name that the standard libraries do not share, a mention of the type in the file.
 struct ReceiverGate<'a> {
     idx: &'a WorkspaceIndex<'a>,
     file: &'a ResolvedFileInput,
-    /// `false` when the reference needs no receiver evidence at all.
+    bindings: Option<&'a FileImportBindings>,
+    type_hints: &'a FileTypeHints,
+    from_nid: NodeId,
+    caller_is_test: bool,
+    /// `false` for type edges, whose target is a type name and not a member.
     active: bool,
+    /// The name alone says nothing: every standard library has one.
+    is_common: bool,
     receiver: Option<&'a str>,
+    /// The receiver comes from a package outside the repository.
+    is_external: bool,
     known_type: Option<&'a str>,
+    /// `false` when `known_type` belongs to a field, and the receiver is a plain variable that
+    /// only has the same name.
+    is_type_certain: bool,
     own_type_name: Option<&'a str>,
     implicit_receiver: bool,
-    /// How the call is written, when `receiver` is missing.
+    /// How the call is written.
     shape: Option<CallShape>,
+    /// The name is read as a value, and the caller has a parameter of that name.
+    is_param: bool,
 }
 
 impl<'a> ReceiverGate<'a> {
     fn new(
         idx: &'a WorkspaceIndex<'a>,
         file: &'a ResolvedFileInput,
+        bindings: Option<&'a FileImportBindings>,
         type_hints: &'a FileTypeHints,
         eref: &'a ExtractedRef,
         from_nid: NodeId,
     ) -> Self {
-        let active = matches!(eref.edge_kind, EdgeKind::Calls | EdgeKind::References)
-            && is_common_method_name(&eref.target_name);
+        let active = matches!(eref.edge_kind, EdgeKind::Calls | EdgeKind::References);
+        let shape = active
+            .then(|| file.source.call_shapes.of(&eref.target_name, eref.line))
+            .flatten();
         let caller = idx.node_by_id.get(&from_nid).copied();
         let receiver = eref.receiver.as_deref();
+        let known_type = receiver
+            .filter(|_| active)
+            .and_then(|r| type_hints.likely_type(caller.map(|c| c.name.as_str()), r));
         Self {
             idx,
             file,
+            bindings,
+            type_hints,
+            from_nid,
+            caller_is_test: file.is_test_file || caller.is_some_and(|c| c.is_test),
             active,
+            is_common: is_common_method_name(&eref.target_name),
             receiver,
-            known_type: receiver
-                .filter(|_| active)
-                .and_then(|r| type_hints.likely_type(caller.map(|c| c.name.as_str()), r)),
+            is_external: known_type.is_none()
+                && receiver.is_some_and(|r| {
+                    let is_crate_path = || {
+                        file.language == "rust"
+                            && !matches!(shape, Some(CallShape::OnExpression | CallShape::OnSelf))
+                            && r.split("::").next().is_some_and(|head| {
+                                idx.links.is_external_crate(file.pkg_id, head)
+                                    && !idx.pkg_by_name.contains_key(head)
+                            })
+                    };
+                    bindings.is_some_and(|b| b.is_external(r)) || is_crate_path()
+                }),
+            known_type,
+            is_type_certain: receiver.is_some_and(|r| {
+                r.contains('.')
+                    || has_implicit_receiver(file)
+                    || caller.is_some_and(|c| {
+                        type_hints.scoped.contains_key(&(c.name.clone(), r.to_owned()))
+                    })
+            }),
             own_type_name: caller
                 .and_then(|c| owner_name_from_qname(&c.qualified_name, &c.name)),
             implicit_receiver: has_implicit_receiver(file),
-            shape: if active && receiver.is_none() {
-                file.source.call_shapes.of(&eref.target_name, eref.line)
-            } else {
-                None
-            },
+            shape,
+            is_param: eref.edge_kind == EdgeKind::References
+                && receiver.is_none()
+                && caller
+                    .and_then(|c| c.signature.as_deref())
+                    .is_some_and(|sig| declares_param(sig, &eref.target_name)),
         }
     }
 
+    /// Rust writes `value.name()` and `path::name()` apart; elsewhere both use a dot.
+    fn is_rust_value(&self) -> bool {
+        self.file.language == "rust"
+            && matches!(self.shape, Some(CallShape::OnExpression | CallShape::OnSelf))
+    }
+
+    /// The caller's code can name `cand` at all.
+    fn is_reachable(&self, cand: &AllocatedSymbol) -> bool {
+        !self.is_external
+            && !self.idx.is_foreign_local(cand.nid, self.from_nid)
+            && self.idx.can_link(self.file, self.bindings, cand, self.caller_is_test)
+    }
+
     fn admits(&self, cand: &AllocatedSymbol) -> bool {
+        if !self.is_reachable(cand) {
+            return false;
+        }
         if !self.active {
             return true;
         }
         let owner = owner_name_from_qname(&cand.qualified_name, &cand.name);
-        let is_own_type = || owner.is_some() && owner == self.own_type_name;
-        let Some(recv) = self.receiver else {
-            if self.shape == Some(CallShape::OnExpression) {
-                return false;
-            }
-            let on_self = self.implicit_receiver || self.shape == Some(CallShape::OnSelf);
-            if cand.kind == NodeKind::Method {
-                return on_self && is_own_type();
-            }
-            return self.is_in_reach(cand);
-        };
-        if is_own_type_receiver(recv) {
-            return cand.kind != NodeKind::Method || is_own_type();
+        match self.receiver {
+            None => self.admits_bare(cand, owner),
+            Some(recv) => self.admits_on(recv, cand, owner),
         }
-        if let Some(ty) = self.known_type {
-            return owner == Some(ty);
-        }
-        let Some(tail) = receiver_tail(recv) else {
-            return false;
-        };
-        owner.is_some_and(|o| {
-            names_type(tail, o) || (is_initials_of(tail, o) && self.file_mentions(o))
-        }) || self.is_container(tail, cand)
     }
 
-    fn file_mentions(&self, name: &str) -> bool {
-        self.file
-            .refs
-            .iter()
-            .any(|r| r.target_name == name || r.receiver.as_deref() == Some(name))
+    fn admits_bare(&self, cand: &AllocatedSymbol, owner: Option<&str>) -> bool {
+        if self.is_param
+            && matches!(cand.kind, NodeKind::Function | NodeKind::Variable | NodeKind::Constant)
+        {
+            return false;
+        }
+        if self.shape == Some(CallShape::OnExpression) {
+            return cand.kind == NodeKind::Method && self.has_weak_evidence(cand, owner);
+        }
+        if cand.kind != NodeKind::Method {
+            // A Rust variant needs its enum in front, or an import of it.
+            let is_loose_variant = self.file.language == "rust"
+                && cand.kind == NodeKind::EnumMember
+                && !self.has_weak_evidence(cand, owner);
+            return !is_loose_variant && self.is_in_reach(cand);
+        }
+        let on_self = self.implicit_receiver || self.shape == Some(CallShape::OnSelf);
+        let is_own_type = owner.is_some() && owner == self.own_type_name;
+        // Ruby, Java and others also reach inherited and mixed-in methods this way.
+        let can_inherit =
+            self.implicit_receiver && !is_js_ts_family(self.file.lang_code) && !self.is_common;
+        // The scan found no call of that form, for example `[self countWith:3]`.
+        let is_unread = self.shape.is_none() && (is_own_type || self.has_weak_evidence(cand, owner));
+        (on_self && is_own_type) || can_inherit || is_unread || self.is_nested_in_caller(cand)
+    }
+
+    /// A function inside the body of a method is stored as a member of the same type.
+    fn is_nested_in_caller(&self, cand: &AllocatedSymbol) -> bool {
+        self.idx.node_by_id.get(&self.from_nid).is_some_and(|caller| {
+            caller.file_id == cand.file_id
+                && matches!(caller.kind, NodeKind::Function | NodeKind::Method)
+                && caller.start_line <= cand.start_line
+                && cand.end_line <= caller.end_line
+        })
+    }
+
+    fn admits_on(&self, recv: &str, cand: &AllocatedSymbol, owner: Option<&str>) -> bool {
+        let is_method = cand.kind == NodeKind::Method;
+        if is_own_type_receiver(recv) {
+            let is_own_type = owner.is_some() && owner == self.own_type_name;
+            return match cand.kind {
+                NodeKind::Method => is_own_type || self.has_weak_evidence(cand, owner),
+                NodeKind::Function | NodeKind::Component => is_own_type,
+                _ => true,
+            };
+        }
+        if let Some(ty) = self.known_type
+            && !is_transparent_type(ty)
+            && (self.is_type_certain || owner == Some(ty))
+        {
+            return owner == Some(ty)
+                || (is_method
+                    && owner.is_some_and(|o| self.is_abstract(cand, o))
+                    && self.has_weak_evidence(cand, owner));
+        }
+        let Some(tail) = receiver_tail(recv) else {
+            return is_method && self.has_weak_evidence(cand, owner);
+        };
+        let names_owner = owner.is_some_and(|o| {
+            names_type(tail, o) || (is_initials_of(tail, o) && self.type_hints.mentions.contains(o))
+        });
+        if names_owner {
+            return true;
+        }
+        if is_method {
+            return self.has_weak_evidence(cand, owner);
+        }
+        !self.is_rust_value() && (self.is_module_of(recv, cand) || self.is_container(tail, cand))
+    }
+
+    /// The type that owns `cand` is defined in the caller's file or named there.
+    fn has_weak_evidence(&self, cand: &AllocatedSymbol, owner: Option<&str>) -> bool {
+        if self.is_common {
+            return false;
+        }
+        cand.file_id == self.file.file_id
+            || owner.is_some_and(|o| {
+                let is_external = self.bindings.is_some_and(|b| b.external.contains(o));
+                let is_mentioned = self.type_hints.mentions.contains(o)
+                    && (self.file.language != "rust" || self.is_used_in_rust(o));
+                !is_external
+                    && (is_mentioned
+                        || self.bindings.is_some_and(|b| b.named_bindings.contains_key(o))
+                        || self.defines_type(o))
+            })
+    }
+
+    fn defines_type(&self, name: &str) -> bool {
+        self.idx.by_file_and_name.get(&(self.file.file_id, name.to_owned())).is_some_and(|nids| {
+            nids.iter()
+                .any(|n| self.idx.node_by_id.get(n).is_some_and(|s| is_type_node_kind(s.kind)))
+        })
+    }
+
+    /// `owner` is a trait or an interface: a value of another type can have its methods.
+    fn is_abstract(&self, cand: &AllocatedSymbol, owner: &str) -> bool {
+        self.idx
+            .by_pkg_and_name
+            .get(&(cand.pkg_id, owner.to_owned()))
+            .is_some_and(|nids| nids.iter().any(|&n| is_abstract_interface_kind(self.idx, n)))
+    }
+
+    /// `recv` is a path to a module of the repository, and `cand` can be one of its items. A module
+    /// can pass on the items of another one, so only a distinctive name is enough by itself.
+    fn is_module_of(&self, recv: &str, cand: &AllocatedSymbol) -> bool {
+        let head = recv.split(['.', ':']).next().unwrap_or(recv);
+        if self.file.language == "rust" {
+            if matches!(head, "crate" | "super" | "self") {
+                return !self.is_common && cand.pkg_id == self.file.pkg_id;
+            }
+            if let Some(&pkg) = self.idx.pkg_by_name.get(head) {
+                return !self.is_common
+                    && self.idx.links.can_link(pkg, cand.pkg_id, cand.lang_code, false);
+            }
+        }
+        let Some(files) = self
+            .bindings
+            .and_then(|b| b.namespace_bindings.get(recv).or_else(|| b.namespace_bindings.get(head)))
+        else {
+            return false;
+        };
+        files.contains(&cand.file_id) || !self.is_common
     }
 
     /// A free function of another file needs an import, which Pass 1 has looked at already. Go
@@ -2696,14 +3231,47 @@ impl<'a> ReceiverGate<'a> {
                 .get(&cand.file_id)
                 .is_some_and(|p| parent_posix_dir(p) == parent_posix_dir(&file.rel_path));
         }
-        let needs_import = is_js_ts_family(file.lang_code) || file.language == "python";
-        !needs_import
-            || cand.file_id == file.file_id
-            // An import of the name whose path could not be followed.
-            || file
-                .refs
-                .iter()
-                .any(|r| r.edge_kind == EdgeKind::Imports && r.target_name == cand.name)
+        if cand.file_id == file.file_id {
+            return true;
+        }
+        if file.language == "rust" {
+            // The extractor drops the path of `pano_core::NodeKind`, so a type stays possible
+            // without a `use`, unless its name already means a type of the standard library.
+            return self.is_used_in_rust(&cand.name)
+                || (is_type_node_kind(cand.kind) && !is_rust_std_type(&cand.name));
+        }
+        let is_js = is_js_ts_family(file.lang_code);
+        if !is_js && file.language != "python" {
+            return true;
+        }
+        // An import of the name whose path could not be followed.
+        if self.type_hints.imports.contains(&cand.name) {
+            return !self.bindings.is_some_and(|b| b.external.contains(&cand.name));
+        }
+        // Classic scripts share one global scope, and some build tools import by name.
+        is_js
+            && !self.is_common
+            && ((self.type_hints.imports.is_empty() && !cand.is_exported)
+                || self.idx.auto_import_pkgs.contains(&file.pkg_id))
+    }
+
+    /// A `use` can bring `name` into the file: one that states it, or a glob. The `use super::*` of
+    /// an inline test module only repeats the names of its own file.
+    fn is_used_in_rust(&self, name: &str) -> bool {
+        let file = self.file;
+        let facts = &file.file_facts;
+        let is_test_module = || {
+            file.is_test_file
+                || matches!(file.rel_path.rsplit('/').next(), Some("tests.rs" | "test.rs"))
+        };
+        facts.import_bindings.iter().any(|b| b.local == name)
+            || facts.imports.iter().any(|i| {
+                let path = i.module_path.trim_start_matches("::");
+                let head = path.split("::").next().unwrap_or("");
+                let is_external = self.idx.links.is_external_crate(file.pkg_id, head)
+                    && !self.idx.pkg_by_name.contains_key(head);
+                path.contains('*') && !is_external && (path != "super::*" || is_test_module())
+            })
     }
 
     /// `api.get()` where `get` is a member of the object literal or module called `api`.
@@ -2732,6 +3300,158 @@ impl<'a> ReceiverGate<'a> {
                 .get(&cand.file_id)
                 .is_some_and(|p| path_container_names(p).any(|c| c == name))
     }
+}
+
+/// Types and traits that Rust code uses without a path, or that nearly every file imports from
+/// `std`.
+fn is_rust_std_type(name: &str) -> bool {
+    matches!(
+        name,
+        "Arc" | "AsRef" | "BTreeMap" | "BTreeSet" | "Box" | "Clone" | "Copy" | "Cow" | "Debug"
+            | "Default" | "Display" | "Drop" | "Duration" | "Eq" | "Error" | "Fn" | "FnMut"
+            | "FnOnce" | "From" | "Hash" | "HashMap" | "HashSet" | "Instant" | "Into"
+            | "IntoIterator" | "Item" | "Iterator" | "Mutex" | "Option" | "Ord" | "PartialEq"
+            | "PartialOrd" | "Path" | "PathBuf" | "Rc" | "Result" | "Send" | "Sized" | "String"
+            | "Sync" | "ToString" | "TryFrom" | "TryInto" | "Vec"
+    )
+}
+
+/// A declared type that says nothing about the methods of the value: a smart pointer hands on
+/// those of its content, and a type parameter those of its bounds.
+fn is_transparent_type(ty: &str) -> bool {
+    ty.len() == 1
+        || matches!(
+            ty,
+            "Arc" | "Box" | "Cow" | "MutexGuard" | "Pin" | "Rc" | "Ref" | "RefMut" | "RwLockReadGuard"
+                | "RwLockWriteGuard" | "Self" | "Any" | "Optional" | "any" | "dyn" | "impl" | "object"
+                | "unknown"
+        )
+}
+
+/// What a use of a name that no local declaration hides refers to.
+enum ValueTarget {
+    /// The variable, and the pass that found it.
+    Variable(NodeId, u8),
+    /// Nothing has that name yet, so a later change can define it.
+    Missing,
+    /// A function, a type, or something outside the repository.
+    NoVariable,
+}
+
+fn resolve_value_read(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    bindings: Option<&FileImportBindings>,
+    read: &ValueRead,
+    from_nid: NodeId,
+    caller_is_test: bool,
+) -> ValueTarget {
+    let is_variable = |nid: NodeId| {
+        nid != from_nid
+            && idx.module_variables.contains(&nid)
+            && (caller_is_test || idx.node_by_id.get(&nid).is_some_and(|s| !s.is_test))
+    };
+    let named = |fid: FileId| {
+        idx.by_file_and_name
+            .get(&(fid, read.name.clone()))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|n| idx.node_by_id.get(n).is_some_and(|s| s.kind != NodeKind::Import))
+    };
+    let pick = |fids: &[FileId]| {
+        let found: Vec<NodeId> = fids.iter().flat_map(|&f| named(f)).collect();
+        (found.iter().copied().filter(|&n| is_variable(n)).min(), found.is_empty())
+    };
+
+    if let Some(recv) = read.receiver.as_deref() {
+        let tail = recv.rsplit('.').next().unwrap_or(recv);
+        let Some(files) = bindings
+            .and_then(|b| b.namespace_bindings.get(recv).or_else(|| b.namespace_bindings.get(tail)))
+        else {
+            return ValueTarget::NoVariable;
+        };
+        return match pick(files) {
+            (Some(n), _) => ValueTarget::Variable(n, 1),
+            (None, true) => ValueTarget::Missing,
+            (None, false) => ValueTarget::NoVariable,
+        };
+    }
+
+    if let (Some(n), _) = pick(&[file.file_id]) {
+        return ValueTarget::Variable(n, 3);
+    }
+    let exported = exported_name(&file.file_facts.import_bindings, &read.name);
+    if let Some(bound) = bindings.and_then(|b| b.named_bindings.get(exported)) {
+        return bound
+            .iter()
+            .copied()
+            .find(|&n| is_variable(n))
+            .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 1));
+    }
+    if file.language == "go" {
+        // All files of a directory share their package-level names.
+        let own_dir = Some(parent_posix_dir(&file.rel_path));
+        let siblings: Vec<FileId> = idx
+            .global_by_name
+            .get(&read.name)
+            .into_iter()
+            .flatten()
+            .filter_map(|n| idx.node_by_id.get(n))
+            .filter(|s| s.lang_code == file.lang_code)
+            .map(|s| s.file_id)
+            .filter(|f| idx.path_by_file.get(f).map(|p| parent_posix_dir(p)) == own_dir)
+            .collect();
+        let is_import = file.file_facts.imports.iter().any(|i| {
+            i.alias.as_deref() == Some(read.name.as_str())
+                || go_package_name(i.module_path.trim_matches('"')) == Some(read.name.as_str())
+        });
+        return match pick(&siblings) {
+            (Some(n), _) => ValueTarget::Variable(n, 3),
+            (None, true) if !is_import => ValueTarget::Missing,
+            _ => ValueTarget::NoVariable,
+        };
+    }
+    let has_wildcard =
+        file.file_facts.imports.iter().any(|i| i.imported_names.iter().any(|n| n == "*"));
+    if has_wildcard { ValueTarget::Missing } else { ValueTarget::NoVariable }
+}
+
+/// Module-level variable of the same file at the head of the receiver of `eref`, for languages
+/// without [`ValueRead`]s.
+fn receiver_variable(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    type_hints: &FileTypeHints,
+    eref: &ExtractedRef,
+    from_nid: NodeId,
+) -> Option<NodeId> {
+    if is_js_ts_family(file.lang_code)
+        || matches!(file.language.as_str(), "python" | "go")
+        || !matches!(eref.edge_kind, EdgeKind::Calls | EdgeKind::References)
+    {
+        return None;
+    }
+    let head = eref.receiver.as_deref()?.split(['.', ':', '-', '(', '[']).next()?;
+    let var = idx
+        .by_file_and_name
+        .get(&(file.file_id, head.to_owned()))?
+        .iter()
+        .copied()
+        .filter(|n| *n != from_nid && idx.module_variables.contains(n))
+        .min()?;
+    let caller = idx.node_by_id.get(&from_nid)?;
+    let is_param = caller.signature.as_deref().is_some_and(|sig| {
+        sig.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == head)
+    });
+    let is_local = type_hints.scoped.contains_key(&(caller.name.clone(), head.to_owned()));
+    let is_reported = file.refs.iter().any(|r| {
+        r.edge_kind == EdgeKind::References
+            && r.receiver.is_none()
+            && r.target_name == head
+            && r.from_key == eref.from_key
+    });
+    (!is_param && !is_local && !is_reported).then_some(var)
 }
 
 pub(crate) fn resolve_pass2(
@@ -2773,6 +3493,10 @@ pub(crate) fn resolve_pass2(
 
     let recv = eref.receiver.as_deref()?;
     let caller_sym = idx.node_by_id.get(&from_nid).copied();
+    let gate = ReceiverGate::new(idx, file, bindings, type_hints, eref, from_nid);
+    if gate.is_external {
+        return None;
+    }
 
     // 2b. `this` / `self` / `Self` / `super` / `base` / `cls`
     if matches!(recv, "this" | "self" | "Self" | "cls" | "super" | "base")
@@ -2879,9 +3603,17 @@ pub(crate) fn resolve_pass2(
     if let Some(members) = idx.members_by_owner_name.get(candidate_type_name)
         && let Some(nids) = members.get(&eref.target_name)
         && (nids.len() == 1 || !is_common_method_name(&eref.target_name))
-        && let Some(best) = pick_best_candidate(idx, nids, eref.edge_kind, file.lang_code, from_nid)
     {
-        return Some((best, 91, EdgeFlags::NONE));
+        let reachable: Vec<NodeId> = nids
+            .iter()
+            .copied()
+            .filter(|n| idx.node_by_id.get(n).is_some_and(|s| gate.is_reachable(s)))
+            .collect();
+        if let Some(best) =
+            pick_best_candidate(idx, &reachable, eref.edge_kind, file.lang_code, from_nid)
+        {
+            return Some((best, 91, EdgeFlags::NONE));
+        }
     }
 
     None
@@ -2903,6 +3635,13 @@ pub(crate) fn resolve_type_name(
         .unwrap_or(type_name)
         .trim();
     if clean.is_empty() {
+        return None;
+    }
+    // `use std::path::Path` rules out every `Path` of the workspace.
+    if bindings.is_some_and(|b| {
+        !b.named_bindings.contains_key(clean)
+            && (b.external.contains(clean) || receiver.is_some_and(|r| b.is_external(r)))
+    }) {
         return None;
     }
 
@@ -2953,6 +3692,7 @@ pub(crate) fn resolve_type_name(
                     is_type_node_kind(s.kind)
                         && s.lang_code == file.lang_code
                         && (file.is_test_file || !s.is_test)
+                        && idx.can_link(file, bindings, s, file.is_test_file)
                 })
             })
             .collect();
@@ -3103,6 +3843,7 @@ pub(crate) fn find_member_in_supertypes(
 pub(crate) fn resolve_pass3(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
+    bindings: Option<&FileImportBindings>,
     type_hints: &FileTypeHints,
     eref: &ExtractedRef,
     from_nid: NodeId,
@@ -3112,7 +3853,7 @@ pub(crate) fn resolve_pass3(
         return None;
     }
 
-    let gate = ReceiverGate::new(idx, file, type_hints, eref, from_nid);
+    let gate = ReceiverGate::new(idx, file, bindings, type_hints, eref, from_nid);
     let admitted = |nids: &[NodeId]| -> Vec<NodeId> {
         let mut out = filter_candidates(idx, nids, eref, file.lang_code, from_nid, caller_is_test);
         out.retain(|nid| idx.node_by_id.get(nid).is_some_and(|s| gate.admits(s)));
@@ -3199,6 +3940,7 @@ pub(crate) enum Pass5Outcome {
 pub(crate) fn resolve_pass5(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
+    bindings: Option<&FileImportBindings>,
     type_hints: &FileTypeHints,
     eref: &ExtractedRef,
     from_nid: NodeId,
@@ -3212,11 +3954,13 @@ pub(crate) fn resolve_pass5(
         return Pass5Outcome::Unresolved;
     };
 
-    let gate = ReceiverGate::new(idx, file, type_hints, eref, from_nid);
+    let gate = ReceiverGate::new(idx, file, bindings, type_hints, eref, from_nid);
 
     // O(|raw_nids|) direct candidate filtering — zero RoaringBitmap container merges!
     // Preserves 100% identical gate order and determinism as the bitmap pipeline.
     let mut cands: Vec<&AllocatedSymbol> = Vec::with_capacity(raw_nids.len().min(16));
+    // Same-language namesakes that the gate turned down, for the report only.
+    let mut refused: Vec<&AllocatedSymbol> = Vec::new();
     for &nid in raw_nids {
         if nid == from_nid {
             continue;
@@ -3230,12 +3974,24 @@ pub(crate) fn resolve_pass5(
         }
         // Gate 1b: a standard-library method name needs receiver evidence.
         if !gate.admits(sym) {
+            if gate.receiver.is_none()
+                && sym.lang_code == file.lang_code
+                && pass5_kind_matches(eref.edge_kind, sym.kind)
+            {
+                refused.push(sym);
+            }
             continue;
         }
         cands.push(sym);
     }
     if cands.is_empty() {
-        return Pass5Outcome::Unresolved;
+        if refused.len() < 2 || gate.shape == Some(CallShape::OnExpression) {
+            return Pass5Outcome::Unresolved;
+        }
+        refused.sort_unstable_by_key(|s| s.nid);
+        return Pass5Outcome::Ambiguous {
+            candidate_qnames: refused.iter().take(8).map(|s| s.qualified_name.clone()).collect(),
+        };
     }
 
     // Gate 2: Language family — global fallback stays within the same language family.
@@ -3517,6 +4273,15 @@ fn cross_tier_key(link: &ContractLink) -> String {
     link.normalized_key.clone()
 }
 
+/// The name that the imported module itself uses for `local`.
+pub(crate) fn exported_name<'n>(aliases: &'n [ImportBinding], local: &'n str) -> &'n str {
+    aliases
+        .iter()
+        .find(|b| b.local == local)
+        .and_then(|b| b.exported.as_deref())
+        .unwrap_or(local)
+}
+
 /// What the file of a route imports.
 struct RouteImports<'a> {
     bindings: Option<&'a FileImportBindings>,
@@ -3542,13 +4307,8 @@ impl<'a> RouteImports<'a> {
         }
     }
 
-    /// The name that the module itself uses for `local`.
     fn exported<'n>(&'n self, local: &'n str) -> &'n str {
-        self.aliases
-            .iter()
-            .find(|b| b.local == local)
-            .and_then(|b| b.exported.as_deref())
-            .unwrap_or(local)
+        exported_name(self.aliases, local)
     }
 }
 
@@ -4340,7 +5100,7 @@ impl<'a> PathOnlyIndex<'a> {
         caller_pkg_id: PackageId,
         raw_spec: &str,
     ) -> Option<Vec<FileId>> {
-        let spec = raw_spec.trim().trim_matches('"').trim_matches('\'');
+        let spec = clean_specifier(raw_spec);
         if spec.is_empty() {
             return None;
         }
@@ -4516,104 +5276,63 @@ impl<'a> PathOnlyIndex<'a> {
     }
 }
 
-pub(crate) fn is_language_keyword(name: &str) -> bool {
-    matches!(
-        name,
-        "if" | "else"
-            | "elif"
-            | "for"
-            | "while"
-            | "do"
-            | "loop"
-            | "match"
-            | "switch"
-            | "case"
-            | "default"
-            | "return"
-            | "break"
-            | "continue"
-            | "goto"
-            | "try"
-            | "catch"
-            | "finally"
-            | "except"
-            | "throw"
-            | "raise"
-            | "await"
-            | "async"
-            | "yield"
-            | "new"
-            | "delete"
-            | "typeof"
-            | "instanceof"
-            | "sizeof"
-            | "in"
-            | "of"
-            | "as"
-            | "is"
-            | "not"
-            | "and"
-            | "or"
-            | "true"
-            | "false"
-            | "null"
-            | "nil"
-            | "None"
-            | "True"
-            | "False"
-            | "undefined"
-            | "NaN"
-            | "Infinity"
-            | "fn"
-            | "func"
-            | "function"
-            | "def"
-            | "class"
-            | "struct"
-            | "enum"
-            | "trait"
-            | "interface"
-            | "impl"
-            | "type"
-            | "let"
-            | "const"
-            | "var"
-            | "mut"
-            | "pub"
-            | "public"
-            | "private"
-            | "protected"
-            | "static"
-            | "extern"
-            | "use"
-            | "import"
-            | "export"
-            | "from"
-            | "package"
-            | "mod"
-            | "crate"
-            | "where"
-            | "unsafe"
-            | "move"
-            | "ref"
-            | "dyn"
-            | "go"
-            | "defer"
-            | "chan"
-            | "select"
-            | "range"
-            | "with"
-            | "pass"
-            | "lambda"
-            | "global"
-            | "nonlocal"
-            | "assert"
-            | "del"
-            | "this"
-            | "self"
-            | "super"
-            | "Self"
-    )
+/// Words that no symbol of `language` can have as its name.
+pub(crate) fn is_language_keyword(name: &str, language: &str) -> bool {
+    match language {
+        "rust" => matches!(
+            name,
+            "Self" | "abstract" | "as" | "async" | "await" | "become" | "box" | "break" | "const"
+                | "continue" | "crate" | "do" | "dyn" | "else" | "enum" | "extern" | "false"
+                | "final" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "macro" | "match"
+                | "mod" | "move" | "mut" | "override" | "priv" | "pub" | "ref" | "return" | "self"
+                | "static" | "struct" | "super" | "trait" | "true" | "try" | "type" | "typeof"
+                | "unsafe" | "unsized" | "use" | "virtual" | "where" | "while" | "yield"
+        ),
+        "go" => matches!(
+            name,
+            "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else"
+                | "fallthrough" | "false" | "for" | "func" | "go" | "goto" | "if" | "import"
+                | "interface" | "map" | "nil" | "package" | "range" | "return" | "select" | "struct"
+                | "switch" | "true" | "type" | "var"
+        ),
+        "python" => matches!(
+            name,
+            "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break"
+                | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally"
+                | "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "nonlocal"
+                | "not" | "or" | "pass" | "raise" | "return" | "self" | "super" | "try" | "while"
+                | "with" | "yield"
+        ),
+        "typescript" | "tsx" | "javascript" | "jsx" | "svelte" | "vue" | "astro" => matches!(
+            name,
+            "Infinity" | "NaN" | "await" | "break" | "case" | "catch" | "class" | "const"
+                | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export"
+                | "extends" | "false" | "finally" | "for" | "function" | "if" | "import" | "in"
+                | "instanceof" | "interface" | "let" | "new" | "null" | "package" | "private"
+                | "protected" | "public" | "return" | "static" | "super" | "switch" | "this"
+                | "throw" | "true" | "try" | "typeof" | "undefined" | "var" | "void" | "while"
+                | "with" | "yield"
+        ),
+        // The words that the other languages have in common.
+        _ => matches!(
+            name,
+            "NaN" | "None" | "Self" | "and" | "as" | "assert" | "async" | "await" | "break" | "case"
+                | "catch" | "class" | "const" | "continue" | "default" | "delete" | "do" | "else"
+                | "enum" | "except" | "export" | "extern" | "false" | "finally" | "for" | "from"
+                | "func" | "function" | "goto" | "if" | "import" | "in" | "instanceof" | "interface"
+                | "is" | "let" | "match" | "new" | "nil" | "not" | "null" | "of" | "or" | "package"
+                | "private" | "protected" | "pub" | "public" | "raise" | "return" | "self" | "sizeof"
+                | "static" | "struct" | "super" | "switch" | "this" | "throw" | "trait" | "true"
+                | "try" | "type" | "typeof" | "undefined" | "unsafe" | "use" | "var" | "where"
+                | "while" | "with" | "yield"
+        ) || match language {
+            "ruby" => matches!(name, "def" | "elsif" | "end" | "module" | "unless" | "until"),
+            "scala" => matches!(name, "def" | "object" | "val"),
+            "swift" => matches!(name, "defer" | "guard" | "inout"),
+            "php" => matches!(name, "fn" | "global"),
+            _ => false,
+        },
+    }
 }
 
 fn is_primitive_type(name: &str) -> bool {
@@ -4694,30 +5413,30 @@ mod tests {
 
     #[test]
     fn pass0_filters_keywords_primitives_empty_and_stdlib_receivers() {
-        assert!(is_hard_negative_ref(&mk_ref("", None, EdgeKind::Calls)));
-        assert!(is_hard_negative_ref(&mk_ref("return", None, EdgeKind::Calls)));
-        assert!(is_hard_negative_ref(&mk_ref("i32", None, EdgeKind::TypeOf)));
-        assert!(is_hard_negative_ref(&mk_ref("string", None, EdgeKind::TypeOf)));
+        assert!(is_hard_negative_ref(&mk_ref("", None, EdgeKind::Calls), "typescript"));
+        assert!(is_hard_negative_ref(&mk_ref("return", None, EdgeKind::Calls), "typescript"));
+        assert!(is_hard_negative_ref(&mk_ref("i32", None, EdgeKind::TypeOf), "typescript"));
+        assert!(is_hard_negative_ref(&mk_ref("string", None, EdgeKind::TypeOf), "typescript"));
         assert!(is_hard_negative_ref(&mk_ref(
             "log",
             Some("console"),
             EdgeKind::Calls
-        )));
+        ), "typescript"));
         assert!(is_hard_negative_ref(&mk_ref(
             "parse",
             Some("JSON"),
             EdgeKind::Calls
-        )));
+        ), "typescript"));
         assert!(!is_hard_negative_ref(&mk_ref(
             "verifyToken",
             Some("authService"),
             EdgeKind::Calls
-        )));
+        ), "typescript"));
         assert!(!is_hard_negative_ref(&mk_ref(
             "./routes/users",
             None,
             EdgeKind::Imports
-        )));
+        ), "typescript"));
     }
 
     #[test]

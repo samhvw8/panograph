@@ -12,12 +12,15 @@ use crate::synthesizers::scan::{functions, local_types};
 
 /// Method names that standard libraries share with user types (sorted for binary search).
 const COMMON_METHOD_NAMES: &[&str] = &[
-    "add", "and_then", "append", "as_ref", "clear", "clone", "close", "cmp", "collect", "concat",
-    "contains", "default", "delete", "drop", "ends_with", "entries", "eq", "err", "expect", "extend",
-    "filter", "find", "flush", "fmt", "forEach", "format", "from", "get", "has", "hash", "insert", "into",
-    "into_iter", "is_empty", "iter", "join", "keys", "len", "map", "new", "next", "ok", "or_else",
-    "parse", "pop", "push", "read", "reduce", "remove", "set", "slice", "splice", "split",
-    "starts_with", "to_string", "trim", "unwrap", "update", "values", "write",
+    "add", "and_then", "append", "as_bytes", "as_deref", "as_mut", "as_ref", "as_slice", "as_str",
+    "chars", "clear", "clone", "close", "cmp", "collect", "concat", "contains", "contains_key",
+    "default", "delete", "drop", "endsWith", "ends_with", "entries", "eq", "err", "expect",
+    "extend", "filter", "find", "flush", "fmt", "forEach", "format", "from", "from_str", "get",
+    "get_mut", "has", "hash", "includes", "indexOf", "insert", "into", "into_iter", "is_empty",
+    "is_none", "is_some", "iter", "join", "keys", "len", "lines", "map", "new", "next", "ok",
+    "or_else", "parse", "pop", "push", "push_str", "read", "reduce", "remove", "set", "slice",
+    "splice", "split", "startsWith", "starts_with", "toString", "to_le_bytes", "to_owned",
+    "to_string", "trim", "trim_end", "trim_start", "unwrap", "update", "values", "write",
 ];
 
 /// `true` when `name` alone is no evidence for a user-defined method.
@@ -98,6 +101,13 @@ pub(crate) fn names_type(var: &str, type_name: &str) -> bool {
         && (v.ends_with(&t) || t.ends_with(&v))
 }
 
+/// `true` when one receiver name can fit both types, as `store` does for `GraphStore` and
+/// `DiskStore`.
+pub(crate) fn share_last_word(a: &str, b: &str) -> bool {
+    words(a).last() == words(b).last()
+        || words(a).iter().map(|w| w.chars().next()).eq(words(b).iter().map(|w| w.chars().next()))
+}
+
 /// `true` when `var` is the initials of `type_name`, as in `cg` for `CodeGraph`.
 #[must_use]
 pub fn is_initials_of(var: &str, type_name: &str) -> bool {
@@ -152,14 +162,10 @@ impl CallShapes {
             } else {
                 CallShape::OnExpression
             };
-            // Distinctive names never consult the shape, except to tell `this.run()` from
-            // `run()` where the extractor drops the `this` or `self`.
-            if is_common_method_name(name) || matches!(dialect, Dialect::JsTs | Dialect::Python) {
-                out.by_name
-                    .entry(name.to_owned())
-                    .or_default()
-                    .push((t.toks[i].line, shape));
-            }
+            out.by_name
+                .entry(name.to_owned())
+                .or_default()
+                .push((t.toks[i].line, shape));
         }
         out
     }

@@ -70,6 +70,23 @@ pub fn caller_names(graph: &StackedGraph, qname: &str) -> BTreeSet<String> {
     callers_of(graph, qname).into_iter().map(|c| c.0).collect()
 }
 
+/// Qualified names of the symbols with a `References` edge into `qname` of the file `path`.
+pub fn reader_names(graph: &StackedGraph, path: &str, qname: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let file = graph.get_node(only_node(graph, path)).expect("file node").file_id;
+    for dst in find_nodes(graph, qname) {
+        if graph.get_node(dst).expect("live node").file_id != file {
+            continue;
+        }
+        for e in graph.reverse_neighbors(dst) {
+            if e.kind == EdgeKind::References {
+                out.insert(graph.get_node(e.peer).expect("live reader").qualified_name);
+            }
+        }
+    }
+    out
+}
+
 pub fn has_flags(bits: u16, flags: EdgeFlags) -> bool {
     bits & flags.bits() == flags.bits()
 }

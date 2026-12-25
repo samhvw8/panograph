@@ -44,6 +44,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::package_links::PackageLinks;
 use crate::impact::WorkspaceFiles;
 use crate::incremental::{
     FileInterfaceHash, build_cumulative_delta, compute_dirty_plan, compute_interface_hash,
@@ -51,8 +52,8 @@ use crate::incremental::{
 use crate::passes::{
     AllocatedSymbol, MAX_REEXPORT_DEPTH, PathOnlyIndex, ResolutionOutput, ResolutionStats,
     ResolveScope, ResolvedEdge, ResolvedFileInput, discover_dependencies, extract_file_receiver_type_hints,
-    is_barrel_file, is_hard_negative_ref, is_test_file, is_test_rel_path, is_type_node_kind,
-    StoredContractNodes, owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
+    is_barrel_file, is_hard_negative_ref, is_test_file, package_inits, is_test_rel_path, is_type_node_kind,
+    StoredContractNodes, exported_name, owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
     split_last_path_symbol,
 };
 use crate::receiver::{names_type, receiver_tail};
@@ -76,6 +77,8 @@ pub const MAX_DELTA_BYTES: usize = 512 * 1024;
 
 const META_INTERFACE_HASHES: &str = "interface_hashes";
 const META_DELTA_TOUCHED_FILES: &str = "delta_touched_files";
+/// What each package could link when the edges were resolved ([`PackageLinks::fingerprint`]).
+const META_PACKAGE_LINKS: &str = "package_links";
 
 /// Options controlling [`index_project`].
 #[derive(Debug, Clone)]
@@ -485,6 +488,10 @@ pub fn index_project(
         db.set_metadata("base_commit_oid", &commit_oid_str)?;
         db.set_metadata(META_INTERFACE_HASHES, &serde_json::to_string(&iface_map)?)?;
         db.set_metadata(META_DELTA_TOUCHED_FILES, "[]")?;
+        db.set_metadata(
+            META_PACKAGE_LINKS,
+            &PackageLinks::load(&canonical_root, &packages).fingerprint(),
+        )?;
         keys::persist(
             &db,
             resolved_inputs.iter().map(|f| (f.file_id, f.source.synth.as_slice())),
@@ -584,7 +591,7 @@ pub fn sync_project(
     let manifest_path = panograph_dir.join(CURRENT_MANIFEST_FILE);
     let db_path = panograph_dir.join("panograph.db");
 
-    if !manifest_path.exists() || !db_path.exists() {
+    let full_index = || -> Result<SyncReport> {
         let idx_report = index_project(
             &canonical_root,
             config,
@@ -595,7 +602,7 @@ pub fn sync_project(
                 commit_oid_override: None,
             },
         )?;
-        return Ok(SyncReport {
+        Ok(SyncReport {
             mode: SyncMode::FullIndexFallback,
             epoch: idx_report.epoch,
             delta_seq: 0,
@@ -608,10 +615,13 @@ pub fn sync_project(
             delta_bytes: 0,
             gc_removed_count: 0,
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        });
+        })
+    };
+    if !manifest_path.exists() || !db_path.exists() {
+        return full_index();
     }
 
-    let _lock = WriteLock::acquire(&panograph_dir)?;
+    let lock = WriteLock::acquire(&panograph_dir)?;
     let manifest = CurrentManifest::read_from(&manifest_path)?;
     let current_env = VersionEnvelope::current();
     let _class = guard_write_access(&manifest.version_envelope, &current_env)?;
@@ -797,6 +807,14 @@ pub fn sync_project(
     } else {
         normalize_packages(&canonical_root, discover_packages(&canonical_root)?)
     };
+
+    // A manifest edit can allow or forbid edges between any two files of the packages.
+    let links_fp = PackageLinks::load(&canonical_root, &packages).fingerprint();
+    if db.get_metadata(META_PACKAGE_LINKS)?.as_deref() != Some(links_fp.as_str()) {
+        drop(db);
+        drop(lock);
+        return full_index();
+    }
 
     // Extract added + modified files (fast inline path for 1 file without cloning bytes;
     // rayon parallel batch for >1 files).
@@ -2407,6 +2425,7 @@ fn load_snapshot_slice_for_dirty_files(
     };
 
     // 1. Discover directly imported `FileId`s from `dirty_files` via O(1) `PathOnlyIndex`.
+    // For Python, also load the `__init__.py` files that run first.
     // For Go multi-file package directory imports (`targets.len() > 8`), load ONLY the single
     // canonical package anchor file node here and let Step 3 (`lookup_exact`) materialize the
     // specific called symbols (avoids loading 190 sibling `.go` files on a 1-file Go edit!).
@@ -2425,9 +2444,22 @@ fn load_snapshot_slice_for_dirty_files(
             }
             return;
         }
+        if caller_lang == "python" {
+            for path in targets.iter().filter_map(|f| tracked_meta.get(f)).map(|&(p, _, _)| p) {
+                for fid in package_inits(path).filter_map(|p| path_index.file_by_path.get(&p)) {
+                    if !excluded_fids.contains(fid) && imported_fids.insert(*fid) {
+                        barrel_queue.push_back((*fid, MAX_REEXPORT_DEPTH));
+                    }
+                }
+            }
+        }
         for tfid in targets {
-            if !excluded_fids.contains(&tfid) && imported_fids.insert(tfid) {
-                barrel_queue.push_back((tfid, 0));
+            // An `__init__.py` that is also imported itself passes its re-exports on.
+            if !excluded_fids.contains(&tfid)
+                && (imported_fids.insert(tfid)
+                    || barrel_queue.iter().any(|&(f, d)| f == tfid && d == MAX_REEXPORT_DEPTH))
+            {
+                barrel_queue.push_front((tfid, 0));
             }
         }
     };
@@ -2573,8 +2605,13 @@ fn load_snapshot_slice_for_dirty_files(
                 }
             }
         }
+        for read in &file.file_facts.value_reads {
+            plain_query_names.insert(read.name.clone());
+            let exported = exported_name(&file.file_facts.import_bindings, &read.name);
+            plain_query_names.insert(exported.to_owned());
+        }
         for eref in &file.refs {
-            if eref.edge_kind == EdgeKind::Imports || is_hard_negative_ref(eref) {
+            if eref.edge_kind == EdgeKind::Imports || is_hard_negative_ref(eref, &file.language) {
                 continue;
             }
             let is_type_edge = matches!(
@@ -2643,7 +2680,7 @@ fn load_snapshot_slice_for_dirty_files(
         hits.sort_unstable();
         let high_fanout = hits.len() > 32;
         // Hits kept per class of candidates that Pass 5 filters alike.
-        let mut kept: HashMap<(bool, u8, NodeKind, bool, bool), usize> = HashMap::new();
+        let mut kept = HashMap::new();
         for nid in hits {
             if materialized_nodes.contains_key(&nid) {
                 continue;
@@ -2656,20 +2693,25 @@ fn load_snapshot_slice_for_dirty_files(
                 // receiver names, and the first few of every class that Pass 5 tells apart:
                 // dropping a whole class would make an ambiguous name look unique.
                 let path = tracked_meta.get(&rec.file_id).map(|&(p, _, _)| p);
-                let is_named_receiver = owner_name_from_qname(&rec.qualified_name, &rec.name)
-                    .is_some_and(|o| receiver_names.iter().any(|r| names_type(r, o)))
-                    || path.is_some_and(|p| {
+                let owner = owner_name_from_qname(&rec.qualified_name, &rec.name);
+                let is_named_receiver = owner.is_some_and(|o| {
+                    type_query_names.contains(o)
+                        || plain_query_names.contains(o)
+                        || receiver_names.iter().any(|r| names_type(r, o))
+                }) || path.is_some_and(|p| {
                         path_container_names(p).any(|c| receiver_names.contains(c))
                     });
                 if !dirty_pkgs.contains(&rec.pkg_id) && !is_named_receiver {
                     let class = (
+                        rec.pkg_id,
+                        owner.is_some(),
                         rec.name == *name,
                         rec.lang,
                         rec.kind,
                         rec.flags & NODE_FLAG_EXPORTED != 0,
                         rec.flags & NODE_FLAG_TEST != 0 || path.is_some_and(is_test_rel_path),
                     );
-                    let n = kept.entry(class).or_default();
+                    let n = kept.entry(class).or_insert(0_usize);
                     if *n >= MAX_HITS_PER_CLASS {
                         continue;
                     }
@@ -2931,6 +2973,18 @@ fn load_snapshot_slice_for_dirty_files(
                     }
                 }
             }
+        }
+    }
+
+    // The gates look at what holds a symbol: a function, a type or a trait.
+    let mut missing: Vec<NodeId> = materialized_nodes.values().filter_map(|(_, p)| *p).collect();
+    while let Some(nid) = missing.pop() {
+        if !materialized_nodes.contains_key(&nid)
+            && let Some(rec) = get_live_node(nid)
+        {
+            let parent = reverse_contains_parent(nid);
+            missing.extend(parent);
+            materialized_nodes.insert(nid, (rec, parent));
         }
     }
 
