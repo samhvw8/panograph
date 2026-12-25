@@ -1354,8 +1354,13 @@ impl<'a> Parser<'a> {
                         self.err(
                             "E103",
                             span,
-                            format!("unknown node kind `{part}` in `kind:`"),
-                            "valid kinds: fn, method, class, struct, trait, iface, protocol, type, route, comp, const, var, enum, field, prop, mod, file",
+                            match closest(part, VALID_KINDS) {
+                                Some(best) => format!(
+                                    "unknown node kind `{part}` in `kind:` (did you mean `{best}`?)"
+                                ),
+                                None => format!("unknown node kind `{part}` in `kind:`"),
+                            },
+                            format!("valid kinds: {}", VALID_KINDS.join(", ")),
                         )
                     })?;
                     if !kinds.contains(&k) {
@@ -1480,7 +1485,7 @@ impl<'a> Parser<'a> {
                 ));
             }
             other => {
-                let suggestion = closest_predicate(other);
+                let suggestion = closest(other, VALID_PREDICATES);
                 let msg = match suggestion {
                     Some(best) => {
                         format!("unknown selector predicate `{other}:` (did you mean `{best}:`?)")
@@ -2156,9 +2161,14 @@ fn parse_contract_token(raw: &str) -> Option<ContractFilterToken> {
     }
 }
 
-fn closest_predicate(unknown: &str) -> Option<&'static str> {
+const VALID_KINDS: &[&str] = &[
+    "fn", "method", "class", "struct", "trait", "iface", "protocol", "type", "route", "comp", "const",
+    "var", "enum", "field", "prop", "mod", "file",
+];
+
+fn closest(unknown: &str, valid: &[&'static str]) -> Option<&'static str> {
     let mut best: Option<(&'static str, usize)> = None;
-    for &cand in VALID_PREDICATES {
+    for &cand in valid {
         let dist = levenshtein(unknown, cand);
         if dist <= 2 {
             match best {
@@ -2170,7 +2180,7 @@ fn closest_predicate(unknown: &str) -> Option<&'static str> {
     best.map(|(s, _)| s)
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();

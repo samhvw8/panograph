@@ -242,7 +242,7 @@ pub struct BlastArgs {
     pub expr: Vec<String>,
 
     /// Maximum reverse traversal depth (`1..=16`).
-    #[arg(long = "depth", default_value_t = 3)]
+    #[arg(long = "depth", value_parser = clap::value_parser!(u8).range(1..=16), default_value_t = 3)]
     pub depth: u8,
 
     /// Pre-edit virtual simulation (`remove`, `rename`, `change_sig`, `drop_column`, `change_route`, or `op:value`).
@@ -269,6 +269,10 @@ pub struct BlastArgs {
     /// Maximum rows printed per list (`0` = all). `--json` ignores this limit.
     #[arg(long = "limit", value_name = "N", default_value_t = 15)]
     pub limit: usize,
+
+    /// Query the index as it is. By default a sync of changed files runs first.
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
 }
 
 #[derive(Debug, Args)]
@@ -290,12 +294,16 @@ pub struct SimulateArgs {
     pub sim_arg: Option<String>,
 
     /// Maximum reverse traversal depth (`1..=16`).
-    #[arg(long = "depth", default_value_t = 3)]
+    #[arg(long = "depth", value_parser = clap::value_parser!(u8).range(1..=16), default_value_t = 3)]
     pub depth: u8,
 
     /// Maximum rows printed per list (`0` = all). JSON output always holds every row.
     #[arg(long = "limit", value_name = "N", default_value_t = 15)]
     pub limit: usize,
+
+    /// Query the index as it is. By default a sync of changed files runs first.
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
 }
 
 impl SimulateArgs {
@@ -310,6 +318,7 @@ impl SimulateArgs {
             tests: false,
             coverage: None,
             limit: self.limit,
+            no_sync: self.no_sync,
         }
     }
 }
@@ -416,6 +425,15 @@ pub enum CliVizTheme {
     Light,
 }
 
+/// Accept only the two formats that `viz --out` writes, so `x.png` never holds SVG text.
+fn parse_viz_out(raw: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw);
+    let known = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["svg", "html", "htm"].iter().any(|valid| e.eq_ignore_ascii_case(valid))
+    });
+    if known { Ok(path) } else { Err("the file name must end in `.svg` or `.html`".into()) }
+}
+
 #[derive(Debug, Args)]
 pub struct VizArgs {
     /// Optional focus query or Selector Algebra expression.
@@ -427,7 +445,7 @@ pub struct VizArgs {
     pub mode: CliVizMode,
 
     /// Write rendered `.svg` or standalone `.html` artifact to `<FILE>`.
-    #[arg(long = "out", value_name = "FILE")]
+    #[arg(long = "out", value_name = "FILE", value_parser = parse_viz_out)]
     pub out: Option<PathBuf>,
 
     /// Render inline terminal preview (Kitty/iTerm2 PNG, Sixel, or ANSI half-blocks).
@@ -680,7 +698,8 @@ pub struct HookArgs {
 
 pub fn resolve_cwd(cli: &Cli) -> Result<PathBuf, String> {
     match &cli.repo {
-        Some(path) => Ok(path.clone()),
+        Some(path) if path.is_dir() => Ok(path.clone()),
+        Some(path) => Err(format!("`-C {}` is not a directory", path.display())),
         None => env::current_dir().map_err(|e| format!("failed to read current directory: {e}")),
     }
 }

@@ -1287,7 +1287,7 @@ fn print_status_report(report: &StatusReport) {
             outln!("hint: {}", legacy.hint);
         }
         IndexState::NotIndexed => {
-            outln!("index: not_indexed");
+            outln!("index: not_indexed (run `pano index` to build it)");
         }
     }
 

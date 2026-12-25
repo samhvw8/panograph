@@ -1219,7 +1219,7 @@ fn render_header_and_paths(
             ));
             out.push_str(&legend.render_header());
             if !result.missing_symbols.is_empty() {
-                out.push_str(&format!("MISSING: {}\n", result.missing_symbols.join(", ")));
+                out.push_str(&engine.missing_report(&result.missing_symbols));
             }
         }
         WireFormat::Raw => {
@@ -1258,7 +1258,7 @@ fn render_header_and_paths(
                 ));
             }
             if !result.missing_symbols.is_empty() {
-                out.push_str(&format!("MISSING: {}\n", result.missing_symbols.join(", ")));
+                out.push_str(&engine.missing_report(&result.missing_symbols));
             }
         }
     }

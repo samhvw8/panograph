@@ -84,7 +84,7 @@ pub enum QueryError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    #[error("repository `{repo_root}` is not indexed (no `.panograph/` or `.codegraph/codegraph.db` found)")]
+    #[error("repository `{repo_root}` is not indexed (no `.panograph/` or `.codegraph/codegraph.db` found); run `pano index` in it first")]
     NotIndexed { repo_root: String },
 
     #[error("invalid coverage artifact: {0}")]

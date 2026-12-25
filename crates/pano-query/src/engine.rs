@@ -45,7 +45,7 @@ use crate::rank_signals::{
 };
 use crate::selector::{
     ContractFilterToken, ContractStatusFilter, MAX_TRAVERSAL_DEPTH, ObservedSourceFilter,
-    Predicate, SelectorExpr, TraversalDir, parse_selector, parse_selector_lenient,
+    Predicate, SelectorExpr, TraversalDir, levenshtein, parse_selector, parse_selector_lenient,
 };
 use crate::{QueryError, Result};
 
@@ -1880,6 +1880,45 @@ impl QueryEngine {
             }
         }
         bm
+    }
+
+    /// The `MISSING:` line for names that the index does not have, with the closest names it has.
+    #[must_use]
+    pub fn missing_report(&self, names: &[String]) -> String {
+        let mut out = format!("MISSING: {}\n", names.join(", "));
+        let similar: Vec<String> = names.iter().flat_map(|n| self.similar_names(n)).collect();
+        if !similar.is_empty() {
+            out.push_str(&format!("  did you mean: {}\n", similar.join(", ")));
+        }
+        out
+    }
+
+    /// Up to three indexed names that differ from `name` by a typing mistake.
+    #[must_use]
+    pub fn similar_names(&self, name: &str) -> Vec<String> {
+        let leaf = name.trim().rsplit([':', '.']).next().unwrap_or("").to_ascii_lowercase();
+        if leaf.len() < 4 || leaf.contains(|c: char| !c.is_alphanumeric() && c != '_') {
+            return Vec::new();
+        }
+        let max_distance = (leaf.len() / 4).min(3);
+        let mut found: BTreeMap<String, (usize, Reverse<usize>)> = BTreeMap::new();
+        for nid in self.all_live_node_ids() {
+            let Some(rec) = self.get_node(nid) else { continue };
+            if rec.name.len().abs_diff(leaf.len()) > max_distance
+                || !is_definition_kind(rec.kind)
+                || found.contains_key(&rec.name)
+            {
+                continue;
+            }
+            let distance = levenshtein(&leaf, &rec.name.to_ascii_lowercase());
+            if distance <= max_distance {
+                let users = self.reverse_neighbors(nid).len();
+                found.insert(rec.name, (distance, Reverse(users)));
+            }
+        }
+        let mut names: Vec<_> = found.into_iter().map(|(name, rank)| (rank, name)).collect();
+        names.sort();
+        names.into_iter().take(3).map(|(_, name)| name).collect()
     }
 
     /// Safely read 1-based inclusive source lines `[start_line..=end_line]` from a

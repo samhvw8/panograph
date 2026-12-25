@@ -784,6 +784,50 @@ fn viz_refuses_empty_graphs_and_keeps_the_whole_flow_path_bright() {
     assert!(!drawn.contains("beta-pkg"), "a package without a match has a box");
 }
 
+#[test]
+fn a_wrong_name_or_value_gets_the_next_step() {
+    let repo = Repo::new();
+    let hint = "did you mean: notificationBell";
+    for args in [
+        &["find", "notificatonBell"][..],
+        &["blast", "notificatonBell"],
+        &["check", "--impl", "notificatonBell"],
+    ] {
+        assert!(repo.ok(args).contains(hint), "{args:?}: {}", repo.ok(args));
+    }
+    assert!(!repo.ok(&["blast", "zzqqxxyy"]).contains("did you mean"));
+    assert!(repo.ok(&["find", "kind:clas"]).contains("did you mean `class`?"));
+    assert!(repo.ok(&["check", "--contracts", "zzz"]).contains("nothing matches `zzz`"));
+
+    for (args, code, message) in [
+        (&["blast", "stepTwo", "--depth", "0"][..], 2, "0 is not in 1..=16"),
+        (&["viz", "stepTwo", "--out", "x.png"], 2, "must end in `.svg` or `.html`"),
+        (&["tui"], 1, "needs a terminal"),
+        (&["-C", "no/such/dir", "status"], 1, "is not a directory"),
+    ] {
+        let out = repo.pano(args);
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}", text(&out));
+        assert!(text(&out).contains(message), "{args:?}: {}", text(&out));
+    }
+    let empty = TempDir::new().unwrap();
+    let out = repo.pano(&["-C", empty.path().to_str().unwrap(), "find", "x"]);
+    assert!(text(&out).contains("run `pano index`"), "{}", text(&out));
+}
+
+#[test]
+fn blast_no_sync_reads_the_index_as_it_is() {
+    let repo = Repo::new();
+    fs::write(
+        repo.root().join("web/late.ts"),
+        "import { stepFour } from './chain';\nexport function lateCaller() {\n  return stepFour();\n}\n",
+    )
+    .unwrap();
+    assert!(!repo.ok(&["blast", "stepFour", "--no-sync"]).contains("lateCaller"));
+    let simulated = repo.ok(&["simulate", "stepFour", "--sim", "remove", "--no-sync"]);
+    assert!(!simulated.contains("lateCaller"), "{simulated}");
+    assert!(repo.ok(&["blast", "stepFour"]).contains("lateCaller"));
+}
+
 // ---------------------------------------------------------------------------------------------
 // MCP
 // ---------------------------------------------------------------------------------------------

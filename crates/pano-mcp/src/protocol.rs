@@ -1035,7 +1035,7 @@ impl McpServerState {
                 Ok(res) => {
                     let mut text = format_blast_text(&res, epoch);
                     if engine.is_blast_target_missing(&input.target, &res) {
-                        text.push_str(&format!("MISSING: {}\n", input.target.trim()));
+                        text.push_str(&engine.missing_report(&[input.target.trim().to_string()]));
                     }
                     ToolCallResult::success(text)
                 }

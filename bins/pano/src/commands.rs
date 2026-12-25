@@ -581,7 +581,7 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
         return Err("`pano blast` requires a target symbol or expression".to_string());
     }
 
-    let (mut opened, _cfg) = open_repo_engine(cli, true)?;
+    let (mut opened, _cfg) = open_repo_engine(cli, !args.no_sync)?;
     let mut coverage_import = None;
 
     if let Some(cov_path) = &args.coverage {
@@ -669,11 +669,10 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
         });
     }
 
-    print_blast_report(
-        &report,
-        !simulated_by_column && engine.is_blast_target_missing(&report.target, &report.blast),
-        args.limit,
-    );
+    let missing = (!simulated_by_column
+        && engine.is_blast_target_missing(&report.target, &report.blast))
+    .then(|| engine.missing_report(std::slice::from_ref(&report.target)));
+    print_blast_report(&report, missing.as_deref(), args.limit);
     match unresolved {
         Some(reason) => Err(format!("simulation target not resolved: {reason}")),
         None => Ok(ExitCode::SUCCESS),
@@ -755,15 +754,15 @@ fn print_limited<T>(rows: &[T], limit: usize, print: impl Fn(&T)) {
     }
 }
 
-fn print_blast_report(report: &BlastCliReport, target_missing: bool, limit: usize) {
+fn print_blast_report(report: &BlastCliReport, missing: Option<&str>, limit: usize) {
     outln!(
         "BLAST: {} (depth {}, {} seed(s))",
         report.target,
         report.depth,
         report.blast.seeds.len()
     );
-    if target_missing {
-        outln!("MISSING: {}", report.target);
+    if let Some(missing) = missing {
+        outln!("{}", missing.trim_end());
     }
     for s in &report.blast.seeds {
         outln!(
@@ -1006,6 +1005,10 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             );
         }
         print_omitted(c.groups.len());
+        let filter = args.contracts.as_deref().unwrap_or_default();
+        if c.groups.is_empty() && !filter.is_empty() {
+            outln!("  nothing matches `{filter}`; run `pano check --contracts` to list every contract");
+        }
     }
     if let Some(cyc) = &report.cycles {
         outln!("IMPORT CYCLES (Tarjan SCC): {}", cyc.len());
@@ -1021,6 +1024,9 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             im.ancestors.len(),
             im.implementation_count
         );
+        if im.targets.is_empty() && let Some(symbol) = &args.impl_symbol {
+            outln!("{}", engine.missing_report(std::slice::from_ref(symbol)).trim_end());
+        }
         for a in &im.ancestors {
             outln!(
                 "  ancestor [d={}] {} ({}) {}:{}",
@@ -1591,6 +1597,10 @@ pub fn run_viz(_cli: &Cli, _args: &VizArgs) -> Result<ExitCode, String> {
 #[cfg(feature = "tui")]
 pub fn run_tui(cli: &Cli, args: &TuiArgs) -> Result<ExitCode, String> {
     use pano_tui::{ActiveView, KeymapMode, TuiOptions, TuiTheme};
+
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Err("`pano tui` needs a terminal; in a pipe or a script, use `pano find` or `pano map`".into());
+    }
 
     let cwd = resolve_cwd(cli)?;
     let discovery = discover_repo(&cwd).map_err(|e| e.to_string())?;
