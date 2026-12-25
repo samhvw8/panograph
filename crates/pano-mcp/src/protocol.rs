@@ -910,6 +910,7 @@ impl McpServerState {
                 let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
                 let find_opts = FindOptions {
                     limit: input.limit.unwrap_or(25).clamp(1, 200),
+                    max_chars,
                     ..FindOptions::default()
                 };
                 let find_res = match engine.find(&effective_query, &find_opts) {

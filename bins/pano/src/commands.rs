@@ -237,6 +237,7 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
     }
 
     let find_opts = FindOptions {
+        max_chars: args.max_chars,
         include_flows: args.mode != FindMode::Read,
         include_blast: args.mode == FindMode::Auto,
         strict_selector: args.strict_selector,
@@ -288,7 +289,8 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
                 "result": res,
                 "packed": packed,
             }),
-        );
+        )
+        .with_truncated(packed.truncated);
         for w in &envelope.data["result"]["warnings"]
             .as_array()
             .cloned()
@@ -1023,7 +1025,7 @@ struct CheckQueryReport {
 }
 
 pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
-    let (opened, _cfg) = open_repo_engine(cli, true)?;
+    let (opened, _cfg) = open_repo_engine(cli, !args.no_sync)?;
     let engine = &opened.engine;
 
     let dead = args

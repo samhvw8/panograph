@@ -12,7 +12,7 @@ use std::path::Path;
 use pano_core::{EdgeKind, FileId, NodeKind, PackageId};
 use pano_extract::ExtractedFile;
 use pano_storage::PanoDb;
-use pano_storage::cg_format::{NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
+use pano_storage::cg_format::{NODE_FLAG_DEFAULT_EXPORT, NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
 use pano_workspace::DiscoveredPackage;
 use rusqlite::params;
 
@@ -48,6 +48,7 @@ struct Changed {
     decorators: String,
     arity: u8,
     exported: bool,
+    default_export: bool,
     test: bool,
 }
 
@@ -120,20 +121,24 @@ pub(crate) fn affected_files(
         let new: HashSet<Changed> = q.new_symbols(workspace, fid, ext).into_iter().collect();
         let old: HashSet<Changed> = q.stored_symbols(fid)?.into_iter().collect();
         let differing: Vec<Changed> = new.symmetric_difference(&old).cloned().collect();
+        let default_changed = differing.iter().any(|s| s.default_export);
         let reexports = is_barrel_file(&ext.rel_path)
+            || !ext.file_facts.reexports.is_empty()
             || ext.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports)
             || (ext.language == "python"
                 && ext
                     .file_facts
                     .imports
                     .iter()
-                    .any(|i| i.imported_names.iter().any(|n| n == "*")));
-        if reexports {
+                    .any(|i| i.imported_names.iter().any(|n| n == "*")))
+            || q.has_outgoing_exports(fid)?;
+        for s in &differing {
+            out.extend(q.files_into_symbol(s)?);
+        }
+        if reexports || default_changed {
             out.extend(q.files_into_file(fid)?);
+            out.extend(q.transitive_importers(workspace, fid)?);
         } else {
-            for s in &differing {
-                out.extend(q.files_into_symbol(s)?);
-            }
             importers.extend(q.transitive_importers(workspace, fid)?);
         }
         out.extend(q.waiting_importers(fid, &differing)?);
@@ -388,6 +393,7 @@ impl Queries<'_> {
             .get(&fid)
             .map_or(PackageId::ROOT, |&(_, pkg, _)| pkg);
         let lang = language_to_u8(&ext.language);
+        let default_name = ext.file_facts.default_export.as_deref();
         ext.nodes
             .iter()
             .filter(|n| n.kind != NodeKind::File)
@@ -402,6 +408,8 @@ impl Queries<'_> {
                 decorators: n.decorators.join("\0"),
                 arity: u8::try_from(n.arity).unwrap_or(255),
                 exported: n.is_exported,
+                default_export: default_name == Some(n.name.as_str())
+                    && !matches!(n.kind, NodeKind::Import | NodeKind::Export | NodeKind::Parameter),
                 test: n.is_test,
             })
             .collect()
@@ -425,6 +433,7 @@ impl Queries<'_> {
                 decorators: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
                 arity: r.get(7)?,
                 exported: flags & NODE_FLAG_EXPORTED != 0,
+                default_export: flags & NODE_FLAG_DEFAULT_EXPORT != 0,
                 test: flags & NODE_FLAG_TEST != 0,
             })
         })?;

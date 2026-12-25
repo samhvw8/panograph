@@ -31,11 +31,11 @@ A framework pack is one TOML file with rules that turn source code into contract
 
 A Python signature references the functions it names, such as `Depends(get_conn)` or `key=normalize`, so `blast get_conn` lists the endpoints. Express middleware between the path and the handler gets **no** route edge. `blast` shows it as an import of the route file.
 
-File-system routers accept an exported verb **only** in upper case. `const head = await bucket.head(key)` is a local variable, not a `HEAD` route.
+File-system routers accept an exported verb **only** in upper case (`const head = await bucket.head(key)` is a local variable, not a `HEAD` route); when a page file such as Next.js `app/page.tsx` has no exported HTTP verbs, it binds to `file.default_export` (and `resolve_contract_node` skips `Import`/`Export` nodes when falling back by line).
 
 # How Clients, Routes and Handlers Are Matched
 
-A value that the source does not state for certain is stored as unknown. It is never guessed.
+A value that the source does not state for certain is stored as unknown. It is never guessed. Concrete HTTP client path segments (such as `fetch('/things/1')` or FastAPI `TestClient` `client.get('/v1/orders/1')`) match the highest-specificity parameterized producer template (`/things/{param}`, requiring at least one literal segment match) strictly when no exact static producer serves the concrete path (so `/u/me` always wins over `/u/{id}`).
 
 ## JSX tags
 

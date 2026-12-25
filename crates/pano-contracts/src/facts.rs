@@ -450,6 +450,23 @@ pub struct FileFacts {
     /// `export { ident as default }`, `module.exports = ident`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_export: Option<String>,
+    /// Explicit JS/TS module re-exports (`export * from './x'`, `export * as ns from './x'`,
+    /// `export { a as b, default as c } from './x'`, and local `export { a as b }`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reexports: Vec<ReexportFact>,
+}
+
+/// One explicit JS/TS re-export (`export ... from './mod'` or local `export { a as b }`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReexportFact {
+    /// Source module specifier for `export ... from './t'`, or `None` for local `export { a as b }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<String>,
+    /// Original symbol name in source module/file (`"*"`, `"default"`, or identifier).
+    pub imported: String,
+    /// Exported name exposed by this file (`"*"`, `"default"`, namespace alias, or identifier).
+    pub exported: String,
+    pub line: u32,
 }
 
 /// One use of a variable that the function around it does not declare.
@@ -582,6 +599,7 @@ impl Default for FileFacts {
             string_constants: BTreeMap::new(),
             url_defs: BTreeMap::new(),
             default_export: None,
+            reexports: Vec::new(),
         }
     }
 }
@@ -613,6 +631,7 @@ impl FileFacts {
             && self.mounts.is_empty()
             && self.topic_events.is_empty()
             && self.string_constants.is_empty()
+            && self.reexports.is_empty()
     }
 
     /// Append a call and the literal-argument mask that belongs to it.

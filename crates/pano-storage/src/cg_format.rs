@@ -70,6 +70,7 @@ pub const NODE_FLAG_TEST: u32 = 1 << 4;
 pub const NODE_FLAG_GENERATED: u32 = 1 << 5;
 pub const NODE_FLAG_SYNTHETIC: u32 = 1 << 6;
 pub const NODE_FLAG_ENTRYPOINT: u32 = 1 << 7;
+pub const NODE_FLAG_DEFAULT_EXPORT: u32 = 1 << 8;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

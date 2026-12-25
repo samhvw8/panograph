@@ -66,13 +66,25 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
     }
     symbol_entries.sort();
 
-    // Include barrel re-export specifiers (without line numbers).
+    // Include barrel re-export specifiers (without line numbers) and JS/TS default export +
+    // explicit re-export surface (`export *`, `export { a as b } from ...`, local `export { a as b }`).
     let mut export_entries: Vec<String> = file
         .refs
         .iter()
         .filter(|r| r.edge_kind == EdgeKind::Exports)
         .map(|r| format!("E|{}", r.target_name))
         .collect();
+    if let Some(ref def_name) = file.file_facts.default_export {
+        export_entries.push(format!("DF|{def_name}"));
+    }
+    for rx in &file.file_facts.reexports {
+        export_entries.push(format!(
+            "RX|{}|{}|{}",
+            rx.module.as_deref().unwrap_or(""),
+            rx.imported,
+            rx.exported,
+        ));
+    }
     export_entries.sort();
     export_entries.dedup();
 
@@ -280,7 +292,9 @@ pub fn compute_dirty_plan(
             }
             if changed_contract_keys.contains(&key)
                 || changed_contract_keys.iter().any(|ck| {
-                    key.ends_with(ck.as_str()) || ck.ends_with(key.as_str())
+                    key.ends_with(ck.as_str())
+                        || ck.ends_with(key.as_str())
+                        || http_keys_may_template_match(&key, ck)
                 })
             {
                 plan.re_resolve_files.insert(peer_fid);
@@ -289,6 +303,17 @@ pub fn compute_dirty_plan(
     }
 
     Ok(plan)
+}
+
+fn http_keys_may_template_match(a: &str, b: &str) -> bool {
+    let Some((_, pa)) = pano_contracts::parse_http_contract_key(a) else {
+        return false;
+    };
+    let pb = pano_contracts::parse_http_contract_key(b)
+        .map(|(_, p)| p)
+        .unwrap_or(b);
+    pano_contracts::http_template_specificity(pa, pb).is_some()
+        || pano_contracts::http_template_specificity(pb, pa).is_some()
 }
 
 fn collect_potential_contract_keys(extracted: &ExtractedFile, out: &mut BTreeSet<String>) {

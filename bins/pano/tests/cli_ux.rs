@@ -2893,3 +2893,364 @@ fn qa_v9_p0_p1_and_p2_regressions() {
         .args(["worktree", "remove", "--force", wt8.to_str().unwrap()])
         .status();
 }
+
+#[test]
+fn qa_v10_p0_p1_and_p2_regressions() {
+    // 1. P0-1: default export transitions across sync, --force-compact, and linked worktree
+    let r1 = repo_of(&[
+        ("btn.tsx", "export const Btn = () => null;\n"),
+        (
+            "page.tsx",
+            "import PrimaryBtn from './btn';\nexport function Page() { return <PrimaryBtn/>; }\n",
+        ),
+    ]);
+    fs::write(r1.root().join("btn.tsx"), "const Btn = () => null;\nexport default Btn;\n").unwrap();
+    assert!(r1.pano(&["sync"]).status.success());
+    let sim1 = r1.ok(&["simulate", "Btn", "--sim", "remove"]);
+    assert!(
+        sim1.contains("breaking=true") && sim1.contains("Page"),
+        "P0-1: sync missed gained default export:\n{sim1}"
+    );
+
+    // Reverse default-export swap across 5 import forms + --force-compact + worktree
+    let r1b = repo_of(&[
+        ("m.ts", "export function aa() { return 1; }\nexport function bb() { return 2; }\nexport default aa;\n"),
+        ("b.ts", "export { default } from './m';\n"),
+        ("u_def.ts", "import Primary from './m';\nexport function f1() { return Primary(); }\n"),
+        ("u_q.ts", "import { default as q } from './m';\nexport function f2() { return q(); }\n"),
+        ("u_bar.ts", "import FromB from './b';\nexport function f3() { return FromB(); }\n"),
+        ("u_ns.ts", "import * as L from './m';\nexport function f4() { return L.default(); }\n"),
+        ("u_cjs.js", "const cjs = require('./m');\nexport function f5() { return cjs(); }\n"),
+    ]);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(Command::new("git").current_dir(r1b.root()).args(args).status().unwrap().success());
+    }
+    assert!(r1b.pano(&["index"]).status.success());
+    let wt1 = r1b.root().parent().unwrap().join("wt-qa-v10-p01");
+    let _ = fs::remove_dir_all(&wt1);
+    assert!(
+        Command::new("git")
+            .current_dir(r1b.root())
+            .args(["worktree", "add", "-q", "-b", "feat-p01", wt1.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let swapped = "export function aa() { return 1; }\nexport function bb() { return 2; }\nexport default bb;\n";
+    fs::write(wt1.join("m.ts"), swapped).unwrap();
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt1)
+            .args(["--no-daemon", "sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt_bb = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt1)
+        .args(["--no-daemon", "simulate", "bb", "--sim", "remove"])
+        .output()
+        .unwrap();
+    let wt_bb_txt = String::from_utf8_lossy(&wt_bb.stdout);
+    for caller in ["f1", "f2", "f3", "f4", "f5"] {
+        assert!(
+            wt_bb_txt.contains(caller),
+            "P0-1 worktree: swapped default bb missed caller {caller}:\n{wt_bb_txt}"
+        );
+    }
+    let _ = Command::new("git")
+        .current_dir(r1b.root())
+        .args(["worktree", "remove", "--force", wt1.to_str().unwrap()])
+        .status();
+
+    fs::write(r1b.root().join("m.ts"), swapped).unwrap();
+    assert!(r1b.pano(&["sync", "--force-compact"]).status.success());
+    let sim_aa = r1b.ok(&["simulate", "aa", "--sim", "remove"]);
+    let sim_bb = r1b.ok(&["simulate", "bb", "--sim", "remove"]);
+    assert!(
+        sim_aa.contains("breaking=false"),
+        "P0-1 --force-compact: old default aa still breaking:\n{sim_aa}"
+    );
+    for caller in ["f1", "f2", "f3", "f4", "f5"] {
+        assert!(
+            sim_bb.contains(caller),
+            "P0-1 --force-compact: new default bb missed caller {caller}:\n{sim_bb}"
+        );
+    }
+
+    // 2. P0-2 + P2-4: non-index export * barrel + 2-level barrel with duplicate name + scoped simulate
+    let r2 = repo_of(&[
+        ("x.ts", "export function ff() { return 1; }\n"),
+        ("y.ts", "export function ff() { return 2; }\n"),
+        ("i.ts", "export * from './x';\n"),
+        ("b/mid.ts", "export * from '../x';\n"),
+        ("b/index.ts", "export * from './mid';\n"),
+        ("uf.ts", "import { ff } from './i';\nexport function useF() { return ff(); }\n"),
+        ("uf2.ts", "import { ff } from './b';\nexport function useF2() { return ff(); }\n"),
+    ]);
+    let sim2_rm = r2.ok(&["simulate", "ff", "--sim", "remove"]);
+    assert!(
+        sim2_rm.contains("breaking=true") && sim2_rm.contains("useF") && sim2_rm.contains("useF2"),
+        "P0-2: export * barrels lost callers with duplicate y.ts:\n{sim2_rm}"
+    );
+    let sim2_sig = r2.ok(&["simulate", "ff", "--sim", "change_sig", "--to", "(a: number)"]);
+    assert!(
+        sim2_sig.contains("breaking=true") && sim2_sig.contains("useF") && sim2_sig.contains("useF2"),
+        "P0-2: change_sig lost barrel callers:\n{sim2_sig}"
+    );
+    let sim2_scoped = r2.ok(&["simulate", "ff file:x.ts", "--sim", "remove"]);
+    assert!(
+        sim2_scoped.contains("breaking=true") && sim2_scoped.contains("useF"),
+        "P2-4: simulate with file: selector failed:\n{sim2_scoped}"
+    );
+    let sim2_y = r2.ok(&["simulate", "ff file:y.ts", "--sim", "remove"]);
+    assert!(
+        sim2_y.contains("breaking=false"),
+        "P2-4: simulate ff file:y.ts should have 0 callers:\n{sim2_y}"
+    );
+
+    // 3. P1-1: concrete HTTP path matches param route while exact static route wins first
+    let r3 = repo_of(&[
+        (
+            "a.py",
+            concat!(
+                "from fastapi import FastAPI\n",
+                "app = FastAPI()\n",
+                "@app.get('/things/{id}')\n",
+                "def thing(id: int):\n",
+                "    return id\n",
+                "@app.get('/u/me')\n",
+                "def me():\n",
+                "    return 'me'\n",
+                "@app.get('/u/{id}')\n",
+                "def user_by_id(id: str):\n",
+                "    return id\n",
+            ),
+        ),
+        (
+            "c.ts",
+            "export const litC = () => fetch('/things/1');\nexport const meC = () => fetch('/u/me');\n",
+        ),
+    ]);
+    let c3 = r3.ok(&["check", "--contracts"]);
+    assert!(
+        c3.contains("matched=2") && !c3.contains("[Orphan] http http::GET::/things/1"),
+        "P1-1: concrete /things/1 did not match /things/{{id}}:\n{c3}"
+    );
+    let sim3 = r3.ok(&["simulate", "thing", "--sim", "change_route", "--to", "/w/{id}"]);
+    assert!(
+        sim3.contains("breaking=true") && sim3.contains("litC"),
+        "P1-1: change_route on /things/{{id}} missed concrete client litC:\n{sim3}"
+    );
+    let sim3_uid = r3.ok(&["simulate", "user_by_id", "--sim", "change_route", "--to", "/members/{id}"]);
+    assert!(
+        sim3_uid.contains("breaking=false"),
+        "P1-1: exact static /u/me client falsely bound to /u/{{id}}:\n{sim3_uid}"
+    );
+
+    // 4. P1-2: dynamic import() and React.lazy
+    let r4 = repo_of(&[
+        ("Pg.tsx", "export default function Pg() { return <p/>; }\n"),
+        (
+            "r.tsx",
+            "import React from 'react';\nconst L = React.lazy(() => import('./Pg'));\nexport function Routes() { return <L/>; }\n",
+        ),
+        ("h.ts", "export function lazyOnly() { return 1; }\n"),
+        (
+            "u1.ts",
+            "export async function lazyNs() { const m = await import('./h'); return m.lazyOnly(); }\n",
+        ),
+        (
+            "u2.ts",
+            "export async function lazyDestr() { const { lazyOnly } = await import('./h'); return lazyOnly(); }\n",
+        ),
+    ]);
+    let sim4_pg = r4.ok(&["simulate", "Pg", "--sim", "remove"]);
+    assert!(
+        sim4_pg.contains("breaking=true") && sim4_pg.contains("Routes"),
+        "P1-2: React.lazy missed caller Routes:\n{sim4_pg}"
+    );
+    let sim4_h = r4.ok(&["simulate", "lazyOnly", "--sim", "remove"]);
+    assert!(
+        sim4_h.contains("breaking=true") && sim4_h.contains("lazyNs") && sim4_h.contains("lazyDestr"),
+        "P1-2: dynamic import() missed callers:\n{sim4_h}"
+    );
+
+    // 5. P1-3: named / aliased / default re-exports (fresh index + incremental sync)
+    let r5 = repo_of(&[
+        ("t.ts", "export function nm() { return 1; }\nexport default function dnm() { return 2; }\n"),
+        ("other.ts", "export function nm() { return 99; }\n"),
+        ("r.ts", "export { nm as Again, default as DefAgain } from './t';\n"),
+        (
+            "u.ts",
+            "import { Again, DefAgain } from './r';\nexport function callre() { return Again() + DefAgain(); }\n",
+        ),
+    ]);
+    for sym in ["nm file:t.ts", "dnm"] {
+        let s = r5.ok(&["simulate", sym, "--sim", "change_sig", "--to", "(a: number)"]);
+        assert!(
+            s.contains("breaking=true") && s.contains("callre"),
+            "P1-3 fresh: change_sig on {sym} missed callre:\n{s}"
+        );
+    }
+    fs::write(
+        r5.root().join("t.ts"),
+        "export function nm() { return 10; }\nexport default function dnm() { return 20; }\n",
+    )
+    .unwrap();
+    assert!(r5.pano(&["sync"]).status.success());
+    let s5_sync = r5.ok(&["simulate", "nm file:t.ts", "--sim", "change_sig", "--to", "(a: number)"]);
+    assert!(
+        s5_sync.contains("breaking=true") && s5_sync.contains("callre"),
+        "P1-3 sync: change_sig on nm missed callre after sync:\n{s5_sync}"
+    );
+
+    // 6. P2-1 + P2-2 + P2-3: --max-chars notice/scaling, JSON truncated, and bystander filtering
+    let mut callers30 = String::new();
+    for i in 1..=30 {
+        callers30.push_str(&format!(
+            "export function c{i}() {{ return fetch('/api/hot'); }}\n"
+        ));
+    }
+    let r6 = repo_of(&[
+        (
+            "server/app.ts",
+            concat!(
+                "import express from 'express';\n",
+                "const app = express();\n",
+                "export function hot(req: any, res: any) { res.json({}); }\n",
+                "export function bystander(req: any, res: any) { res.json({}); }\n",
+                "app.get('/api/hot', hot);\n",
+                "app.get('/api/bystander', bystander);\n",
+            ),
+        ),
+        ("web/callers.ts", &callers30),
+    ]);
+    let f6_def = r6.ok(&["find", "hot"]);
+    assert!(
+        f6_def.contains("raise --max-chars") && !f6_def.contains("--budget"),
+        "P2-1: expected --max-chars in overflow notice:\n{f6_def}"
+    );
+    let f6_big = r6.ok(&["find", "hot", "--max-chars", "60000"]);
+    let big_flows = f6_big.lines().filter(|l| l.contains("-[cross-tier")).count();
+    assert_eq!(
+        big_flows, 30,
+        "P2-1: expected all 30 flows with --max-chars 60000 (got {big_flows}):\n{f6_big}"
+    );
+    let f6_json = r6.json(&["find", "hot"]);
+    assert_eq!(
+        f6_json["truncated"], true,
+        "P2-2: find hot --json should report truncated=true when flows are omitted"
+    );
+    let json_contracts = serde_json::to_string(&f6_json["data"]["result"]["contracts"]).unwrap();
+    assert!(
+        !json_contracts.contains("/api/bystander"),
+        "P2-3: find hot --json leaked bystander route:\n{json_contracts}"
+    );
+
+    // 7. P2-5 + P2-6 + P2-9: check --no-sync, Python Enum Kind.A, and Next.js page.tsx symbol
+    let r7 = repo_of(&[
+        ("package.json", "{\"dependencies\":{\"next\":\"15.0.0\"}}\n"),
+        ("lib/m.ts", "export const x = 1;\n"),
+        (
+            "app/page.tsx",
+            "import { x } from '../lib/m';\nexport default function HomePage() { return x; }\n",
+        ),
+        (
+            "kinds.py",
+            "from enum import Enum\nclass Kind(Enum):\n    A = 1\ndef use_k():\n    return Kind.A\n",
+        ),
+    ]);
+    let sim7_ka = r7.ok(&["simulate", "Kind.A", "--sim", "remove"]);
+    assert!(
+        sim7_ka.contains("breaking=true") && sim7_ka.contains("use_k"),
+        "P2-6: simulate Kind.A missed use_k:\n{sim7_ka}"
+    );
+    let sim7_k = r7.ok(&["simulate", "Kind", "--sim", "remove"]);
+    assert!(
+        sim7_k.contains("breaking=true") && sim7_k.contains("use_k"),
+        "P2-6: simulate Kind missed use_k:\n{sim7_k}"
+    );
+    let c7 = r7.json(&["check", "--contracts"]);
+    let c7_str = serde_json::to_string(&c7).unwrap();
+    assert!(
+        !c7_str.contains("\"../lib/m\""),
+        "P2-9: Next.js page.tsx route bound to import symbol ../lib/m:\n{c7_str}"
+    );
+    let manifest_before = fs::read(r7.root().join(".panograph/current.manifest")).unwrap();
+    fs::write(r7.root().join("lib/m.ts"), "export const x = 2;\n").unwrap();
+    let chk_ns = r7.json(&["check", "--no-sync", "--cycles"]);
+    assert_eq!(
+        chk_ns["freshness"]["mode"], "not_synced",
+        "P2-5: check --no-sync should report not_synced"
+    );
+    let manifest_after = fs::read(r7.root().join(".panograph/current.manifest")).unwrap();
+    assert_eq!(
+        manifest_before, manifest_after,
+        "P2-5: check --no-sync mutated current.manifest"
+    );
+
+    // 8. P2-8: worktree orphan deleted on main keeps language and node_count > 0
+    let m8 = repo_of(&[
+        ("src/main.ts", "export function main() { return 1; }\n"),
+        ("src/extra.ts", "export function unusedExtra() { return 2; }\n"),
+    ]);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(Command::new("git").current_dir(m8.root()).args(args).status().unwrap().success());
+    }
+    assert!(m8.pano(&["index"]).status.success());
+    let wt8 = m8.root().parent().unwrap().join("wt-qa-v10-p28");
+    let _ = fs::remove_dir_all(&wt8);
+    assert!(
+        Command::new("git")
+            .current_dir(m8.root())
+            .args(["worktree", "add", "-q", "-b", "feat-p28", wt8.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_file(m8.root().join("src/extra.ts")).unwrap();
+    assert!(m8.pano(&["sync"]).status.success());
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt8)
+            .args(["--no-daemon", "sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt8_orph = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt8)
+        .args(["--no-daemon", "check", "--orphans", "--json"])
+        .output()
+        .unwrap();
+    let wt8_json: Value = serde_json::from_slice(&wt8_orph.stdout).unwrap();
+    let extra_row = wt8_json["data"]["orphans"]["orphans"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|o| o["path"] == "src/extra.ts"))
+        .unwrap_or_else(|| panic!("P2-8: src/extra.ts missing from worktree orphans:\n{wt8_json}"));
+    assert_eq!(
+        extra_row["language"], "typescript",
+        "P2-8: worktree orphan language was empty: {extra_row}"
+    );
+    assert!(
+        extra_row["node_count"].as_u64().unwrap_or(0) > 0,
+        "P2-8: worktree orphan node_count was 0: {extra_row}"
+    );
+    let _ = Command::new("git")
+        .current_dir(m8.root())
+        .args(["worktree", "remove", "--force", wt8.to_str().unwrap()])
+        .status();
+}

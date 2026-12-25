@@ -28,16 +28,17 @@ pub use escape::{
 pub use facts::{
     AttrFact, CallFact, EnvAccessRole, EnvKeyOnly, EnvSanitizeError, ExtractedRoute, FileFacts,
     HttpClientCall, ImportBinding, ImportFact, JsxOrTemplateTagFact, LiteralFact, LiteralKind,
-    RouterMount, SchemaFact, SchemaFactKind, SynthesizedCallHint, TopicEvent,
+    ReexportFact, RouterMount, SchemaFact, SchemaFactKind, SynthesizedCallHint, TopicEvent,
     ValueRead,
 };
 pub use matcher::{
     ContractEngine, ContractLink, ContractLinkKind, DriftKind, DriftWarning, EmittedContract,
-    EvaluationResult, LinkReport, NormalizedHttpPath, analyze_contracts, di_contract_key,
-    env_contract_key, evaluate_pack_on_file, extract_migration_seq, graphql_contract_key,
-    grpc_contract_key, http_contract_key, is_plausible_http_route_path, join_route_path,
-    link_contracts, normalize_http_path, parse_http_contract_key, table_contract_key,
-    temporal_contract_key, topic_contract_key, ws_contract_key,
+    EvaluationResult, LinkReport, NormalizedHttpPath, analyze_contracts,
+    best_matching_http_templates, di_contract_key, env_contract_key, evaluate_pack_on_file,
+    extract_migration_seq, graphql_contract_key, grpc_contract_key, http_contract_key,
+    http_template_specificity, is_plausible_http_route_path, join_route_path, link_contracts,
+    normalize_http_path, parse_http_contract_key, table_contract_key, temporal_contract_key,
+    topic_contract_key, ws_contract_key,
 };
 pub use primitives::{
     AsyncChannelKind, ContractRole, MethodMapping, RulePrimitive, TS_QUERY_CAPTURES,

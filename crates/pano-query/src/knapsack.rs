@@ -656,12 +656,17 @@ pub fn pack_find_result(
     } else {
         header_block.len()
     };
+    let tier3_max = if max_chars > DEFAULT_MAX_CHARS {
+        (max_chars * 35) / 100
+    } else {
+        2400
+    };
     let tier3_budget = if result.flows.len() > 4 {
-        t3_budget.max((max_chars * 22) / 100).clamp(800, 2400)
+        t3_budget.max((max_chars * 22) / 100).clamp(800, tier3_max.max(2400))
     } else {
         t3_budget.max(400)
     };
-    let tier3_block = render_tier3(
+    let (tier3_block, tier3_truncated) = render_tier3(
         engine.repo_root(),
         result,
         &legend,
@@ -1287,7 +1292,7 @@ pub fn pack_find_result(
     // Shorten from the end until header and body fit. A body cut here keeps its recovery command,
     // and only lines that survive count as seen.
     let tier1_offset = count_lines(&tier3_block);
-    let mut final_truncated = truncated;
+    let mut final_truncated = truncated || tier3_truncated || result.omitted_flows > 0;
     let (full_legend, full_body) = if opts.format == WireFormat::Tree {
         legend.prune_and_renumber(&body)
     } else {
@@ -1450,8 +1455,9 @@ fn render_tier3(
     legend: &PathLegend,
     opts: &KnapsackOptions,
     budget: usize,
-) -> String {
+) -> (String, bool) {
     let mut out = String::new();
+    let mut tier3_truncated = false;
 
     // 1. Guarded FLOW:
     if !result.flows.is_empty() {
@@ -1493,8 +1499,9 @@ fn render_tier3(
             .omitted_flows
             .saturating_add(formatted_flows.len().saturating_sub(shown_flows));
         if total_omitted > 0 {
+            tier3_truncated = true;
             buf.push_str(&format!(
-                "  ... (+{total_omitted} more flow(s); raise --budget or run `pano blast`)\n"
+                "  ... (+{total_omitted} more flow(s); raise --max-chars or run `pano blast`)\n"
             ));
         }
         if buf.len() > heading.len() {
@@ -1586,7 +1593,7 @@ fn render_tier3(
         }
     }
 
-    out
+    (out, tier3_truncated)
 }
 
 fn contract_shown_in_flows(c: &ContractGroup, flows: &[FlowPath]) -> bool {

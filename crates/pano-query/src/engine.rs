@@ -490,6 +490,7 @@ pub struct RankedMatch {
 #[derive(Debug, Clone)]
 pub struct FindOptions {
     pub limit: usize,
+    pub max_chars: usize,
     pub include_tests: bool,
     pub include_generated: bool,
     pub include_flows: bool,
@@ -502,6 +503,7 @@ impl Default for FindOptions {
     fn default() -> Self {
         Self {
             limit: 25,
+            max_chars: crate::knapsack::DEFAULT_MAX_CHARS,
             include_tests: false,
             include_generated: false,
             include_flows: true,
@@ -902,15 +904,32 @@ impl QueryEngine {
         }
 
         // Merge newly added worktree/delta files (present in `overlay.cg` / `delta.cg`
-        // `NodeKind::File` records, not yet in main's read-only `panograph.db`).
+        // `NodeKind::File` records, not yet in main's read-only `panograph.db`) and keep
+        // `language`/`node_count` accurate for overlay-added/modified files.
+        let mut delta_node_counts: HashMap<FileId, u32> = HashMap::new();
         for rec in &delta_nodes {
-            if rec.kind == NodeKind::File && !files.contains_key(&rec.file_id) {
+            *delta_node_counts.entry(rec.file_id).or_insert(0) += 1;
+        }
+        for rec in &delta_nodes {
+            if rec.kind == NodeKind::File {
                 let rel_path = normalize_rel_path(if !rec.qualified_name.is_empty() {
                     &rec.qualified_name
                 } else {
                     &rec.name
                 });
-                if !rel_path.is_empty() {
+                let lang_name = language_code_to_name(rec.lang).to_string();
+                let count = delta_node_counts.get(&rec.file_id).copied().unwrap_or(1);
+                if let Some(fe) = files.get_mut(&rec.file_id) {
+                    if fe.language_name.is_empty() {
+                        fe.pkg_id = rec.pkg_id;
+                        fe.language = rec.lang;
+                        fe.language_name = lang_name;
+                        fe.flags = rec.flags;
+                    }
+                    if fe.node_count == 0 || overlay_added_files.contains(&rec.file_id) {
+                        fe.node_count = count;
+                    }
+                } else if !rel_path.is_empty() {
                     let is_test = (rec.flags & NODE_FLAG_TEST) != 0 || path_looks_like_test(&rel_path);
                     let is_generated =
                         (rec.flags & NODE_FLAG_GENERATED) != 0 || path_looks_like_generated(&rel_path);
@@ -922,9 +941,9 @@ impl QueryEngine {
                             path: rel_path,
                             pkg_id: rec.pkg_id,
                             language: rec.lang,
-                            language_name: language_code_to_name(rec.lang).to_string(),
+                            language_name: lang_name,
                             size: 0,
-                            node_count: 0,
+                            node_count: count,
                             flags: rec.flags,
                             is_test,
                             is_generated,
@@ -4214,6 +4233,7 @@ impl QueryEngine {
             (Vec::new(), Vec::new(), Vec::new())
         };
 
+        let mut contracts = contracts;
         let mut omitted_flows = 0usize;
         if opts.include_flows && !is_explicit_flow_query && !contracts.is_empty() {
             omitted_flows = self.fold_contract_flows(
@@ -4221,10 +4241,25 @@ impl QueryEngine {
                 &ranked,
                 &eff_exclude_files,
                 eff_include_tests,
+                opts.max_chars,
                 &flow_scope,
                 &mut flows,
                 &mut warnings,
             );
+        }
+        // Keep JSON `result.contracts` consistent with text `CONTRACTS:` by dropping unrelated
+        // bystander routes from the same file on focused symbol queries.
+        if !contracts.is_empty()
+            && !ranked.is_empty()
+            && !ranked.iter().any(|m| m.detail.kind == NodeKind::File)
+            && !flow_scope.key_only
+            && !is_contract_shaped(query)
+            && !query.contains("file:")
+            && !query.contains("kind:route")
+            && !query.contains("contracts:")
+            && !query.contains("undef")
+        {
+            contracts.retain(|c| contract_relevance(c, query, &flows, &ranked) <= 1);
         }
         if flow_scope.key_only && !is_explicit_flow_query {
             flows.retain(|path| {
@@ -4547,6 +4582,7 @@ impl QueryEngine {
         ranked: &[RankedMatch],
         exclude_files: &HashSet<FileId>,
         include_tests: bool,
+        max_chars: usize,
         flow_scope: &ContractFlowScope<'_>,
         flows: &mut Vec<FlowPath>,
         warnings: &mut Vec<String>,
@@ -4675,6 +4711,11 @@ impl QueryEngine {
                 .then_with(|| a.dst_rec.nid.cmp(&b.dst_rec.nid))
         });
 
+        let p0_cap = if max_chars > crate::knapsack::DEFAULT_MAX_CHARS {
+            (max_chars / 500).max(12)
+        } else {
+            12
+        };
         let mut added_p0 = 0usize;
         let mut added_other = 0usize;
         let mut omitted_p0 = 0usize;
@@ -4683,7 +4724,7 @@ impl QueryEngine {
                 if !seen_pairs.insert((cand.src_rec.nid, cand.dst_rec.nid)) {
                     continue;
                 }
-                if added_p0 >= 12 {
+                if added_p0 >= p0_cap {
                     omitted_p0 += 1;
                     continue;
                 }
@@ -4754,7 +4795,7 @@ impl QueryEngine {
         }
         if omitted_p0 > 0 {
             warnings.push(format!(
-                "{omitted_p0} more cross-tier flow(s) omitted; run `pano blast` for the complete caller list"
+                "{omitted_p0} more cross-tier flow(s) omitted; raise --max-chars or run `pano blast` for the complete caller list"
             ));
         }
         omitted_p0
@@ -8933,6 +8974,60 @@ impl QueryEngine {
                 .entry((rec.contract_type, norm_key))
                 .or_default()
                 .push(rec);
+        }
+
+        // Fold concrete consumer HTTP paths (e.g. `fetch('/things/1')`) into matching
+        // parameterized producer templates (e.g. `/things/{param}`) strictly when no exact
+        // static producer serves the concrete path.
+        let producer_http_paths: BTreeSet<String> = grouped
+            .iter()
+            .filter_map(|((ctype, key), recs)| {
+                (*ctype == ContractKind::Http
+                    && recs
+                        .iter()
+                        .any(|r| matches!(r.role, ContractRole::Producer | ContractRole::Schema)))
+                .then(|| split_http_method_and_path(key).map(|(_, p)| p))
+                .flatten()
+            })
+            .collect();
+        if !producer_http_paths.is_empty() {
+            let mut template_rekey: Vec<(String, Vec<String>)> = Vec::new();
+            for ((ctype, key), recs) in &grouped {
+                if *ctype != ContractKind::Http
+                    || recs
+                        .iter()
+                        .any(|r| matches!(r.role, ContractRole::Producer | ContractRole::Schema))
+                {
+                    continue;
+                }
+                let Some((verb, c_path)) = split_http_method_and_path(key) else {
+                    continue;
+                };
+                if producer_http_paths.contains(&c_path) {
+                    continue;
+                }
+                let tpl_paths = pano_contracts::best_matching_http_templates(
+                    &c_path,
+                    producer_http_paths.iter().map(String::as_str),
+                );
+                if !tpl_paths.is_empty() {
+                    let targets: Vec<String> = tpl_paths
+                        .into_iter()
+                        .map(|tp| format!("http::{verb}::{tp}"))
+                        .collect();
+                    template_rekey.push((key.clone(), targets));
+                }
+            }
+            for (old_key, targets) in template_rekey {
+                if let Some(recs) = grouped.remove(&(ContractKind::Http, old_key)) {
+                    for tgt in targets {
+                        grouped
+                            .entry((ContractKind::Http, tgt))
+                            .or_default()
+                            .extend(recs.iter().cloned());
+                    }
+                }
+            }
         }
 
         // Merge wildcard HTTP `ANY` consumers/producers (e.g. `fetch('/api/x')` ->

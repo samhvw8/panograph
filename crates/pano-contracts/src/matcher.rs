@@ -1013,13 +1013,13 @@ fn eval_fs_convention_router(
     };
 
     // Determine exported HTTP verbs when `export_http_methods` is true.
-    let mut verbs: Vec<(String, u32)> = Vec::new();
+    let mut verbs: Vec<(String, u32, Option<String>)> = Vec::new();
     if export_http_methods {
         for lit in &file.literals {
             if lit.kind == LiteralKind::ExportedHttpMethod {
                 let verb = lit.value.trim().to_ascii_uppercase();
                 if is_http_verb(&verb) {
-                    verbs.push((verb, lit.line));
+                    verbs.push((verb.clone(), lit.line, Some(verb)));
                 }
             }
         }
@@ -1029,19 +1029,19 @@ fn eval_fs_convention_router(
             if let Some(verb) = call.assigned_to.as_deref().map(str::trim)
                 && !verb.contains(|c: char| c.is_ascii_lowercase())
                 && is_http_verb(verb)
-                && !verbs.iter().any(|(v, _)| v == verb)
+                && !verbs.iter().any(|(v, _, _)| v == verb)
             {
-                verbs.push((verb.to_owned(), call.line));
+                verbs.push((verb.to_owned(), call.line, Some(verb.to_owned())));
             }
         }
     }
 
     if verbs.is_empty() {
         let method = nuxt_method.unwrap_or_else(|| default_method.to_ascii_uppercase());
-        verbs.push((method, 1));
+        verbs.push((method.clone(), 1, Some(method)));
     }
 
-    for (verb, line) in verbs {
+    for (verb, line, symbol_name) in verbs {
         out.push(EmittedContract {
             file_id: file.file_id,
             contract_type: ContractKind::Http,
@@ -1049,7 +1049,7 @@ fn eval_fs_convention_router(
             role,
             seq_order: None,
             line,
-            symbol_name: Some(verb),
+            symbol_name,
             framework_id: pack.id.clone(),
         });
     }
@@ -1876,7 +1876,9 @@ pub fn analyze_contracts(contracts: &[EmittedContract]) -> LinkReport {
         }
     }
 
-    // 1. HTTP normalized route linking (supports `ANY` wildcard method matching).
+    // 1. HTTP normalized route linking (supports `ANY` wildcard method matching, and
+    //    concrete client segments -> parameterized producer templates when no exact static
+    //    route exists for that path).
     //    Indexed by path: a repository has thousands of routes and thousands of client calls.
     let by_path = |indices: &[usize]| -> BTreeMap<String, Vec<usize>> {
         let mut map: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -1910,6 +1912,53 @@ pub fn analyze_contracts(contracts: &[EmittedContract]) -> LinkReport {
                     to: c_contract.clone(),
                 });
             }
+        }
+    }
+    // Template fallback for concrete client paths (e.g. `fetch('/things/1')` -> `/things/{p1}`)
+    // strictly when no exact static producer serves `c_path`.
+    let mut consumer_template_producers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &c_idx in &http_consumers {
+        if matched_indices.contains(&c_idx) {
+            continue;
+        }
+        let (c_key, c_contract) = &normalized[c_idx];
+        let Some((c_verb, c_path)) = parse_http_contract_key(c_key) else {
+            continue;
+        };
+        if producers_by_path.contains_key(c_path) {
+            continue;
+        }
+        let tpl_paths = best_matching_http_templates(
+            c_path,
+            producers_by_path.keys().map(String::as_str),
+        );
+        if tpl_paths.is_empty() {
+            continue;
+        }
+        let mut tpl_prods = Vec::new();
+        for tp in &tpl_paths {
+            if let Some(p_list) = producers_by_path.get(tp) {
+                for &p_idx in p_list {
+                    tpl_prods.push(p_idx);
+                    let (p_key, p_contract) = &normalized[p_idx];
+                    if let Some((p_verb, _)) = parse_http_contract_key(p_key)
+                        && (p_verb == c_verb || p_verb == "ANY" || c_verb == "ANY")
+                    {
+                        matched_indices.insert(p_idx);
+                        matched_indices.insert(c_idx);
+                        links.push(ContractLink {
+                            contract_type: ContractKind::Http,
+                            normalized_key: p_key.clone(),
+                            link_kind: ContractLinkKind::ProducerToConsumer,
+                            from: p_contract.clone(),
+                            to: c_contract.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        if !matched_indices.contains(&c_idx) && !tpl_prods.is_empty() {
+            consumer_template_producers.insert(c_idx, tpl_prods);
         }
     }
 
@@ -2051,7 +2100,12 @@ pub fn analyze_contracts(contracts: &[EmittedContract]) -> LinkReport {
             continue;
         }
         let (c_key, c) = &normalized[c_idx];
-        let producers = same_path(c_key, &producers_by_path);
+        let mut producers = same_path(c_key, &producers_by_path);
+        if producers.is_empty()
+            && let Some(tpl_prods) = consumer_template_producers.get(&c_idx)
+        {
+            producers.clone_from(tpl_prods);
+        }
         if !producers.is_empty() {
             let entry = method_drift.entry(c_key.clone()).or_default();
             entry.0.push(c.clone());
@@ -2191,6 +2245,103 @@ fn http_keys_match(p_key: &str, c_key: &str) -> bool {
         return false;
     };
     pp == cp && (pm == cm || pm == "ANY" || cm == "ANY")
+}
+
+fn is_http_placeholder_segment(seg: &str) -> bool {
+    seg.starts_with('{') && seg.ends_with('}') && seg.len() >= 3
+}
+
+/// Score how specifically a parameterized HTTP producer `template_path` (e.g. `/things/{p1}` or
+/// `/things/{param}`) matches a concrete client `concrete_path` (e.g. `/things/1`).
+///
+/// Returns `Some((literal_segments_matched, is_non_catch_all))` when:
+/// - `concrete_path` is not identical to `template_path` and contains no `{unresolved_prefix}`
+///   marker,
+/// - `template_path` has at least one `{...}` placeholder segment that binds a concrete segment,
+/// - every literal segment matches exactly, and at least one literal segment matched (preventing
+///   a root `/{slug}` route from greedily swallowing unrelated `/health` paths).
+#[must_use]
+pub fn http_template_specificity(template_path: &str, concrete_path: &str) -> Option<(usize, bool)> {
+    if template_path == concrete_path
+        || concrete_path.contains("{unresolved_prefix}")
+        || concrete_path.contains("UNRESOLVED_PREFIX")
+    {
+        return None;
+    }
+    let t_segs: Vec<&str> = template_path.split('/').filter(|s| !s.is_empty()).collect();
+    let c_segs: Vec<&str> = concrete_path.split('/').filter(|s| !s.is_empty()).collect();
+    if t_segs.is_empty() || c_segs.is_empty() {
+        return None;
+    }
+    let is_catch_all = t_segs
+        .last()
+        .is_some_and(|s| s.starts_with("{*") && s.ends_with('}'));
+    if is_catch_all {
+        if c_segs.len() < t_segs.len().saturating_sub(1) {
+            return None;
+        }
+    } else if t_segs.len() != c_segs.len() {
+        return None;
+    }
+    let mut lit_matches = 0usize;
+    let mut bound_param = false;
+    for (i, &ts) in t_segs.iter().enumerate() {
+        if is_catch_all && i + 1 == t_segs.len() {
+            bound_param = true;
+            break;
+        }
+        let cs = c_segs[i];
+        if is_http_placeholder_segment(ts) {
+            if is_http_placeholder_segment(cs) {
+                continue;
+            }
+            bound_param = true;
+        } else if ts == cs {
+            lit_matches += 1;
+        } else {
+            return None;
+        }
+    }
+    (bound_param && lit_matches >= 1).then_some((lit_matches, !is_catch_all))
+}
+
+/// Find the highest-specificity parameterized producer path(s) matching `concrete_path`.
+///
+/// Returns an empty vector whenever `producer_paths` already contains an exact match for
+/// `concrete_path` (so exact static routes like `/u/me` always win over `/u/{id}`).
+#[must_use]
+pub fn best_matching_http_templates<'a, I>(concrete_path: &str, producer_paths: I) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut best_score: Option<(usize, bool)> = None;
+    let mut matches: Vec<String> = Vec::new();
+    for pp in producer_paths {
+        if pp == concrete_path {
+            return Vec::new();
+        }
+        let Some(score) = http_template_specificity(pp, concrete_path) else {
+            continue;
+        };
+        match best_score {
+            None => {
+                best_score = Some(score);
+                matches.push(pp.to_owned());
+            }
+            Some(prev) if score > prev => {
+                best_score = Some(score);
+                matches.clear();
+                matches.push(pp.to_owned());
+            }
+            Some(prev) if score == prev => {
+                matches.push(pp.to_owned());
+            }
+            _ => {}
+        }
+    }
+    matches.sort();
+    matches.dedup();
+    matches
 }
 
 fn grpc_keys_match(p_key: &str, c_key: &str) -> bool {

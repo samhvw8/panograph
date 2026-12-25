@@ -133,7 +133,7 @@ impl<'a> LinkContext<'a> {
         let bindings = self.import_table.get(&file.file_id);
         let hints = self.hints(file);
         let is_test = file.is_test_file || self.node(from).is_some_and(|n| n.is_test);
-        if let Some((nid, _)) = resolve_pass1(self.idx, file, bindings, self.supertypes, &hints, &eref, from) {
+        if let Some((nid, _)) = resolve_pass1(self.idx, file, bindings, None, self.supertypes, &hints, &eref, from) {
             return Some(nid);
         }
         if let Some((nid, _, _)) =

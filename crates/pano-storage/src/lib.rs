@@ -21,9 +21,9 @@ use thiserror::Error;
 pub use cg_format::{
     AdjacentEdge, BitmapTag, CgSnapshot, CgSnapshotBuilder, ContractPostingInput, CsrEdgeInput,
     DELTA_MAGIC, ENDIAN_MARKER, FLAG_HAS_OBSERVED, FLAG_IS_DELTA, FLAG_IS_OVERLAY,
-    FLAG_IS_PORTABLE, FLAG_SHA256_COMMIT_OID, GRAPH_MAGIC, GraphHeader, HEADER_SIZE, NodeRecord,
-    SECTION_ALIGN, SectionDescriptor, SectionKind, SnapshotBuildInput, pack_kind_flags,
-    unpack_kind_flags,
+    FLAG_IS_PORTABLE, FLAG_SHA256_COMMIT_OID, GRAPH_MAGIC, GraphHeader, HEADER_SIZE,
+    NODE_FLAG_DEFAULT_EXPORT, NodeRecord, SECTION_ALIGN, SectionDescriptor, SectionKind,
+    SnapshotBuildInput, pack_kind_flags, unpack_kind_flags,
 };
 pub use db::{
     CANONICAL_META_KEYS, ContractRecord, DbOpenMode, EdgeMetaRecord, EdgeRow, FileRecord,

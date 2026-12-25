@@ -911,6 +911,48 @@ fn resolve_symbol_targets(
     engine: &QueryEngine,
     symbol: &str,
 ) -> std::result::Result<Vec<NodeId>, String> {
+    let trimmed = symbol.trim();
+    // Support scoped Selector Algebra expressions (e.g. `ff file:lib/x.ts`, `ff & ~test:`)
+    // with the same exactness rules as `blast`.
+    if !crate::engine::is_contract_shaped(trimmed)
+        && let Ok(expr) = crate::selector::parse_selector(trimmed)
+        && expr.as_bare_symbol_bag().as_deref() != Some(&[trimmed])
+    {
+        if let Ok(eval) = engine.eval_selector(&expr) {
+            let mut requested = Vec::new();
+            expr.requested_symbols(&mut requested);
+            let mut exact: Vec<NodeId> = eval.node_ids;
+            if !requested.is_empty()
+                && !requested.iter().any(|r| r.contains('*') || r.contains('?'))
+            {
+                let wanted: Vec<(String, String)> = requested
+                    .iter()
+                    .map(|r| {
+                        let w = fold_symbol(r);
+                        let s = format!(".{w}");
+                        (w, s)
+                    })
+                    .collect();
+                exact.retain(|&nid| {
+                    engine.get_node(nid).is_some_and(|rec| {
+                        let rn = fold_symbol(&rec.name);
+                        let rq = fold_symbol(&rec.qualified_name);
+                        wanted
+                            .iter()
+                            .any(|(w, suf)| rn == *w || rq == *w || rq.ends_with(suf))
+                    })
+                });
+            }
+            if !exact.is_empty() {
+                if requested.len() == 1 {
+                    exact = engine.prefer_exact_case(requested[0], exact);
+                }
+                return Ok(exact);
+            }
+            return Err(format!("no symbol matching `{trimmed}` in the index"));
+        }
+    }
+
     let candidates = engine.lookup_symbol_nodes(symbol);
     let is_glob = symbol.contains('*') || symbol.contains('?');
     let want = fold_symbol(symbol);

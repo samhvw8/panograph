@@ -442,6 +442,12 @@ impl<'t> Walker<'t> {
             let walked = self.extract_variable(node);
             self.scan_fn_ref_subtree(node, 0, &walked.into_iter().collect());
             skip_children = true;
+        } else if kind == "assignment"
+            && self.stack.last().is_some_and(|s| s.kind == "enum")
+        {
+            let walked = self.extract_enum_member(node);
+            self.scan_fn_ref_subtree(node, 0, &walked.into_iter().collect());
+            skip_children = true;
         } else if kind == "import_statement" || kind == "import_from_statement" {
             self.extract_import(node);
         } else if kind == "call" {
@@ -541,12 +547,11 @@ impl<'t> Walker<'t> {
             docstring: docstring_for(node, self.src),
             ..Extra::default()
         };
-        let Some(row) = self.create_node("class", &name, node, extra) else { return };
 
-        // Inheritance: `class Flask(Scaffold, Mixin):` — argument_list children.
-        // A parameterized base, `class Leaf(Base[str])`, is a `subscript`
-        // whose value names the class.
-        let extends_kind = edge_kind_index("extends").unwrap();
+        // Detect Python `Enum` / `Flag` subclasses (`class Kind(Enum): A = 1`) so their
+        // members are emitted as `enum_member` nodes without changing ordinary classes.
+        let mut bases: Vec<(String, Node<'t>)> = Vec::new();
+        let mut is_enum_class = false;
         for child in node.named_children(&mut node.walk()) {
             if child.kind() == "argument_list" {
                 for base in child.named_children(&mut child.walk()) {
@@ -557,20 +562,79 @@ impl<'t> Walker<'t> {
                         base
                     };
                     if matches!(arg.kind(), "identifier" | "attribute") {
-                        let name = self.text(arg).to_string();
-                        self.push_ref_at(row, &name, extends_kind, arg);
+                        let base_name = self.text(arg).to_string();
+                        let tail = base_name.rsplit('.').next().unwrap_or(&base_name);
+                        if matches!(
+                            tail,
+                            "Enum"
+                                | "IntEnum"
+                                | "StrEnum"
+                                | "Flag"
+                                | "IntFlag"
+                                | "ReprEnum"
+                                | "AutoEnum"
+                        ) {
+                            is_enum_class = true;
+                        }
+                        bases.push((base_name, arg));
                     }
                 }
             }
         }
+        let class_kind = if is_enum_class { "enum" } else { "class" };
+        let Some(row) = self.create_node(class_kind, &name, node, extra) else { return };
+
+        // Inheritance: `class Flask(Scaffold, Mixin):` — argument_list children.
+        // A parameterized base, `class Leaf(Base[str])`, is a `subscript`
+        // whose value names the class.
+        let extends_kind = edge_kind_index("extends").unwrap();
+        for (base_name, arg) in bases {
+            self.push_ref_at(row, &base_name, extends_kind, arg);
+        }
         self.extract_decorators_for(node, row);
 
-        self.stack.push(Scope { row, kind: "class", name });
+        self.stack.push(Scope { row, kind: class_kind, name });
         let body = node.child_by_field_name("body").unwrap_or(node);
         for c in body.named_children(&mut body.walk()) {
             self.visit_node(c);
         }
         self.stack.pop();
+    }
+
+    /// Extract a Python `Enum` member assignment (`A = 1`) inside an enum body.
+    fn extract_enum_member(&mut self, node: Node<'t>) -> Vec<usize> {
+        let left = node.child_by_field_name("left").or_else(|| node.named_child(0));
+        let right = node.child_by_field_name("right").or_else(|| node.named_child(1));
+        let mut assigned: Option<(u32, String)> = None;
+        if let Some(left) = left
+            && matches!(left.kind(), "identifier" | "constant")
+        {
+            let name = self.text(left).to_string();
+            if !name.starts_with("__") && name != "_ignore_" {
+                let signature = right.and_then(|r| util::init_signature(self.text(r)));
+                if let Some(row) = self.create_node(
+                    "enum_member",
+                    &name,
+                    node,
+                    Extra { signature, ..Extra::default() },
+                ) {
+                    assigned = Some((row, name));
+                }
+            }
+        }
+        let mut walked = Vec::new();
+        if let Some(right) = right {
+            match assigned {
+                Some((row, name)) => {
+                    self.stack.push(Scope { row, kind: "enum_member", name });
+                    self.visit_function_body(right);
+                    self.stack.pop();
+                    walked.push(right.id());
+                }
+                None => self.visit_function_body(right),
+            }
+        }
+        walked
     }
 
     /// extractVariable's python branch: `left = right` at module scope.

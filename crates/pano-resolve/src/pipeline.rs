@@ -29,7 +29,7 @@ use pano_extract::{
     ExtractError, ExtractedFile, ExtractedRef, TsQuerySet, extract_batch_parallel_with_queries,
     extract_file_with_queries, is_supported_path,
 };
-use pano_storage::cg_format::{NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
+use pano_storage::cg_format::{NODE_FLAG_DEFAULT_EXPORT, NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, OVERLAY_META_FILE, WORKTREE_MANIFEST_FILE};
 use pano_storage::{
     CgSnapshot, CgSnapshotBuilder, CsrEdgeInput, CurrentManifest, DeltaGraph, DeltaGraphBuilder,
@@ -1223,7 +1223,7 @@ pub fn sync_project(
             .collect();
 
         let mut all_resolved_inputs: Vec<ResolvedFileInput> =
-            load_untouched_files_from_db(&db, &removed_or_reextracted, &dependents)?;
+            load_untouched_files_from_db(&canonical_root, &db, &removed_or_reextracted, &dependents)?;
         for resolved in changed_resolved_by_fid.values() {
             all_resolved_inputs.push(resolved.clone());
         }
@@ -1689,7 +1689,7 @@ pub fn sync_worktree_overlay(
         let mut deleted: Vec<u32> = wt_deleted_fids.iter().map(|f| f.raw()).collect();
         deleted.sort_unstable();
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"wt-overlay-v2");
+        hasher.update(b"wt-overlay-v3");
         hasher.update(&serde_json::to_vec(&(
             main_manifest.epoch,
             main_manifest.nonce,
@@ -2610,9 +2610,10 @@ fn allocate_files_symbols(
         let mut local_key_map: HashMap<String, NodeId> = HashMap::with_capacity(ext.nodes.len());
         let mut dedup_by_nid: BTreeMap<NodeId, AllocatedSymbol> = BTreeMap::new();
 
+        let default_export_name = ext.file_facts.default_export.as_deref();
         for (node, alloc) in ext.nodes.iter().zip(&allocated[start..end]) {
             local_key_map.insert(node.local_key.clone(), alloc.id);
-            let sym = AllocatedSymbol::from_extracted(
+            let mut sym = AllocatedSymbol::from_extracted(
                 node,
                 alloc.id,
                 alloc.raw_hash128,
@@ -2620,11 +2621,21 @@ fn allocate_files_symbols(
                 pkg_id,
                 lang_code,
             );
+            if default_export_name == Some(node.name.as_str())
+                && !matches!(
+                    node.kind,
+                    NodeKind::File | NodeKind::Import | NodeKind::Export | NodeKind::Parameter
+                )
+            {
+                sym.flags |= NODE_FLAG_DEFAULT_EXPORT;
+            }
             dedup_by_nid
                 .entry(alloc.id)
                 .and_modify(|existing| {
                     if sym.is_exported && !existing.is_exported {
                         *existing = sym.clone();
+                    } else if (sym.flags & NODE_FLAG_DEFAULT_EXPORT) != 0 {
+                        existing.flags |= NODE_FLAG_DEFAULT_EXPORT;
                     }
                 })
                 .or_insert(sym);
@@ -3192,6 +3203,18 @@ fn load_snapshot_slice_for_dirty_files(
                 enqueue_import_targets(&file.language, file.file_id, targets);
             }
         }
+        for rx in &file.file_facts.reexports {
+            if let Some(mod_path) = rx.module.as_deref()
+                && let Some(targets) = path_index.resolve_specifier(
+                    &file.rel_path,
+                    &file.language,
+                    file.pkg_id,
+                    mod_path,
+                )
+            {
+                enqueue_import_targets(&file.language, file.file_id, targets);
+            }
+        }
         for eref in &file.refs {
             if eref.edge_kind != EdgeKind::Imports {
                 continue;
@@ -3217,9 +3240,11 @@ fn load_snapshot_slice_for_dirty_files(
     }
 
     // 2. Chase barrel re-export chains (<= MAX_REEXPORT_DEPTH) via `base_snap` CSR `Imports`
-    // edges and load all nodes of imported files via indexed `WHERE file_id = ?1`.
+    // edges and JS/TS `ReexportFact`s, and load all nodes of imported files via indexed
+    // `WHERE file_id = ?1`.
     let mut materialized_nodes: HashMap<NodeId, (NodeRecord, Option<NodeId>)> = HashMap::new();
     let mut extra_refs_by_file: HashMap<FileId, Vec<ExtractedRef>> = HashMap::new();
+    let mut hydrated_js_facts: HashMap<FileId, FileFacts> = HashMap::new();
 
     {
         let mut file_nodes_stmt = db.conn().prepare_cached(
@@ -3260,17 +3285,21 @@ fn load_snapshot_slice_for_dirty_files(
                 materialized_nodes.insert(rec.nid, (rec, parent));
             }
 
-            // If this imported file is a barrel file (`index.ts`, `lib.rs`, `__init__.py`) or has
-            // explicit `EdgeKind::Exports` edges (e.g. Python `from api.one import *` in `config.py`),
-            // preserve its re-export targets in `extra_refs_by_file` even when the target file is in
-            // `excluded_fids` (re-resolved in the current batch), while only pushing non-excluded
-            // targets onto `barrel_queue`.
+            // If this imported file is a barrel file (`index.ts`, `lib.rs`, `__init__.py`),
+            // has explicit `EdgeKind::Exports` edges (e.g. `export *` / `export { a as b } from`
+            // / Python `from api.one import *`), or is a JS/TS re-exporter, preserve its
+            // re-export targets and hydrate its JS/TS module surface even when a target file is
+            // in `excluded_fids`.
             if depth < MAX_REEXPORT_DEPTH
-                && let Some(&(rel_path, _, _)) = tracked_meta.get(&fid)
+                && let Some(&(rel_path, pkg_id, lang_code)) = tracked_meta.get(&fid)
                 && let Some(fnid) = file_node_nid
             {
                 let is_barrel = is_barrel_file(rel_path);
+                let mut has_exports_edge = false;
                 for (peer, kind, line) in forward_neighbors_live(fnid) {
+                    if kind == EdgeKind::Exports {
+                        has_exports_edge = true;
+                    }
                     if ((is_barrel && kind == EdgeKind::Imports) || kind == EdgeKind::Exports)
                         && let Some(target_fid) = delta_added_by_nid
                             .get(&peer)
@@ -3297,6 +3326,29 @@ fn load_snapshot_slice_for_dirty_files(
                             barrel_queue.push_back((target_fid, depth + 1));
                         }
                     }
+                }
+                if is_js_ts_family(lang_code) && (is_barrel || has_exports_edge || depth == 0)
+                    && let Ok(src) = fs::read_to_string(repo_root.join(rel_path))
+                {
+                    let lang_str = language_name(lang_code);
+                    let mut ff = FileFacts::new(fid, rel_path.to_owned(), lang_str);
+                    pano_extract::populate_js_module_surface(&src, &mut ff);
+                    for rx in &ff.reexports {
+                        if let Some(mod_path) = rx.module.as_deref()
+                            && let Some(targets) =
+                                path_index.resolve_specifier(rel_path, lang_str, pkg_id, mod_path)
+                        {
+                            for tfid in targets {
+                                if tfid != fid
+                                    && !excluded_fids.contains(&tfid)
+                                    && imported_fids.insert(tfid)
+                                {
+                                    barrel_queue.push_back((tfid, depth + 1));
+                                }
+                            }
+                        }
+                    }
+                    hydrated_js_facts.insert(fid, ff);
                 }
             }
         }
@@ -3727,14 +3779,6 @@ fn load_snapshot_slice_for_dirty_files(
         nodes_by_file.entry(rec.file_id).or_default().push(sym);
     }
 
-    let any_dirty_has_default_import = dirty_files.iter().any(|f| {
-        is_js_ts_family(f.lang_code)
-            && (f.file_facts.imports.iter().any(|i| i.is_default)
-                || f.file_facts
-                    .import_bindings
-                    .iter()
-                    .any(|b| b.exported.is_none()))
-    });
     let mut out = Vec::with_capacity(nodes_by_file.len());
     for (fid, mut syms) in nodes_by_file {
         let Some(&(rel_path, pkg_id, lang_code)) = tracked_meta.get(&fid) else {
@@ -3748,13 +3792,14 @@ fn load_snapshot_slice_for_dirty_files(
         let is_test_file = is_test_file(rel_path, &syms);
         let refs = extra_refs_by_file.remove(&fid).unwrap_or_default();
         let lang_str = language_name(lang_code);
-        let mut file_facts = FileFacts::new(fid, rel_path.to_owned(), lang_str);
-        if any_dirty_has_default_import
-            && imported_fids.contains(&fid)
-            && is_js_ts_family(lang_code)
-            && let Ok(src) = fs::read_to_string(repo_root.join(rel_path))
-        {
-            file_facts.default_export = pano_extract::extract_js_default_export_name(&src);
+        let mut file_facts = hydrated_js_facts
+            .remove(&fid)
+            .unwrap_or_else(|| FileFacts::new(fid, rel_path.to_owned(), lang_str));
+        if file_facts.default_export.is_none() {
+            file_facts.default_export = syms
+                .iter()
+                .find(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+                .map(|s| s.name.clone());
         }
         out.push(ResolvedFileInput {
             file_id: fid,
@@ -4135,6 +4180,7 @@ fn load_allocator_state_excluding(
 }
 
 fn load_untouched_files_from_db(
+    repo_root: &Path,
     db: &PanoDb,
     excluded_fids: &HashSet<FileId>,
     dependents: &HashMap<FileId, DependentFile>,
@@ -4285,6 +4331,20 @@ fn load_untouched_files_from_db(
             let is_test_file = is_test_file(&rel_path, &syms);
             let refs = refs_by_file.remove(&fid).unwrap_or_default();
             let lang_str = language_name(lang_code);
+            let mut file_facts = FileFacts::new(fid, rel_path.clone(), lang_str);
+            if is_js_ts_family(lang_code)
+                && (is_barrel_file(&rel_path)
+                    || refs.iter().any(|r| r.edge_kind == EdgeKind::Exports))
+                && let Ok(src) = fs::read_to_string(repo_root.join(&rel_path))
+            {
+                pano_extract::populate_js_module_surface(&src, &mut file_facts);
+            }
+            if file_facts.default_export.is_none() {
+                file_facts.default_export = syms
+                    .iter()
+                    .find(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+                    .map(|s| s.name.clone());
+            }
             out.push(ResolvedFileInput {
                 file_id: fid,
                 pkg_id,
@@ -4295,7 +4355,7 @@ fn load_untouched_files_from_db(
                 nodes: syms,
                 local_key_map,
                 refs,
-                file_facts: FileFacts::new(fid, rel_path, lang_str),
+                file_facts,
                 source: SourceFacts::default(),
             });
         }

@@ -696,11 +696,22 @@ fn is_own_prefix(m: &RouterMount) -> bool {
 
 fn wildcard_reexports(file: &FileFacts) -> Vec<ImportBinding> {
     let mut out: Vec<ImportBinding> = file
-        .import_bindings
+        .reexports
         .iter()
-        .filter(|b| b.local == "*")
-        .cloned()
+        .filter(|r| r.imported == "*" && r.exported == "*")
+        .filter_map(|r| {
+            Some(ImportBinding {
+                local: "*".to_owned(),
+                module: r.module.clone()?,
+                exported: None,
+            })
+        })
         .collect();
+    for b in file.import_bindings.iter().filter(|b| b.local == "*") {
+        if !out.iter().any(|e| e.module == b.module) {
+            out.push(b.clone());
+        }
+    }
     if out.is_empty() {
         for imp in &file.imports {
             if imp.imported_names.iter().any(|n| n == "*") {
@@ -719,7 +730,19 @@ fn binding_of(file: &FileFacts, local: &str) -> Option<ImportBinding> {
     if let Some(b) = file.import_bindings.iter().find(|b| b.local == local) {
         return Some(b.clone());
     }
-    if !file.import_bindings.is_empty() {
+    if let Some(r) = file
+        .reexports
+        .iter()
+        .find(|r| r.exported == local && r.module.is_some())
+        && let Some(module) = r.module.clone()
+    {
+        return Some(ImportBinding {
+            local: r.exported.clone(),
+            module,
+            exported: (r.imported != "default").then(|| r.imported.clone()),
+        });
+    }
+    if !file.import_bindings.is_empty() || !file.reexports.is_empty() {
         return None;
     }
     file.imports.iter().find_map(|imp| {

@@ -38,7 +38,9 @@ use pano_core::{
     PackageId,
 };
 use pano_extract::{ExtractedFile, ExtractedNode, ExtractedRef};
-use pano_storage::cg_format::{NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
+use pano_storage::cg_format::{
+    NODE_FLAG_DEFAULT_EXPORT, NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED, NODE_FLAG_TEST,
+};
 use pano_storage::{ContractRecord, EdgeMetaRecord, NodeRecord, UnresolvedRefRecord};
 use pano_workspace::DiscoveredPackage;
 use serde::{Deserialize, Serialize};
@@ -303,7 +305,14 @@ pub fn is_hard_negative_ref(eref: &ExtractedRef, language: &str) -> bool {
         return true;
     }
 
-    if is_language_keyword(target, language) {
+    if is_language_keyword(target, language)
+        && !(target == "default"
+            && eref.receiver.is_some()
+            && matches!(
+                language,
+                "typescript" | "tsx" | "javascript" | "jsx" | "arkts" | "svelte" | "vue" | "astro"
+            ))
+    {
         return true;
     }
 
@@ -516,7 +525,7 @@ pub(crate) fn resolve_workspace_with_allocator(
         }
         let file_node = idx.file_node_by_file.get(&file.file_id).copied();
         for sym in &file.nodes {
-            if sym.kind == NodeKind::File {
+            if matches!(sym.kind, NodeKind::File | NodeKind::Import | NodeKind::Export) {
                 continue;
             }
             let parent_nid = sym
@@ -546,7 +555,7 @@ pub(crate) fn resolve_workspace_with_allocator(
     // ------------------------------------------------------------------------
     // Pass 1: Resolve file imports, workspace/package imports & re-exports
     // ------------------------------------------------------------------------
-    let import_table = build_import_table(&idx, files);
+    let (import_table, export_graph) = build_import_table(&idx, files);
 
     // Emit `EdgeKind::Imports` edges for target files from resolved `ImportFact`s.
     for file in files {
@@ -781,9 +790,16 @@ pub(crate) fn resolve_workspace_with_allocator(
             }
 
             // --- Pass 1: Exact & Import-Directed Resolution (confidence = 100) ---
-            if let Some((dst_nid, flags)) =
-                resolve_pass1(&idx, file, bindings, &supertypes, &type_hints, eref, from_nid)
-            {
+            if let Some((dst_nid, flags)) = resolve_pass1(
+                &idx,
+                file,
+                bindings,
+                Some(&export_graph),
+                &supertypes,
+                &type_hints,
+                eref,
+                from_nid,
+            ) {
                 if dst_nid != from_nid || eref.edge_kind == EdgeKind::Calls {
                     if insert_edge(ResolvedEdge {
                         src: from_nid,
@@ -1870,17 +1886,152 @@ fn go_package_name(path: &str) -> Option<&str> {
     Some(name.split('.').next().unwrap_or(name))
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct ModuleExportGraph {
+    /// `fid -> default_export_name` (from `file.file_facts.default_export` or `NODE_FLAG_DEFAULT_EXPORT`).
+    default_export_by_file: HashMap<FileId, String>,
+    /// Wildcard re-export targets: `fid -> [target_fid, ...]` (`export *`, Python `from m import *`, barrels).
+    wildcard_reexports: HashMap<FileId, Vec<FileId>>,
+    /// Named / aliased / default re-exports: `(fid, exported_name) -> [(target_fid, imported_name), ...]`.
+    named_reexports: HashMap<(FileId, String), Vec<(FileId, String)>>,
+    /// Namespace re-exports: `(fid, exported_ns) -> [target_fid, ...]` (`export * as ns from './t'`).
+    namespace_reexports: HashMap<(FileId, String), Vec<FileId>>,
+}
+
+impl ModuleExportGraph {
+    fn lookup_direct_split(
+        idx: &WorkspaceIndex<'_>,
+        fid: FileId,
+        symbol_name: &str,
+    ) -> (Vec<NodeId>, Vec<NodeId>) {
+        let mut local_real = Vec::new();
+        let mut local_shim = Vec::new();
+        let candidates = idx
+            .exported_by_file_and_name
+            .get(&(fid, symbol_name.to_owned()))
+            .or_else(|| idx.by_file_and_name.get(&(fid, symbol_name.to_owned())));
+        if let Some(nids) = candidates {
+            for &nid in nids {
+                if idx.node_by_id.get(&nid).is_some_and(|s| {
+                    !matches!(s.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
+                }) {
+                    local_real.push(nid);
+                } else {
+                    local_shim.push(nid);
+                }
+            }
+        }
+        (local_real, local_shim)
+    }
+
+    fn lookup(
+        &self,
+        idx: &WorkspaceIndex<'_>,
+        start_files: &[FileId],
+        symbol_name: &str,
+    ) -> Vec<NodeId> {
+        let mut visited: HashSet<(FileId, String)> = HashSet::new();
+        let mut queue: VecDeque<(FileId, String, usize)> = VecDeque::new();
+        for &fid in start_files {
+            if visited.insert((fid, symbol_name.to_owned())) {
+                queue.push_back((fid, symbol_name.to_owned(), 0));
+            }
+        }
+
+        let mut found = Vec::new();
+        let mut shim_fallback = Vec::new();
+        while let Some((fid, name, depth)) = queue.pop_front() {
+            if name == "default" {
+                if let Some(def_name) = self.default_export_by_file.get(&fid) {
+                    let (local_real, local_shim) = Self::lookup_direct_split(idx, fid, def_name);
+                    if !local_real.is_empty() {
+                        found.extend(local_real);
+                        continue;
+                    }
+                    if !local_shim.is_empty() {
+                        shim_fallback.extend(local_shim);
+                    }
+                    // `import Foo from './x'; export default Foo;` -> chase local re-export if any.
+                    if depth < MAX_REEXPORT_DEPTH && visited.insert((fid, def_name.clone())) {
+                        queue.push_back((fid, def_name.clone(), depth + 1));
+                    }
+                }
+            } else {
+                let (local_real, local_shim) = Self::lookup_direct_split(idx, fid, &name);
+                if !local_real.is_empty() {
+                    found.extend(local_real);
+                    continue;
+                }
+                if !local_shim.is_empty() {
+                    shim_fallback.extend(local_shim);
+                }
+            }
+
+            if depth >= MAX_REEXPORT_DEPTH {
+                continue;
+            }
+            if let Some(entries) = self.named_reexports.get(&(fid, name.clone())) {
+                for (tfid, orig) in entries {
+                    if visited.insert((*tfid, orig.clone())) {
+                        queue.push_back((*tfid, orig.clone(), depth + 1));
+                    }
+                }
+            }
+            // In ESM, `export *` re-exports named exports (not `default`, unless explicitly
+            // forwarded via `export { default } from ...`).
+            if name != "default"
+                && let Some(next_files) = self.wildcard_reexports.get(&fid)
+            {
+                for &nfid in next_files {
+                    if visited.insert((nfid, name.clone())) {
+                        queue.push_back((nfid, name.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            found = shim_fallback;
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    fn lookup_namespace(&self, start_files: &[FileId], ns_name: &str) -> Vec<FileId> {
+        let mut out = Vec::new();
+        for &fid in start_files {
+            if let Some(targets) = self.namespace_reexports.get(&(fid, ns_name.to_owned())) {
+                out.extend(targets.iter().copied());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
 fn build_import_table(
     idx: &WorkspaceIndex<'_>,
     files: &[ResolvedFileInput],
-) -> HashMap<FileId, FileImportBindings> {
-    let default_export_by_file: HashMap<FileId, &str> = files
-        .iter()
-        .filter_map(|f| Some((f.file_id, f.file_facts.default_export.as_deref()?)))
-        .collect();
-    // First pass: resolve direct re-export chains ONLY for barrel files, Python wildcard
-    // `from mod import *` re-exporters, or files with explicit `EdgeKind::Exports` / `NodeKind::Export`.
-    let mut reexport_targets: HashMap<FileId, Vec<FileId>> = HashMap::new();
+) -> (HashMap<FileId, FileImportBindings>, ModuleExportGraph) {
+    let mut export_graph = ModuleExportGraph::default();
+    for file in files {
+        if let Some(def_name) = file.file_facts.default_export.as_deref() {
+            export_graph
+                .default_export_by_file
+                .insert(file.file_id, def_name.to_owned());
+        } else if let Some(sym) = file
+            .nodes
+            .iter()
+            .find(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+        {
+            export_graph
+                .default_export_by_file
+                .insert(file.file_id, sym.name.clone());
+        }
+    }
+
+    // First pass: resolve direct wildcard, named/aliased, and namespace re-exports.
     for file in files {
         let barrel = is_barrel_file(&file.rel_path);
         let has_py_star = file.language == "python"
@@ -1889,61 +2040,164 @@ fn build_import_table(
                 .imports
                 .iter()
                 .any(|imp| imp.imported_names.iter().any(|n| n == "*"));
+        let has_reexports = !file.file_facts.reexports.is_empty();
         let has_exports = file.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports)
             || file.nodes.iter().any(|n| n.kind == NodeKind::Export);
-        if !barrel && !has_exports && !has_py_star {
-            continue;
-        }
-        for imp in &file.file_facts.imports {
-            let py_star_line =
-                file.language == "python" && imp.imported_names.iter().any(|n| n == "*");
-            let line_is_reexport = barrel
-                || py_star_line
-                || file
-                    .refs
-                    .iter()
-                    .any(|r| r.edge_kind == EdgeKind::Exports && r.line == imp.line)
-                || file
-                    .nodes
-                    .iter()
-                    .any(|n| n.kind == NodeKind::Export && n.start_line == imp.line);
-            if line_is_reexport {
-                if let Some(target_files) = resolve_import_specifier(idx, file, &imp.module_path) {
-                    reexport_targets
-                        .entry(file.file_id)
-                        .or_default()
-                        .extend(target_files);
-                } else if let Some((mod_prefix, _)) = split_last_path_symbol(&imp.module_path)
-                    && let Some(target_files) = resolve_import_specifier(idx, file, mod_prefix)
-                {
-                    reexport_targets
-                        .entry(file.file_id)
-                        .or_default()
-                        .extend(target_files);
+
+        // Local `export default importedIdent` (where `importedIdent` came from an import binding)
+        if let Some(def_name) = export_graph.default_export_by_file.get(&file.file_id).cloned()
+            && !idx
+                .by_file_and_name
+                .contains_key(&(file.file_id, def_name.clone()))
+            && let Some(b) = file
+                .file_facts
+                .import_bindings
+                .iter()
+                .find(|b| b.local == def_name)
+            && let Some(targets) = resolve_import_specifier(idx, file, &b.module)
+        {
+            let orig = b.exported.clone().unwrap_or_else(|| "default".to_owned());
+            let entry = export_graph
+                .named_reexports
+                .entry((file.file_id, "default".to_owned()))
+                .or_default();
+            for tfid in targets {
+                if tfid != file.file_id {
+                    entry.push((tfid, orig.clone()));
                 }
             }
         }
-        if has_exports {
-            for eref in &file.refs {
-                if eref.edge_kind == EdgeKind::Exports {
-                    if let Some(targets) = resolve_import_specifier(idx, file, &eref.target_name) {
-                        reexport_targets
+
+        if has_reexports {
+            for rx in &file.file_facts.reexports {
+                if let Some(mod_path) = rx.module.as_deref() {
+                    let Some(targets) = resolve_import_specifier(idx, file, mod_path) else {
+                        continue;
+                    };
+                    if rx.imported == "*" && rx.exported == "*" {
+                        export_graph
+                            .wildcard_reexports
                             .entry(file.file_id)
                             .or_default()
-                            .extend(targets);
-                    } else if let Some((mod_prefix, _)) = split_last_path_symbol(&eref.target_name)
-                        && let Some(targets) = resolve_import_specifier(idx, file, mod_prefix)
+                            .extend(targets.into_iter().filter(|&t| t != file.file_id));
+                    } else if rx.imported == "*" {
+                        export_graph
+                            .namespace_reexports
+                            .entry((file.file_id, rx.exported.clone()))
+                            .or_default()
+                            .extend(targets.into_iter().filter(|&t| t != file.file_id));
+                    } else {
+                        let entry = export_graph
+                            .named_reexports
+                            .entry((file.file_id, rx.exported.clone()))
+                            .or_default();
+                        for tfid in targets {
+                            if tfid != file.file_id {
+                                entry.push((tfid, rx.imported.clone()));
+                            }
+                        }
+                    }
+                } else {
+                    // Local `export { a as b }` or `export { imported as b }`.
+                    if let Some(b) = file
+                        .file_facts
+                        .import_bindings
+                        .iter()
+                        .find(|b| b.local == rx.imported)
+                        && let Some(targets) = resolve_import_specifier(idx, file, &b.module)
                     {
-                        reexport_targets
+                        let orig = b.exported.clone().unwrap_or_else(|| "default".to_owned());
+                        let entry = export_graph
+                            .named_reexports
+                            .entry((file.file_id, rx.exported.clone()))
+                            .or_default();
+                        for tfid in targets {
+                            if tfid != file.file_id {
+                                entry.push((tfid, orig.clone()));
+                            }
+                        }
+                    } else if rx.imported != rx.exported {
+                        export_graph
+                            .named_reexports
+                            .entry((file.file_id, rx.exported.clone()))
+                            .or_default()
+                            .push((file.file_id, rx.imported.clone()));
+                    }
+                }
+            }
+        }
+
+        if !barrel && !has_exports && !has_py_star {
+            continue;
+        }
+        // Only treat barrel/Python/legacy `Exports` refs as wildcard targets when this file
+        // has no explicit JS/TS named-only `reexports` (or also has wildcard re-exports).
+        let explicit_js_reexports_only =
+            has_reexports && !file.file_facts.reexports.iter().any(|r| r.imported == "*" && r.exported == "*");
+        if !explicit_js_reexports_only {
+            for imp in &file.file_facts.imports {
+                let py_star_line =
+                    file.language == "python" && imp.imported_names.iter().any(|n| n == "*");
+                let line_is_reexport = barrel
+                    || py_star_line
+                    || file
+                        .refs
+                        .iter()
+                        .any(|r| r.edge_kind == EdgeKind::Exports && r.line == imp.line)
+                    || file
+                        .nodes
+                        .iter()
+                        .any(|n| n.kind == NodeKind::Export && n.start_line == imp.line);
+                if line_is_reexport {
+                    if let Some(target_files) = resolve_import_specifier(idx, file, &imp.module_path) {
+                        export_graph
+                            .wildcard_reexports
                             .entry(file.file_id)
                             .or_default()
-                            .extend(targets);
+                            .extend(target_files);
+                    } else if let Some((mod_prefix, _)) = split_last_path_symbol(&imp.module_path)
+                        && let Some(target_files) = resolve_import_specifier(idx, file, mod_prefix)
+                    {
+                        export_graph
+                            .wildcard_reexports
+                            .entry(file.file_id)
+                            .or_default()
+                            .extend(target_files);
+                    }
+                }
+            }
+            if has_exports {
+                for eref in &file.refs {
+                    if eref.edge_kind == EdgeKind::Exports {
+                        if let Some(targets) = resolve_import_specifier(idx, file, &eref.target_name) {
+                            export_graph
+                                .wildcard_reexports
+                                .entry(file.file_id)
+                                .or_default()
+                                .extend(targets);
+                        } else if let Some((mod_prefix, _)) = split_last_path_symbol(&eref.target_name)
+                            && let Some(targets) = resolve_import_specifier(idx, file, mod_prefix)
+                        {
+                            export_graph
+                                .wildcard_reexports
+                                .entry(file.file_id)
+                                .or_default()
+                                .extend(targets);
+                        }
                     }
                 }
             }
         }
     }
-    for v in reexport_targets.values_mut() {
+    for v in export_graph.wildcard_reexports.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+    for v in export_graph.named_reexports.values_mut() {
+        v.sort();
+        v.dedup();
+    }
+    for v in export_graph.namespace_reexports.values_mut() {
         v.sort();
         v.dedup();
     }
@@ -1954,6 +2208,47 @@ fn build_import_table(
     for file in files {
         let mut bindings = FileImportBindings::default();
         let mut seen_files: HashSet<FileId> = HashSet::new();
+
+        // 0. Explicit JS/TS `ReexportFact`s (`export * from`, `export { a as b } from`):
+        //    record File->File `Imports` + `Exports` and File->Symbol `Imports` + `Exports`
+        //    on the re-exporting file so `impact::affected_files` and `simulate remove` always
+        //    track re-export chains.
+        for rx in &file.file_facts.reexports {
+            let Some(mod_path) = rx.module.as_deref() else {
+                if rx.imported != rx.exported {
+                    let syms = export_graph.lookup(idx, &[file.file_id], &rx.exported);
+                    for &snid in &syms {
+                        bindings.symbol_export_edges.push((snid, rx.line));
+                    }
+                }
+                continue;
+            };
+            let Some(target_files) = resolve_import_specifier(idx, file, mod_path) else {
+                continue;
+            };
+            record_file_import_targets(
+                idx,
+                file,
+                &target_files,
+                rx.line,
+                &mut bindings,
+                &mut seen_files,
+            );
+            for &tfid in &target_files {
+                if tfid != file.file_id
+                    && let Some(&tfnid) = idx.file_node_by_file.get(&tfid)
+                {
+                    bindings.symbol_export_edges.push((tfnid, rx.line));
+                }
+            }
+            if rx.imported != "*" {
+                let syms = export_graph.lookup(idx, &target_files, &rx.imported);
+                for &snid in &syms {
+                    bindings.symbol_import_edges.push((snid, rx.line));
+                    bindings.symbol_export_edges.push((snid, rx.line));
+                }
+            }
+        }
 
         // 1. From single-pass `FileFacts.imports`
         for imp in &file.file_facts.imports {
@@ -1972,21 +2267,15 @@ fn build_import_table(
                     .or_default()
                     .extend(target_files.iter().copied());
                 // Default import can also bind a symbol directly if the target exports a
-                // matching symbol or a default export (even under a different local alias).
+                // default export (checked first for JS/TS) or a matching named symbol.
                 if imp.is_default {
-                    let mut syms = lookup_exported_with_reexports(
-                        idx,
-                        &reexport_targets,
-                        &target_files,
-                        alias,
-                    );
-                    if syms.is_empty() && is_js_ts_family(file.lang_code) {
-                        syms = lookup_default_exported_with_reexports(
-                            idx,
-                            &default_export_by_file,
-                            &reexport_targets,
-                            &target_files,
-                        );
+                    let mut syms = if is_js_ts_family(file.lang_code) {
+                        export_graph.lookup(idx, &target_files, "default")
+                    } else {
+                        Vec::new()
+                    };
+                    if syms.is_empty() && !is_js_ts_family(file.lang_code) {
+                        syms = export_graph.lookup(idx, &target_files, alias);
                     }
                     if !syms.is_empty() {
                         for &snid in &syms {
@@ -2012,6 +2301,11 @@ fn build_import_table(
                 file.language == "python" && imp.imported_names.iter().any(|n| n == "*");
             let is_reexport_line = is_barrel_file(&file.rel_path)
                 || py_star_line
+                || file
+                    .file_facts
+                    .reexports
+                    .iter()
+                    .any(|r| r.line == imp.line && r.module.is_some())
                 || file
                     .refs
                     .iter()
@@ -2060,7 +2354,7 @@ fn build_import_table(
                             }
                         }
                         if depth < MAX_REEXPORT_DEPTH
-                            && let Some(next_files) = reexport_targets.get(&tfid)
+                            && let Some(next_files) = export_graph.wildcard_reexports.get(&tfid)
                         {
                             for &nfid in next_files {
                                 if wvisited.insert(nfid) {
@@ -2071,12 +2365,7 @@ fn build_import_table(
                     }
                     continue;
                 }
-                let syms = lookup_exported_with_reexports(
-                    idx,
-                    &reexport_targets,
-                    &target_files,
-                    orig_name,
-                );
+                let syms = export_graph.lookup(idx, &target_files, orig_name);
                 for &snid in &syms {
                     bindings.symbol_import_edges.push((snid, imp.line));
                     if is_reexport_line {
@@ -2089,6 +2378,15 @@ fn build_import_table(
                         .entry(local_name.to_owned())
                         .or_default()
                         .extend(syms);
+                } else {
+                    let ns_files = export_graph.lookup_namespace(&target_files, orig_name);
+                    if !ns_files.is_empty() {
+                        bindings
+                            .namespace_bindings
+                            .entry(local_name.to_owned())
+                            .or_default()
+                            .extend(ns_files);
+                    }
                 }
             }
         }
@@ -2119,12 +2417,7 @@ fn build_import_table(
                 if let Some((mod_prefix, sym_name)) = split_last_path_symbol(&eref.target_name)
                     && let Some(mod_files) = resolve_module_prefix(idx, file, mod_prefix, sym_name)
                 {
-                    let syms = lookup_exported_with_reexports(
-                        idx,
-                        &reexport_targets,
-                        &mod_files,
-                        sym_name,
-                    );
+                    let syms = export_graph.lookup(idx, &mod_files, sym_name);
                     if !syms.is_empty() {
                         for &snid in &syms {
                             bindings.symbol_import_edges.push((snid, eref.line));
@@ -2144,12 +2437,7 @@ fn build_import_table(
                         bindings.imported_files.push(tfid);
                     }
                 }
-                let syms = lookup_exported_with_reexports(
-                    idx,
-                    &reexport_targets,
-                    &mod_files,
-                    sym_name,
-                );
+                let syms = export_graph.lookup(idx, &mod_files, sym_name);
                 if !syms.is_empty() {
                     for &snid in &syms {
                         bindings.symbol_import_edges.push((snid, eref.line));
@@ -2164,7 +2452,8 @@ fn build_import_table(
         }
 
         // 3. Single-pass `import_bindings` (handles Rust aliases, multiline Python
-        //    `from util import (\n helper as h2,\n)`, Python/TS aliases, and CJS destructuring).
+        //    `from util import (\n helper as h2,\n)`, Python/TS aliases, default imports,
+        //    dynamic `import()` / `React.lazy`, and CJS destructuring).
         if file.language == "rust" {
             for b in &file.file_facts.import_bindings {
                 let Some(name) = b.exported.as_deref().filter(|e| *e != b.local) else {
@@ -2176,7 +2465,7 @@ fn build_import_table(
                     bindings.namespace_bindings.entry(b.local.clone()).or_default().extend(targets);
                 }
                 if let Some(files) = resolve_module_prefix(idx, file, &b.module, name) {
-                    let syms = lookup_exported_with_reexports(idx, &reexport_targets, &files, name);
+                    let syms = export_graph.lookup(idx, &files, name);
                     if !syms.is_empty() {
                         bindings.named_bindings.entry(b.local.clone()).or_default().extend(syms);
                     }
@@ -2218,12 +2507,7 @@ fn build_import_table(
                     );
                     match b.exported.as_deref() {
                         Some(orig_name) if orig_name != "*" => {
-                            let syms = lookup_exported_with_reexports(
-                                idx,
-                                &reexport_targets,
-                                &target_files,
-                                orig_name,
-                            );
+                            let syms = export_graph.lookup(idx, &target_files, orig_name);
                             for &snid in &syms {
                                 bindings.symbol_import_edges.push((snid, line));
                                 if is_reexport_line {
@@ -2236,6 +2520,15 @@ fn build_import_table(
                                     .entry(b.local.clone())
                                     .or_default()
                                     .extend(syms);
+                            } else {
+                                let ns_files = export_graph.lookup_namespace(&target_files, orig_name);
+                                if !ns_files.is_empty() {
+                                    bindings
+                                        .namespace_bindings
+                                        .entry(b.local.clone())
+                                        .or_default()
+                                        .extend(ns_files);
+                                }
                             }
                             if file.language == "python"
                                 && let Some(sub_files) = resolve_import_specifier(
@@ -2266,20 +2559,11 @@ fn build_import_table(
                                 .entry(b.local.clone())
                                 .or_default()
                                 .extend(target_files.iter().copied());
-                            let mut syms = lookup_exported_with_reexports(
-                                idx,
-                                &reexport_targets,
-                                &target_files,
-                                &b.local,
-                            );
-                            if syms.is_empty() && is_js_ts_family(file.lang_code) {
-                                syms = lookup_default_exported_with_reexports(
-                                    idx,
-                                    &default_export_by_file,
-                                    &reexport_targets,
-                                    &target_files,
-                                );
-                            }
+                            let syms = if is_js_ts_family(file.lang_code) {
+                                export_graph.lookup(idx, &target_files, "default")
+                            } else {
+                                export_graph.lookup(idx, &target_files, &b.local)
+                            };
                             if !syms.is_empty() {
                                 for &snid in &syms {
                                     bindings.symbol_import_edges.push((snid, line));
@@ -2336,107 +2620,7 @@ fn build_import_table(
         table.insert(file.file_id, bindings);
     }
 
-    table
-}
-
-fn lookup_default_exported_with_reexports(
-    idx: &WorkspaceIndex<'_>,
-    default_export_by_file: &HashMap<FileId, &str>,
-    reexport_targets: &HashMap<FileId, Vec<FileId>>,
-    start_files: &[FileId],
-) -> Vec<NodeId> {
-    let mut visited = HashSet::new();
-    let mut queue: VecDeque<(FileId, usize)> = VecDeque::new();
-    for &fid in start_files {
-        if visited.insert(fid) {
-            queue.push_back((fid, 0));
-        }
-    }
-    let mut found = Vec::new();
-    while let Some((fid, depth)) = queue.pop_front() {
-        if let Some(&def_name) = default_export_by_file.get(&fid) {
-            let syms = lookup_exported_with_reexports(idx, reexport_targets, &[fid], def_name);
-            if !syms.is_empty() {
-                found.extend(syms);
-                break;
-            }
-        }
-        if depth < MAX_REEXPORT_DEPTH
-            && let Some(next_files) = reexport_targets.get(&fid)
-        {
-            for &nfid in next_files {
-                if visited.insert(nfid) {
-                    queue.push_back((nfid, depth + 1));
-                }
-            }
-        }
-    }
-    found.sort();
-    found.dedup();
-    found
-}
-
-fn lookup_exported_with_reexports(
-    idx: &WorkspaceIndex<'_>,
-    reexport_targets: &HashMap<FileId, Vec<FileId>>,
-    start_files: &[FileId],
-    symbol_name: &str,
-) -> Vec<NodeId> {
-    let mut visited = HashSet::new();
-    let mut queue: VecDeque<(FileId, usize)> = VecDeque::new();
-    for &fid in start_files {
-        if visited.insert(fid) {
-            queue.push_back((fid, 0));
-        }
-    }
-
-    let is_real_def = |nid: NodeId| -> bool {
-        idx.node_by_id.get(&nid).is_some_and(|s| {
-            !matches!(s.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
-        })
-    };
-
-    let mut found = Vec::new();
-    let mut shim_fallback = Vec::new();
-    while let Some((fid, depth)) = queue.pop_front() {
-        let mut local_real = Vec::new();
-        let mut local_shim = Vec::new();
-        let candidates = idx
-            .exported_by_file_and_name
-            .get(&(fid, symbol_name.to_owned()))
-            .or_else(|| idx.by_file_and_name.get(&(fid, symbol_name.to_owned())));
-        if let Some(nids) = candidates {
-            for &nid in nids {
-                if is_real_def(nid) {
-                    local_real.push(nid);
-                } else {
-                    local_shim.push(nid);
-                }
-            }
-        }
-        if !local_real.is_empty() {
-            found.extend(local_real);
-            break;
-        }
-        if !local_shim.is_empty() {
-            shim_fallback.extend(local_shim);
-        }
-        if depth < MAX_REEXPORT_DEPTH
-            && let Some(next_files) = reexport_targets.get(&fid)
-        {
-            for &nfid in next_files {
-                if visited.insert(nfid) {
-                    queue.push_back((nfid, depth + 1));
-                }
-            }
-        }
-    }
-    if found.is_empty() {
-        found = shim_fallback;
-    }
-    found.sort();
-    found.dedup();
-    found
+    (table, export_graph)
 }
 
 /// A Rust path that starts at `crate`, `self` or `super`, as the module directory it leads to.
@@ -2856,10 +3040,12 @@ fn probe_file_candidates(idx: &WorkspaceIndex<'_>, base: &str) -> Option<Vec<Fil
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_pass1(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
     bindings: Option<&FileImportBindings>,
+    export_graph: Option<&ModuleExportGraph>,
     supertypes: &HashMap<NodeId, Vec<NodeId>>,
     type_hints: &FileTypeHints,
     eref: &ExtractedRef,
@@ -2917,14 +3103,19 @@ pub(crate) fn resolve_pass1(
             if let Some(target_files) =
                 exact.or_else(|| bindings.namespace_bindings.get(recv_head))
             {
-                let mut cands = Vec::new();
-                for &tfid in target_files {
-                    if let Some(nids) = idx.exported_by_file_and_name.get(&(tfid, eref.target_name.clone())) {
-                        cands.extend(nids.iter().copied());
-                    } else if let Some(nids) = idx.by_file_and_name.get(&(tfid, eref.target_name.clone())) {
-                        cands.extend(nids.iter().copied());
+                let mut cands = if let Some(eg) = export_graph {
+                    eg.lookup(idx, target_files, &eref.target_name)
+                } else {
+                    let mut v = Vec::new();
+                    for &tfid in target_files {
+                        if let Some(nids) = idx.exported_by_file_and_name.get(&(tfid, eref.target_name.clone())) {
+                            v.extend(nids.iter().copied());
+                        } else if let Some(nids) = idx.by_file_and_name.get(&(tfid, eref.target_name.clone())) {
+                            v.extend(nids.iter().copied());
+                        }
                     }
-                }
+                    v
+                };
                 // `auth.get()` on an imported module names a free function; a method, or a call
                 // through a longer chain (`auth.items.get()`), still needs receiver evidence.
                 cands.retain(|&nid| {
@@ -4632,6 +4823,19 @@ fn resolve_route_handler_node(
         if let Some((_, nid)) = best {
             return Some(nid);
         }
+        // For file-system page routes (e.g. Next.js `app/page.tsx` at line 1 with no exported
+        // HTTP verb function), prefer the file's default-exported component over the File node.
+        if contract.line <= 1
+            && contract.contract_type == ContractKind::Http
+            && contract.role == ContractRole::Producer
+            && let Some(&def_nid) = nids.iter().find(|nid| {
+                idx.node_by_id
+                    .get(nid)
+                    .is_some_and(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+            })
+        {
+            return Some(def_nid);
+        }
     }
     None
 }
@@ -4845,7 +5049,7 @@ fn resolve_contract_node(idx: &WorkspaceIndex<'_>, contract: &EmittedContract) -
             let Some(sym) = idx.node_by_id.get(&nid) else {
                 continue;
             };
-            if sym.kind == NodeKind::File {
+            if matches!(sym.kind, NodeKind::File | NodeKind::Import | NodeKind::Export) {
                 continue;
             }
             if sym.start_line <= contract.line && contract.line <= sym.end_line {
@@ -4857,6 +5061,19 @@ fn resolve_contract_node(idx: &WorkspaceIndex<'_>, contract: &EmittedContract) -
         }
         if let Some((_, nid)) = best {
             return Some(nid);
+        }
+        // For file-system page routes (e.g. Next.js `app/page.tsx` at line 1 with no exported
+        // HTTP verb function), prefer the file's default-exported component over the File node.
+        if contract.line <= 1
+            && contract.contract_type == ContractKind::Http
+            && contract.role == ContractRole::Producer
+            && let Some(&def_nid) = nids.iter().find(|nid| {
+                idx.node_by_id
+                    .get(nid)
+                    .is_some_and(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+            })
+        {
+            return Some(def_nid);
         }
     }
 

@@ -381,6 +381,10 @@ pub struct CheckArgs {
     /// Maximum rows per `--dead`, `--orphans`, `--contracts` or `--cycles` list (`0` = all).
     #[arg(long = "limit", value_name = "N", default_value_t = 20)]
     pub limit: usize,
+
+    /// Query the index as it is without syncing changed files first.
+    #[arg(long = "no-sync")]
+    pub no_sync: bool,
 }
 
 impl CheckArgs {

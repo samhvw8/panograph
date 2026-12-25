@@ -285,7 +285,8 @@ fn module_words(files: &[FileFacts]) -> BTreeSet<String> {
         out.extend(RoutingProfile::of(f).modules);
         let bound = f.import_bindings.iter().flat_map(|b| [Some(&b.module), b.exported.as_ref()]);
         let imported = f.imports.iter().map(|i| Some(&i.module_path));
-        for path in bound.chain(imported).flatten() {
+        let reexported = f.reexports.iter().map(|r| r.module.as_ref());
+        for path in bound.chain(imported).chain(reexported).flatten() {
             out.extend(path.split(['.', '/', ':']).map(str::to_owned));
         }
     }
@@ -389,7 +390,15 @@ pub(crate) fn plan(
         }
     }
     // The edge of a client call belongs to the file that makes the call.
-    let is_moved = |key: &str| parse_http_contract_key(key).is_some_and(|(_, p)| paths.contains(p));
+    let is_moved = |key: &str| {
+        parse_http_contract_key(key).is_some_and(|(_, p)| {
+            paths.contains(p)
+                || paths.iter().any(|mp| {
+                    pano_contracts::http_template_specificity(mp, p).is_some()
+                        || pano_contracts::http_template_specificity(p, mp).is_some()
+                })
+        })
+    };
     dirty.extend(
         stored
             .iter()
