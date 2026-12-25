@@ -4,15 +4,18 @@
 //! Never silently over-claims: every unreferenced symbol that is NOT claimed dead is
 //! explicitly accounted for in one of the 18 [`ExclusionBucket`] categories.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Read as _;
+use std::path::Path;
 
 use pano_contracts::ContractRole;
-use pano_core::{EdgeFlags, EdgeKind, FileId, NodeId, NodeKind};
+use pano_core::{EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, PackageId};
 use pano_resolve::rust_source::{RustFileFacts, is_in_module_of, scan_rust_files};
 use pano_storage::cg_format::NODE_FLAG_SYNTHETIC;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{NodeDetail, QueryEngine, file_looks_like_entrypoint};
+use crate::engine::{NodeDetail, QueryEngine, file_looks_like_entrypoint, path_looks_like_generated};
 use crate::selector::{DeadMode, OrphanMode};
 
 /// The 18 explicit non-claim exclusion buckets for honest dead-code accounting.
@@ -188,8 +191,11 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
     }
 
     let rust = RustSources::of(engine);
+    let origins = FileOrigins::of(engine);
     let all_nids = engine.all_live_node_ids();
     let mut dead_symbols = Vec::new();
+    // Rust symbols without an edge. Their names are looked up in the sources at the end.
+    let mut rust_candidates: Vec<NodeDetail> = Vec::new();
     let mut referenced_count = 0usize;
     let mut exclusion_total = 0usize;
 
@@ -221,8 +227,15 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
         }
 
         // 3. Generated/vendored (Bucket 9)
-        if detail.is_generated {
+        if detail.is_generated || origins.generated.contains(&detail.file_id) {
             *exclusions.get_mut(&ExclusionBucket::GeneratedAndVendored).unwrap() += 1;
+            exclusion_total += 1;
+            continue;
+        }
+
+        // C and C++ that a build script compiles into a Rust crate (Bucket 16)
+        if origins.native.contains(&detail.file_id) {
+            *exclusions.get_mut(&ExclusionBucket::FfiAndExternBindings).unwrap() += 1;
             exclusion_total += 1;
             continue;
         }
@@ -305,6 +318,13 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
             continue;
         }
 
+        // Server objects that a framework runner loads by name (Buckets 3 & 4)
+        if let Some(bucket) = framework_object_bucket(engine, &detail) {
+            *exclusions.get_mut(&bucket).unwrap() += 1;
+            exclusion_total += 1;
+            continue;
+        }
+
         // 11. FFI & extern bindings (Bucket 16)
         if is_ffi_or_extern(
             &detail.name,
@@ -381,13 +401,19 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
             continue;
         }
 
-        // 17. Fields, properties & constants (Bucket 14)
+        // 17. Fields, properties & constants (Bucket 14). `const _` has no name to refer to.
         if matches!(
             detail.kind,
             NodeKind::Field | NodeKind::Property | NodeKind::Constant
-        ) {
+        ) || detail.name == "_"
+        {
             *exclusions.get_mut(&ExclusionBucket::FieldsAndProperties).unwrap() += 1;
             exclusion_total += 1;
+            continue;
+        }
+
+        if rust.files.contains_key(&detail.file_path) {
+            rust_candidates.push(detail);
             continue;
         }
 
@@ -402,16 +428,26 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
             continue;
         }
 
-        dead_symbols.push(DeadSymbol {
-            nid: detail.nid,
-            name: detail.name,
-            qualified_name: detail.qualified_name,
-            kind: detail.kind,
-            file_path: detail.file_path,
-            start_line: detail.start_line,
-            end_line: detail.end_line,
-            is_exported: detail.is_exported,
-        });
+        dead_symbols.push(dead_symbol(detail));
+    }
+
+    // Rust: `pub(crate)` is not public API, and the resolver drops many calls to short names.
+    let wanted: HashSet<&str> = rust_candidates.iter().map(|d| d.name.as_str()).collect();
+    let code = RustCode::scan(engine, &wanted);
+    for mut detail in rust_candidates.iter().cloned() {
+        let visibility = code.visibility(&detail);
+        detail.is_exported = visibility == Visibility::Public;
+        if code.declares_extern_fn(&detail) {
+            *exclusions.get_mut(&ExclusionBucket::FfiAndExternBindings).unwrap() += 1;
+            exclusion_total += 1;
+        } else if detail.is_exported && mode == DeadMode::Private {
+            *exclusions.get_mut(&ExclusionBucket::ExportedPublicApi).unwrap() += 1;
+            exclusion_total += 1;
+        } else if code.uses(&detail, visibility) {
+            referenced_count += 1;
+        } else if detail.is_exported || mode != DeadMode::Exported {
+            dead_symbols.push(dead_symbol(detail));
+        }
     }
 
     dead_symbols.sort_by(|a, b| {
@@ -430,11 +466,25 @@ pub fn analyze_dead_code(engine: &QueryEngine, mode: DeadMode) -> DeadCodeReport
     }
 }
 
+fn dead_symbol(detail: NodeDetail) -> DeadSymbol {
+    DeadSymbol {
+        nid: detail.nid,
+        name: detail.name,
+        qualified_name: detail.qualified_name,
+        kind: detail.kind,
+        file_path: detail.file_path,
+        start_line: detail.start_line,
+        end_line: detail.end_line,
+        is_exported: detail.is_exported,
+    }
+}
+
 /// Find standalone unreachable source files (`orphans:`) not reachable from any
 /// entrypoint, route, package root export, contract producer/schema, test, or config manifest.
 #[must_use]
 pub fn find_unreachable_files(engine: &QueryEngine, mode: OrphanMode) -> UnreachableFilesReport {
     let files = engine.all_files();
+    let origins = FileOrigins::of(engine);
     let mut adj: HashMap<FileId, HashSet<FileId>> = HashMap::new();
     let mut roots: HashSet<FileId> = HashSet::new();
 
@@ -444,7 +494,7 @@ pub fn find_unreachable_files(engine: &QueryEngine, mode: OrphanMode) -> Unreach
 
     for fe in &files {
         adj.entry(fe.file_id).or_default();
-        if fe.is_generated {
+        if origins.generated.contains(&fe.file_id) {
             excluded_generated_files += 1;
             continue;
         }
@@ -458,6 +508,7 @@ pub fn find_unreachable_files(engine: &QueryEngine, mode: OrphanMode) -> Unreach
         if file_looks_like_entrypoint(&fe.path)
             || file_is_config_or_build(&fe.path)
             || file_is_migration(&fe.path)
+            || origins.native.contains(&fe.file_id)
         {
             roots.insert(fe.file_id);
         }
@@ -540,7 +591,7 @@ pub fn find_unreachable_files(engine: &QueryEngine, mode: OrphanMode) -> Unreach
 
     let mut orphans = Vec::new();
     for fe in &files {
-        if fe.is_generated {
+        if origins.generated.contains(&fe.file_id) {
             continue;
         }
         if fe.is_test && mode == OrphanMode::Src {
@@ -648,6 +699,837 @@ fn hook_names(hook: &str, path: &str, facts: &RustFileFacts, detail: &NodeDetail
                 || detail.file_path.ends_with(&format!("/{owner}/mod.rs"))
         }
     }
+}
+
+// ============================================================================
+// Generated, vendored and natively compiled files
+// ============================================================================
+
+/// Files that no hand-written source has to refer to.
+struct FileOrigins {
+    /// Written by a tool, or a vendored tree-sitter grammar.
+    generated: HashSet<FileId>,
+    /// C and C++ that a build script compiles, or that defines a function of an `extern` block.
+    native: HashSet<FileId>,
+}
+
+/// Bytes at the start of a file that can hold a "generated" marker.
+const HEADER_BYTES: usize = 2048;
+/// Lines at the start of a file that can hold a "generated" marker.
+const HEADER_LINES: usize = 12;
+
+impl FileOrigins {
+    fn of(engine: &QueryEngine) -> Self {
+        let files = engine.all_files();
+        let root = engine.repo_root();
+        let generated: HashSet<FileId> = files
+            .iter()
+            .filter(|f| {
+                f.is_generated
+                    || path_looks_like_generated(&f.path)
+                    || path_is_generated_or_grammar(&f.path)
+                    || header_says_generated(&root.join(&f.path))
+            })
+            .map(|f| f.file_id)
+            .collect();
+
+        let c_files: Vec<(&str, FileId)> = files
+            .iter()
+            .filter(|f| is_c_family(&f.path) && !generated.contains(&f.file_id))
+            .map(|f| (f.path.as_str(), f.file_id))
+            .collect();
+        let mut native = HashSet::new();
+        if c_files.is_empty() {
+            return Self { generated, native };
+        }
+        for script in files.iter().filter(|f| f.path.rsplit('/').next() == Some("build.rs")) {
+            let Ok(source) = fs::read_to_string(root.join(&script.path)) else {
+                continue;
+            };
+            let sources = compiled_paths(&script.path, &source);
+            native.extend(
+                c_files
+                    .iter()
+                    .filter(|(path, _)| sources.iter().any(|s| names_file_or_dir(s, path)))
+                    .map(|&(_, fid)| fid),
+            );
+        }
+        let code = RustCode::scan(engine, &HashSet::new());
+        for name in code.files.values().flat_map(|f| &f.extern_fns) {
+            native.extend(
+                engine
+                    .lookup_symbol_nodes(name)
+                    .into_iter()
+                    .filter_map(|nid| engine.get_node(nid))
+                    .filter(|n| n.name == *name && c_files.iter().any(|&(_, f)| f == n.file_id))
+                    .map(|n| n.file_id),
+            );
+        }
+        Self { generated, native }
+    }
+}
+
+fn is_c_family(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        matches!(ext, "c" | "cc" | "cpp" | "cxx" | "h" | "hh" | "hpp" | "hxx" | "inc")
+    })
+}
+
+/// Output of a code generator by name, or a vendored tree-sitter grammar.
+fn path_is_generated_or_grammar(path: &str) -> bool {
+    let (dir, base) = path.rsplit_once('/').unwrap_or(("", path));
+    let stem = base.split_once('.').map_or(base, |(stem, _)| stem);
+    if stem.ends_with("_generated") || base.contains(".generated.") {
+        return true;
+    }
+    if base.ends_with(".h") && dir.rsplit('/').next() == Some("tree_sitter") {
+        return true;
+    }
+    matches!(stem, "parser" | "scanner")
+        && is_c_family(base)
+        && dir.split('/').any(|part| part == "grammars" || part.starts_with("tree-sitter-"))
+}
+
+/// A comment at the top of the file says that a tool wrote it.
+fn header_says_generated(path: &Path) -> bool {
+    let mut head = Vec::with_capacity(HEADER_BYTES);
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    if file.take(HEADER_BYTES as u64).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    text_header_says_generated(&String::from_utf8_lossy(&head))
+}
+
+fn text_header_says_generated(text: &str) -> bool {
+    text.lines().take(HEADER_LINES).any(|line| {
+        let line = line.trim_start();
+        ["//", "/*", "*", "#", "--", ";", "<!--", "%"].iter().any(|c| line.starts_with(c))
+            && (line.contains("@generated")
+                || line.contains("DO NOT EDIT")
+                || line.to_ascii_lowercase().contains("generated by tree-sitter"))
+    })
+}
+
+/// Repo paths that the string literals of a `build.rs` with a C compiler name. A `{..}` in a
+/// `format!` literal stays in the path.
+fn compiled_paths(script: &str, source: &str) -> Vec<String> {
+    let toks = lex_rust(source);
+    if !toks.iter().any(|t| t.kind == RKind::Ident && matches!(t.text, "cc" | "cmake" | "bindgen")) {
+        return Vec::new();
+    }
+    let dir = script.rsplit_once('/').map_or("", |(dir, _)| dir);
+    toks.iter()
+        .filter(|t| t.kind == RKind::Str)
+        .filter_map(|t| {
+            let text = t.text.trim_end_matches('/');
+            let text = text.rsplit_once("rerun-if-changed=").map_or(text, |(_, path)| path);
+            if text.is_empty() || text.starts_with('/') || text.contains(char::is_whitespace) {
+                return None;
+            }
+            let mut parts: Vec<&str> = dir.split('/').filter(|p| !p.is_empty()).collect();
+            let depth = parts.len();
+            for part in text.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        parts.pop()?;
+                    }
+                    _ => parts.push(part),
+                }
+            }
+            // The directory of the script itself names no C source.
+            (parts.len() > depth || text.starts_with("..")).then(|| parts.join("/"))
+        })
+        .collect()
+}
+
+/// `named` is `path` or a directory above it. A segment with `{..}` stands for any segment.
+fn names_file_or_dir(named: &str, path: &str) -> bool {
+    let mut have = path.split('/');
+    !named.is_empty()
+        && named
+            .split('/')
+            .all(|want| have.next().is_some_and(|part| part == want || want.contains('{')))
+}
+
+/// `app = FastAPI()` and the like: the server or task runner loads the object by its name, so
+/// no code has to refer to it.
+fn framework_object_bucket(engine: &QueryEngine, detail: &NodeDetail) -> Option<ExclusionBucket> {
+    if !matches!(detail.kind, NodeKind::Variable | NodeKind::Constant) {
+        return None;
+    }
+    let ext = detail.file_path.rsplit_once('.').map_or("", |(_, ext)| ext);
+    let python = matches!(ext, "py" | "pyi");
+    if !python && !matches!(ext, "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts") {
+        return None;
+    }
+    if python && detail.name == "urlpatterns" {
+        return Some(ExclusionBucket::RoutesAndHandlers);
+    }
+    let lines = engine.read_source_lines(&detail.file_path, detail.start_line, detail.start_line)?;
+    let line = &lines.first()?.1;
+    // An indented Python name is a local variable.
+    if python && line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    match assigned_call(line, &detail.name)? {
+        "APIRouter" | "Blueprint" | "Router" => Some(ExclusionBucket::RoutesAndHandlers),
+        "FastAPI" | "Flask" | "Starlette" | "Quart" | "Sanic" | "Litestar" | "Celery" | "Typer"
+        | "get_wsgi_application" | "get_asgi_application" | "express" | "Hono" | "OpenAPIHono"
+        | "Fastify" | "fastify" | "Koa" | "Elysia" => Some(ExclusionBucket::EntrypointsAndMain),
+        _ => None,
+    }
+}
+
+/// The last name of the callee in `name = a.b.Callee(..)`.
+fn assigned_call<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let at = line.find(name)?;
+    let (target, value) = line[at + name.len()..].split_once('=')?;
+    if value.starts_with('=') || !(target.trim().is_empty() || target.trim_start().starts_with(':')) {
+        return None;
+    }
+    let value = value.trim_start();
+    let value = value.strip_prefix("await ").unwrap_or(value);
+    let value = value.strip_prefix("new ").unwrap_or(value).trim_start();
+    let end = value.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.')))?;
+    let rest = &value[end..];
+    // `new Hono<Env>()`
+    (rest.starts_with('(') || rest.starts_with('<')).then(|| {
+        let callee = &value[..end];
+        callee.rsplit('.').next().unwrap_or(callee)
+    })
+}
+
+// ============================================================================
+// Names in Rust sources
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RKind {
+    Ident,
+    /// A string literal; the text is its content.
+    Str,
+    /// Punctuation, with `::`, `..` and `=>` as one token.
+    Punct,
+    /// Numbers, characters, byte strings and lifetimes.
+    Other,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RTok<'a> {
+    kind: RKind,
+    text: &'a str,
+    line: u32,
+}
+
+/// Split Rust source into tokens, without comments.
+fn lex_rust(src: &str) -> Vec<RTok<'_>> {
+    let b = src.as_bytes();
+    let at = |i: usize| b.get(i).copied().unwrap_or(0);
+    let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
+    let mut out = Vec::with_capacity(b.len() / 5);
+    let mut line = 1u32;
+    let mut i = 0usize;
+    while i < b.len() {
+        let start = i;
+        let start_line = line;
+        let c = b[i];
+        let kind;
+        let mut text = (0, 0);
+        if c.is_ascii_whitespace() {
+            line += u32::from(c == b'\n');
+            i += 1;
+            continue;
+        } else if c == b'/' && at(i + 1) == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        } else if c == b'/' && at(i + 1) == b'*' {
+            let mut depth = 0usize;
+            while i < b.len() {
+                match (b[i], at(i + 1)) {
+                    (b'/', b'*') => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    (b'*', b'/') => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    (b'\n', _) => line += 1,
+                    _ => {}
+                }
+                i += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            continue;
+        } else if c == b'"' {
+            i = quoted_end(b, i + 1);
+            kind = RKind::Str;
+            text = (start + 1, i.saturating_sub(1).max(start + 1));
+        } else if c == b'\'' {
+            let after = src[i + 1..].chars().next().map_or(0, char::len_utf8);
+            kind = RKind::Other;
+            if at(i + 1) == b'\\' {
+                i += 3;
+                while i < b.len() && b[i] != b'\'' && b[i] != b'\n' {
+                    i += 1;
+                }
+                i += 1;
+            } else if at(i + 1 + after) == b'\'' {
+                i += after + 2;
+            } else {
+                i += 1;
+                while is_ident(at(i)) {
+                    i += 1;
+                }
+            }
+        } else if c.is_ascii_digit() {
+            while is_ident(at(i)) || (at(i) == b'.' && at(i + 1).is_ascii_digit()) {
+                i += 1;
+            }
+            kind = RKind::Other;
+        } else if is_ident(c) {
+            while is_ident(at(i)) {
+                i += 1;
+            }
+            let prefix = &src[start..i];
+            let hashes = b[i..].iter().take_while(|&&h| h == b'#').count();
+            if matches!(prefix, "r" | "br" | "cr") && at(i + hashes) == b'"' {
+                let open = i + hashes + 1;
+                let close = format!("\"{}", "#".repeat(hashes));
+                let end = src[open..].find(&close).map_or(b.len(), |n| open + n);
+                i = (end + close.len()).min(b.len());
+                kind = if prefix == "r" { RKind::Str } else { RKind::Other };
+                text = (open, end);
+            } else if matches!(prefix, "b" | "c") && at(i) == b'"' {
+                i = quoted_end(b, i + 1);
+                kind = RKind::Other;
+            } else if prefix == "b" && at(i) == b'\'' {
+                i += if at(i + 1) == b'\\' { 3 } else { 2 };
+                while i < b.len() && b[i] != b'\'' && b[i] != b'\n' {
+                    i += 1;
+                }
+                i += 1;
+                kind = RKind::Other;
+            } else if prefix == "r" && hashes == 1 && is_ident(at(i + 1)) {
+                i += 1;
+                text.0 = i;
+                while is_ident(at(i)) {
+                    i += 1;
+                }
+                text.1 = i;
+                kind = RKind::Ident;
+            } else {
+                kind = RKind::Ident;
+            }
+        } else {
+            i += match (c, at(i + 1)) {
+                (b':', b':') | (b'.', b'.') | (b'=', b'>') => 2,
+                _ => 1,
+            };
+            kind = RKind::Punct;
+        }
+        i = i.min(b.len());
+        while !src.is_char_boundary(i) {
+            i += 1;
+        }
+        line += b[start..i].iter().filter(|&&n| n == b'\n').count() as u32;
+        let (from, to) = if text == (0, 0) { (start, i) } else { text };
+        out.push(RTok { kind, text: src.get(from..to).unwrap_or(""), line: start_line });
+    }
+    out
+}
+
+/// Offset after the closing quote of a string whose content starts at `i`.
+fn quoted_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    b.len()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Visibility {
+    /// `pub`
+    Public,
+    /// `pub(crate)`, `pub(super)`, `pub(in ..)`
+    Crate,
+    Private,
+}
+
+/// How a name stands in the code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    /// `name(..)`
+    Call,
+    /// `name` as a value, also in a format string. The number is the function around it.
+    Value(usize),
+    /// `owner::name`, also in a `use`. No owner for `Type::<T>::name`.
+    Path(Option<String>),
+    /// `x.name(..)` where `x` is not `self`
+    Method,
+}
+
+#[derive(Debug, Default)]
+struct RustFileCode {
+    uses: HashMap<String, Vec<(u32, Place)>>,
+    /// Line, visibility and "inside a function body" of each definition.
+    defs: HashMap<String, Vec<(u32, Visibility, bool)>>,
+    /// Local variables, with the function around them.
+    locals: HashSet<(String, usize)>,
+    /// First and last module name of each `use path::*`.
+    globs: Vec<(String, String)>,
+    /// Names from `use path as name`.
+    aliases: HashSet<String>,
+    /// Functions declared in `extern` blocks.
+    extern_fns: BTreeSet<String>,
+    pkg: Option<PackageId>,
+}
+
+/// Every place where Rust code names one of the wanted symbols.
+struct RustCode {
+    files: BTreeMap<String, RustFileCode>,
+}
+
+impl RustCode {
+    fn scan(engine: &QueryEngine, wanted: &HashSet<&str>) -> Self {
+        let mut files = BTreeMap::new();
+        for entry in engine.all_files().into_iter().filter(|f| f.path.ends_with(".rs")) {
+            if let Ok(source) = fs::read_to_string(engine.repo_root().join(&entry.path)) {
+                // Without a name to look for, only `extern` blocks matter.
+                if wanted.is_empty() && !source.contains("extern") {
+                    continue;
+                }
+                let mut code = scan_rust_code(&source, wanted);
+                code.pkg = Some(entry.pkg_id);
+                files.insert(entry.path.clone(), code);
+            }
+        }
+        Self { files }
+    }
+
+    fn definition(&self, detail: &NodeDetail) -> Option<(Visibility, bool)> {
+        self.files
+            .get(&detail.file_path)?
+            .defs
+            .get(&detail.name)?
+            .iter()
+            .find(|(line, ..)| (detail.start_line..=detail.end_line).contains(line))
+            .map(|&(_, visibility, nested)| (visibility, nested))
+    }
+
+    /// `detail` only declares a function that native code defines.
+    fn declares_extern_fn(&self, detail: &NodeDetail) -> bool {
+        self.files.get(&detail.file_path).is_some_and(|f| f.extern_fns.contains(&detail.name))
+    }
+
+    fn visibility(&self, detail: &NodeDetail) -> Visibility {
+        self.definition(detail).map_or(
+            if detail.is_exported { Visibility::Public } else { Visibility::Private },
+            |(visibility, _)| visibility,
+        )
+    }
+
+    /// `true` when code outside `detail` names it, in a file that can see it.
+    fn uses(&self, detail: &NodeDetail, visibility: Visibility) -> bool {
+        let home = self.files.get(&detail.file_path);
+        let nested = self.definition(detail).is_some_and(|(_, nested)| nested);
+        self.files.iter().any(|(path, code)| {
+            let is_home = *path == detail.file_path;
+            let visible = is_home
+                || match visibility {
+                    Visibility::Public => true,
+                    Visibility::Crate => home.is_some_and(|h| h.pkg == code.pkg),
+                    Visibility::Private => is_in_module_of(path, &detail.file_path),
+                };
+            visible
+                && code.uses.get(&detail.name).is_some_and(|uses| {
+                    uses.iter().any(|(line, place)| {
+                        !(is_home && (detail.start_line..=detail.end_line).contains(line))
+                            && code.can_mean(place, path, detail, visibility, nested)
+                    })
+                })
+        })
+    }
+}
+
+impl RustFileCode {
+    /// `true` when `place` in this file (at `path`) can mean `detail`.
+    fn can_mean(
+        &self,
+        place: &Place,
+        path: &str,
+        detail: &NodeDetail,
+        visibility: Visibility,
+        nested: bool,
+    ) -> bool {
+        let is_home = path == detail.file_path;
+        // The index calls a function inside a method a method too; its calls have no receiver.
+        let method = detail.kind == NodeKind::Method && !nested;
+        match place {
+            Place::Method => method,
+            Place::Path(owner) => {
+                !nested && owner.as_deref().is_none_or(|o| self.owner_fits(o, path, detail, method))
+            }
+            Place::Call | Place::Value(_) if method => false,
+            Place::Value(scope)
+                if detail.kind != NodeKind::Variable
+                    && self.locals.contains(&(detail.name.clone(), *scope)) =>
+            {
+                false
+            }
+            Place::Call | Place::Value(_) => {
+                is_home
+                    || (!nested
+                        && !self.defs.contains_key(&detail.name)
+                        && self.globs.iter().any(|(root, last)| {
+                            visibility == Visibility::Public
+                                || matches!(root.as_str(), "crate" | "super" | "self")
+                                || self.owner_fits(last, path, detail, false)
+                        }))
+            }
+        }
+    }
+
+    /// `true` when `owner::name` in the file `path` can mean `detail`.
+    fn owner_fits(&self, owner: &str, path: &str, detail: &NodeDetail, method: bool) -> bool {
+        let home = detail.file_path.as_str();
+        if self.aliases.contains(owner) || detail.qualified_name.rsplit("::").nth(1) == Some(owner) {
+            return true;
+        }
+        if method {
+            return false;
+        }
+        let (dir, base) = home.rsplit_once('/').unwrap_or(("", home));
+        match owner {
+            "self" | "Self" => path == home,
+            "super" => is_in_module_of(path, home),
+            "crate" => path == home || matches!(base, "lib.rs" | "main.rs"),
+            _ => {
+                base.strip_suffix(".rs") == Some(owner)
+                    || (base == "mod.rs" && dir.rsplit('/').next() == Some(owner))
+                    // `some_crate::name`: the crate is named after its directory.
+                    || (base == "lib.rs"
+                        && dir
+                            .strip_suffix("/src")
+                            .and_then(|d| d.rsplit('/').next())
+                            .is_some_and(|d| d.replace('-', "_") == owner))
+            }
+        }
+    }
+}
+
+/// What a `{` opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Fn,
+    Item,
+    Extern,
+    Other,
+}
+
+struct Frame {
+    block: Block,
+    /// Arguments of a macro.
+    in_macro: bool,
+    /// In an attribute: `Some(true)` where an expression can stand.
+    attribute: Option<bool>,
+    /// The bracket starts with a string: `error("{}", f(x))`.
+    after_literal: bool,
+}
+
+fn scan_rust_code(source: &str, wanted: &HashSet<&str>) -> RustFileCode {
+    let toks = lex_rust(source);
+    let punct = |i: usize, text: &str| {
+        toks.get(i).is_some_and(|t| t.kind == RKind::Punct && t.text == text)
+    };
+    let ident = |i: usize| toks.get(i).filter(|t| t.kind == RKind::Ident).map(|t| t.text);
+    let before = |i: usize, n: usize| i.checked_sub(n);
+    let mut out = RustFileCode::default();
+    let mut stack: Vec<Frame> = Vec::new();
+    // The block that the next `{` opens.
+    let mut pending: Option<Block> = None;
+    // Token of the outermost function that the scan is in, or last left.
+    let mut scope = 0usize;
+    let mut i = 0usize;
+    while i < toks.len() {
+        let tok = toks[i];
+        match (tok.kind, tok.text) {
+            (RKind::Punct, open @ ("(" | "[" | "{")) => {
+                let block = if open == "{" { pending.take().unwrap_or(Block::Other) } else { Block::Other };
+                let bang = before(i, 1).is_some_and(|p| {
+                    punct(p, "!") || (ident(p).is_some() && before(p, 1).is_some_and(|q| punct(q, "!")))
+                });
+                let starts_attribute = open == "["
+                    && before(i, 1).is_some_and(|p| {
+                        punct(p, "#")
+                            || (punct(p, "!") && before(p, 1).is_some_and(|q| punct(q, "#")))
+                    });
+                let attribute = if starts_attribute {
+                    Some(false)
+                } else {
+                    stack.last().and_then(|f| f.attribute)
+                };
+                stack.push(Frame {
+                    block,
+                    in_macro: bang && !starts_attribute,
+                    attribute,
+                    after_literal: false,
+                });
+            }
+            (RKind::Punct, ")" | "]" | "}") => {
+                stack.pop();
+            }
+            (RKind::Punct, ";") => pending = None,
+            (RKind::Punct, "=") => {
+                if let Some(Frame { attribute: Some(value), .. }) = stack.last_mut() {
+                    *value = true;
+                }
+            }
+            (RKind::Punct, ",") => {
+                if let Some(Frame { attribute: Some(value), after_literal, .. }) = stack.last_mut() {
+                    *value = *after_literal;
+                }
+            }
+            (RKind::Str, text) => {
+                let opens = before(i, 1).is_some_and(|p| punct(p, "("));
+                if let Some(frame) = stack.last_mut() {
+                    frame.after_literal |= opens;
+                    if frame.in_macro || frame.attribute.is_some() {
+                        for name in format_captures(text).filter(|n| wanted.contains(n)) {
+                            out.uses
+                                .entry(name.to_owned())
+                                .or_default()
+                                .push((tok.line, Place::Value(scope)));
+                        }
+                    }
+                }
+            }
+            (RKind::Ident, "use")
+                if before(i, 1).is_none_or(|p| {
+                    ident(p) == Some("pub") || matches!(toks[p].text, ";" | "{" | "}" | "]" | ")")
+                }) =>
+            {
+                i = use_tree(&toks, i + 1, None, None, wanted, &mut out);
+                continue;
+            }
+            (RKind::Ident, "impl" | "trait" | "mod") if pending.is_none() => {
+                pending = Some(Block::Item);
+            }
+            (RKind::Ident, "extern") => {
+                let body = i + 1 + usize::from(toks.get(i + 1).is_some_and(|t| t.kind == RKind::Str));
+                if punct(body, "{") {
+                    pending = Some(Block::Extern);
+                }
+            }
+            (RKind::Ident, "fn") if ident(i + 1).is_some() => {
+                pending = Some(Block::Fn);
+                if !stack.iter().any(|f| f.block == Block::Fn) {
+                    scope = i;
+                }
+                if stack.last().is_some_and(|f| f.block == Block::Extern) {
+                    out.extern_fns.extend(ident(i + 1).map(str::to_owned));
+                }
+            }
+            (RKind::Ident, name) if wanted.contains(name) => {
+                let prev = before(i, 1);
+                let turbofish = punct(i + 1, "::") && punct(i + 2, "<");
+                let called = punct(i + 1, "(") || turbofish;
+                let defines = prev.and_then(ident).is_some_and(|p| {
+                    matches!(p, "fn" | "const" | "static" | "struct" | "enum" | "mod" | "type" | "trait" | "union")
+                        || (p == "mut"
+                            && before(i, 2).and_then(ident) == Some("static"))
+                }) && !(prev.and_then(ident) == Some("const")
+                    && before(i, 2).is_some_and(|p| punct(p, "*")));
+                let place = if defines {
+                    let nested = stack
+                        .iter()
+                        .rev()
+                        .find(|f| f.block != Block::Other)
+                        .is_some_and(|f| f.block == Block::Fn);
+                    let visibility = visibility_before(&toks, i);
+                    out.defs.entry(name.to_owned()).or_default().push((tok.line, visibility, nested));
+                    None
+                } else if prev.is_some_and(|p| punct(p, "::")) {
+                    // `owner::name::more` names a module or a type.
+                    (turbofish || !punct(i + 1, "::"))
+                        .then(|| Place::Path(before(i, 2).and_then(ident).map(str::to_owned)))
+                } else if prev.is_some_and(|p| punct(p, ".")) {
+                    let on_self = before(i, 2).and_then(ident) == Some("self")
+                        && !before(i, 3).is_some_and(|p| punct(p, "."));
+                    (called && !on_self).then_some(Place::Method)
+                } else if (punct(i + 1, "::") && !turbofish)
+                    || (punct(i + 1, "!") && !punct(i + 2, "="))
+                    || stack.last().is_some_and(|f| f.attribute == Some(false))
+                {
+                    // A module, a macro, or the key of an attribute.
+                    None
+                } else if called {
+                    Some(Place::Call)
+                } else {
+                    // A constant in a pattern is compared, so that is a use as well.
+                    if punct(i + 1, ":") || is_pattern_name(&toks, i) {
+                        out.locals.insert((name.to_owned(), scope));
+                    }
+                    Some(Place::Value(scope))
+                };
+                if let Some(place) = place {
+                    out.uses.entry(name.to_owned()).or_default().push((tok.line, place));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Read one tree of a `use` from token `i` and return the token after it.
+fn use_tree(
+    toks: &[RTok<'_>],
+    mut i: usize,
+    root: Option<&str>,
+    mut owner: Option<String>,
+    wanted: &HashSet<&str>,
+    out: &mut RustFileCode,
+) -> usize {
+    let mut root = root.map(str::to_owned);
+    while let Some(tok) = toks.get(i) {
+        match (tok.kind, tok.text) {
+            (RKind::Punct, "::") => i += 1,
+            (RKind::Punct, "*") => {
+                if let (Some(root), Some(owner)) = (root, owner) {
+                    out.globs.push((root, owner));
+                }
+                return i + 1;
+            }
+            (RKind::Punct, "{") => {
+                i += 1;
+                while toks.get(i).is_some_and(|t| !matches!(t.text, "}" | ";")) {
+                    let next = use_tree(toks, i, root.as_deref(), owner.clone(), wanted, out);
+                    // Step over the `,` and over anything that is not a `use` tree.
+                    i = if toks.get(next).is_some_and(|t| t.text == ",") { next + 1 } else { next.max(i + 1) };
+                }
+                return if toks.get(i).is_some_and(|t| t.text == "}") { i + 1 } else { i };
+            }
+            (RKind::Ident, name) if toks.get(i + 1).is_some_and(|t| t.text == "::") => {
+                root.get_or_insert_with(|| name.to_owned());
+                owner = Some(name.to_owned());
+                i += 2;
+            }
+            (RKind::Ident, name) => {
+                if wanted.contains(name) {
+                    out.uses.entry(name.to_owned()).or_default().push((tok.line, Place::Path(owner)));
+                }
+                if toks.get(i + 1).is_some_and(|t| t.text == "as") {
+                    out.aliases.extend(toks.get(i + 2).map(|t| t.text.to_owned()));
+                    return i + 3;
+                }
+                return i + 1;
+            }
+            _ => return i,
+        }
+    }
+    i
+}
+
+/// Visibility in front of the definition whose name is token `name`.
+fn visibility_before(toks: &[RTok<'_>], name: usize) -> Visibility {
+    let mut i = name;
+    while let Some(p) = i.checked_sub(1) {
+        match (toks[p].kind, toks[p].text) {
+            (RKind::Ident, "pub") => return Visibility::Public,
+            (RKind::Ident, "fn" | "const" | "static" | "mut" | "async" | "unsafe" | "extern" | "default" | "safe")
+            | (RKind::Str, _) => i = p,
+            (RKind::Punct, ")") => {
+                // `pub(crate)` and `pub(in a::b)`
+                let open = (0..p).rev().take(24).find(|&k| toks[k].text == "(" && toks[k].kind == RKind::Punct);
+                let restricted = open
+                    .and_then(|o| o.checked_sub(1))
+                    .is_some_and(|k| toks[k].kind == RKind::Ident && toks[k].text == "pub");
+                return if restricted { Visibility::Crate } else { Visibility::Private };
+            }
+            _ => return Visibility::Private,
+        }
+    }
+    Visibility::Private
+}
+
+/// `true` when the name at token `at` stands in a pattern: after `let` or `for`, between the
+/// bars of a closure, or in front of `=>`.
+fn is_pattern_name(toks: &[RTok<'_>], at: usize) -> bool {
+    const REACH: usize = 48;
+    for t in toks[..at].iter().rev().take(REACH) {
+        match (t.kind, t.text) {
+            (RKind::Ident, "let" | "for") | (RKind::Punct, "|") => return true,
+            (RKind::Ident, "mut" | "ref") => {}
+            (RKind::Ident, word) if is_rust_keyword(word) => break,
+            (RKind::Ident, _) | (RKind::Punct, "," | "(" | ")" | "[" | "]" | "&" | "::" | "..") => {}
+            (RKind::Punct, "{") => {}
+            _ => break,
+        }
+    }
+    let ahead = &toks[at + 1..];
+    for (k, t) in ahead.iter().enumerate().take(REACH) {
+        match (t.kind, t.text) {
+            (RKind::Punct, "=>") => return true,
+            (RKind::Ident, "mut" | "ref") => {}
+            (RKind::Ident, word) if is_rust_keyword(word) => return false,
+            (RKind::Punct, "}") => {
+                // A pattern goes on after its brace; a block is followed by the next arm.
+                if !ahead.get(k + 1).is_some_and(|n| matches!(n.text, "=>" | ")" | "," | "|")) {
+                    return false;
+                }
+            }
+            (RKind::Ident, _) | (RKind::Punct, "," | "(" | ")" | "[" | "]" | "&" | "::" | ".." | "|" | "@") => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn is_rust_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async" | "await" | "break" | "const" | "continue" | "else" | "enum" | "extern" | "fn"
+            | "if" | "impl" | "in" | "loop" | "match" | "mod" | "move" | "pub" | "return" | "static"
+            | "struct" | "trait" | "type" | "unsafe" | "use" | "where" | "while"
+    )
+}
+
+/// Names that a format string takes from the code around it: `{name}`, `{name:?}`, `{:>name$}`.
+fn format_captures(text: &str) -> impl Iterator<Item = &str> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        rest = &rest[open + 1..];
+        if let Some(escaped) = rest.strip_prefix('{') {
+            rest = escaped;
+            continue;
+        }
+        let Some(close) = rest.find('}') else { break };
+        let (name, spec) = rest[..close].split_once(':').unwrap_or((&rest[..close], ""));
+        names.push(name.split('.').next().unwrap_or(name).trim());
+        for (at, _) in spec.match_indices('$') {
+            let head = &spec[..at];
+            let from = head
+                .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .map_or(0, |p| p + head[p..].chars().next().map_or(1, char::len_utf8));
+            names.push(&head[from..]);
+        }
+        rest = &rest[close + 1..];
+    }
+    names.into_iter().filter(|n| !n.is_empty())
 }
 
 fn name_looks_like_test_symbol(name: &str, decorators: Option<&str>) -> bool {
@@ -848,9 +1730,6 @@ fn is_standard_trait_or_protocol_method(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-    use std::fs;
-
     use pano_core::{CliOverrides, EffectiveConfig, EnvOverrides, UserConfig};
     use pano_resolve::{IndexOptions, index_project};
     use tempfile::TempDir;
@@ -1023,5 +1902,202 @@ fn default_true() -> bool { false }
             ("src/nix.rs", "fn f() {}\n"),
         ]);
         assert_eq!(orphans(&e), ["src/gone.rs", "src/gone/child.rs", "src/nix.rs"]);
+    }
+
+    fn dead_at(engine: &QueryEngine) -> Vec<String> {
+        analyze_dead_code(engine, DeadMode::Private)
+            .dead_symbols
+            .into_iter()
+            .map(|s| format!("{} {}", s.file_path, s.qualified_name))
+            .collect()
+    }
+
+    /// Each `{}` in `body` stands for the name under test. The names are short, because the
+    /// resolver drops references to those.
+    #[test]
+    fn every_way_to_name_a_rust_symbol_keeps_it_alive() {
+        let constants = [
+            "pub fn go() -> String { format!(\"<b>{{}}</b>\") }",
+            "pub fn go() { outln!(\"{{}:>4}\"); }",
+            "pub fn go(n: u8) { println!(\"{n:>{}$}\"); }",
+            "pub fn go() { anyhow::bail!(r#\"a \"{{}:?}\"\"#); }",
+            "#[command(after_help = {})]\npub struct Go;",
+            "#[error(\"{}\", show({}))]\npub struct Go;",
+            "pub fn go(c: u8) -> bool { matches!(c, {} | 2) }",
+            "pub fn go(c: u8) -> u8 { match c { {} => 1, _ => 2 } }",
+            "pub fn go(c: &[u8]) -> &[u8] { &c[..{}] }",
+        ];
+        for body in constants {
+            let src = format!("const LF: u8 = 1;\n{}\n", body.replace("{}", "LF"));
+            let (_dir, e) = engine(&[CARGO, ("src/lib.rs", &src)]);
+            assert!(dead(&e).is_empty(), "{src}");
+        }
+        let functions = [
+            "pub fn go() { {}(1); }",
+            "pub async fn go() { {}(1).await; }",
+            "pub async fn go() { tokio::select! { x = rx.recv() => { {}(x).await; } } }",
+            "pub fn go(v: &[u8]) { v.iter().for_each({}); }",
+            "#[arg(value_parser = {})]\npub struct Go;",
+            "pub mod tests2 { pub fn go() { super::{}(1); } }",
+        ];
+        for body in functions {
+            let src = format!("fn of(n: u8) {{}}\n{}\n", body.replace("{}", "of"));
+            let (_dir, e) = engine(&[CARGO, ("src/lib.rs", &src)]);
+            assert!(dead(&e).is_empty(), "{src}");
+        }
+        for body in ["Kw::{}(1)", "k.{}(1)", "self.k.{}(1)", "v.iter().map(Kw::{})"] {
+            let src = format!(
+                "pub struct Kw;\nimpl Kw {{ fn is(&self, n: u8) {{}} }}\npub struct Go {{ k: Kw }}\nimpl Go {{ pub fn go(&self) {{ {}; }} }}\n",
+                body.replace("{}", "is")
+            );
+            let (_dir, e) = engine(&[CARGO, ("src/lib.rs", &src)]);
+            assert!(dead(&e).is_empty(), "{src}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_means_something_else_does_not_keep_rust_code_alive() {
+        let (_dir, e) = engine(&[
+            CARGO,
+            (
+                "src/lib.rs",
+                "mod a;
+mod b;
+// LF at(1) Kw::is
+const LF: &str = \"LF {CR}\";
+const CR: u8 = 1;
+const _: () = assert!(true);
+fn at(n: u8) { at(n - 1) }
+fn of() {}
+#[arg(of, of = 1)]
+pub struct Kw { of: u8 }
+impl Kw { fn is(&self) { self.is() } }
+pub fn go(k: &Kw) -> u8 { let s = \"at(1)\"; let c = '\"'; k.of }
+pub fn local(of: u8) -> u8 { show(of) }
+",
+            ),
+            ("src/a.rs", "fn units() {}\npub(crate) fn used() {}\npub(crate) fn unused() {}\n"),
+            ("src/b.rs", "fn units() {}\npub fn go() { units(); crate::a::used(); }\n"),
+        ]);
+        assert_eq!(
+            dead_at(&e),
+            [
+                "src/a.rs units",
+                "src/a.rs unused",
+                "src/lib.rs LF",
+                "src/lib.rs CR",
+                "src/lib.rs at",
+                "src/lib.rs of",
+                "src/lib.rs Kw::is",
+            ]
+        );
+    }
+
+    #[test]
+    fn imports_and_globs_reach_other_files_of_the_crate() {
+        let (_dir, e) = engine(&[
+            CARGO,
+            ("src/lib.rs", "mod low;\nmod up;\nmod out;\n"),
+            (
+                "src/low.rs",
+                "pub(crate) const A1: u8 = 1;\npub(crate) const B1: u8 = 1;\npub(crate) const C1: u8 = 1;\npub(crate) const D1: u8 = 1;\n",
+            ),
+            ("src/up.rs", "use crate::low::{self as l, A1};\npub fn go() -> u8 { l::B1 }\n"),
+            ("src/out.rs", "use super::low::*;\npub fn go() -> u8 { C1 }\n"),
+        ]);
+        assert_eq!(dead_at(&e), ["src/low.rs D1"]);
+    }
+
+    #[test]
+    fn generated_and_vendored_files_are_neither_dead_nor_orphans() {
+        let c = "static int helper(void) { return 1; }\n";
+        let marked = format!("/* Automatically @generated by tree-sitter */\n{c}");
+        let (_dir, e) = engine(&[
+            CARGO,
+            ("src/lib.rs", "unsafe extern \"C\" { fn native_sum() -> i32; }\n"),
+            (
+                "build.rs",
+                "fn main() {
+    for lang in [\"x\"] { cc::Build::new().file(format!(\"native/{lang}/one.c\")).compile(\"n\"); }
+    println!(\"cargo:rerun-if-changed=glue\");
+}
+",
+            ),
+            ("grammars/lua/parser.c", c),
+            ("grammars/lua/src/scanner.cc", c),
+            ("grammars/lua/tree_sitter/alloc.h", c),
+            ("lib/odd.c", &marked),
+            ("lib/api_generated.go", "package lib\nfunc helper() {}\n"),
+            ("native/x/one.c", c),
+            ("glue/two.c", c),
+            ("ffi/sum.c", "int native_sum(void) { return 1; }\nstatic int inner(void) { return 1; }\n"),
+            ("loose/three.c", "// See the docs. Do not edit by hand.\nstatic int lonely(void) { return 1; }\n"),
+        ]);
+        assert_eq!(orphans(&e), ["loose/three.c"]);
+        assert_eq!(dead_at(&e), ["loose/three.c lonely"]);
+        let report = analyze_dead_code(&e, DeadMode::Private);
+        assert!(report.exclusions[&ExclusionBucket::GeneratedAndVendored] >= 5);
+        assert!(report.exclusions[&ExclusionBucket::FfiAndExternBindings] >= 4);
+    }
+
+    #[test]
+    fn server_objects_are_entrypoints_but_other_variables_are_not() {
+        let (_dir, e) = engine(&[
+            ("pyproject.toml", "[project]\nname = \"fx\"\n"),
+            (
+                "svc/api.py",
+                "from fastapi import FastAPI, APIRouter
+app: FastAPI = FastAPI(
+    title=\"x\",
+)
+v1 = APIRouter()
+unused_table = dict()
+
+
+def _never_called():
+    return 1
+",
+            ),
+            ("svc/worker.py", "import celery\ncelery_app = celery.Celery('x')\n"),
+        ]);
+        let dead = dead_at(&e);
+        assert!(dead.iter().any(|d| d.ends_with("_never_called")), "{dead:?}");
+        for live in ["app", "v1", "celery_app"] {
+            assert!(!dead.iter().any(|d| d.ends_with(&format!(" {live}"))), "{live}: {dead:?}");
+        }
+        assert_eq!(assigned_call("app = FastAPI()", "app"), Some("FastAPI"));
+        assert_eq!(assigned_call("export const app = new Hono<Env>()", "app"), Some("Hono"));
+        assert_eq!(assigned_call("if app == FastAPI():", "app"), None);
+        assert_eq!(assigned_call("app = 1", "app"), None);
+    }
+
+    /// Broken source must not stop the check: any mix of tokens scans without a panic, and the
+    /// lines of the tokens never go back.
+    #[test]
+    fn any_token_soup_scans() {
+        const PARTS: [&str; 34] = [
+            "fn", "use", "zz", "::", "{", "}", "(", ")", "[", "]", "#", "!", "\"", "'", "r#\"", "\"#",
+            "//", "/*", "*/", "\n", "é", "\\", "=>", "=", ",", ".", "..", "as", "*", "{zz}", "let",
+            "extern", "1.0", "|",
+        ];
+        let wanted = HashSet::from(["zz"]);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..4000 {
+            let mut src = String::new();
+            for _ in 0..24 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                src.push_str(PARTS[(seed % 34) as usize]);
+                if seed & 0x100_0000 != 0 {
+                    src.push(' ');
+                }
+            }
+            let _ = scan_rust_code(&src, &wanted);
+            let _ = compiled_paths("a/build.rs", &src);
+            let last = src.matches('\n').count() as u32 + 1;
+            let lines: Vec<u32> = lex_rust(&src).iter().map(|t| t.line).collect();
+            assert!(lines.is_sorted() && lines.iter().all(|&l| l <= last), "{src:?}");
+        }
     }
 }
