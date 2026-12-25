@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{
     ContractEndpoint, ContractGroup, ContractQuery, ImpactedSymbol, NodeDetail, QueryEngine,
-    estimate_arity_from_signature, is_method_drift, normalize_table_name, route_matches,
+    estimate_arity_from_signature, is_method_drift, normalize_contract_key, normalize_table_name,
+    route_matches,
     same_table, split_http_method_and_path,
 };
 use crate::observed::{AffectedTest, tia_for_symbols};
@@ -210,6 +211,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 &seed_set,
                 &format!("symbol `{symbol}` renamed to `{new_name}`"),
                 BreakSeverity::Warning,
+                |_| true,
                 &mut drifted_contracts,
             )?;
         }
@@ -226,7 +228,10 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             let seed_set: HashSet<NodeId> = seed_nids.iter().copied().collect();
 
             let report = engine.contracts(&ContractQuery::default())?;
-            let dynamic = dynamic_method_callers(&report.groups, &seed_set);
+            let served = served_paths(&report.groups, |_, p| {
+                p.nid.is_some_and(|n| seed_set.contains(&n))
+            });
+            let dynamic = dynamic_method_callers(&report.groups, &seed_set, &served);
             for &tid in &seed_nids {
                 for edge in engine.reverse_neighbors(tid) {
                     if edge.kind == EdgeKind::Contains || seed_set.contains(&edge.peer) {
@@ -267,6 +272,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 &seed_set,
                 &format!("producer symbol `{symbol}` removed"),
                 BreakSeverity::Breaking,
+                |group| is_served(group, &served),
                 &mut drifted_contracts,
             )?;
         }
@@ -342,6 +348,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 &seed_set,
                 &format!("signature of `{symbol}` changed to `{new_sig}`"),
                 BreakSeverity::Warning,
+                |_| true,
                 &mut drifted_contracts,
             )?;
         }
@@ -378,16 +385,27 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 Err(reason) => return Ok(SimulationReport::unresolved(edit, reason, start)),
             };
 
+            let moved: HashSet<&str> = groups
+                .iter()
+                .filter(|g| !route_matches(g, new_route))
+                .map(|g| g.key.as_str())
+                .collect();
+            let mut served = served_paths(&report.groups, |g, _| moved.contains(g.key.as_str()));
+            // `GET /a` -> `POST /a` changes the method only, so the path keeps its handler.
+            let new_key = normalize_contract_key(ContractKind::Http, new_route);
+            served.extend(split_http_method_and_path(&new_key).map(|(_, path)| path));
+
             let mut touched_nids = BTreeSet::new();
             for group in groups {
                 touched_nids.extend(group.producers.iter().filter_map(|prod| prod.nid));
-                if route_matches(group, new_route) {
+                if !moved.contains(group.key.as_str()) {
                     continue;
                 }
                 let old_label = route_label(group);
+                let served = is_served(group, &served);
                 for cons in &group.consumers {
                     let (severity, note) =
-                        consumer_severity(cons.any_method, BreakSeverity::Breaking);
+                        consumer_severity(cons.any_method && served, BreakSeverity::Breaking);
                     drifted_contracts.push(DriftedContract {
                         contract_type: group.contract_type,
                         key: group.key.clone(),
@@ -481,8 +499,28 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     })
 }
 
+/// HTTP paths that keep a handler after an edit. `gone` marks the producers that the edit takes
+/// away from their path.
+fn served_paths(
+    groups: &[ContractGroup],
+    gone: impl Fn(&ContractGroup, &ContractEndpoint) -> bool,
+) -> HashSet<String> {
+    groups
+        .iter()
+        .filter(|g| !is_method_drift(g) && g.producers.iter().any(|p| !gone(g, p)))
+        .filter_map(|g| split_http_method_and_path(&g.key))
+        .map(|(_, path)| path)
+        .collect()
+}
+
+fn is_served(group: &ContractGroup, served: &HashSet<String>) -> bool {
+    split_http_method_and_path(&group.key).is_some_and(|(_, path)| served.contains(&path))
+}
+
 /// Severity of a break at a consumer, with a note for its reason. The code of a `dynamic` consumer
-/// does not say which HTTP method it uses, so it breaks only if it uses the edited one.
+/// does not say which HTTP method it uses. While its path keeps another handler, it breaks only if
+/// it uses the edited method. Without any handler on the path it always breaks, so the caller then
+/// passes `false`.
 const fn consumer_severity(dynamic: bool, severity: BreakSeverity) -> (BreakSeverity, &'static str) {
     if dynamic {
         (BreakSeverity::Warning, "[Dynamic method] ")
@@ -491,13 +529,19 @@ const fn consumer_severity(dynamic: bool, severity: BreakSeverity) -> (BreakSeve
     }
 }
 
-/// Symbols that consume a contract of `seeds` **only** through calls with an unknown HTTP method.
-fn dynamic_method_callers(groups: &[ContractGroup], seeds: &HashSet<NodeId>) -> HashSet<NodeId> {
+/// Symbols that consume a contract of `seeds` **only** through calls with an unknown HTTP method,
+/// on paths that are still `served`.
+fn dynamic_method_callers(
+    groups: &[ContractGroup],
+    seeds: &HashSet<NodeId>,
+    served: &HashSet<String>,
+) -> HashSet<NodeId> {
     let bound = groups.iter().filter(|g| defines_contract(g, seeds));
-    let (dynamic, known): (Vec<_>, Vec<_>) =
-        bound.flat_map(|g| &g.consumers).partition(|c| c.any_method);
-    let nids = |eps: Vec<&ContractEndpoint>| -> HashSet<NodeId> {
-        eps.into_iter().filter_map(|ep| ep.nid).collect()
+    let (dynamic, known): (Vec<_>, Vec<_>) = bound
+        .flat_map(|g| g.consumers.iter().map(move |c| (g, c)))
+        .partition(|(g, c)| c.any_method && is_served(g, served));
+    let nids = |eps: Vec<(&ContractGroup, &ContractEndpoint)>| -> HashSet<NodeId> {
+        eps.into_iter().filter_map(|(_, ep)| ep.nid).collect()
     };
     &nids(dynamic) - &nids(known)
 }
@@ -518,6 +562,7 @@ fn collect_bound_contract_drift(
     seed_set: &HashSet<NodeId>,
     reason_prefix: &str,
     severity: BreakSeverity,
+    keeps_handler: impl Fn(&ContractGroup) -> bool,
     out: &mut Vec<DriftedContract>,
 ) -> Result<()> {
     if seed_set.is_empty() {
@@ -528,8 +573,9 @@ fn collect_bound_contract_drift(
         if !defines_contract(&group, seed_set) {
             continue;
         }
+        let served = keeps_handler(&group);
         for cons in &group.consumers {
-            let (severity, note) = consumer_severity(cons.any_method, severity);
+            let (severity, note) = consumer_severity(cons.any_method && served, severity);
             out.push(DriftedContract {
                 contract_type: group.contract_type,
                 key: group.key.clone(),

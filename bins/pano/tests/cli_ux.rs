@@ -606,26 +606,41 @@ fn blast_of_an_unknown_target_fails() {
 }
 
 #[test]
-fn a_client_of_unknown_method_is_a_warning_not_a_break() {
+fn a_client_of_unknown_method_breaks_only_when_its_path_has_no_handler_left() {
     let repo = polyglot();
-    for args in [
-        ["create_order", "--sim", "remove", "--to", "x"],
-        ["/api/orders", "--sim", "change_route", "--to", "/api/v2/orders"],
+    fs::write(
+        repo.root().join("web/unused.ts"),
+        "export async function sendUnused(init: RequestInit) {\n  return fetch('/api/unused', init);\n}\n",
+    )
+    .unwrap();
+    repo.ok(&["index"]);
+    for (args, client, path_is_served) in [
+        // The GET handler stays on the path.
+        (["create_order", "--sim", "remove", "--to", "x"], "sendDynamic", true),
+        (["POST /api/orders", "--sim", "change_route", "--to", "/api/v2/orders"], "sendDynamic", true),
+        (["GET /api/unused", "--sim", "change_route", "--to", "POST /api/unused"], "sendUnused", true),
+        // No handler stays on the path.
+        (["/api/orders", "--sim", "change_route", "--to", "/api/v2/orders"], "sendDynamic", false),
+        (["/api/unused", "--sim", "change_route", "--to", "/api/v2/unused"], "sendUnused", false),
+        (["unused_route", "--sim", "remove", "--to", "x"], "sendUnused", false),
     ] {
         let mut command = vec!["simulate"];
         command.extend(args);
         let sim = repo.json(&command)["data"]["simulation"].clone();
-        assert_eq!(sim["is_breaking"], true, "{args:?}: {sim}");
         let mut seen = 0;
+        let mut breaks = false;
         for (list, name) in [("broken_callers", "name"), ("drifted_contracts", "consumer_symbol")] {
             for site in sim[list].as_array().unwrap() {
-                let dynamic = site[name] == "sendDynamic";
+                let dynamic = site[name] == client;
                 seen += u32::from(dynamic);
-                assert_eq!(site["severity"] == "warning", dynamic, "{args:?}: {site}");
+                breaks |= site["severity"] == "breaking";
+                let warned = dynamic && path_is_served;
+                assert_eq!(site["severity"] == "warning", warned, "{args:?}: {site}");
                 let marked = site["reason"].as_str().unwrap().contains("[Dynamic method]");
-                assert_eq!(marked, dynamic, "{args:?}: {site}");
+                assert_eq!(marked, warned, "{args:?}: {site}");
             }
         }
+        assert_eq!(sim["is_breaking"], breaks, "{args:?}: {sim}");
         assert!(seen >= 2, "{args:?}: {sim}");
     }
     // The PUT client is broken already. The POST handler never served it.
@@ -1092,8 +1107,16 @@ fn viz_refuses_empty_graphs_and_keeps_the_whole_flow_path_bright() {
     for name in ["stepOne", "stepTwo", "stepThree", "stepFour"] {
         assert!(drawn.contains(name), "{name} is not drawn");
     }
-    assert!(!drawn.contains("opacity=\"0.18\""), "a card on the path is dimmed");
+    assert!(!drawn.contains("opacity=\"0.85\""), "a card on the path is dimmed");
     assert!(!drawn.contains("opacity=\"0.08\""), "an edge on the path is dimmed");
+
+    // An overview has no focus, so nothing in it is dimmed.
+    repo.ok(&["viz", "--out", svg_arg]);
+    let drawn = fs::read_to_string(&svg).unwrap();
+    assert!(drawn.contains("opacity=\"1.00\""), "{drawn}");
+    for dimmed in ["opacity=\"0.85\"", "opacity=\"0.08\""] {
+        assert!(!drawn.contains(dimmed), "the overview has {dimmed}");
+    }
 
     repo.ok(&["viz", "alphaOnly", "--out", svg_arg]);
     let drawn = fs::read_to_string(&svg).unwrap();
