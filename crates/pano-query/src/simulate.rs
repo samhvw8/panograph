@@ -360,7 +360,6 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 table,
                 column,
                 &mut drifted_contracts,
-                &mut broken_callers,
                 &mut touched_nids,
             )? {
                 return Ok(SimulationReport::unresolved(edit, reason, start));
@@ -789,7 +788,6 @@ fn simulate_drop_column(
     table: &str,
     column: &str,
     drifted: &mut Vec<DriftedContract>,
-    broken: &mut Vec<BrokenCaller>,
     touched: &mut BTreeSet<NodeId>,
 ) -> Result<std::result::Result<(), String>> {
     let table_name = normalize_table_name(table);
@@ -955,26 +953,13 @@ fn simulate_drop_column(
     hits.sort_by(|a, b| {
         (&a.consumer_file, a.consumer_line).cmp(&(&b.consumer_file, b.consumer_line))
     });
-    // Each site is one entry: a broken caller when a known symbol names the column, else a drifted
-    // contract to check.
-    for hit in hits {
-        let user = hit.consumer_nid.and_then(|n| engine.get_node_detail(n));
-        if let Some(cd) = &user {
-            touched.insert(cd.nid);
+    // Each site is one entry, here and never in the broken callers too. It names the symbol it is in.
+    for mut hit in hits {
+        if let Some(user) = hit.consumer_nid.and_then(|n| engine.get_node_detail(n)) {
+            touched.insert(user.nid);
+            hit.reason = format!("in `{}`: {}", user.name, hit.reason);
         }
-        match user {
-            Some(cd) if hit.severity == BreakSeverity::Breaking => broken.push(BrokenCaller {
-                nid: cd.nid,
-                name: cd.name,
-                qualified_name: cd.qualified_name,
-                file_path: cd.file_path,
-                line: hit.consumer_line,
-                edge_kind: EdgeKind::References,
-                severity: BreakSeverity::Breaking,
-                reason: hit.reason,
-            }),
-            _ => drifted.push(hit),
-        }
+        drifted.push(hit);
     }
     Ok(Ok(()))
 }

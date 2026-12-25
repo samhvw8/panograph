@@ -283,16 +283,16 @@ fn drop_column_reports_every_sql_callsite_once_for_both_table_spellings() {
         let v = repo.json(&["blast", table, "--sim", "drop_column", "--to", "total_cents"]);
         let sim = v["data"]["simulation"].clone();
         assert_eq!(sim["is_breaking"], true, "{sim}");
-        // Each site names its caller, so none is left to check by hand.
-        assert_eq!(sim["drifted_contracts"], json!([]));
-        sim["broken_callers"]
+        // One list holds every site, so a client that reads it sees them all.
+        assert_eq!(sim["broken_callers"], json!([]));
+        sim["drifted_contracts"]
             .as_array()
             .unwrap()
             .iter()
             .map(|c| {
                 let name = table.trim_start_matches("table::");
                 assert!(c["reason"].as_str().unwrap().contains(&format!("`{name}.total_cents`")));
-                format!("{}:{}", c["file_path"].as_str().unwrap(), c["line"])
+                format!("{}:{}", c["consumer_file"].as_str().unwrap(), c["consumer_line"])
             })
             .collect::<Vec<_>>()
     };
@@ -421,16 +421,24 @@ fn drop_column_skips_queries_that_do_not_use_the_column() {
         names
     };
     let sim = &v["data"]["simulation"];
-    assert_eq!(names(&sim["broken_callers"]), ["insertOrder", "loadStatuses"]);
-    // `SELECT *` reads the column without naming it: a warning, not a broken caller.
+    let sites = sim["drifted_contracts"].as_array().unwrap();
+    let with = |severity: &str| {
+        let mut names: Vec<&str> = sites
+            .iter()
+            .filter(|s| s["severity"] == severity)
+            .map(|s| s["consumer_symbol"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+    assert_eq!(with("breaking"), ["insertOrder", "loadStatuses"]);
+    // `SELECT *` reads the column without naming it, so it is only a warning.
+    assert_eq!(with("warning"), ["dumpOrders"]);
     let using = ["dumpOrders", "insertOrder", "loadStatuses"];
     assert_eq!(names(&sim["resolved_targets"]), using);
     assert_eq!(names(&v["data"]["blast"]["seeds"]), using);
-    let to_check = sim["drifted_contracts"].as_array().unwrap();
-    assert_eq!(to_check.len(), 1, "{sim}");
-    assert_eq!(to_check[0]["consumer_symbol"], "dumpOrders");
-    assert_eq!(to_check[0]["severity"], "warning");
     let shown = repo.ok(&["simulate", "orders", "--sim", "drop_column", "--to", "status"]);
+    assert!(shown.contains("in `insertOrder`: "), "{shown}");
     assert!(!shown.contains("seed: loadOrders"), "{shown}");
     assert!(!shown.contains("server/db.js:3)"), "{shown}");
 }

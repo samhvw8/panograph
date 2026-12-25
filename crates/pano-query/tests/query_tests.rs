@@ -1013,13 +1013,11 @@ fn simulate_all_five_virtual_edits_under_10ms_without_disk_writes() {
     assert!(r_col.is_breaking);
     assert!(r_col.elapsed_us < 10_000);
     assert!(r_col
-        .broken_callers
+        .drifted_contracts
         .iter()
-        .any(|c| c.file_path == "packages/api/src/routes.rs"));
+        .any(|d| d.consumer_file == "packages/api/src/routes.rs"));
     // One site is one entry, never a broken caller and a drifted contract.
-    assert!(!r_col.drifted_contracts.iter().any(|d| {
-        r_col.broken_callers.iter().any(|c| (&c.file_path, c.line) == (&d.consumer_file, d.consumer_line))
-    }));
+    assert!(r_col.broken_callers.is_empty());
 
     // 5. ChangeRoute detects HTTP client consumer drift
     let r_route = simulate_edit(
