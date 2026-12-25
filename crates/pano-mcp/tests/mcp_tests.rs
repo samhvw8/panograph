@@ -26,6 +26,7 @@ use pano_mcp::{
     SERVER_INSTRUCTIONS, bind_http_server, parse_and_validate_bind_addr, read_daemon_status,
     run_stdio_with_io, start_daemon, stop_daemon,
 };
+use pano_mcp::protocol::V1QueryResponse;
 use pano_query::{IndexState, status_report};
 use pano_resolve::{IndexOptions, index_project};
 use pano_storage::manifest::CurrentManifest;
@@ -1542,6 +1543,181 @@ async fn stdio_pano_query(
     response["result"]["content"][0]["text"].as_str().unwrap().to_string()
 }
 
+/// The `epoch=N` token of the `PANO:` line, which must be the first line.
+fn epoch_token(text: &str) -> u64 {
+    text.strip_prefix("PANO: epoch=")
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|token| token.parse().ok())
+        .unwrap_or_else(|| panic!("no numeric epoch token: {text}"))
+}
+
+/// An indexed repo with one function per file. The body of `probeFnN` has the text `marker-N.`.
+fn create_probe_repo(functions: usize) -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    for i in 0..functions {
+        let body = format!("export function probeFn{i}(): string {{\n  return \"marker-{i}.\";\n}}\n");
+        fs::write(root.join(format!("src/probe{i}.ts")), body).unwrap();
+    }
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+    (tmp, root)
+}
+
+fn probe_state(root: &Path) -> Arc<McpServerState> {
+    Arc::new(McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.to_path_buf()),
+        max_repos: 8,
+        auto_sync: false,
+        effective_config: default_effective_config(),
+    }))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn agents_on_one_server_get_seen_only_for_their_own_bodies() {
+    let (_tmp, root) = create_probe_repo(2);
+    let (mut w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(run_stdio_with_io(probe_state(&root), server_r, server_w));
+    let mut r = BufReader::new(client_r);
+    let full = |text: &str| text.contains("marker-0.") && !text.contains("@seen");
+
+    let a1 = stdio_pano_query(json!({ "query": "probeFn0" }), &mut w, &mut r).await;
+    let b1 = stdio_pano_query(json!({ "query": "probeFn1" }), &mut w, &mut r).await;
+    assert_eq!((epoch_token(&a1), epoch_token(&b1)), (1, 2));
+    // `epoch` names one thing only: the snapshot number has its own word.
+    assert!(!a1.contains("epoch 1") && a1.contains("snapshot 1"), "{a1}");
+
+    // Agent B never received `probeFn0`, so it gets the body. Agent A did receive it.
+    let b2 = stdio_pano_query(json!({ "query": "probeFn0", "epoch": 2 }), &mut w, &mut r).await;
+    assert!(full(&b2) && epoch_token(&b2) == 2 && !b2.contains("WARN"), "{b2}");
+    let a2 = stdio_pano_query(json!({ "query": "probeFn0", "epoch": 1 }), &mut w, &mut r).await;
+    assert!(a2.contains("@seen") && !a2.contains("marker-0."), "{a2}");
+    // Some clients send the token as a string.
+    let a3 = stdio_pano_query(json!({ "query": "probeFn0", "epoch": "1" }), &mut w, &mut r).await;
+    assert!(a3.contains("@seen") && epoch_token(&a3) == 1, "{a3}");
+
+    // An unknown token starts a new conversation, and its new token works.
+    let lost = stdio_pano_query(json!({ "query": "probeFn0", "epoch": 999 }), &mut w, &mut r).await;
+    let token = epoch_token(&lost);
+    let warning = format!("WARN: unknown epoch 999; returned full bodies under epoch={token}\n");
+    assert!(full(&lost) && token == 3 && lost.contains(&warning), "{lost}");
+    let next = stdio_pano_query(json!({ "query": "probeFn0", "epoch": token }), &mut w, &mut r).await;
+    assert!(next.contains("@seen"), "{next}");
+
+    // A name that nobody used gets the body. The same name then continues that conversation.
+    let named = json!({ "query": "probeFn0", "epoch": "abc" });
+    let first = stdio_pano_query(named.clone(), &mut w, &mut r).await;
+    assert!(full(&first) && first.starts_with("PANO: epoch=abc "), "{first}");
+    let second = stdio_pano_query(named, &mut w, &mut r).await;
+    assert!(second.contains("@seen"), "{second}");
+
+    for bad in [json!(true), json!(-1), json!(1.5), json!(""), json!("  "), json!([1]), json!({})] {
+        let text = stdio_pano_query(json!({ "query": "probeFn0", "epoch": bad }), &mut w, &mut r).await;
+        assert!(text.starts_with("Invalid 'epoch': pass the integer epoch token"), "{bad}: {text}");
+    }
+    let null = stdio_pano_query(json!({ "query": "probeFn0", "epoch": null }), &mut w, &mut r).await;
+    assert!(full(&null), "{null}");
+
+    drop(w);
+    server.await.unwrap().unwrap();
+}
+
+/// Random turns of many conversations over two repos on one server, checked against a model:
+/// a body is `@seen` exactly when this conversation received it before.
+#[tokio::test(flavor = "current_thread")]
+async fn random_interleaved_conversations_match_the_seen_model() {
+    const FUNCTIONS: usize = 4;
+    let repos = [create_probe_repo(FUNCTIONS), create_probe_repo(FUNCTIONS)];
+    for seed in 1u64..=6 {
+        let (mut w, server_r) = tokio::io::duplex(64 * 1024);
+        let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+        let state = probe_state(&repos[0].1);
+        let server = tokio::spawn(run_stdio_with_io(state, server_r, server_w));
+        let mut r = BufReader::new(client_r);
+
+        let mut rng = seed;
+        let mut pick = |n: usize| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((rng >> 33) as usize) % n
+        };
+        // (repo, token) of each conversation, and the functions it received.
+        let mut conversations: Vec<(usize, Value, Vec<usize>)> = Vec::new();
+        for step in 0..110 {
+            let (repo, func) = (pick(2), pick(FUNCTIONS));
+            let mut args = json!({
+                "query": format!("probeFn{func}"),
+                "project_path": repos[repo].1.display().to_string(),
+            });
+            let epoch = match pick(8) {
+                0 => None,
+                1 => Some(json!(1_000_000 + step)),
+                2 => Some(json!(format!("agent-{}", pick(3)))),
+                _ if conversations.is_empty() => None,
+                // Often the token of another repo, as when an agent changes repos.
+                _ => Some(conversations[pick(conversations.len())].1.clone()),
+            };
+            if let Some(token) = &epoch {
+                args["epoch"] = token.clone();
+            }
+            let text = stdio_pano_query(args, &mut w, &mut r).await;
+            let context = format!("seed {seed} step {step} repo {repo} epoch {epoch:?}: {text}");
+
+            let known = conversations
+                .iter()
+                .position(|(at, token, _)| *at == repo && Some(token) == epoch.as_ref());
+            let had = known.is_some_and(|at| conversations[at].2.contains(&func));
+            assert_eq!(text.contains("@seen"), had, "{context}");
+            assert_eq!(text.contains(&format!("marker-{func}.")), !had, "{context}");
+            let numeric = epoch.as_ref().is_some_and(Value::is_u64);
+            assert_eq!(text.contains("WARN: unknown epoch"), numeric && known.is_none(), "{context}");
+
+            let at = known.unwrap_or_else(|| {
+                let token = epoch.filter(Value::is_string).unwrap_or_else(|| json!(epoch_token(&text)));
+                assert!(token.is_string() || conversations.iter().all(|c| c.1 != token), "{context}");
+                conversations.push((repo, token, Vec::new()));
+                conversations.len() - 1
+            });
+            conversations[at].2.push(func);
+        }
+        drop(w);
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[test]
+fn a_conversation_in_use_outlives_many_new_ones() {
+    let (_tmp, root) = create_probe_repo(1);
+    let state = probe_state(&root);
+    let ask = |args: Value| state.dispatch_tool("pano_query", args, "s").content[0].text.clone();
+    let idle = epoch_token(&ask(json!({ "query": "probeFn0" })));
+    let token = epoch_token(&ask(json!({ "query": "probeFn0" })));
+    for turn in 0..300 {
+        ask(json!({ "query": "probeFn0" }));
+        if turn % 50 == 0 {
+            let text = ask(json!({ "query": "probeFn0", "epoch": token }));
+            assert!(text.contains("@seen"), "turn {turn}: {text}");
+        }
+    }
+    let text = ask(json!({ "query": "probeFn0", "epoch": idle }));
+    assert!(text.contains("WARN: unknown epoch") && text.contains("marker-0."), "{text}");
+}
+
+#[test]
+fn v1_query_clients_do_not_share_seen_bodies() {
+    let (_tmp, root) = create_probe_repo(2);
+    let state = probe_state(&root);
+    let ask = |args: Value| match state.execute_v1_query("query", "tree", args, "v1-remote").unwrap() {
+        V1QueryResponse::Text(text) => text,
+        V1QueryResponse::Json(_) => panic!("expected text"),
+    };
+    let a = epoch_token(&ask(json!({ "query": "probeFn0" })));
+    let b = epoch_token(&ask(json!({ "query": "probeFn1" })));
+    let text = ask(json!({ "query": "probeFn0", "epoch": b }));
+    assert!(text.contains("marker-0.") && !text.contains("@seen"), "{text}");
+    assert!(ask(json!({ "query": "probeFn0", "epoch": a })).contains("@seen"));
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn stdio_seen_never_hides_edited_or_unsent_lines() {
     let (_tmp, root) = create_indexed_fixture_repo();
@@ -1566,12 +1742,11 @@ async fn stdio_seen_never_hides_edited_or_unsent_lines() {
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
     let server = tokio::spawn(run_stdio_with_io(state, server_r, server_w));
     let mut r = BufReader::new(client_r);
-    let epoch = before.epoch;
 
     // 1. An edit between turns: the sync raises `delta_seq` only, so the epoch token still fits.
     let ask = json!({ "query": "computeFee" });
-    let ask_again = json!({ "query": "computeFee", "epoch": epoch });
     let first = stdio_pano_query(ask, &mut w, &mut r).await;
+    let ask_again = json!({ "query": "computeFee", "epoch": epoch_token(&first) });
     assert!(first.contains("const fee = 1;"), "{first}");
     fs::write(root.join("src/fee.ts"), fee.replace("fee = 1", "fee = 2")).unwrap();
     let second = stdio_pano_query(ask_again.clone(), &mut w, &mut r).await;
@@ -1584,8 +1759,8 @@ async fn stdio_seen_never_hides_edited_or_unsent_lines() {
 
     // 2. A tight first turn: the larger second turn must bring the lines that were cut.
     let tight = json!({ "query": "settleLedger", "max_chars": 1500 });
-    let wide = json!({ "query": "settleLedger", "max_chars": 22000, "epoch": epoch });
     let first = stdio_pano_query(tight, &mut w, &mut r).await;
+    let wide = json!({ "query": "settleLedger", "max_chars": 22000, "epoch": epoch_token(&first) });
     assert!(first.contains("entry-0.") && !first.contains("entry-99."), "{first}");
     assert!(first.contains("pano_query(query=\"src/ledger.ts\", mode=\"read\", offset="), "{first}");
     let second = stdio_pano_query(wide.clone(), &mut w, &mut r).await;

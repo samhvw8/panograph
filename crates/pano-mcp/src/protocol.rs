@@ -49,7 +49,7 @@ const DEFAULT_IMPACT_DEPTH: u8 = 3;
 /// line-numbered edit-safe output, and OpenCode `<server>_<tool>` naming.
 pub const SERVER_INSTRUCTIONS: &str = "\
 Panograph provides 3 orthogonal read-only code-graph tools:\n\
-1. pano_query (PRIMARY): retrieve symbols, flows (A ~> B), edit-safe line-numbered source bodies, and repo maps. Pass `epoch` from prior output to compress unchanged bodies to 1-line @seen refs.\n\
+1. pano_query (PRIMARY): retrieve symbols, flows (A ~> B), edit-safe line-numbered source bodies, and repo maps. Pass the `epoch=N` of your own last `PANO:` line to compress unchanged bodies to 1-line @seen refs.\n\
 2. pano_impact (PRE-EDIT): compute blast radius (`action=\"blast\"`), <10ms virtual refactor simulation (`action=\"simulate\"`), and affected tests with passive coverage (`action=\"tests\"`).\n\
 3. pano_audit (HYGIENE): 18-bucket `dead_code`, `unreachable_files`, persisted `contracts`, Tarjan `cycles`, and index `health`.\n\
 Notes: OpenCode prefixes tools as `<server>_<tool>` (keep `codemode: false`). Never run `pano index` unless the user asks; recoverable states return actionable guidance with `isError: false`.";
@@ -194,6 +194,36 @@ impl Default for McpServerOptions {
     }
 }
 
+/// Most `@seen` tables kept at once. The least recently used one is dropped first, and its
+/// caller then gets full bodies again.
+const MAX_SEEN_SESSIONS: usize = 128;
+
+/// What the `epoch` argument of `pano_query` asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EpochArg {
+    /// No `epoch`: the first turn of a conversation.
+    Fresh,
+    /// The `epoch=N` token of an earlier `PANO:` line.
+    Chain(u64),
+    /// A session name that the caller chose.
+    Named(String),
+}
+
+/// The `@seen` table of one conversation.
+struct TrackedSession {
+    seen: SeenSession,
+    last_used: u64,
+}
+
+/// Outcome of [`RepoPool::with_conversation`].
+struct ConversationTurn<R> {
+    result: R,
+    /// Token for the `PANO:` line. The caller passes it back on the next turn.
+    token: String,
+    /// The caller passed a numeric `epoch` that this server does not know.
+    unknown_epoch: Option<u64>,
+}
+
 struct CachedRepo {
     engine: Arc<Mutex<QueryEngine>>,
     manifest_epoch: u64,
@@ -211,7 +241,10 @@ pub struct RepoPool {
     default_config: EffectiveConfig,
     tick: AtomicU64,
     entries: Mutex<HashMap<PathBuf, CachedRepo>>,
-    seen_sessions: Mutex<HashMap<String, SeenSession>>,
+    seen_sessions: Mutex<HashMap<String, TrackedSession>>,
+    /// Last conversation id handed out. One counter for all repos and sessions, so a token never
+    /// names a conversation of another repo.
+    last_chain_id: AtomicU64,
 }
 
 impl RepoPool {
@@ -224,6 +257,7 @@ impl RepoPool {
             tick: AtomicU64::new(1),
             entries: Mutex::new(HashMap::new()),
             seen_sessions: Mutex::new(HashMap::new()),
+            last_chain_id: AtomicU64::new(0),
         }
     }
 
@@ -363,25 +397,59 @@ impl RepoPool {
         Ok((engine_arc, freshness, warnings))
     }
 
-    /// Execute a closure with a mutable reference to the session's [`SeenSession`].
-    pub fn with_seen_session<R>(
+    /// Run `f` with the `@seen` table of the conversation that `epoch` names.
+    ///
+    /// The flag passed to `f` allows `@seen` compression. It is true only when the table already
+    /// belongs to that conversation: agents that share one server must never get `@seen` for a
+    /// body that another agent received. A missing or unknown `epoch` starts a new conversation.
+    fn with_conversation<R>(
         &self,
-        session_key: &str,
-        current_epoch: u64,
-        f: impl FnOnce(&mut SeenSession) -> R,
-    ) -> R {
+        base: &str,
+        epoch: &EpochArg,
+        snapshot_epoch: u64,
+        f: impl FnOnce(&mut SeenSession, bool) -> R,
+    ) -> ConversationTurn<R> {
+        let chain_key = |id: u64| format!("{base}::chain::{id}");
         let mut guard = self.seen_sessions.lock().unwrap_or_else(|e| e.into_inner());
-        // Bound total tracked sessions to prevent unbounded memory growth.
-        if !guard.contains_key(session_key) && guard.len() >= 128 {
-            if let Some(first_key) = guard.keys().next().cloned() {
-                guard.remove(&first_key);
+
+        let mut unknown_epoch = None;
+        let (key, token) = match epoch {
+            EpochArg::Named(name) => {
+                (format!("{base}::named::{name}"), name.escape_debug().to_string())
+            }
+            EpochArg::Chain(id) if guard.contains_key(&chain_key(*id)) => {
+                (chain_key(*id), id.to_string())
+            }
+            EpochArg::Chain(_) | EpochArg::Fresh => {
+                if let EpochArg::Chain(id) = epoch {
+                    unknown_epoch = Some(*id);
+                }
+                let id = self.last_chain_id.fetch_add(1, Ordering::Relaxed) + 1;
+                (chain_key(id), id.to_string())
+            }
+        };
+
+        let known = guard.contains_key(&key);
+        if !known && guard.len() >= MAX_SEEN_SESSIONS {
+            let oldest = guard
+                .iter()
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(oldest) = oldest {
+                guard.remove(&oldest);
             }
         }
-        let session = guard
-            .entry(session_key.to_string())
-            .or_insert_with(|| SeenSession::new(current_epoch));
-        session.sync_epoch(current_epoch);
-        f(session)
+        let session = guard.entry(key).or_insert_with(|| TrackedSession {
+            seen: SeenSession::new(snapshot_epoch),
+            last_used: 0,
+        });
+        session.last_used = self.tick.fetch_add(1, Ordering::Relaxed);
+        session.seen.sync_epoch(snapshot_epoch);
+        ConversationTurn {
+            result: f(&mut session.seen, known),
+            token,
+            unknown_epoch,
+        }
     }
 }
 
@@ -724,6 +792,10 @@ impl McpServerState {
                 ));
             }
         };
+        let epoch_arg = match input.epoch_arg() {
+            Ok(arg) => arg,
+            Err(guidance) => return ToolCallResult::recoverable(guidance),
+        };
 
         let mode = input
             .mode
@@ -785,11 +857,11 @@ impl McpServerState {
                         .find(|w| w.starts_with(SYNTAX_WARNING_PREFIX));
                     if let Some(banner) = banner {
                         return ToolCallResult::recoverable(format!(
-                            "{banner}\nThe plain words matched nothing (epoch={current_epoch}). Fix the selector and call pano_query again."
+                            "{banner}\nThe plain words matched nothing (snapshot={current_epoch}). Fix the selector and call pano_query again."
                         ));
                     }
                     return ToolCallResult::recoverable(format!(
-                        "No symbols matched '{}'. Try a shorter symbol name, `file:<path>`, or `pano_query(mode=\"map\")` to inspect indexed packages and files (epoch={current_epoch}).",
+                        "No symbols matched '{}'. Try a shorter symbol name, `file:<path>`, or `pano_query(mode=\"map\")` to inspect indexed packages and files (snapshot={current_epoch}).",
                         input.query
                     ));
                 }
@@ -799,33 +871,47 @@ impl McpServerState {
                 } else {
                     WireFormat::Tree
                 };
-                let kopts = KnapsackOptions {
+                let base_opts = KnapsackOptions {
                     max_chars,
                     format: wire_format,
                     read_hint: ReadHint::Mcp,
-                    compress_seen: input.epoch_token().is_some(),
                     ..KnapsackOptions::default()
                 };
 
-                // Record emitted bodies on every call, so the first call that passes `epoch`
-                // already compresses what this session received before.
-                let seen_key = input.seen_key(session_id, &repo_root);
-                let packed = if let Some(ref key) = seen_key {
-                    self.pool.with_seen_session(key, current_epoch, |sess| {
-                        pack_find_result(&engine, &find_res, &kopts, Some(sess))
-                    })
-                } else {
-                    pack_find_result(&engine, &find_res, &kopts, None)
-                };
+                // Emitted bodies are recorded on every call, so the first call that passes
+                // `epoch` already compresses what this conversation received before.
+                let base = format!("{session_id}::{}", repo_root.display());
+                let turn = self.pool.with_conversation(
+                    &base,
+                    &epoch_arg,
+                    current_epoch,
+                    |seen, compress_seen| {
+                        let opts = KnapsackOptions {
+                            compress_seen,
+                            ..base_opts
+                        };
+                        pack_find_result(&engine, &find_res, &opts, Some(seen))
+                    },
+                );
+                let packed = turn.result;
 
                 let mut out = format!(
-                    "PANO: epoch={current_epoch} bodies={} deduped={} overflow={}\n",
-                    packed.bodies_included, packed.bodies_seen_deduped, packed.overflow_count
+                    "PANO: epoch={} bodies={} deduped={} overflow={}\n",
+                    turn.token,
+                    packed.bodies_included,
+                    packed.bodies_seen_deduped,
+                    packed.overflow_count
                 );
+                if let Some(unknown) = turn.unknown_epoch {
+                    out.push_str(&format!(
+                        "WARN: unknown epoch {unknown}; returned full bodies under epoch={}\n",
+                        turn.token
+                    ));
+                }
                 for w in &warnings {
                     out.push_str(&format!("WARN: {w}\n"));
                 }
-                out.push_str(&packed.text);
+                out.push_str(&label_snapshot_in_header(&packed.text, current_epoch));
                 ToolCallResult::success(out)
             }
             "flow" => {
@@ -870,7 +956,7 @@ impl McpServerState {
                     let nids = engine.lookup_symbol_nodes(rel_or_sym);
                     let Some(detail) = nids.first().and_then(|&n| engine.get_node_detail(n)) else {
                         return ToolCallResult::recoverable(format!(
-                            "File or symbol '{rel_or_sym}' not found in index (epoch={current_epoch}). Try `pano_query(query=\"{rel_or_sym}\", mode=\"auto\")`."
+                            "File or symbol '{rel_or_sym}' not found in index (snapshot={current_epoch}). Try `pano_query(query=\"{rel_or_sym}\", mode=\"auto\")`."
                         ));
                     };
                     let start = input
@@ -892,7 +978,7 @@ impl McpServerState {
                 match engine.read_source_lines(&file_path, start_line, end_line) {
                     Some(lines) => {
                         let mut out = format!(
-                            "READ: {file_path}:{start_line}-{end_line} (epoch={current_epoch})\n"
+                            "READ: {file_path}:{start_line}-{end_line} (snapshot={current_epoch})\n"
                         );
                         for (line_no, line) in &lines {
                             let entry = format!("{line_no}\t{line}\n");
@@ -1489,25 +1575,25 @@ struct PanoQueryInput {
 }
 
 impl PanoQueryInput {
-    /// Dedup token from `epoch`, or `None` when the caller did not ask for `@seen`.
-    fn epoch_token(&self) -> Option<String> {
-        match self.epoch.as_ref()? {
-            Value::Null => None,
-            Value::String(s) if s.trim().is_empty() => None,
-            Value::String(s) => Some(s.trim().to_string()),
-            other => Some(other.to_string()),
-        }
-    }
-
-    /// Key of the `@seen` table for this caller, or `None` when bodies must not be recorded.
-    ///
-    /// All `/v1/query` clients share one session id, so only their own token can separate them.
-    fn seen_key(&self, session_id: &str, repo_root: &Path) -> Option<String> {
-        let base = format!("{session_id}::{}", repo_root.display());
-        if session_id == REMOTE_SESSION_ID {
-            return self.epoch_token().map(|tok| format!("{base}::{tok}"));
-        }
-        Some(base)
+    /// Read `epoch`, or return guidance when its value cannot be a token.
+    fn epoch_arg(&self) -> std::result::Result<EpochArg, String> {
+        let arg = match &self.epoch {
+            None | Some(Value::Null) => Some(EpochArg::Fresh),
+            Some(Value::Number(n)) => n.as_u64().map(EpochArg::Chain),
+            Some(Value::String(s)) => match s.trim() {
+                "" => None,
+                tok => Some(match tok.parse::<u64>() {
+                    Ok(id) => EpochArg::Chain(id),
+                    Err(_) => EpochArg::Named(tok.to_string()),
+                }),
+            },
+            Some(Value::Bool(_) | Value::Array(_) | Value::Object(_)) => None,
+        };
+        arg.ok_or_else(|| {
+            "Invalid 'epoch': pass the integer epoch token from a prior pano_query output, a \
+             non-empty session name, or omit 'epoch' for full bodies."
+                .to_string()
+        })
     }
 }
 
@@ -1662,7 +1748,7 @@ pub fn tools_list_payload() -> Value {
                             "default": 22000
                         },
                         "epoch": {
-                            "description": "Optional session dedup epoch/token compressing unchanged already-emitted bodies to 1-line @seen refs."
+                            "description": "Optional. Omit it on your first call. Then pass the `epoch=N` token of your own last `PANO:` line, and bodies you already received come back as 1-line @seen refs. A session name of your choice also works. An unknown token returns full bodies."
                         },
                         "format": {
                             "type": "string",
@@ -1964,6 +2050,23 @@ fn build_contract_query(filter: Option<&str>, orphans_only: bool) -> ContractQue
     q
 }
 
+/// Rename the snapshot epoch in the first line of packed text to `snapshot`.
+///
+/// `epoch` must name one thing in `pano_query` output: the conversation token. An agent that
+/// copied the snapshot number instead could name the conversation of another agent.
+fn label_snapshot_in_header(text: &str, snapshot_epoch: u64) -> String {
+    let (header, body) = text.split_at(text.find('\n').unwrap_or(text.len()));
+    let label = format!("epoch {snapshot_epoch}");
+    match header.rfind(&label) {
+        Some(at) => format!(
+            "{}snapshot {snapshot_epoch}{}{body}",
+            &header[..at],
+            &header[at + label.len()..]
+        ),
+        None => text.to_string(),
+    }
+}
+
 fn format_flow_text(
     res: &FlowResult,
     from: &str,
@@ -1972,7 +2075,7 @@ fn format_flow_text(
     missing: &[String],
 ) -> String {
     let mut out = format!(
-        "FLOW ({from} ~> {to}, epoch={epoch}): {} path(s)\n",
+        "FLOW ({from} ~> {to}, snapshot={epoch}): {} path(s)\n",
         res.paths.len()
     );
     if !missing.is_empty() {
@@ -2035,7 +2138,7 @@ fn format_flow_text(
 
 fn format_map_text(res: &MapResult, epoch: u64, max_chars: usize) -> String {
     let mut out = format!(
-        "MAP (epoch={epoch}): {} packages, {} files, {} cycles\n",
+        "MAP (snapshot={epoch}): {} packages, {} files, {} cycles\n",
         res.packages.len(),
         res.files.len(),
         res.cycles.len()
