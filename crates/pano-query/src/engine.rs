@@ -32,12 +32,12 @@ use pano_storage::{
     WorktreeManifest, open_db_ro,
 };
 use roaring::RoaringBitmap;
-use rayon::prelude::*;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 use crate::hygiene::{DeadCodeReport, UnreachableFilesReport, analyze_dead_code, find_unreachable_files};
 use crate::observed::{AffectedTest, TestEvidence, tia_for_symbols};
+use crate::parallel;
 use crate::rank_signals::{
     NL_FRAMING_WORDS, PathMatch, PathTerms, compound_name_match, fts_or_query,
     is_identifier_shaped_token, is_module_head, light_stem,
@@ -2530,15 +2530,12 @@ impl QueryEngine {
                 if hits.len() >= limit {
                     break;
                 }
-                let found: Vec<(&FileEntry, u32, String)> = files
-                    .par_iter()
-                    .filter_map(|fe| {
-                        let text = fs::read_to_string(root.join(&fe.path)).ok()?;
-                        let at = text.to_ascii_lowercase().find(&lower)?;
-                        let index = text[..at].matches('\n').count();
-                        Some((*fe, index as u32 + 1, text.lines().nth(index)?.trim().to_string()))
-                    })
-                    .collect();
+                let found = parallel::filter_map(files, |&fe| {
+                    let text = fs::read_to_string(root.join(&fe.path)).ok()?;
+                    let at = text.to_ascii_lowercase().find(&lower)?;
+                    let index = text[..at].matches('\n').count();
+                    Some((fe, index as u32 + 1, text.lines().nth(index)?.trim().to_string()))
+                });
                 for (fe, line, snippet) in found {
                     let enclosing = self.find_enclosing_node(fe.file_id, line);
                     hits.push(LiteralHit {

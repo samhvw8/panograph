@@ -12,6 +12,7 @@ pub mod engine;
 pub mod hygiene;
 pub mod knapsack;
 pub mod observed;
+mod parallel;
 pub mod rank_signals;
 pub mod selector;
 pub mod simulate;

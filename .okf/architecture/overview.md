@@ -80,7 +80,7 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 
 - **Exact names:** when the query is one identifier and the index has a symbol with that name in scope, `find` answers from the name lexicon and skips the full-text search. If the only exact match is out of scope (a test, for example), the full-text search still runs.
 - **Late texts:** ranking reads the graph only. Signatures, docstrings and decorators come from SQLite for the matches that print.
-- **Parallel reads:** `check --dead`, `check --orphans` and the source scan for a word that the index does not have read files with `rayon`. `find` and `blast` **never** run the dead-code scan.
+- **Parallel reads:** `check --dead`, `check --orphans` and the source scan for a word that the index does not have read files on scoped standard-library threads (`crates/pano-query/src/parallel.rs`), so `pano-query` has no thread-pool dependency. `find` and `blast` **never** run the dead-code scan.
 - **Caches:** one engine keeps its contract groups and up to `64` source files. A source file is read again when its size or modification time changes.
 
 ## `blast` and `simulate`

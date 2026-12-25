@@ -13,10 +13,10 @@ use pano_contracts::ContractRole;
 use pano_core::{EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, PackageId};
 use pano_resolve::rust_source::{RustFileFacts, is_in_module_of, scan_rust_files};
 use pano_storage::cg_format::NODE_FLAG_SYNTHETIC;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{NodeDetail, QueryEngine, file_looks_like_entrypoint, path_looks_like_generated};
+use crate::parallel;
 use crate::selector::{DeadMode, OrphanMode};
 
 /// The 18 explicit non-claim exclusion buckets for honest dead-code accounting.
@@ -728,16 +728,15 @@ impl FileOrigins {
     fn of(engine: &QueryEngine) -> Self {
         let files = engine.all_files();
         let root = engine.repo_root();
-        let generated: HashSet<FileId> = files
-            .par_iter()
-            .filter(|f| {
-                f.is_generated
-                    || path_looks_like_generated(&f.path)
-                    || path_is_generated_or_grammar(&f.path)
-                    || header_says_generated(&root.join(&f.path))
-            })
-            .map(|f| f.file_id)
-            .collect();
+        let generated: HashSet<FileId> = parallel::filter_map(&files, |f| {
+            (f.is_generated
+                || path_looks_like_generated(&f.path)
+                || path_is_generated_or_grammar(&f.path)
+                || header_says_generated(&root.join(&f.path)))
+            .then_some(f.file_id)
+        })
+        .into_iter()
+        .collect();
 
         let c_files: Vec<(&str, FileId)> = files
             .iter()
@@ -1110,22 +1109,19 @@ struct RustCode {
 impl RustCode {
     fn scan(engine: &QueryEngine, wanted: &HashSet<&str>) -> Self {
         let root = engine.repo_root();
-        let files = engine
-            .all_files()
-            .into_par_iter()
-            .filter(|f| f.path.ends_with(".rs"))
-            .filter_map(|entry| {
-                let source = fs::read_to_string(root.join(&entry.path)).ok()?;
-                // Without a name to look for, only `extern` blocks matter.
-                if wanted.is_empty() && !source.contains("extern") {
-                    return None;
-                }
-                let mut code = scan_rust_code(&source, wanted);
-                code.pkg = Some(entry.pkg_id);
-                Some((entry.path.clone(), code))
-            })
-            .collect();
-        Self { files }
+        let mut rust_files = engine.all_files();
+        rust_files.retain(|f| f.path.ends_with(".rs"));
+        let files = parallel::filter_map(&rust_files, |entry| {
+            let source = fs::read_to_string(root.join(&entry.path)).ok()?;
+            // Without a name to look for, only `extern` blocks matter.
+            if wanted.is_empty() && !source.contains("extern") {
+                return None;
+            }
+            let mut code = scan_rust_code(&source, wanted);
+            code.pkg = Some(entry.pkg_id);
+            Some((entry.path.clone(), code))
+        });
+        Self { files: files.into_iter().collect() }
     }
 
     fn definition(&self, detail: &NodeDetail) -> Option<(Visibility, bool)> {
