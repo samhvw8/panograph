@@ -76,7 +76,8 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 
 - `blast` of an HTTP handler lists **only** the consumers of the method and path that it serves. An `ANY` side matches every method.
 - `drop_column` skips a query that names its columns **without** the dropped one. `SELECT *` and a positional `INSERT` stay as warnings.
-- `--limit <N>` sets the rows per list (default `15`, `0` = all), and the output says how many rows are hidden. JSON always holds every row.
+- `--limit <N>` sets the rows per list (default `15`, `0` = all), and the output says how many rows are hidden. JSON is one compact line, ignores `--limit`, and leaves out empty optional fields.
+- `--tests --json` lists the tests (`blast.affected_tests`, with evidence in `tia.affected_tests`) and the first `10` seeds. It only **counts** callers, callees and consumers. Drop `--tests`, or add `--sim`, to list them.
 - `--kind` is an alias of `--sim`.
 
 ## `check --dead` and `check --orphans`

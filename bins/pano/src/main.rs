@@ -1097,7 +1097,7 @@ fn fail(cli: &Cli, command: &str, err: &str) -> ExitCode {
 }
 
 pub(crate) fn emit_json<T: Serialize>(envelope: &PanoEnvelope<T>) -> ExitCode {
-    match envelope.to_json_pretty() {
+    match envelope.to_json_string() {
         Ok(out) => {
             write_stdout_line(&out);
             ExitCode::SUCCESS

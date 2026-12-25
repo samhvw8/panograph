@@ -669,6 +669,33 @@ fn affected_tests_lists_test_cases_and_not_helpers() {
 }
 
 #[test]
+fn blast_tests_json_counts_callers_and_lists_tests() {
+    let repo = Repo::new();
+    let raw = repo.ok(&["blast", "save_order", "--tests", "--json"]);
+    assert_eq!(raw.trim_end().lines().count(), 1, "JSON is compact: {raw}");
+    let tests = repo.json(&["blast", "save_order", "--tests"]);
+    let full = repo.json(&["blast", "save_order"]);
+    let (picked, all) = (&tests["data"]["blast"], &full["data"]["blast"]);
+    for (count, list) in [
+        ("seed_count", "seeds"),
+        ("direct_caller_count", "direct_callers"),
+        ("transitive_caller_count", "transitive_callers"),
+        ("callee_count", "callees"),
+        ("contract_consumer_count", "contract_consumers"),
+    ] {
+        assert_eq!(picked[count], all[list].as_array().unwrap().len(), "{count}");
+    }
+    assert!(picked["direct_callers"].is_null() && all["direct_callers"].is_array());
+    let names = |rows: &Value| -> Vec<String> {
+        rows.as_array().unwrap().iter().map(|t| t["test_name"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(names(&picked["affected_tests"]), names(&tests["data"]["tia"]["affected_tests"]));
+    // A simulation needs the callers that it breaks.
+    let sim = repo.json(&["blast", "save_order", "--tests", "--sim", "remove"]);
+    assert!(sim["data"]["blast"]["direct_callers"].is_array());
+}
+
+#[test]
 fn affected_tests_keeps_attribute_marked_and_callback_style_tests() {
     let repo = Repo::new();
     for (path, text) in [

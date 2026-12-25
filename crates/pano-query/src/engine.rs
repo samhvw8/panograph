@@ -104,9 +104,13 @@ pub struct NodeDetail {
     pub end_line: u32,
     pub name: String,
     pub qualified_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub docstring: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decorators: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_type: Option<String>,
     pub is_exported: bool,
     pub is_test: bool,
@@ -117,10 +121,15 @@ pub struct NodeDetail {
 /// Guard / synthesis metadata attached to a directed edge.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeAnnotation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synth_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_json: Option<String>,
 }
 
@@ -133,13 +142,17 @@ pub struct PersistedContract {
     pub contract_type: ContractKind,
     pub key: String,
     pub role: ContractRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq_order: Option<i64>,
     pub line: u32,
     pub pkg_id: PackageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nid: Option<NodeId>,
     pub confidence: u8,
     pub flags: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_json: Option<String>,
 }
 
@@ -163,6 +176,7 @@ pub struct UnresolvedRefInfo {
     pub reference_kind: u8,
     pub line: u32,
     pub reference_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidates: Option<String>,
 }
 
@@ -171,7 +185,9 @@ pub struct UnresolvedRefInfo {
 pub struct LiteralHit {
     pub file_id: FileId,
     pub file_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nid: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_name: Option<String>,
     pub line: u32,
     pub snippet: String,
@@ -273,6 +289,7 @@ pub struct ImpactedSymbol {
     pub via_edge_kind: EdgeKind,
     pub observed: bool,
     pub cross_tier: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
 }
 
@@ -283,7 +300,9 @@ pub struct ImpactedContractConsumer {
     pub key: String,
     pub consumer_file: String,
     pub consumer_line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer_nid: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumer_name: Option<String>,
     pub producer_file: String,
     pub producer_line: u32,
@@ -368,12 +387,17 @@ pub struct ContractEndpoint {
     pub file_path: String,
     pub line: u32,
     pub role: ContractRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seq_order: Option<i64>,
     pub pkg_id: PackageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nid: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_name: Option<String>,
     pub confidence: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_json: Option<String>,
 }
 

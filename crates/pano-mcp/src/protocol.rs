@@ -742,7 +742,7 @@ impl McpServerState {
             let val = serde_json::to_value(&input).unwrap_or(Value::Null);
             return match self.exec_pano_query_envelope(val, false) {
                 Ok(env) => ToolCallResult::success(
-                    serde_json::to_string_pretty(&env).unwrap_or_else(|_| "{}".to_string()),
+                    serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string()),
                 ),
                 Err(err) => map_error_to_tool_result(err),
             };

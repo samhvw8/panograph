@@ -258,6 +258,7 @@ pub struct BlastArgs {
     pub sim_arg: Option<String>,
 
     /// Compute Test-Impact Analysis (minimal affected test set combining `[OBS]` and static edges).
+    /// With `--json` the payload holds the tests and only counts callers and callees.
     #[arg(long = "tests")]
     pub tests: bool,
 
@@ -265,7 +266,7 @@ pub struct BlastArgs {
     #[arg(long = "coverage", value_name = "PATH")]
     pub coverage: Option<PathBuf>,
 
-    /// Maximum rows printed per list (`0` = all). JSON output always holds every row.
+    /// Maximum rows printed per list (`0` = all). `--json` ignores this limit.
     #[arg(long = "limit", value_name = "N", default_value_t = 15)]
     pub limit: usize,
 }

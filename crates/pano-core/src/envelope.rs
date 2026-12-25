@@ -104,14 +104,6 @@ impl<T> PanoEnvelope<T> {
     {
         serde_json::to_string(self)
     }
-
-    /// Serialize to pretty-printed JSON.
-    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error>
-    where
-        T: Serialize,
-    {
-        serde_json::to_string_pretty(self)
-    }
 }
 
 #[cfg(test)]
