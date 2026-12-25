@@ -113,23 +113,31 @@ static RE_JS_LOCAL_EXPORT_LIST: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid JS local export list regex")
 });
 static RE_JS_LAZY_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:React\.)?(?:lazy|dynamic)\s*\([^;\n]*?\bimport\(\s*["']([^"']+)["']\s*\)(?:[^;\n]*?\.then\([^;\n]*?default\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*\.([A-Za-z_$][A-Za-z0-9_$]*))?"#)
+    Regex::new(r#"(?m)(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:React\.)?(?:lazy|dynamic)\s*\([^;\n]*?\bimport\(\s*["'`]([^"'`\n$]+)["'`]\s*\)(?:[^;\n]*?\.then\([^;\n]*?default\s*:\s*[A-Za-z_$][A-Za-z0-9_$]*\.([A-Za-z_$][A-Za-z0-9_$]*))?"#)
         .expect("valid JS lazy import regex")
 });
 static RE_JS_ASSIGN_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*(?:\?\?|\|\|)?=\s*(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*(?:\?\?|\|\|)?=\s*(?:await\s+)?import\(\s*["'`]([^"'`\n$]+)["'`]\s*\)"#)
         .expect("valid JS assigned dynamic import regex")
 });
 static RE_JS_ASSIGN_DYN_IMPORT_PROP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*\(*\s*await\s+import\(\s*["']([^"']+)["']\s*\)\s*\)*\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*\(*\s*await\s+import\(\s*["'`]([^"'`\n$]+)["'`]\s*\)\s*\)*\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
         .expect("valid JS assigned dynamic import prop regex")
 });
+static RE_JS_EXPR_AWAIT_IMPORT_PROP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\(+\s*await\s+import\(\s*["'`]([^"'`\n$]+)["'`]\s*\)\s*\)+\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
+        .expect("valid JS expr await import prop regex")
+});
+static RE_JS_EXPR_AWAIT_SAVED_PROP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\(+\s*await\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(\(\s*\))?\s*\)+\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
+        .expect("valid JS expr await saved prop regex")
+});
 static RE_JS_ARROW_LOADER_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?\b([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*(?:async\s*)?\(\s*\)\s*=>\s*(?:\{\s*return\s+)?(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?\b([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*(?:async\s*)?\(\s*\)\s*=>\s*(?:\{\s*return\s+)?(?:await\s+)?import\(\s*["'`]([^"'`\n$]+)["'`]\s*\)"#)
         .expect("valid JS arrow loader dynamic import regex")
 });
 static RE_JS_FN_LOADER_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?ms)\b(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*\)\s*\{\s*return\s+(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
+    Regex::new(r#"(?ms)\b(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*\)\s*\{\s*return\s+(?:await\s+)?import\(\s*["'`]([^"'`\n$]+)["'`]\s*\)"#)
         .expect("valid JS function loader dynamic import regex")
 });
 static RE_JS_SAVED_LOADER_CALL: LazyLock<Regex> = LazyLock::new(|| {
@@ -149,7 +157,7 @@ static RE_JS_AWAIT_SAVED_PROMISE_PROP: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid JS await saved promise prop regex")
 });
 static RE_JS_DYN_IMPORT_THEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bimport\(\s*["']([^"']+)["']\s*\)\s*\.\s*then\s*\(\s*(?:async\s+)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})"#)
+    Regex::new(r#"\bimport\(\s*["'`]([^"'`\n$]+)["'`]\s*\)\s*\.\s*then\s*\(\s*(?:async\s+)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})"#)
         .expect("valid JS dynamic import then regex")
 });
 static RE_JS_IDENT_THEN: LazyLock<Regex> = LazyLock::new(|| {
@@ -169,11 +177,19 @@ static RE_JS_PROMISE_ALL_THEN: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid JS Promise.all then regex")
 });
 static RE_PY_MODULE_USEFIXTURES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*pytestmark\b[^\n]*?\busefixtures\s*\(([^)]*)\)")
+    Regex::new(r"(?m)^pytestmark\b[^\n]*?\busefixtures\s*\(([^)]*)\)")
         .expect("valid Python pytestmark usefixtures regex")
 });
+static RE_PY_CLASS_USEFIXTURES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^([ \t]+)pytestmark\b[^\n]*?\busefixtures\s*\(([^)]*)\)")
+        .expect("valid Python class pytestmark usefixtures regex")
+});
+static RE_PY_CLASS_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^([ \t]*)class[ \t]+([A-Za-z_][A-Za-z0-9_]*)\b")
+        .expect("valid Python class header regex")
+});
 static RE_JS_BARE_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bimport\(\s*["']([^"']+)["']\s*\)"#)
+    Regex::new(r#"\bimport\(\s*["'`]([^"'`\n$]+)["'`]\s*\)"#)
         .expect("valid JS bare dynamic import regex")
 });
 static RE_JS_DEFAULT_DECL: LazyLock<Regex> = LazyLock::new(|| {
@@ -1083,6 +1099,48 @@ fn extract_py_module_usefixtures(source: &str, attrs: &mut Vec<AttrFact>) {
             });
         }
     }
+    let lines: Vec<&str> = source.lines().collect();
+    for caps in RE_PY_CLASS_USEFIXTURES.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let indent = caps.get(1).map_or(0, |m| m.as_str().len());
+        let raw_args = caps.get(2).map_or("", |m| m.as_str());
+        let (args, named_args) = parse_attr_args(raw_args);
+        if args.is_empty() {
+            continue;
+        }
+        let line = line_number_at_byte(source, full.start());
+        let mut enclosing_class: Option<String> = None;
+        for idx in (0..line.saturating_sub(1) as usize).rev() {
+            let l = lines[idx];
+            let trimmed = l.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let l_indent = l.len() - l.trim_start_matches([' ', '\t']).len();
+            if l_indent < indent {
+                if let Some(cc) = RE_PY_CLASS_HEADER.captures(l) {
+                    enclosing_class = Some(cc[2].to_owned());
+                }
+                break;
+            }
+        }
+        let Some(class_name) = enclosing_class else {
+            continue;
+        };
+        let already = attrs.iter().any(|a| {
+            a.line == line && a.target_symbol.as_deref() == Some(class_name.as_str()) && a.args == args
+        });
+        if !already {
+            attrs.push(AttrFact {
+                name: "pytest.mark.usefixtures".to_owned(),
+                args,
+                named_args,
+                target_symbol: Some(class_name),
+                enclosing_symbol: None,
+                line,
+            });
+        }
+    }
 }
 
 /// Compute the 1-based closing line of the `.then(...)` call starting at or after `search_from`.
@@ -1552,6 +1610,68 @@ fn extract_js_dynamic_imports(
             };
             let line = line_number_at_byte(source, full.start());
             bind_js_dynamic_lhs(lhs, &module_path, line, None, facts, seen_imports);
+        }
+    }
+
+    // 2g. Expression-level `(await import('./Chart')).Chart` or `(await p).Chart` used as a value
+    // without variable assignment (e.g. `return (await import('./Chart')).Chart` or `dynamic(...)`).
+    let mut emit_expr_await_prop = |module_path: String, prop: String, line: u32| {
+        if matches!(prop.as_str(), "then" | "catch" | "finally") {
+            return;
+        }
+        if seen_imports.insert((line, module_path.clone())) {
+            facts.imports.push(ImportFact {
+                module_path: module_path.clone(),
+                imported_names: vec![prop.clone()],
+                alias: None,
+                is_default: false,
+                line,
+            });
+        }
+        let synth_local = format!("__await_prop_L{line}_{prop}");
+        if !facts
+            .import_bindings
+            .iter()
+            .any(|b| b.local == synth_local && b.module == module_path)
+        {
+            facts.import_bindings.push(ImportBinding {
+                local: synth_local.clone(),
+                module: module_path,
+                exported: Some(prop),
+                scope_lines: None,
+            });
+        }
+        facts.call_hints.push(pano_contracts::SynthesizedCallHint {
+            pack_id: "js-dynamic-import".to_owned(),
+            rule_id: "await-import-prop".to_owned(),
+            from: None,
+            to: synth_local,
+            label: "reference".to_owned(),
+            line,
+        });
+    };
+    for caps in RE_JS_EXPR_AWAIT_IMPORT_PROP.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let module_path = caps[1].trim().to_owned();
+        let prop = caps[2].trim().to_owned();
+        let line = line_number_at_byte(source, full.start());
+        emit_expr_await_prop(module_path, prop, line);
+    }
+    if !promise_vars.is_empty() || !loader_fns.is_empty() {
+        for caps in RE_JS_EXPR_AWAIT_SAVED_PROP.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let rhs = caps[1].trim();
+            let is_call = caps.get(2).is_some();
+            let prop = caps[3].trim().to_owned();
+            let module_path = if is_call {
+                loader_fns.get(rhs).cloned()
+            } else {
+                promise_vars.get(rhs).cloned()
+            };
+            if let Some(module_path) = module_path {
+                let line = line_number_at_byte(source, full.start());
+                emit_expr_await_prop(module_path, prop, line);
+            }
         }
     }
 

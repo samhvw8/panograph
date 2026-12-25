@@ -85,7 +85,7 @@ pub(crate) fn collect(src: &Source<'_, '_>, language: &str, out: &mut Vec<Read>)
         out,
     };
     walk.declare_module();
-    if lang != Lang::Go
+    if lang == Lang::Python
         && walk.module.is_empty()
         && walk.imported.is_empty()
         && !walk.has_wildcard
@@ -226,7 +226,11 @@ impl<'s, 't> Walk<'s, 't, '_> {
                     self.imported.insert(self.text(child));
                 }
                 "namespace_import" => {
-                    self.imported.extend(named(child).first().map(|n| (self.src.text)(*n)));
+                    let id = named(child)
+                        .into_iter()
+                        .find(|n| n.kind() == "identifier")
+                        .or_else(|| named(child).into_iter().next());
+                    self.imported.extend(id.map(|n| (self.src.text)(n)));
                 }
                 "import_specifier" => {
                     let local = child
@@ -331,28 +335,65 @@ impl<'s, 't> Walk<'s, 't, '_> {
         }
     }
 
-    /// `cfg.LIMIT` on an imported module.
+    /// `cfg.LIMIT` on an imported module, namespace, or typed object.
     fn use_member(&mut self, node: Node<'t>, object: &str, member: &str) {
         let (Some(object), Some(member)) =
             (node.child_by_field_name(object), node.child_by_field_name(member))
         else {
             return;
         };
+        self.use_member_nodes(node, object, member, false);
+    }
+
+    fn use_member_nodes(
+        &mut self,
+        node: Node<'t>,
+        object: Node<'t>,
+        member: Node<'t>,
+        allow_callee: bool,
+    ) {
         let receiver = self.text(object);
         let head = receiver.split('.').next().unwrap_or(receiver);
-        let is_path = receiver
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
-        let is_callee = node.parent().is_some_and(|p| {
-            matches!(p.kind(), "call" | "call_expression") && is_field(p, "function", node)
-        });
-        if is_path
-            && !is_callee
-            && (self.imported.contains(head) || self.module.contains(head))
-            && !self.is_hidden(head)
-        {
-            let receiver = receiver.to_owned();
-            self.push(self.text(member), Some(receiver), member);
+        let is_path = !receiver.is_empty()
+            && receiver
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+        let is_callee = !allow_callee
+            && node.parent().is_some_and(|p| {
+                matches!(p.kind(), "call" | "call_expression") && is_field(p, "function", node)
+            });
+        if !is_path || is_callee {
+            return;
+        }
+        let allowed = if self.lang == Lang::Js {
+            !matches!(
+                head,
+                "console"
+                    | "Math"
+                    | "JSON"
+                    | "Object"
+                    | "Array"
+                    | "Promise"
+                    | "Number"
+                    | "String"
+                    | "Boolean"
+                    | "Date"
+                    | "RegExp"
+                    | "Reflect"
+                    | "Intl"
+                    | "Symbol"
+                    | "BigInt"
+                    | "Error"
+                    | "process"
+                    | "window"
+                    | "globalThis"
+                    | "document"
+            )
+        } else {
+            (self.imported.contains(head) || self.module.contains(head)) && !self.is_hidden(head)
+        };
+        if allowed {
+            self.push(self.text(member), Some(receiver.to_owned()), member);
         }
     }
 
@@ -603,8 +644,39 @@ impl<'s, 't> Walk<'s, 't, '_> {
             }
             // `({ store } = next)`; declarations are handled where they are made.
             "shorthand_property_identifier_pattern" => self.use_name(node),
-            "member_expression" => {
-                self.use_member(node, "object", "property");
+            "member_expression" | "nested_identifier" => {
+                if let (Some(obj), Some(prop)) = (
+                    node.child_by_field_name("object").or_else(|| node.named_child(0)),
+                    node.child_by_field_name("property").or_else(|| node.named_child(1)),
+                ) {
+                    self.use_member_nodes(node, obj, prop, false);
+                }
+                self.children(node);
+            }
+            "subscript_expression" => {
+                if let (Some(obj), Some(idx)) = (
+                    node.child_by_field_name("object").or_else(|| node.named_child(0)),
+                    node.child_by_field_name("index").or_else(|| node.named_child(1)),
+                ) && matches!(idx.kind(), "string" | "template_string")
+                {
+                    let raw = self.text(idx).trim();
+                    let unquoted = raw.trim_matches(['"', '\'', '`']);
+                    if !unquoted.is_empty()
+                        && !unquoted.contains('$')
+                        && unquoted
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    {
+                        let receiver = self.text(obj);
+                        let is_path = !receiver.is_empty()
+                            && receiver
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+                        if is_path {
+                            self.push(unquoted, Some(receiver.to_owned()), idx);
+                        }
+                    }
+                }
                 self.children(node);
             }
             "import_statement" | "export_clause" | "break_statement" | "continue_statement" => {}

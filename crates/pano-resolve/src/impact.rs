@@ -163,6 +163,8 @@ pub(crate) fn affected_files(
     }
     let newly = q.newly_satisfied_imports(workspace, added, &symbols)?;
     out.extend(q.expand_reverse_importers(newly)?);
+    let shadowed_twins = q.importers_of_shadowed_stem_twins(workspace, added)?;
+    out.extend(q.expand_reverse_importers(shadowed_twins)?);
     let mod_importers = q.importers_of_changed_modules(workspace, added, deleted)?;
     out.extend(q.expand_reverse_importers(mod_importers)?);
     let (package_importers, new_anchor) = q.go_package_importers(workspace, added)?;
@@ -895,6 +897,42 @@ impl Queries<'_> {
         Ok(out)
     }
 
+    /// Files that already imported a lower-priority stem twin (e.g. `src/setup.js`,
+    /// `src/m1.tsx`, or `src/sub/index.ts`) when a higher-priority twin (`src/setup.ts`,
+    /// `src/m1.ts`, `src/sub.mjs`) is added.
+    fn importers_of_shadowed_stem_twins(
+        &self,
+        workspace: &WorkspaceFiles<'_>,
+        added: &[(FileId, &ExtractedFile)],
+    ) -> Result<BTreeSet<FileId>> {
+        let mut out = BTreeSet::new();
+        if added.is_empty() {
+            return Ok(out);
+        }
+        let mut added_stems: HashSet<String> = HashSet::new();
+        for (_, ext) in added {
+            for key in stem_keys_of_path(&ext.rel_path) {
+                added_stems.insert(key);
+            }
+        }
+        if added_stems.is_empty() {
+            return Ok(out);
+        }
+        for (&existing_fid, &(existing_path, _, _)) in &workspace.files {
+            if self.changed.contains(&existing_fid) {
+                continue;
+            }
+            if stem_keys_of_path(existing_path)
+                .iter()
+                .any(|k| added_stems.contains(k))
+            {
+                out.extend(self.files_into_file(existing_fid)?);
+                out.extend(self.transitive_importers(workspace, existing_fid)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Importers of the Go packages that gained a file, and whether a new file became the one
     /// that stands for its package in `Imports` edges.
     fn go_package_importers(
@@ -939,6 +977,42 @@ impl Queries<'_> {
             Ok(None)
         }
     }
+}
+
+/// Stem and index-directory keys matching `passes::register_file_stems`.
+fn stem_keys_of_path(rel_path: &str) -> Vec<String> {
+    const EXTS: &[&str] = &[
+        ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".vue", ".astro",
+        ".rs", ".py", ".go", ".java", ".cs", ".kt", ".rb", ".php", ".swift", ".h", ".hpp", ".c",
+        ".cpp",
+    ];
+    const INDEXES: &[&str] = &[
+        "/index.ts",
+        "/index.tsx",
+        "/index.mts",
+        "/index.cts",
+        "/index.js",
+        "/index.jsx",
+        "/index.mjs",
+        "/index.cjs",
+        "/mod.rs",
+        "/lib.rs",
+        "/__init__.py",
+    ];
+    let mut keys = Vec::new();
+    for ext in EXTS {
+        if let Some(stem) = rel_path.strip_suffix(ext) {
+            keys.push(stem.to_owned());
+            break;
+        }
+    }
+    for suffix in INDEXES {
+        if let Some(dir) = rel_path.strip_suffix(suffix) {
+            keys.push(dir.to_owned());
+            break;
+        }
+    }
+    keys
 }
 
 /// When a pytest `conftest.py` is added, modified, or deleted, wake Python test and

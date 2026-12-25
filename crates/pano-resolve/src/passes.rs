@@ -713,7 +713,17 @@ pub(crate) fn resolve_workspace_with_allocator(
             };
             let caller_is_test =
                 file.is_test_file || idx.node_by_id.get(&from_nid).is_some_and(|n| n.is_test);
-            match resolve_value_read(&idx, file, bindings, read, from_nid, caller_is_test) {
+            match resolve_value_read(
+                &idx,
+                file,
+                bindings,
+                &export_graph,
+                &supertypes,
+                &type_hints,
+                read,
+                from_nid,
+                caller_is_test,
+            ) {
                 ValueTarget::Variable(dst, pass) => {
                     if insert_edge(ResolvedEdge {
                         src: from_nid,
@@ -4290,10 +4300,14 @@ enum ValueTarget {
     NoVariable,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_value_read(
     idx: &WorkspaceIndex<'_>,
     file: &ResolvedFileInput,
     bindings: Option<&FileImportBindings>,
+    export_graph: &ModuleExportGraph,
+    supertypes: &HashMap<NodeId, Vec<NodeId>>,
+    type_hints: &FileTypeHints,
     read: &ValueRead,
     from_nid: NodeId,
     caller_is_test: bool,
@@ -4323,31 +4337,78 @@ fn resolve_value_read(
                 )
             })
     };
-    let lookup_type_member = |owner_nid: NodeId, member_name: &str| -> Option<NodeId> {
-        if let Some(nids) = idx
-            .members_by_owner
-            .get(&owner_nid)
-            .and_then(|m| m.get(member_name))
-            && let Some(found) = nids.iter().copied().filter(|&n| is_member_value(n)).min()
-        {
-            return Some(found);
-        }
-        let owner_sym = idx.node_by_id.get(&owner_nid)?;
-        idx.members_by_owner_name
-            .get(&owner_sym.name)
-            .and_then(|m| m.get(member_name))
-            .and_then(|nids| {
-                nids.iter()
+    let is_any_type_member = |nid: NodeId| {
+        is_visible(nid)
+            && idx.node_by_id.get(&nid).is_some_and(|s| {
+                matches!(
+                    s.kind,
+                    NodeKind::Method
+                        | NodeKind::Function
+                        | NodeKind::EnumMember
+                        | NodeKind::Property
+                        | NodeKind::Constant
+                        | NodeKind::Variable
+                        | NodeKind::Field
+                )
+            })
+    };
+    let lookup_type_member = |owner_nid: NodeId, member_name: &str, allow_methods: bool| -> Option<NodeId> {
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        queue.push_back(owner_nid);
+        visited.insert(owner_nid);
+        while let Some(cur_owner) = queue.pop_front() {
+            if let Some(nids) = idx
+                .members_by_owner
+                .get(&cur_owner)
+                .and_then(|m| m.get(member_name))
+                && let Some(found) = nids
+                    .iter()
                     .copied()
                     .filter(|&n| {
-                        is_member_value(n)
-                            && idx
-                                .node_by_id
-                                .get(&n)
-                                .is_some_and(|s| s.file_id == owner_sym.file_id)
+                        if allow_methods {
+                            is_any_type_member(n)
+                        } else {
+                            is_member_value(n)
+                        }
                     })
                     .min()
-            })
+            {
+                return Some(found);
+            }
+            if let Some(owner_sym) = idx.node_by_id.get(&cur_owner)
+                && let Some(found) = idx
+                    .members_by_owner_name
+                    .get(&owner_sym.name)
+                    .and_then(|m| m.get(member_name))
+                    .and_then(|nids| {
+                        nids.iter()
+                            .copied()
+                            .filter(|&n| {
+                                let ok = if allow_methods {
+                                    is_any_type_member(n)
+                                } else {
+                                    is_member_value(n)
+                                };
+                                ok && idx
+                                    .node_by_id
+                                    .get(&n)
+                                    .is_some_and(|s| s.file_id == owner_sym.file_id)
+                            })
+                            .min()
+                    })
+            {
+                return Some(found);
+            }
+            if allow_methods && let Some(supers) = supertypes.get(&cur_owner) {
+                for &sup in supers {
+                    if visited.insert(sup) {
+                        queue.push_back(sup);
+                    }
+                }
+            }
+        }
+        None
     };
     let named = |fid: FileId| {
         idx.by_file_and_name
@@ -4371,7 +4432,7 @@ fn resolve_value_read(
                     .get(&owner_nid)
                     .is_some_and(|s| matches!(s.kind, NodeKind::Enum | NodeKind::Class))
                 {
-                    return lookup_type_member(owner_nid, &read.name)
+                    return lookup_type_member(owner_nid, &read.name, true)
                         .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 3));
                 }
             }
@@ -4389,7 +4450,7 @@ fn resolve_value_read(
                     .get(&owner_nid)
                     .is_some_and(|s| matches!(s.kind, NodeKind::Enum | NodeKind::Class))
                 {
-                    return lookup_type_member(owner_nid, &read.name)
+                    return lookup_type_member(owner_nid, &read.name, true)
                         .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 1));
                 }
             }
@@ -4398,9 +4459,8 @@ fn resolve_value_read(
         if let Some((ns_part, owner_name)) = recv.rsplit_once('.')
             && let Some(ns_files) = bindings.and_then(|b| {
                 let tail = ns_part.rsplit('.').next().unwrap_or(ns_part);
-                b.namespace_bindings
-                    .get(ns_part)
-                    .or_else(|| b.namespace_bindings.get(tail))
+                b.lookup_namespace_at(ns_part, read.line)
+                    .or_else(|| b.lookup_namespace_at(tail, read.line))
             })
         {
             for &fid in ns_files {
@@ -4411,24 +4471,105 @@ fn resolve_value_read(
                             .get(&owner_nid)
                             .is_some_and(|s| matches!(s.kind, NodeKind::Enum | NodeKind::Class))
                         {
-                            return lookup_type_member(owner_nid, &read.name)
+                            return lookup_type_member(owner_nid, &read.name, true)
                                 .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 1));
                         }
                     }
                 }
             }
         }
+        // 4. Module namespace member value read (`import * as h; h.save`, `<h.Foo />`,
+        //    `import('./Chart').then((m) => m.Chart)`, `const m = await import('./Chart'); m.Chart`,
+        //    `m['foo']()`).
         let tail = recv.rsplit('.').next().unwrap_or(recv);
-        let Some(files) = bindings
-            .and_then(|b| b.namespace_bindings.get(recv).or_else(|| b.namespace_bindings.get(tail)))
-        else {
-            return ValueTarget::NoVariable;
-        };
-        return match pick(files) {
-            (Some(n), _) => ValueTarget::Variable(n, 1),
-            (None, true) => ValueTarget::Missing,
-            (None, false) => ValueTarget::NoVariable,
-        };
+        if let Some(files) = bindings.and_then(|b| {
+            b.lookup_namespace_at(recv, read.line)
+                .or_else(|| b.lookup_namespace_at(tail, read.line))
+        }) {
+            let mut cands = export_graph.lookup(idx, files, &read.name);
+            if cands.is_empty() {
+                cands = files.iter().flat_map(|&f| named(f)).collect();
+            }
+            let visible: Vec<NodeId> = cands
+                .into_iter()
+                .filter(|&n| {
+                    is_visible(n)
+                        && idx.node_by_id.get(&n).is_some_and(|s| {
+                            !matches!(s.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
+                        })
+                })
+                .collect();
+            if let Some(best) =
+                pick_best_candidate(idx, &visible, EdgeKind::References, file.lang_code, from_nid)
+            {
+                return ValueTarget::Variable(best, 1);
+            }
+            return if files.iter().flat_map(|&f| named(f)).next().is_none() {
+                ValueTarget::Missing
+            } else {
+                ValueTarget::NoVariable
+            };
+        }
+        // 5. Typed instance or `this` method/property passed as a value (`xs.map(obj.method)`,
+        //    `onClick={this.handleClick}`).
+        let caller_scope = idx.node_by_id.get(&from_nid).map(|s| s.name.as_str());
+        let mut owner_nids: Vec<NodeId> = Vec::new();
+        if recv == "this" || recv == "self" {
+            if let Some(caller_sym) = idx.node_by_id.get(&from_nid)
+                && let Some(owner_name) =
+                    owner_name_from_qname(&caller_sym.qualified_name, &caller_sym.name)
+                && let Some(same) = idx.by_file_and_name.get(&(file.file_id, owner_name.to_owned()))
+            {
+                owner_nids.extend(same.iter().copied().filter(|n| {
+                    idx.node_by_id
+                        .get(n)
+                        .is_some_and(|s| is_type_node_kind(s.kind))
+                }));
+            }
+        } else if let Some(hint_ty) = type_hints
+            .certain_type(caller_scope, recv)
+            .or_else(|| type_hints.likely_type(caller_scope, recv))
+        {
+            let clean_ty = hint_ty
+                .split(['<', '|', '&', '[', ' '])
+                .next()
+                .unwrap_or(hint_ty)
+                .trim();
+            if !clean_ty.is_empty() {
+                if let Some(same) = idx.by_file_and_name.get(&(file.file_id, clean_ty.to_owned())) {
+                    owner_nids.extend(same.iter().copied().filter(|n| {
+                        idx.node_by_id
+                            .get(n)
+                            .is_some_and(|s| is_type_node_kind(s.kind))
+                    }));
+                }
+                if owner_nids.is_empty()
+                    && let Some(bound) = bindings.and_then(|b| b.named_bindings.get(clean_ty))
+                {
+                    owner_nids.extend(bound.iter().copied().filter(|n| {
+                        idx.node_by_id
+                            .get(n)
+                            .is_some_and(|s| is_type_node_kind(s.kind))
+                    }));
+                }
+                if owner_nids.is_empty()
+                    && let Some(pkg_cands) =
+                        idx.by_pkg_and_name.get(&(file.pkg_id, clean_ty.to_owned()))
+                {
+                    owner_nids.extend(pkg_cands.iter().copied().filter(|n| {
+                        idx.node_by_id
+                            .get(n)
+                            .is_some_and(|s| is_type_node_kind(s.kind))
+                    }));
+                }
+            }
+        }
+        for owner_nid in owner_nids {
+            if let Some(member_nid) = lookup_type_member(owner_nid, &read.name, true) {
+                return ValueTarget::Variable(member_nid, 2);
+            }
+        }
+        return ValueTarget::NoVariable;
     }
 
     if let (Some(n), _) = pick(&[file.file_id]) {
