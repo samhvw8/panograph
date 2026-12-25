@@ -67,14 +67,15 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 
 ## Status
 
-`pano status` and the MCP action `pano_audit(action="health")` give one report. In a linked worktree it names the index of the main checkout, the pinned base epoch and the state of its own overlay. It writes nothing. The overlay does not exist before the first query.
+`pano status` and the MCP action `pano_audit(action="health")` give one report. In a linked worktree it names the index of the main checkout, the pinned base epoch, `worktree_overlay: true`, and the state of its own overlay. When a delta is active (`delta_seq > 0`), it also shows the delta sequence and added/tombstoned node counts. It writes nothing. The overlay does not exist before the first query.
 
 # How a Call Binds to a Symbol
 
 A name alone is weak evidence, because `filter_map`, `Contains` and `post` exist in every standard library. `ReceiverGate` in `pano-resolve` checks each candidate that was found by name. A call without a candidate that passes stays unresolved.
 
 1. **Reach.** The caller can name the candidate at all. Rust follows `Cargo.toml` and JS/TS follows `package.json`, also through other workspace packages (`package_links.rs`). Dev-dependencies count for test code **only**. A package without a manifest has no limit. A symbol inside the body of another function is out of reach.
-2. **Receiver.** A bare call reaches functions. A call on a module reaches the functions of that module. A call on a value reaches a method **only** when its declared type or its name points at the owner. For a name that standard libraries do not share, a mention of the type in the file is enough. A receiver from outside the repository, such as Go `strings`, reaches nothing.
+2. **Receiver.** A bare call reaches functions. A call on a module reaches the functions of that module. A call on a value reaches a method **only** when its declared type (including Rust associated constructors such as `DeltaGraphBuilder::new_overlay(...)` and Python module globals such as `router = APIRouter()`) or its name points at the owner. Generic variable nouns (`builder`, `mode`, `tokens`, `ef`) do **not** prove a type for common standard-library method names without type evidence. A receiver whose declared type is outside the repository (such as Go `strings` or Python `APIRouter`) reaches nothing, including same-file class methods.
+3. **Traits and enum variants.** Rust standard traits (`Default`, `Drop`, `Clone`, `Debug`, etc.) on `impl` blocks bind **only** to an in-scope trait, never to a workspace struct, enum, or `EnumMember` variant.
 
 - **Keywords** are checked per language, so a Python function named `go` has callers.
 - **Python packages:** an import of `a.b.c` also imports `a/__init__.py` and `a/b/__init__.py`.
@@ -109,7 +110,9 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 - **Outline:** methods of a matched type count as query-related. Full signatures go to `8` demoted matches, `5` graph neighbors and `8` query-related siblings. The rest are `name:line` entries grouped by file, and a last line counts what does not fit. Siblings without any relation to the query are capped per file, and a query of one symbol shows none.
 - **Notes:** `Where the graph stops` covers **only** the printed bodies. Boundaries without candidates share one line.
 - **Enclosed children:** symbols inside a body that is already printed share one line (`Also matched in the bodies above`). A module does **not** print again when its members already cover half of it.
-- **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A query for one function prints up to `400` lines or `14,000` characters of it. A printed body of up to `120` lines is **never** sliced. A longer body is sliced, and each gap names the command that reads the missing lines.
+- **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A query for one function prints up to `400` lines or `14,000` characters of it. Increasing `--max-chars` above the `22,000` default scales the per-body line and character caps proportionally. A printed body of up to `120` lines is **never** sliced. A longer body is sliced, and each gap names the command that reads the missing lines.
+- **Missing single identifier:** when a bare single-token identifier query (`NoSuchSymbolXyz`) has zero exact or separator-folded symbol matches and zero literal hits, `find` prints `MISSING: <name>` instead of letting partial sub-word fallback hits masquerade as a match.
+- **Scoped contracts:** when a query carries positive `file:` filters, `CONTRACTS:` shows only groups with an endpoint inside that file scope.
 
 ## Query speed
 
@@ -129,8 +132,8 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 - **Clients of unknown method** (`fetch(url, init)`): `remove` and `change_route` report them as a `[Dynamic method]` warning while another handler stays on the path. When **no** handler is left, they break.
 - `pano_impact` takes `to` or `value` for `new_name`, `new_sig`, `new_route` and `column`, and `tools/list` describes each field of `edit`.
 - `drop_column` lists each SQL site **once**, in `drifted_contracts`, and the reason names the symbol around it. `broken_callers` stays empty. It skips a query that names its columns **without** the dropped one. `SELECT *` and a positional `INSERT` stay as warnings.
-- `--limit <N>` sets the rows per list (default `15`, `0` = all), and the output says how many rows are hidden. JSON is one compact line, ignores `--limit`, and leaves out empty optional fields.
-- `--tests --json` lists the tests (`blast.affected_tests`, with evidence in `tia.affected_tests`) and the first `10` seeds. A `tia` row leaves out a zero `hit_count`, and the `file_path` of a test that is named by its file. The payload only **counts** callers, callees and consumers. Drop `--tests`, or add `--sim`, to list them.
+- **Rename simulation:** `simulate <handler> --sim rename --to <new>` breaks same-tier callers and cross-tier contracts whose wire key embeds the function name (such as Tauri `invoke` or RPC commands), **not** URL-only HTTP `fetch`, SQL table, or topic consumers whose wire key does not change when a handler identifier is renamed.
+- `--limit <N>` sets the rows per list (default `15`, `0` = all), and the output says how many rows are hidden. JSON is one compact line (`pano.v1`), ignores `--limit`, omits `None` optional metadata fields, and preserves the full `BlastResult` arrays (`seeds`, `direct_callers`, `transitive_callers`, `callees`, `contract_consumers`, `affected_tests`) and every `TiaReport` `AffectedTest` field (`file_path`, `hit_count`, `evidence`, `distance`, `covered_targets`) with or without `--tests`.
 - `--kind` is an alias of `--sim`.
 
 ## `viz`
