@@ -445,6 +445,7 @@ impl RepoPool {
         });
         session.last_used = self.tick.fetch_add(1, Ordering::Relaxed);
         session.seen.sync_epoch(snapshot_epoch);
+        session.seen.display_epoch = Some(token.clone());
         ConversationTurn {
             result: f(&mut session.seen, known),
             token,
@@ -1212,7 +1213,7 @@ impl McpServerState {
     ) -> McpResult<PanoEnvelope<Value>> {
         let input: PanoImpactInput = serde_json::from_value(args)?;
         let repo_root = self.resolve_project_root(input.project_path.as_deref())?;
-        let (engine_arc, mut freshness, warnings) = self.pool.acquire(&repo_root)?;
+        let (engine_arc, mut freshness, mut warnings) = self.pool.acquire(&repo_root)?;
         if remote {
             freshness.mode = FreshnessMode::Remote;
         }
@@ -1225,6 +1226,10 @@ impl McpServerState {
         let (cmd, data) = match action.as_str() {
             "blast" => {
                 let res: BlastResult = engine.blast(&target, depth)?;
+                if engine.is_blast_target_missing(&target, &res) {
+                    let report = engine.missing_report(&[target.trim().to_string()]);
+                    warnings.push(report.trim_end().to_string());
+                }
                 ("blast", serde_json::to_value(res)?)
             }
             "simulate" => {

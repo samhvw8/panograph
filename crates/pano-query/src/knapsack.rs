@@ -158,10 +158,10 @@ fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 pub struct SeenSession {
     pub epoch: u64,
     pub seen_entries: HashMap<NodeId, SeenEntry>,
-    /// Epoch that `@seen` lines print, for a caller that counts epochs of its own. `None` prints
-    /// [`Self::epoch`].
+    /// Epoch that `@seen` lines print, for a caller with epoch tokens of its own: a number or a
+    /// session name. `None` prints [`Self::epoch`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_epoch: Option<u64>,
+    pub display_epoch: Option<String>,
 }
 
 impl SeenSession {
@@ -734,10 +734,12 @@ pub fn pack_find_result(
                         && sess.has_seen(detail.nid, body.hash, &shown_ranges(&rendered.rows))
                 })
             {
-                let shown_epoch =
-                    seen.as_deref().and_then(|sess| sess.display_epoch).unwrap_or(epoch);
+                let shown_epoch = seen
+                    .as_deref()
+                    .and_then(|sess| sess.display_epoch.clone())
+                    .unwrap_or_else(|| epoch.to_string());
                 let line =
-                    render_seen_pointer(engine.repo_root(), &detail, shown_epoch, &legend, opts);
+                    render_seen_pointer(engine.repo_root(), &detail, &shown_epoch, &legend, opts);
                 if tier1_buf.len() + line.len() <= effective_t1_budget || idx == 0 {
                     tier1_buf.push_str(&line);
                     bodies_seen_deduped += 1;
@@ -1594,7 +1596,7 @@ fn format_contract_line(
 fn render_seen_pointer(
     repo_root: &Path,
     detail: &NodeDetail,
-    epoch: u64,
+    epoch: &str,
     legend: &PathLegend,
     opts: &KnapsackOptions,
 ) -> String {

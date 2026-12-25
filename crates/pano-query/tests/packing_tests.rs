@@ -95,11 +95,11 @@ fn seen_line_tells_how_to_get_the_body_and_prints_the_epoch_of_the_caller() {
     ask(&root, "computeFee", &budget(22_000), Some(&mut sess));
 
     let own = ask(&root, "computeFee", &budget(22_000), Some(&mut sess)).text;
-    let hint = |n: u64| format!("[epoch {n} @seen — omit epoch for full body]");
-    assert!(own.contains(&hint(epoch)), "{own}");
-    sess.display_epoch = Some(epoch + 41);
+    let hint = |token: &str| format!("[epoch {token} @seen — omit epoch for full body]");
+    assert!(own.contains(&hint(&epoch.to_string())), "{own}");
+    sess.display_epoch = Some("agent-a".to_string());
     let shown = ask(&root, "computeFee", &budget(22_000), Some(&mut sess)).text;
-    assert!(shown.contains(&hint(epoch + 41)), "{shown}");
+    assert!(shown.contains(&hint("agent-a")), "{shown}");
 }
 
 #[test]

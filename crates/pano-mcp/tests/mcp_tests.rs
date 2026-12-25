@@ -1603,14 +1603,15 @@ async fn agents_on_one_server_get_seen_only_for_their_own_bodies() {
     let warning = format!("WARN: unknown epoch 999; returned full bodies under epoch={token}\n");
     assert!(full(&lost) && token == 3 && lost.contains(&warning), "{lost}");
     let next = stdio_pano_query(json!({ "query": "probeFn0", "epoch": token }), &mut w, &mut r).await;
-    assert!(next.contains("@seen"), "{next}");
+    // The `@seen` line names the conversation, not the snapshot, which is still 1.
+    assert!(next.contains("[epoch 3 @seen — omit epoch for full body]"), "{next}");
 
     // A name that nobody used gets the body. The same name then continues that conversation.
     let named = json!({ "query": "probeFn0", "epoch": "abc" });
     let first = stdio_pano_query(named.clone(), &mut w, &mut r).await;
     assert!(full(&first) && first.starts_with("PANO: epoch=abc "), "{first}");
     let second = stdio_pano_query(named, &mut w, &mut r).await;
-    assert!(second.contains("@seen"), "{second}");
+    assert!(second.contains("[epoch abc @seen"), "{second}");
 
     for bad in [json!(true), json!(-1), json!(1.5), json!(""), json!("  "), json!([1]), json!({})] {
         let text = stdio_pano_query(json!({ "query": "probeFn0", "epoch": bad }), &mut w, &mut r).await;
@@ -1781,6 +1782,17 @@ fn impact_blast_names_a_missing_target() {
     };
     assert!(blast("noSuchSymbolXyz").contains("\nMISSING: noSuchSymbolXyz\n"));
     assert!(!blast("authenticateUser").contains("MISSING:"));
+
+    // The JSON form carries the same text as a warning, as `pano blast --json` does.
+    let warnings = |target: &str| {
+        let args = json!({ "action": "blast", "target": target });
+        match state.execute_v1_query("impact", "json", args, "s").unwrap() {
+            V1QueryResponse::Json(env) => env.warnings.clone(),
+            V1QueryResponse::Text(text) => panic!("expected JSON: {text}"),
+        }
+    };
+    assert_eq!(warnings("noSuchSymbolXyz"), ["MISSING: noSuchSymbolXyz"]);
+    assert!(warnings("authenticateUser").is_empty());
 }
 
 #[tokio::test(flavor = "current_thread")]
