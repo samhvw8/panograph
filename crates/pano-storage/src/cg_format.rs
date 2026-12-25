@@ -1807,7 +1807,7 @@ fn decode_roaring_section(bytes: &[u8]) -> Result<HashMap<(BitmapTag, u32), Roar
 }
 
 /// Split camelCase / PascalCase / snake_case / module-delimited symbol names into lowercase segments.
-pub(crate) fn split_identifier_segments(input: &str) -> Vec<String> {
+pub fn split_identifier_segments(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let chars: Vec<char> = input.chars().collect();

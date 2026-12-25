@@ -935,6 +935,9 @@ fn resolve_symbol_targets(
                     .collect();
                 exact.retain(|&nid| {
                     engine.get_node(nid).is_some_and(|rec| {
+                        if matches!(rec.kind, NodeKind::File | NodeKind::Import | NodeKind::Export) {
+                            return false;
+                        }
                         let rn = fold_symbol(&rec.name);
                         let rq = fold_symbol(&rec.qualified_name);
                         wanted
@@ -963,6 +966,9 @@ fn resolve_symbol_targets(
         let Some(rec) = engine.get_node(nid) else {
             continue;
         };
+        if matches!(rec.kind, NodeKind::File | NodeKind::Import | NodeKind::Export) {
+            continue;
+        }
         let qualified = fold_symbol(&rec.qualified_name);
         if is_glob
             || fold_symbol(&rec.name) == want

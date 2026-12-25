@@ -3254,3 +3254,314 @@ fn qa_v10_p0_p1_and_p2_regressions() {
         .args(["worktree", "remove", "--force", wt8.to_str().unwrap()])
         .status();
 }
+
+#[test]
+fn qa_v11_p0_p1_and_p2_regressions() {
+    // P0-1: Consumer-only edit must preserve callers through 2-step import-then-export barrels
+    // (`export { nm as Again }`, `export default nm`, `export { nm }`) on sync, --force-compact,
+    // and linked git worktree.
+    let m1 = repo_of(&[
+        ("t.ts", "export function nm() { return 1; }\n"),
+        (
+            "re.ts",
+            "import { nm } from './t';\nexport { nm as Again };\n",
+        ),
+        (
+            "re_def.ts",
+            "import { nm } from './t';\nexport default nm;\n",
+        ),
+        (
+            "re_same.ts",
+            "import { nm } from './t';\nexport { nm };\n",
+        ),
+        (
+            "use.ts",
+            "import { Again } from './re';\nimport DefNm from './re_def';\nimport { nm as SameNm } from './re_same';\nexport function callre() { return Again() + DefNm() + SameNm(); }\n",
+        ),
+    ]);
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "."],
+        &["commit", "-q", "-m", "init"],
+    ] {
+        assert!(Command::new("git").current_dir(m1.root()).args(args).status().unwrap().success());
+    }
+    assert!(m1.pano(&["index", "--force"]).status.success());
+    fs::write(
+        m1.root().join("use.ts"),
+        "import { Again } from './re';\nimport DefNm from './re_def';\nimport { nm as SameNm } from './re_same';\nexport function callre() { return Again() + DefNm() + SameNm(); }\n// comment\n",
+    )
+    .unwrap();
+    assert!(m1.pano(&["sync"]).status.success());
+    let sim1_sync = m1.pano(&["simulate", "nm", "--sim", "change_sig", "--to", "(a: number)", "--json"]);
+    let j1_sync: Value = serde_json::from_slice(&sim1_sync.stdout).unwrap();
+    assert_eq!(j1_sync["data"]["simulation"]["is_breaking"], true, "P0-1 sync: {j1_sync}");
+    assert!(
+        j1_sync["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "callre"),
+        "P0-1 sync missing callre: {j1_sync}"
+    );
+    assert!(m1.pano(&["sync", "--force-compact"]).status.success());
+    let sim1_cmp = m1.pano(&["simulate", "nm", "--sim", "change_sig", "--to", "(a: number)", "--json"]);
+    let j1_cmp: Value = serde_json::from_slice(&sim1_cmp.stdout).unwrap();
+    assert_eq!(j1_cmp["data"]["simulation"]["is_breaking"], true, "P0-1 compact: {j1_cmp}");
+    assert!(
+        j1_cmp["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "callre"),
+        "P0-1 compact missing callre: {j1_cmp}"
+    );
+    let wt1 = m1.root().parent().unwrap().join("wt-qa-v11-p01");
+    let _ = fs::remove_dir_all(&wt1);
+    assert!(
+        Command::new("git")
+            .current_dir(m1.root())
+            .args(["worktree", "add", "-q", "-b", "feat-p01", wt1.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        wt1.join("use.ts"),
+        "import { Again } from './re';\nimport DefNm from './re_def';\nimport { nm as SameNm } from './re_same';\nexport function callre() { return Again() + DefNm() + SameNm(); }\n// wt comment\n",
+    )
+    .unwrap();
+    let wt1_sim = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt1)
+        .args(["--no-daemon", "simulate", "nm", "--sim", "change_sig", "--to", "(a: number)", "--json"])
+        .output()
+        .unwrap();
+    let j1_wt: Value = serde_json::from_slice(&wt1_sim.stdout).unwrap();
+    assert_eq!(j1_wt["data"]["simulation"]["is_breaking"], true, "P0-1 worktree: {j1_wt}");
+    assert!(
+        j1_wt["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "callre"),
+        "P0-1 worktree missing callre: {j1_wt}"
+    );
+    let _ = Command::new("git")
+        .current_dir(m1.root())
+        .args(["worktree", "remove", "--force", wt1.to_str().unwrap()])
+        .status();
+
+    // P0-2: Rename symbol away and back: aliased TS and Python importers recover on sync.
+    let m2 = repo_of(&[
+        ("t.ts", "export function nm() { return 1; }\n"),
+        (
+            "use.ts",
+            "import { nm as z } from './t';\nexport function callre() { return z(); }\n",
+        ),
+        ("pt.py", "def pnm():\n    return 1\n"),
+        ("puse.py", "from pt import pnm as pz\ndef pcall():\n    return pz()\n"),
+    ]);
+    fs::write(m2.root().join("t.ts"), "export function nm2() { return 1; }\n").unwrap();
+    fs::write(m2.root().join("pt.py"), "def pnm2():\n    return 1\n").unwrap();
+    assert!(m2.pano(&["sync"]).status.success());
+    fs::write(m2.root().join("t.ts"), "export function nm() { return 1; }\n").unwrap();
+    fs::write(m2.root().join("pt.py"), "def pnm():\n    return 1\n").unwrap();
+    assert!(m2.pano(&["sync"]).status.success());
+    let j2_ts: Value = serde_json::from_slice(&m2.pano(&["simulate", "nm", "--sim", "remove", "--json"]).stdout).unwrap();
+    assert_eq!(j2_ts["data"]["simulation"]["is_breaking"], true, "P0-2 TS: {j2_ts}");
+    assert!(
+        j2_ts["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "callre"),
+        "P0-2 TS missing callre: {j2_ts}"
+    );
+    let j2_py: Value = serde_json::from_slice(&m2.pano(&["simulate", "pnm", "--sim", "remove", "--json"]).stdout).unwrap();
+    assert_eq!(j2_py["data"]["simulation"]["is_breaking"], true, "P0-2 Python: {j2_py}");
+    assert!(
+        j2_py["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "pcall"),
+        "P0-2 Python missing pcall: {j2_py}"
+    );
+
+    // P0-3: Delete and restore leaf file (and create leaf after index) behind re-export barrels.
+    let m3 = repo_of(&[
+        ("t.ts", "export function nm() { return 1; }\nexport default function dnm() { return 2; }\n"),
+        ("re.ts", "export { nm as Again, default } from './t';\n"),
+        (
+            "use.ts",
+            "import Def, { Again } from './re';\nexport function callre() { return Again() + Def(); }\n",
+        ),
+        ("late_re.ts", "export { lateFn as LateAlias } from './late';\n"),
+        (
+            "late_use.ts",
+            "import { LateAlias } from './late_re';\nexport function callLate() { return LateAlias(); }\n",
+        ),
+    ]);
+    fs::remove_file(m3.root().join("t.ts")).unwrap();
+    assert!(m3.pano(&["sync"]).status.success());
+    fs::write(
+        m3.root().join("t.ts"),
+        "export function nm() { return 1; }\nexport default function dnm() { return 2; }\n",
+    )
+    .unwrap();
+    fs::write(m3.root().join("late.ts"), "export function lateFn() { return 3; }\n").unwrap();
+    assert!(m3.pano(&["sync"]).status.success());
+    let j3_nm: Value = serde_json::from_slice(
+        &m3.pano(&["simulate", "nm", "--sim", "change_sig", "--to", "(a: number)", "--json"]).stdout,
+    )
+    .unwrap();
+    assert_eq!(j3_nm["data"]["simulation"]["is_breaking"], true, "P0-3 nm: {j3_nm}");
+    assert!(
+        j3_nm["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "callre"),
+        "P0-3 nm missing callre: {j3_nm}"
+    );
+    let j3_dnm: Value = serde_json::from_slice(
+        &m3.pano(&["simulate", "dnm", "--sim", "change_sig", "--to", "(a: number)", "--json"]).stdout,
+    )
+    .unwrap();
+    assert_eq!(j3_dnm["data"]["simulation"]["is_breaking"], true, "P0-3 dnm: {j3_dnm}");
+    let j3_late: Value = serde_json::from_slice(
+        &m3.pano(&["simulate", "lateFn", "--sim", "remove", "--json"]).stdout,
+    )
+    .unwrap();
+    assert_eq!(j3_late["data"]["simulation"]["is_breaking"], true, "P0-3 late: {j3_late}");
+    assert!(
+        j3_late["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["name"] == "callLate"),
+        "P0-3 late missing callLate: {j3_late}"
+    );
+
+    // P0-4: Affected tests (`blast h0 --tests`) survive sync edits in a 12-route FastAPI app.
+    let mut main_py = String::from("from fastapi import FastAPI\napp = FastAPI()\n");
+    for i in 0..12 {
+        main_py.push_str(&format!(
+            "@app.get('/r{i}/{{id}}')\ndef h{i}(id: int):\n    return id\n"
+        ));
+    }
+    let m4 = repo_of(&[
+        ("main.py", &main_py),
+        (
+            "test_api.py",
+            "from fastapi.testclient import TestClient\nfrom main import app\nclient = TestClient(app)\ndef test_t():\n    assert client.get('/r0/1').status_code == 200\n",
+        ),
+    ]);
+    let b4_before = String::from_utf8_lossy(&m4.pano(&["blast", "h0", "--tests"]).stdout).into_owned();
+    assert!(b4_before.contains("test_api.py"), "P0-4 baseline missing test_api.py:\n{b4_before}");
+    main_py.push_str("# comment\n");
+    fs::write(m4.root().join("main.py"), &main_py).unwrap();
+    let b4_after = String::from_utf8_lossy(&m4.pano(&["blast", "h0", "--tests"]).stdout).into_owned();
+    assert!(
+        b4_after.contains("test_api.py"),
+        "P0-4 after sync lost test_api.py:\n{b4_after}"
+    );
+
+    // P0-5: Mixed barrel (`export * from './m'; export { default } from './n';`) must not add
+    // false import/call edges to `n.ts::bb` after a consumer edit + sync.
+    let m5 = repo_of(&[
+        ("m.ts", "export function bb() { return 1; }\n"),
+        ("n.ts", "export function bb() { return 2; }\nexport default function ndef() { return 3; }\n"),
+        ("r.ts", "export * from './m';\nexport { default } from './n';\n"),
+        (
+            "u.ts",
+            "import { bb } from './r';\nimport * as L from './r';\nexport function useBb() { return bb() + L.bb(); }\n",
+        ),
+    ]);
+    fs::write(
+        m5.root().join("u.ts"),
+        "import { bb } from './r';\nimport * as L from './r';\nexport function useBb() { return bb() + L.bb(); }\n// edit\n",
+    )
+    .unwrap();
+    assert!(m5.pano(&["sync"]).status.success());
+    let j5_n: Value = serde_json::from_slice(&m5.pano(&["simulate", "bb file:n.ts", "--sim", "remove", "--json"]).stdout).unwrap();
+    let j5_m: Value = serde_json::from_slice(&m5.pano(&["simulate", "bb file:m.ts", "--sim", "remove", "--json"]).stdout).unwrap();
+    assert_eq!(j5_n["data"]["simulation"]["is_breaking"], false, "P0-5 n.ts false positive: {j5_n}");
+    assert_eq!(j5_m["data"]["simulation"]["is_breaking"], true, "P0-5 m.ts missing caller: {j5_m}");
+
+    // P0-6: `blast 'aa file:m.ts'` includes method seed `aa::run` immediately after sync before compaction.
+    let m6 = repo_of(&[("m.ts", "export function aa() { return 1; }\n")]);
+    fs::write(m6.root().join("m.ts"), "export default class aa { run() { return 1; } }\n").unwrap();
+    assert!(m6.pano(&["sync"]).status.success());
+    let j6: Value = serde_json::from_slice(&m6.pano(&["blast", "aa file:m.ts", "--json"]).stdout).unwrap();
+    let seed_qnames: Vec<String> = j6["data"]["blast"]["seeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["qualified_name"].as_str().map(ToString::to_string))
+        .collect();
+    assert!(
+        seed_qnames.iter().any(|q| q.ends_with("aa::run") || q.ends_with("aa.run")),
+        "P0-6 missing aa::run seed before compaction: {seed_qnames:?}"
+    );
+
+    // P1-1: Chained dynamic imports (`import().then(m => ...)`, `import().then(({ lazyOnly }) => ...)`,
+    // and `(await import('./h')).lazyOnly()`).
+    let m7 = repo_of(&[
+        ("h.ts", "export function lazyOnly() { return 1; }\nexport default function unusedDef() { return 2; }\n"),
+        (
+            "c.ts",
+            "export function c1() { return import('./h').then(m => m.lazyOnly()); }\nexport function c2() { return import('./h').then(({ lazyOnly }) => lazyOnly()); }\nexport async function c3() { return (await import('./h')).lazyOnly(); }\n",
+        ),
+    ]);
+    let j7: Value = serde_json::from_slice(&m7.pano(&["simulate", "lazyOnly", "--sim", "remove", "--json"]).stdout).unwrap();
+    let callers7: Vec<&str> = j7["data"]["simulation"]["broken_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["name"].as_str())
+        .collect();
+    assert_eq!(j7["data"]["simulation"]["is_breaking"], true, "P1-1: {j7}");
+    for expected in ["c1", "c2", "c3"] {
+        assert!(callers7.contains(&expected), "P1-1 missing {expected} in {callers7:?}");
+    }
+    let j7_def: Value = serde_json::from_slice(&m7.pano(&["simulate", "unusedDef", "--sim", "remove", "--json"]).stdout).unwrap();
+    assert_eq!(j7_def["data"]["simulation"]["is_breaking"], false, "P1-1 __import leaked to default: {j7_def}");
+
+    // P1-2: Split repo with `frontend/package.json` (`next`) and no root `package.json`.
+    let m8 = repo_of(&[
+        ("frontend/package.json", r#"{"name":"web","dependencies":{"next":"15.0.0"}}"#),
+        (
+            "frontend/app/api/items/[id]/route.ts",
+            "export async function GET() { return Response.json({}); }\n",
+        ),
+        (
+            "frontend/client.ts",
+            "export const loadItem = () => fetch('/api/items/7');\n",
+        ),
+    ]);
+    let c8 = String::from_utf8_lossy(&m8.pano(&["check", "--contracts"]).stdout).into_owned();
+    assert!(
+        c8.contains("matched=1") && !c8.contains("[Orphan]"),
+        "P1-2 split-repo Next.js contract not matched:\n{c8}"
+    );
+    let sim8 = m8.pano(&["simulate", "GET", "--sim", "change_route", "--to", "/api/v2/items/{id}", "--json"]);
+    assert!(sim8.status.success(), "P1-2 simulate GET failed: {}", String::from_utf8_lossy(&sim8.stderr));
+    let j8: Value = serde_json::from_slice(&sim8.stdout).unwrap();
+    assert_eq!(j8["data"]["simulation"]["is_breaking"], true, "P1-2 change_route: {j8}");
+
+    // P2-2: Deleting `base.py` while `sub.py` still imports `from base import Base` must not
+    // resolve `simulate Base` against the dangling Import node or suggest `base` in closest hints.
+    let m9 = repo_of(&[
+        ("base.py", "class Base:\n    def run(self):\n        return 1\n"),
+        ("sub.py", "from base import Base\nclass Sub(Base):\n    pass\n"),
+    ]);
+    fs::remove_file(m9.root().join("base.py")).unwrap();
+    assert!(m9.pano(&["sync"]).status.success());
+    let s9_base = m9.pano(&["simulate", "Base", "--sim", "remove"]);
+    assert!(!s9_base.status.success(), "P2-2: deleted Base should exit 1, got stdout:\n{}", String::from_utf8_lossy(&s9_base.stdout));
+    let s9_err = String::from_utf8_lossy(&s9_base.stderr);
+    assert!(!s9_err.contains("closest: `base`"), "P2-2: stale closest base hint: {s9_err}");
+}

@@ -2346,12 +2346,26 @@ impl<'t> Walker<'t> {
                         // Mirrors TreeSitterExtractor.extractCall.
                         callee_name = format!("{element}.{method_name}");
                     } else if let Some(r) = receiver.filter(|r| r.kind() == "call_expression") {
-                        // Call receiver — `make().run()` (#1683): keep the inner
-                        // callee as `<inner>().<method>`, or emit nothing when it
-                        // is not a plain name / member chain. Mirrors
-                        // TreeSitterExtractor.extractCall.
-                        let Some(inner) = self.plain_inner_callee(r) else { return };
-                        callee_name = format!("{inner}().{method_name}");
+                        // Direct member call on a dynamic import expression:
+                        // `(await import('./h')).lazyOnly()` -> `__import(./h).lazyOnly`.
+                        if r.child_by_field_name("function")
+                            .is_some_and(|f| f.kind() == "import")
+                        {
+                            if !matches!(method_name, "then" | "catch" | "finally")
+                                && let Some(spec) = self.first_string_arg_specifier(r)
+                            {
+                                callee_name = format!("__import({spec}).{method_name}");
+                            } else {
+                                return;
+                            }
+                        } else {
+                            // Call receiver — `make().run()` (#1683): keep the inner
+                            // callee as `<inner>().<method>`, or emit nothing when it
+                            // is not a plain name / member chain. Mirrors
+                            // TreeSitterExtractor.extractCall.
+                            let Some(inner) = self.plain_inner_callee(r) else { return };
+                            callee_name = format!("{inner}().{method_name}");
+                        }
                     } else if let Some(r) = receiver.filter(|r| r.kind() == "new_expression") {
                         // Constructor receiver — `new Runner().run()`: keep the
                         // class as `new <Class>().<method>` so the resolver

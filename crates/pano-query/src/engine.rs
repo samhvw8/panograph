@@ -1595,14 +1595,49 @@ impl QueryEngine {
 
     #[must_use]
     pub fn file_node_id(&self, fid: FileId) -> Option<NodeId> {
-        for nid in self.nodes_in_file_fast(fid, 8) {
-            if let Some(rec) = self.get_node(nid) {
-                if rec.kind == NodeKind::File {
-                    return Some(nid);
+        match &self.backend {
+            EngineBackend::D1(d1) => {
+                if let Some(rec) = d1.delta_nodes.iter().find(|r| {
+                    r.file_id == fid
+                        && r.kind == NodeKind::File
+                        && d1.stacked.contains_node(r.nid)
+                }) {
+                    return Some(rec.nid);
                 }
+                if let Ok(mut stmt) = d1
+                    .db
+                    .conn()
+                    .prepare_cached("SELECT nid FROM nodes WHERE file_id = ?1 AND kind = ?2 LIMIT 4")
+                {
+                    if let Ok(rows) = stmt.query_map(
+                        rusqlite::params![i64::from(fid.raw()), i64::from(NodeKind::File as u8)],
+                        |r| r.get::<_, u32>(0),
+                    ) {
+                        for nid in rows.flatten().map(NodeId) {
+                            if d1.stacked.contains_node(nid) {
+                                return Some(nid);
+                            }
+                        }
+                    }
+                }
+                for nid in d1.stacked.base().nids_matching_files(|f| f == fid) {
+                    if d1.stacked.contains_node(nid)
+                        && self.get_node(nid).is_some_and(|r| r.kind == NodeKind::File)
+                    {
+                        return Some(nid);
+                    }
+                }
+                None
+            }
+            EngineBackend::Legacy(_) => {
+                for nid in self.nodes_in_file_fast(fid, usize::MAX) {
+                    if self.get_node(nid).is_some_and(|r| r.kind == NodeKind::File) {
+                        return Some(nid);
+                    }
+                }
+                None
             }
         }
-        None
     }
 
     #[must_use]
@@ -2530,7 +2565,8 @@ impl QueryEngine {
                         seen.insert(nid);
                     }
                 }
-                // Check delta/overlay additions too (filtering out tombstoned nodes).
+                // Check delta/overlay additions too (filtering out tombstoned nodes),
+                // matching `base.lookup_exact` + `base.lookup_segment` identically.
                 for rec in &d1.delta_nodes {
                     if !d1.stacked.contains_node(rec.nid) {
                         continue;
@@ -2541,8 +2577,12 @@ impl QueryEngine {
                         || q_low == lower
                         || (!snake.is_empty() && n_low == snake)
                         || (!compact.is_empty() && n_low == compact)
-                        || q_low.ends_with(&format!(".{lower}"))
-                        || q_low.ends_with(&format!("::{lower}"))
+                        || pano_storage::split_identifier_segments(&rec.name)
+                            .iter()
+                            .chain(
+                                pano_storage::split_identifier_segments(&rec.qualified_name).iter(),
+                            )
+                            .any(|seg| seg == &lower)
                     {
                         seen.insert(rec.nid);
                     }
@@ -2664,12 +2704,8 @@ impl QueryEngine {
     }
 
     fn file_node_id_for_file(&self, fid: FileId) -> Option<NodeId> {
-        for nid in self.nodes_in_file_fast(fid, 16) {
-            if self.get_node(nid).is_some_and(|r| r.kind == NodeKind::File) {
-                return Some(nid);
-            }
-        }
-        self.nodes_in_file_fast(fid, 1).into_iter().next()
+        self.file_node_id(fid)
+            .or_else(|| self.nodes_in_file_fast(fid, 1).into_iter().next())
     }
 
     pub fn search_literals(&self, literal: &str, limit: usize) -> Vec<LiteralHit> {

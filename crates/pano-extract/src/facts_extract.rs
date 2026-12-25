@@ -120,6 +120,14 @@ static RE_JS_ASSIGN_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})\s*=\s*(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
         .expect("valid JS assigned dynamic import regex")
 });
+static RE_JS_ASSIGN_DYN_IMPORT_PROP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(*\s*await\s+import\(\s*["']([^"']+)["']\s*\)\s*\)*\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
+        .expect("valid JS assigned dynamic import prop regex")
+});
+static RE_JS_DYN_IMPORT_THEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bimport\(\s*["']([^"']+)["']\s*\)\s*\.\s*then\s*\(\s*(?:async\s+)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})"#)
+        .expect("valid JS dynamic import then regex")
+});
 static RE_JS_BARE_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\bimport\(\s*["']([^"']+)["']\s*\)"#)
         .expect("valid JS bare dynamic import regex")
@@ -793,6 +801,11 @@ fn line_number_at_byte(source: &str, byte_idx: usize) -> u32 {
 /// Populate JS/TS module export surface (`default_export` and `reexports`, plus `imports` for
 /// `export ... from` specifiers) from source text in a single regex pass.
 pub fn populate_js_module_surface(source: &str, facts: &mut FileFacts) {
+    let hydrated_from_raw = facts.import_bindings.is_empty() && facts.imports.is_empty();
+    if hydrated_from_raw {
+        facts.import_bindings = import_bindings(source, true, false, false);
+    }
+
     facts.default_export = extract_js_default_export_name(source);
 
     let mut seen_imports: HashSet<(u32, String)> = facts
@@ -898,6 +911,10 @@ pub fn populate_js_module_surface(source: &str, facts: &mut FileFacts) {
             }
         }
     }
+
+    if hydrated_from_raw {
+        extract_js_dynamic_imports(source, facts, &mut seen_imports);
+    }
 }
 
 fn extract_js_dynamic_imports(
@@ -985,18 +1002,106 @@ fn extract_js_dynamic_imports(
         }
     }
 
-    // 3. Any remaining bare `import('./chunk')` (e.g. side-effect or `Promise.all`)
+    // 2b. `const fn = (await import('./h')).lazyOnly`
+    for caps in RE_JS_ASSIGN_DYN_IMPORT_PROP.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let local = caps[1].trim().to_owned();
+        let module_path = caps[2].trim().to_owned();
+        let prop = caps[3].trim().to_owned();
+        if matches!(prop.as_str(), "then" | "catch" | "finally") {
+            continue;
+        }
+        let line = line_number_at_byte(source, full.start());
+        if seen_imports.insert((line, module_path.clone())) {
+            facts.imports.push(ImportFact {
+                module_path: module_path.clone(),
+                imported_names: vec![prop.clone()],
+                alias: None,
+                is_default: false,
+                line,
+            });
+        }
+        facts.import_bindings.push(ImportBinding {
+            local,
+            module: module_path,
+            exported: Some(prop),
+        });
+    }
+
+    // 2c. `import('./h').then(m => m.lazyOnly())` and `import('./h').then(({ lazyOnly, a: b }) => ...)`
+    for caps in RE_JS_DYN_IMPORT_THEN.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let module_path = caps[1].trim().to_owned();
+        let param = caps[2].trim();
+        let line = line_number_at_byte(source, full.start());
+        if param.starts_with('{') && param.ends_with('}') {
+            let mut imported_names = Vec::new();
+            for item in param[1..param.len() - 1].split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let (orig, local) = item
+                    .split_once(':')
+                    .or_else(|| item.split_once(" as "))
+                    .map_or((item, item), |(a, b)| (a.trim(), b.trim()));
+                let local = local.split('=').next().unwrap_or(local).trim();
+                if !orig.is_empty() && !local.is_empty() {
+                    imported_names.push(orig.to_owned());
+                    facts.import_bindings.push(ImportBinding {
+                        local: local.to_owned(),
+                        module: module_path.clone(),
+                        exported: Some(orig.to_owned()),
+                    });
+                }
+            }
+            if seen_imports.insert((line, module_path.clone())) {
+                facts.imports.push(ImportFact {
+                    module_path,
+                    imported_names,
+                    alias: None,
+                    is_default: false,
+                    line,
+                });
+            }
+        } else if !param.is_empty() {
+            if seen_imports.insert((line, module_path.clone())) {
+                facts.imports.push(ImportFact {
+                    module_path: module_path.clone(),
+                    imported_names: Vec::new(),
+                    alias: Some(param.to_owned()),
+                    is_default: false,
+                    line,
+                });
+            }
+            facts.import_bindings.push(ImportBinding {
+                local: param.to_owned(),
+                module: module_path,
+                exported: Some("*".to_owned()),
+            });
+        }
+    }
+
+    // 3. Any remaining bare `import('./chunk')` (e.g. side-effect, `Promise.all`, or `(await import('./h')).fn()`)
+    let mut seen_dyn_ns: HashSet<String> = HashSet::new();
     for caps in RE_JS_BARE_DYN_IMPORT.captures_iter(source) {
         let Some(full) = caps.get(0) else { continue };
         let module_path = caps[1].trim().to_owned();
         let line = line_number_at_byte(source, full.start());
         if seen_imports.insert((line, module_path.clone())) {
             facts.imports.push(ImportFact {
-                module_path,
+                module_path: module_path.clone(),
                 imported_names: Vec::new(),
                 alias: None,
                 is_default: false,
                 line,
+            });
+        }
+        if seen_dyn_ns.insert(module_path.clone()) {
+            facts.import_bindings.push(ImportBinding {
+                local: format!("__import({module_path})"),
+                module: module_path,
+                exported: Some("*".to_owned()),
             });
         }
     }

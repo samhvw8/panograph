@@ -931,6 +931,119 @@ pub(crate) fn resolve_workspace_with_allocator(
                 }
             }
         }
+
+        // Record unresolved original symbol names for aliased imports and re-exports
+        // (e.g. `import { nm as z } from './t'`, Python `from t import nm as z`,
+        // `export { nm as Again } from './t'`) so `impact::waiting_importers` wakes
+        // this file if `nm` or `./t` is later restored.
+        if let Some(&file_nid) = idx.file_node_by_file.get(&file.file_id) {
+            for b in &file.file_facts.import_bindings {
+                if b.local.starts_with("__import(") {
+                    continue;
+                }
+                if let Some(target_files) = resolve_import_specifier(&idx, file, &b.module) {
+                    let orig = if is_js_ts_family(file.lang_code) {
+                        b.exported.as_deref().unwrap_or("default")
+                    } else {
+                        let Some(e) = b.exported.as_deref() else {
+                            continue;
+                        };
+                        e
+                    };
+                    if orig == "*" {
+                        continue;
+                    }
+                    let missing = export_graph.lookup(&idx, &target_files, orig).is_empty()
+                        && !(file.language == "python"
+                            && resolve_import_specifier(
+                                &idx,
+                                file,
+                                &format!("{}.{orig}", b.module),
+                            )
+                            .is_some());
+                    if missing {
+                        let ref_name = format!("{}::{orig}", b.module);
+                        let kind = EdgeKind::Imports as u8;
+                        if unresolved_dedup.insert((file_nid, kind, 1, ref_name.clone())) {
+                            out.unresolved_refs.push(UnresolvedOutcome {
+                                from_nid: file_nid,
+                                file_id: file.file_id,
+                                language: file.lang_code,
+                                reference_kind: kind,
+                                line: 1,
+                                col: 0,
+                                status: 1,
+                                reference_name: ref_name,
+                                name_tail: format!("module:{orig}"),
+                                candidates: None,
+                            });
+                        }
+                    }
+                } else if !bindings.is_some_and(|fb| fb.external.contains(&b.local)) {
+                    let ref_name = b.module.clone();
+                    let kind = EdgeKind::Imports as u8;
+                    if unresolved_dedup.insert((file_nid, kind, 1, ref_name.clone())) {
+                        out.unresolved_refs.push(UnresolvedOutcome {
+                            from_nid: file_nid,
+                            file_id: file.file_id,
+                            language: file.lang_code,
+                            reference_kind: kind,
+                            line: 1,
+                            col: 0,
+                            status: 1,
+                            reference_name: ref_name,
+                            name_tail: format!("module:{}", b.module),
+                            candidates: None,
+                        });
+                    }
+                }
+            }
+
+            for rx in &file.file_facts.reexports {
+                let Some(mod_path) = rx.module.as_deref() else {
+                    continue;
+                };
+                if let Some(target_files) = resolve_import_specifier(&idx, file, mod_path) {
+                    if rx.imported != "*"
+                        && export_graph.lookup(&idx, &target_files, &rx.imported).is_empty()
+                    {
+                        let ref_name = format!("{mod_path}::{}", rx.imported);
+                        let kind = EdgeKind::Exports as u8;
+                        if unresolved_dedup.insert((file_nid, kind, rx.line, ref_name.clone())) {
+                            out.unresolved_refs.push(UnresolvedOutcome {
+                                from_nid: file_nid,
+                                file_id: file.file_id,
+                                language: file.lang_code,
+                                reference_kind: kind,
+                                line: rx.line,
+                                col: 0,
+                                status: 1,
+                                reference_name: ref_name,
+                                name_tail: format!("module:{}", rx.imported),
+                                candidates: None,
+                            });
+                        }
+                    }
+                } else {
+                    let ref_name = mod_path.to_owned();
+                    let kind = EdgeKind::Imports as u8;
+                    if unresolved_dedup.insert((file_nid, kind, rx.line, ref_name.clone())) {
+                        out.unresolved_refs.push(UnresolvedOutcome {
+                            from_nid: file_nid,
+                            file_id: file.file_id,
+                            language: file.lang_code,
+                            reference_kind: kind,
+                            line: rx.line,
+                            col: 0,
+                            status: 1,
+                            reference_name: ref_name,
+                            name_tail: format!("module:{mod_path}"),
+                            candidates: None,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -2130,11 +2243,13 @@ fn build_import_table(
         if !barrel && !has_exports && !has_py_star {
             continue;
         }
-        // Only treat barrel/Python/legacy `Exports` refs as wildcard targets when this file
-        // has no explicit JS/TS named-only `reexports` (or also has wildcard re-exports).
-        let explicit_js_reexports_only =
-            has_reexports && !file.file_facts.reexports.iter().any(|r| r.imported == "*" && r.exported == "*");
-        if !explicit_js_reexports_only {
+        // For JS/TS files whose export surface was parsed into `file_facts.reexports` or
+        // `default_export`, never promote coarse `imports`/`refs` `Exports` edges into
+        // `wildcard_reexports` (e.g. a mixed barrel `export * from './m'; export { default } from './n'`
+        // carries an `Exports` edge to `n.ts` for dependency tracking, not a wildcard re-export).
+        let js_surface_parsed = is_js_ts_family(file.lang_code)
+            && (has_reexports || file.file_facts.default_export.is_some());
+        if !js_surface_parsed {
             for imp in &file.file_facts.imports {
                 let py_star_line =
                     file.language == "python" && imp.imported_names.iter().any(|n| n == "*");
@@ -2209,13 +2324,44 @@ fn build_import_table(
         let mut bindings = FileImportBindings::default();
         let mut seen_files: HashSet<FileId> = HashSet::new();
 
-        // 0. Explicit JS/TS `ReexportFact`s (`export * from`, `export { a as b } from`):
+        // 0. Explicit JS/TS `ReexportFact`s (`export * from`, `export { a as b } from`,
+        //    and 2-step `import { nm } from './t'; export { nm as Again };` / `export default nm;`):
         //    record File->File `Imports` + `Exports` and File->Symbol `Imports` + `Exports`
-        //    on the re-exporting file so `impact::affected_files` and `simulate remove` always
-        //    track re-export chains.
+        //    on the re-exporting file so `impact::affected_files`, snapshot-slice hydration,
+        //    compaction, worktrees, and `simulate remove` always track re-export chains.
         for rx in &file.file_facts.reexports {
             let Some(mod_path) = rx.module.as_deref() else {
-                if rx.imported != rx.exported {
+                if let Some(b) = file
+                    .file_facts
+                    .import_bindings
+                    .iter()
+                    .find(|b| b.local == rx.imported)
+                    && let Some(target_files) = resolve_import_specifier(idx, file, &b.module)
+                {
+                    record_file_import_targets(
+                        idx,
+                        file,
+                        &target_files,
+                        rx.line,
+                        &mut bindings,
+                        &mut seen_files,
+                    );
+                    for &tfid in &target_files {
+                        if tfid != file.file_id
+                            && let Some(&tfnid) = idx.file_node_by_file.get(&tfid)
+                        {
+                            bindings.symbol_export_edges.push((tfnid, rx.line));
+                        }
+                    }
+                    let orig = b.exported.as_deref().unwrap_or("default");
+                    if orig != "*" {
+                        let syms = export_graph.lookup(idx, &target_files, orig);
+                        for &snid in &syms {
+                            bindings.symbol_import_edges.push((snid, rx.line));
+                            bindings.symbol_export_edges.push((snid, rx.line));
+                        }
+                    }
+                } else {
                     let syms = export_graph.lookup(idx, &[file.file_id], &rx.exported);
                     for &snid in &syms {
                         bindings.symbol_export_edges.push((snid, rx.line));
@@ -2246,6 +2392,50 @@ fn build_import_table(
                 for &snid in &syms {
                     bindings.symbol_import_edges.push((snid, rx.line));
                     bindings.symbol_export_edges.push((snid, rx.line));
+                }
+            }
+        }
+
+        // 0b. 2-step default re-export: `import { nm } from './t'; export default nm;`
+        if let Some(def_name) = export_graph.default_export_by_file.get(&file.file_id)
+            && !idx
+                .by_file_and_name
+                .contains_key(&(file.file_id, def_name.clone()))
+            && let Some(b) = file
+                .file_facts
+                .import_bindings
+                .iter()
+                .find(|b| b.local == *def_name)
+            && let Some(target_files) = resolve_import_specifier(idx, file, &b.module)
+        {
+            let line = file
+                .file_facts
+                .imports
+                .iter()
+                .find(|imp| imp.module_path == b.module)
+                .map(|imp| imp.line)
+                .unwrap_or(1);
+            record_file_import_targets(
+                idx,
+                file,
+                &target_files,
+                line,
+                &mut bindings,
+                &mut seen_files,
+            );
+            for &tfid in &target_files {
+                if tfid != file.file_id
+                    && let Some(&tfnid) = idx.file_node_by_file.get(&tfid)
+                {
+                    bindings.symbol_export_edges.push((tfnid, line));
+                }
+            }
+            let orig = b.exported.as_deref().unwrap_or("default");
+            if orig != "*" {
+                let syms = export_graph.lookup(idx, &target_files, orig);
+                for &snid in &syms {
+                    bindings.symbol_import_edges.push((snid, line));
+                    bindings.symbol_export_edges.push((snid, line));
                 }
             }
         }
@@ -2552,27 +2742,37 @@ fn build_import_table(
                                     .extend(sub_files);
                             }
                         }
-                        Some(_) => {}
+                        Some(_) => {
+                            // Namespace binding (`import * as ns`, `import('./h').then(m => ...)`,
+                            // `(await import('./h')).fn()`): bind module namespace only, never `"default"`.
+                            bindings
+                                .namespace_bindings
+                                .entry(b.local.clone())
+                                .or_default()
+                                .extend(target_files.iter().copied());
+                        }
                         None => {
                             bindings
                                 .namespace_bindings
                                 .entry(b.local.clone())
                                 .or_default()
                                 .extend(target_files.iter().copied());
-                            let syms = if is_js_ts_family(file.lang_code) {
-                                export_graph.lookup(idx, &target_files, "default")
-                            } else {
-                                export_graph.lookup(idx, &target_files, &b.local)
-                            };
-                            if !syms.is_empty() {
-                                for &snid in &syms {
-                                    bindings.symbol_import_edges.push((snid, line));
+                            if !b.local.starts_with("__import(") {
+                                let syms = if is_js_ts_family(file.lang_code) {
+                                    export_graph.lookup(idx, &target_files, "default")
+                                } else {
+                                    export_graph.lookup(idx, &target_files, &b.local)
+                                };
+                                if !syms.is_empty() {
+                                    for &snid in &syms {
+                                        bindings.symbol_import_edges.push((snid, line));
+                                    }
+                                    bindings
+                                        .named_bindings
+                                        .entry(b.local.clone())
+                                        .or_default()
+                                        .extend(syms);
                                 }
-                                bindings
-                                    .named_bindings
-                                    .entry(b.local.clone())
-                                    .or_default()
-                                    .extend(syms);
                             }
                         }
                     }

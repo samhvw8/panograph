@@ -23,7 +23,7 @@ pub use cg_format::{
     DELTA_MAGIC, ENDIAN_MARKER, FLAG_HAS_OBSERVED, FLAG_IS_DELTA, FLAG_IS_OVERLAY,
     FLAG_IS_PORTABLE, FLAG_SHA256_COMMIT_OID, GRAPH_MAGIC, GraphHeader, HEADER_SIZE,
     NODE_FLAG_DEFAULT_EXPORT, NodeRecord, SECTION_ALIGN, SectionDescriptor, SectionKind,
-    SnapshotBuildInput, pack_kind_flags, unpack_kind_flags,
+    SnapshotBuildInput, pack_kind_flags, split_identifier_segments, unpack_kind_flags,
 };
 pub use db::{
     CANONICAL_META_KEYS, ContractRecord, DbOpenMode, EdgeMetaRecord, EdgeRow, FileRecord,

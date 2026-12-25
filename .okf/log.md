@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-25
+* 22:35 **Update**: QA v11 closure: 2-step import-then-export barrels across sync/compact/worktree, aliased & deleted-leaf re-export wakeup, FastAPI blast --tests file_node_id fix, mixed barrel wildcard guard, delta segment seeds, chained dynamic import(), split-repo nested manifest discovery, and simulate plumbing-node exclusion
 * 21:43 **Update**: Close QA v10: NODE_FLAG_DEFAULT_EXPORT + ModuleExportGraph re-exports/dynamic import, concrete HTTP template matching, Python EnumMember, FLOW --max-chars/JSON parity, scoped simulate, check --no-sync, worktree FileEntry metadata, Next.js page symbol
 * 20:44 **Update**: Close QA v9 P0-1..P0-5, P1-1..P1-4, and P2-1/4/6: worktree affected_files expansion, Python star re-exports, dirty-target barrel export refs, binary + constant/param URLs, intern_edge_meta registered_at restore, renamed default/CJS imports, exact FLOW omission counts, short-token overlay FTS, blast MISSING exit 1, and wrapper fetch suppression.
 * 19:30 **Update**: Close QA v8 P1-1..P1-4 and P2-1/2/3/5/6/8: let/reassign/+=/ternary/helper/aliased TS client URLs, Express/Next.js empty-receiver fetch guards, MISSING zero-body/test-literal isolation, worktree overlay unresolved_refs & whole-word FTS, exact bare blast, multi-caller FLOW & bystander-free CONTRACTS, and route simulate remove.

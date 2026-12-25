@@ -71,11 +71,20 @@ pub fn discover_packages(repo_root: &Path) -> Result<Vec<DiscoveredPackage>, Wor
     // deterministically (first-discovered ecosystem wins: Cargo > Pnpm > Npm > Go > Python).
     let mut by_root: BTreeMap<String, RawPackage> = BTreeMap::new();
 
-    discover_cargo(&root, &mut by_root)?;
-    discover_pnpm(&root, &mut by_root)?;
-    discover_npm(&root, &mut by_root)?;
-    discover_go(&root, &mut by_root)?;
-    discover_python(&root, &mut by_root)?;
+    let has_cargo_ws = discover_cargo(&root, &mut by_root)?;
+    let has_pnpm_ws = discover_pnpm(&root, &mut by_root)?;
+    let has_npm_ws = discover_npm(&root, &mut by_root)? || has_pnpm_ws;
+    let has_go_ws = discover_go(&root, &mut by_root)?;
+    let has_py_ws = discover_python(&root, &mut by_root)?;
+
+    discover_nested_manifests(
+        &root,
+        &mut by_root,
+        has_cargo_ws,
+        has_npm_ws,
+        has_go_ws,
+        has_py_ws,
+    )?;
 
     // Validate POSIX invariants and assign deterministic PackageIds (`""` sorts first -> ID 0).
     let mut out = Vec::with_capacity(by_root.len());
@@ -103,14 +112,14 @@ fn insert_if_absent(map: &mut BTreeMap<String, RawPackage>, pkg: RawPackage) {
 fn discover_cargo(
     repo_root: &Path,
     out: &mut BTreeMap<String, RawPackage>,
-) -> Result<(), WorkspaceError> {
+) -> Result<bool, WorkspaceError> {
     let manifest = repo_root.join("Cargo.toml");
     if !manifest.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let raw = fs::read_to_string(&manifest)?;
     let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-        return Ok(());
+        return Ok(false);
     };
 
     if let Some(pkg_name) = val
@@ -129,7 +138,9 @@ fn discover_cargo(
         );
     }
 
+    let mut has_workspace = false;
     if let Some(ws) = val.get("workspace") {
+        has_workspace = true;
         let members = extract_toml_string_array(ws.get("members"));
         let excludes = extract_toml_string_array(ws.get("exclude"));
         let dirs = expand_workspace_globs(repo_root, &members, &excludes, "Cargo.toml")?;
@@ -154,7 +165,7 @@ fn discover_cargo(
         }
     }
 
-    Ok(())
+    Ok(has_workspace)
 }
 
 fn read_cargo_package_name(path: &Path) -> Option<String> {
@@ -169,10 +180,10 @@ fn read_cargo_package_name(path: &Path) -> Option<String> {
 fn discover_pnpm(
     repo_root: &Path,
     out: &mut BTreeMap<String, RawPackage>,
-) -> Result<(), WorkspaceError> {
+) -> Result<bool, WorkspaceError> {
     let ws_yaml = repo_root.join("pnpm-workspace.yaml");
     if !ws_yaml.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let raw = fs::read_to_string(&ws_yaml)?;
     let (includes, excludes) = parse_pnpm_workspace_yaml(&raw);
@@ -195,20 +206,20 @@ fn discover_pnpm(
             },
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 fn discover_npm(
     repo_root: &Path,
     out: &mut BTreeMap<String, RawPackage>,
-) -> Result<(), WorkspaceError> {
+) -> Result<bool, WorkspaceError> {
     let pkg_json = repo_root.join("package.json");
     if !pkg_json.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let raw = fs::read_to_string(&pkg_json)?;
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return Ok(());
+        return Ok(false);
     };
 
     let eco = if repo_root.join("pnpm-workspace.yaml").is_file() {
@@ -251,9 +262,10 @@ fn discover_npm(
                 },
             );
         }
+        return Ok(true);
     }
 
-    Ok(())
+    Ok(false)
 }
 
 fn extract_npm_workspaces(val: &serde_json::Value) -> Vec<String> {
@@ -284,9 +296,10 @@ fn read_package_json_name(path: &Path) -> Option<String> {
 fn discover_go(
     repo_root: &Path,
     out: &mut BTreeMap<String, RawPackage>,
-) -> Result<(), WorkspaceError> {
+) -> Result<bool, WorkspaceError> {
     let go_work = repo_root.join("go.work");
-    if go_work.is_file() {
+    let has_go_work = go_work.is_file();
+    if has_go_work {
         let raw = fs::read_to_string(&go_work)?;
         for rel in parse_go_work_uses(&raw) {
             let clean = normalize_manifest_rel_dir(&rel);
@@ -333,7 +346,7 @@ fn discover_go(
         );
     }
 
-    Ok(())
+    Ok(has_go_work)
 }
 
 fn read_go_module_name(path: &Path) -> Option<String> {
@@ -400,14 +413,14 @@ fn parse_go_work_uses(raw: &str) -> Vec<String> {
 fn discover_python(
     repo_root: &Path,
     out: &mut BTreeMap<String, RawPackage>,
-) -> Result<(), WorkspaceError> {
+) -> Result<bool, WorkspaceError> {
     let pyproject = repo_root.join("pyproject.toml");
     if !pyproject.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let raw = fs::read_to_string(&pyproject)?;
     let Ok(val) = toml::from_str::<toml::Value>(&raw) else {
-        return Ok(());
+        return Ok(false);
     };
 
     if let Some(name) = extract_pyproject_name(&val) {
@@ -423,11 +436,13 @@ fn discover_python(
     }
 
     // Support `[tool.uv.workspace] members = [...]` (and optional `exclude = [...]`).
+    let mut has_uv_ws = false;
     if let Some(uv_ws) = val
         .get("tool")
         .and_then(|t| t.get("uv"))
         .and_then(|u| u.get("workspace"))
     {
+        has_uv_ws = true;
         let members = extract_toml_string_array(uv_ws.get("members"));
         let excludes = extract_toml_string_array(uv_ws.get("exclude"));
         let dirs = expand_workspace_globs(repo_root, &members, &excludes, "pyproject.toml")?;
@@ -448,6 +463,125 @@ fn discover_python(
                     manifest_rel,
                 },
             );
+        }
+    }
+
+    Ok(has_uv_ws)
+}
+
+/// Discover standalone manifests in subdirectories (depth 1..=3) for ecosystems without an
+/// explicit root workspace manifest (e.g. split polyglot repos like `frontend/package.json` +
+/// `backend/pyproject.toml` with no root `package.json`).
+fn discover_nested_manifests(
+    repo_root: &Path,
+    out: &mut BTreeMap<String, RawPackage>,
+    has_cargo_ws: bool,
+    has_npm_ws: bool,
+    has_go_ws: bool,
+    has_py_ws: bool,
+) -> Result<(), WorkspaceError> {
+    if has_cargo_ws && has_npm_ws && has_go_ws && has_py_ws {
+        return Ok(());
+    }
+    const MAX_NESTED_DEPTH: usize = 3;
+    let mut stack: Vec<(PathBuf, usize)> = Vec::new();
+    for child in read_subdirs_sorted(repo_root)? {
+        if child
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.starts_with('.'))
+        {
+            stack.push((child, 1));
+        }
+    }
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Some(rel_dir) = to_repo_rel_posix(repo_root, &dir) else {
+            continue;
+        };
+        if !rel_dir.is_empty() {
+            if !has_cargo_ws {
+                let cargo_toml = dir.join("Cargo.toml");
+                if cargo_toml.is_file()
+                    && let Some(name) = read_cargo_package_name(&cargo_toml)
+                {
+                    insert_if_absent(
+                        out,
+                        RawPackage {
+                            name,
+                            root_path: rel_dir.clone(),
+                            ecosystem: PackageEcosystem::Cargo,
+                            manifest_rel: format!("{rel_dir}/Cargo.toml"),
+                        },
+                    );
+                }
+            }
+            if !has_npm_ws {
+                let pkg_json = dir.join("package.json");
+                if pkg_json.is_file()
+                    && let Ok(raw) = fs::read_to_string(&pkg_json)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && val.is_object()
+                {
+                    let name = val
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| basename_or_root(&rel_dir, repo_root));
+                    insert_if_absent(
+                        out,
+                        RawPackage {
+                            name,
+                            root_path: rel_dir.clone(),
+                            ecosystem: PackageEcosystem::Npm,
+                            manifest_rel: format!("{rel_dir}/package.json"),
+                        },
+                    );
+                }
+            }
+            if !has_go_ws {
+                let go_mod = dir.join("go.mod");
+                if go_mod.is_file() {
+                    let name = read_go_module_name(&go_mod)
+                        .unwrap_or_else(|| basename_or_root(&rel_dir, repo_root));
+                    insert_if_absent(
+                        out,
+                        RawPackage {
+                            name,
+                            root_path: rel_dir.clone(),
+                            ecosystem: PackageEcosystem::Go,
+                            manifest_rel: format!("{rel_dir}/go.mod"),
+                        },
+                    );
+                }
+            }
+            if !has_py_ws {
+                let pyproject = dir.join("pyproject.toml");
+                if pyproject.is_file()
+                    && let Some(name) = read_pyproject_name(&pyproject)
+                {
+                    insert_if_absent(
+                        out,
+                        RawPackage {
+                            name,
+                            root_path: rel_dir.clone(),
+                            ecosystem: PackageEcosystem::Python,
+                            manifest_rel: format!("{rel_dir}/pyproject.toml"),
+                        },
+                    );
+                }
+            }
+        }
+        if depth < MAX_NESTED_DEPTH {
+            for child in read_subdirs_sorted(&dir)? {
+                if child
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+                {
+                    stack.push((child, depth + 1));
+                }
+            }
         }
     }
 
@@ -645,7 +779,13 @@ const SKIP_DIRS: &[&str] = &[
     "dist",
     "build",
     ".venv",
+    "venv",
     "__pycache__",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    "vendor",
 ];
 
 fn walk_glob_segments(
@@ -897,5 +1037,51 @@ mod tests {
         assert_eq!(py_pkgs.len(), 1);
         assert_eq!(py_pkgs[0].name, "poetry-pkg");
         assert_eq!(py_pkgs[0].ecosystem, PackageEcosystem::Python);
+    }
+
+    #[test]
+    fn discovers_split_repo_nested_manifests_without_root_manifest() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("frontend")).unwrap();
+        fs::write(
+            root.join("frontend/package.json"),
+            r#"{"name":"web-app","dependencies":{"next":"15.0.0"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("backend")).unwrap();
+        fs::write(
+            root.join("backend/pyproject.toml"),
+            "[project]\nname = \"api-svc\"\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("services/api")).unwrap();
+        fs::write(
+            root.join("services/api/go.mod"),
+            "module example.com/split/api\n",
+        )
+        .unwrap();
+        // Ignored build output directory must never be scanned.
+        fs::create_dir_all(root.join("frontend/node_modules/fake")).unwrap();
+        fs::write(
+            root.join("frontend/node_modules/fake/package.json"),
+            r#"{"name":"fake-dep"}"#,
+        )
+        .unwrap();
+
+        let pkgs = discover_packages(root).unwrap();
+        let summary: Vec<(&str, &str, PackageEcosystem)> = pkgs
+            .iter()
+            .map(|p| (p.root_path.as_str(), p.name.as_str(), p.ecosystem))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("backend", "api-svc", PackageEcosystem::Python),
+                ("frontend", "web-app", PackageEcosystem::Npm),
+                ("services/api", "example.com/split/api", PackageEcosystem::Go),
+            ]
+        );
     }
 }

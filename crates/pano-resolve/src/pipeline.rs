@@ -3348,6 +3348,29 @@ fn load_snapshot_slice_for_dirty_files(
                             }
                         }
                     }
+                    // Also follow 2-step `import { nm } from './t'; export { nm as Again };`
+                    // and `import { nm } from './t'; export default nm;` targets.
+                    for b in &ff.import_bindings {
+                        let reexported_locally = ff.default_export.as_deref()
+                            == Some(b.local.as_str())
+                            || ff
+                                .reexports
+                                .iter()
+                                .any(|rx| rx.module.is_none() && rx.imported == b.local);
+                        if reexported_locally
+                            && let Some(targets) =
+                                path_index.resolve_specifier(rel_path, lang_str, pkg_id, &b.module)
+                        {
+                            for tfid in targets {
+                                if tfid != fid
+                                    && !excluded_fids.contains(&tfid)
+                                    && imported_fids.insert(tfid)
+                                {
+                                    barrel_queue.push_back((tfid, depth + 1));
+                                }
+                            }
+                        }
+                    }
                     hydrated_js_facts.insert(fid, ff);
                 }
             }

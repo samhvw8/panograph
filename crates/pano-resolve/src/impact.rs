@@ -141,7 +141,8 @@ pub(crate) fn affected_files(
         } else {
             importers.extend(q.transitive_importers(workspace, fid)?);
         }
-        out.extend(q.waiting_importers(fid, &differing)?);
+        let waiting = q.waiting_importers(fid, &differing)?;
+        out.extend(q.expand_reverse_importers(waiting)?);
         out.extend(q.descendant_files(fid)?);
         symbols.extend(differing);
     }
@@ -153,8 +154,10 @@ pub(crate) fn affected_files(
             out.extend(q.descendant_files(fid)?);
         }
     }
-    out.extend(q.newly_satisfied_imports(workspace, added, &symbols)?);
-    out.extend(q.importers_of_changed_modules(workspace, added, deleted)?);
+    let newly = q.newly_satisfied_imports(workspace, added, &symbols)?;
+    out.extend(q.expand_reverse_importers(newly)?);
+    let mod_importers = q.importers_of_changed_modules(workspace, added, deleted)?;
+    out.extend(q.expand_reverse_importers(mod_importers)?);
     let (package_importers, new_anchor) = q.go_package_importers(workspace, added)?;
     if new_anchor {
         out.extend(package_importers.iter().copied());
@@ -528,10 +531,20 @@ impl Queries<'_> {
     /// find it there.
     fn waiting_importers(&self, fid: FileId, symbols: &[Changed]) -> Result<BTreeSet<FileId>> {
         let mut waiting = BTreeSet::new();
+        let mut need_default = false;
         for s in symbols {
             waiting.extend(self.files(
                 "SELECT DISTINCT file_id FROM unresolved_refs WHERE status = 1 AND name_tail = ?1",
                 &[&format!("module:{}", s.name)],
+            )?);
+            if s.default_export {
+                need_default = true;
+            }
+        }
+        if need_default {
+            waiting.extend(self.files(
+                "SELECT DISTINCT file_id FROM unresolved_refs WHERE status = 1 AND name_tail = ?1",
+                &[&"module:default"],
             )?);
         }
         if waiting.is_empty() {
@@ -548,6 +561,31 @@ impl Queries<'_> {
             frontier = next;
         }
         Ok(waiting.intersection(&reached).copied().collect())
+    }
+
+    /// Expand `seeds` along reverse file-import edges up to `MAX_REEXPORT_DEPTH` hops so
+    /// consumers behind re-exporters wake up when a missing symbol or leaf module returns.
+    fn expand_reverse_importers(
+        &self,
+        seeds: impl IntoIterator<Item = FileId>,
+    ) -> Result<BTreeSet<FileId>> {
+        let mut reached: BTreeSet<FileId> = seeds.into_iter().collect();
+        let mut frontier: Vec<FileId> = reached.iter().copied().collect();
+        for _ in 0..MAX_REEXPORT_DEPTH {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next = Vec::new();
+            for f in frontier {
+                for imp in self.files_importing(f)? {
+                    if reached.insert(imp) {
+                        next.push(imp);
+                    }
+                }
+            }
+            frontier = next;
+        }
+        Ok(reached)
     }
 
     /// Files with a type that extends or implements a `type_name` that nothing defined so far.
