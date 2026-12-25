@@ -62,6 +62,8 @@ pub struct WorktreeReport {
 pub struct WhyIgnoredReport {
     pub repo_root: String,
     pub path: String,
+    /// The path is on disk. An ignore rule can match one that is not.
+    pub exists: bool,
     pub provenance: IgnoreProvenance,
     pub ignore_fingerprint: String,
     pub active_sources: Vec<IgnoreSource>,
@@ -122,7 +124,11 @@ pub struct PanographIndexStatus {
     pub db_open_mode: Option<String>,
     pub db_ignore_fingerprint: Option<String>,
     pub ignore_fingerprint_matches_db: Option<bool>,
+    /// Pins the base graph that a linked worktree reads. `None` before its first query.
     pub worktree_manifest: Option<WorktreeManifest>,
+    /// The worktree has an `overlay.cg` with its own changes on top of the base graph.
+    #[serde(default)]
+    pub overlay_present: bool,
 }
 
 /// Strictly read-only summary for a legacy `v18` `.codegraph/codegraph.db`.
@@ -217,12 +223,14 @@ pub fn why_ignored_report(
     let stack = IgnoreStack::build(repo_root, discovery.common_dir(), stack_opts)?;
     let rel_path = normalize_target_rel_path(repo_root, cwd, path)?;
     let provenance = stack.why_ignored(&rel_path)?;
+    let exists = repo_root.join(&rel_path).symlink_metadata().is_ok();
     let ignore_fingerprint = hex_encode(&stack.fingerprint_loaded_sources());
     let active_sources = stack.active_sources();
 
     Ok(WhyIgnoredReport {
         repo_root: repo_root.display().to_string(),
         path: rel_path,
+        exists,
         provenance,
         ignore_fingerprint,
         active_sources,
@@ -244,7 +252,19 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
     let ignore_fingerprint = hex_encode(&stack.fingerprint_loaded_sources());
     let active_ignore_sources = stack.active_sources();
 
-    let pano_dir = repo_root.join(".panograph");
+    // A linked worktree has no index of its own. It reads the one of the main checkout, through an
+    // overlay in its own `.panograph/`.
+    let own_dir = repo_root.join(".panograph");
+    let main_dir = match &discovery.checkout {
+        GitCheckout::LinkedWorktree { main_root, .. } => Some(main_root.join(".panograph")),
+        _ => None,
+    };
+    let pano_dir = main_dir
+        .filter(|main| {
+            !own_dir.join(CURRENT_MANIFEST_FILE).is_file()
+                && main.join(CURRENT_MANIFEST_FILE).is_file()
+        })
+        .unwrap_or_else(|| own_dir.clone());
     let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);
     let legacy_db_path = repo_root.join(".codegraph/codegraph.db");
     let ro_opts = RoOpenOptions::default();
@@ -295,15 +315,19 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             }
             db_open_mode = Some(format_open_mode(db.open_mode()));
             db_ignore_fingerprint = db.get_metadata("ignore_fingerprint")?;
-            if let Some(stored) = &db_ignore_fingerprint {
+            // The fingerprint holds source paths, so it differs between two checkouts of one repo.
+            if let Some(stored) = db_ignore_fingerprint.as_ref().filter(|_| pano_dir == own_dir) {
                 ignore_fingerprint_matches_db = Some(stored == &ignore_fingerprint);
             }
         }
 
-        let wt_manifest_path = pano_dir.join(WORKTREE_MANIFEST_FILE);
+        let wt_manifest_path = own_dir.join(WORKTREE_MANIFEST_FILE);
         let worktree_manifest = if wt_manifest_path.is_file() {
             worktree_overlay = true;
-            Some(WorktreeManifest::read_from(&wt_manifest_path)?)
+            let wt_manifest = WorktreeManifest::read_from(&wt_manifest_path)?;
+            // Queries in the worktree answer from the pinned base, which can be older.
+            snapshot_epoch = wt_manifest.base_epoch;
+            Some(wt_manifest)
         } else {
             None
         };
@@ -319,6 +343,7 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             db_ignore_fingerprint,
             ignore_fingerprint_matches_db,
             worktree_manifest,
+            overlay_present: own_dir.join("overlay.cg").is_file(),
         }))
     } else if legacy_db_path.is_file() {
         let store = LegacyV18Store::open(&legacy_db_path, &ro_opts)?;

@@ -1183,6 +1183,8 @@ fn print_why_ignored_report(report: &WhyIgnoredReport) {
             "IGNORED"
         } else if p.negated {
             "INCLUDED (negated by `!` rule)"
+        } else if !report.exists {
+            "NOT FOUND (path does not exist on disk; would be INCLUDED if created)"
         } else {
             "INCLUDED"
         }
@@ -1238,7 +1240,24 @@ fn print_status_report(report: &StatusReport) {
 
     match &report.index {
         IndexState::Panograph(pano) => {
-            outln!("index: panograph (.panograph/)");
+            match &report.checkout {
+                GitCheckout::LinkedWorktree { main_root, .. } if report.worktree_overlay => {
+                    outln!(
+                        "index: panograph (worktree overlay on {}/.panograph/)",
+                        main_root.display()
+                    );
+                    match &pano.worktree_manifest {
+                        Some(wt) => outln!(
+                            "worktree_overlay: base_epoch={} overlay_seq={} overlay_cg={}",
+                            wt.base_epoch,
+                            wt.overlay_seq,
+                            if pano.overlay_present { "present" } else { "absent" }
+                        ),
+                        None => outln!("worktree_overlay: none yet (the first query creates it)"),
+                    }
+                }
+                _ => outln!("index: panograph (.panograph/)"),
+            }
             outln!(
                 "manifest: epoch={} nonce={} delta_seq={} base_commit={}",
                 pano.manifest.epoch,

@@ -673,6 +673,66 @@ fn find_shows_only_the_contract_flows_of_its_matches() {
 }
 
 #[test]
+fn status_in_a_linked_worktree_reports_the_index_it_reads() {
+    let repo = polyglot();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    git(&repo.root(), &["init", "-q", "-b", "main"]);
+    fs::write(repo.root().join(".gitignore"), ".panograph/\n").unwrap();
+    git(&repo.root(), &["add", "-A"]);
+    git(&repo.root(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    let linked = repo.dir.path().join("linked");
+    git(&repo.root(), &["worktree", "add", "-q", "-b", "side", linked.to_str().unwrap()]);
+    let at = linked.to_str().unwrap();
+
+    // No index anywhere: a worktree does not hide that.
+    fs::rename(repo.root().join(".panograph"), repo.dir.path().join("kept")).unwrap();
+    assert!(repo.ok(&["-C", at, "status"]).contains("index: not_indexed"));
+    fs::rename(repo.dir.path().join("kept"), repo.root().join(".panograph")).unwrap();
+    assert!(repo.pano(&["index"]).status.success());
+
+    let status = || {
+        let v = repo.json(&["-C", at, "status"]);
+        assert_eq!(v["data"]["index"]["kind"], "panograph", "{v}");
+        assert_eq!(v["data"]["worktree_overlay"], true);
+        assert_eq!(v["freshness"]["worktree_overlay"], true);
+        v
+    };
+    let fresh = status();
+    assert!(fresh["data"]["index"]["worktree_manifest"].is_null());
+    assert_eq!(fresh["data"]["index"]["overlay_present"], false);
+    assert!(!linked.join(".panograph").exists(), "status must not write");
+
+    fs::write(linked.join("web/late.ts"), "export function onlyLinked() {\n  return 1;\n}\n").unwrap();
+    let found = repo.json(&["-C", at, "find", "onlyLinked"]);
+    let used = status();
+    assert_eq!(used["data"]["index"]["overlay_present"], true);
+    assert_eq!(used["snapshot_epoch"], found["snapshot_epoch"]);
+    assert!(repo.ok(&["-C", at, "status"]).contains("index: panograph (worktree overlay on "));
+    assert!(repo.ok(&["status"]).contains("index: panograph (.panograph/)"));
+}
+
+#[test]
+fn why_ignored_says_when_the_path_does_not_exist() {
+    let repo = polyglot();
+    fs::write(repo.root().join(".panographignore"), "*.log\n").unwrap();
+    let result = |path: &str| {
+        let shown = repo.ok(&["check", "--why-ignored", path]);
+        shown.lines().find_map(|l| l.strip_prefix("result: ")).unwrap().to_string()
+    };
+    assert_eq!(result("svc/db.py"), "INCLUDED");
+    assert_eq!(
+        result("svc/nope.py"),
+        "NOT FOUND (path does not exist on disk; would be INCLUDED if created)"
+    );
+    assert_eq!(result("svc/nope.log"), "IGNORED");
+    let v = repo.json(&["check", "--why-ignored", "svc/nope.py"]);
+    assert_eq!(v["data"]["exists"], false);
+}
+
+#[test]
 fn a_fastapi_app_is_not_dead_code() {
     let repo = Repo::new();
     let out = repo.ok(&["check", "--dead", "--limit", "0"]);
