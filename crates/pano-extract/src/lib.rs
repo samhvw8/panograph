@@ -1157,15 +1157,26 @@ fn parse_signature_arity(kind: NodeKind, sig: Option<&str>) -> u16 {
         return 0;
     }
 
-    let mut count = 1u16;
+    let mut count = 0u16;
+    let mut start = 0usize;
     let mut nested = 0usize;
-    for &b in inner.as_bytes() {
+    for (i, &b) in inner.as_bytes().iter().enumerate() {
         match b {
             b'(' | b'[' | b'{' | b'<' => nested += 1,
             b')' | b']' | b'}' | b'>' => nested = nested.saturating_sub(1),
-            b',' if nested == 0 => count = count.saturating_add(1),
+            b',' if nested == 0 => {
+                let piece = inner[start..i].trim();
+                if !piece.is_empty() && piece != "*" && piece != "/" {
+                    count = count.saturating_add(1);
+                }
+                start = i + 1;
+            }
             _ => {}
         }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() && tail != "*" && tail != "/" {
+        count = count.saturating_add(1);
     }
     count
 }

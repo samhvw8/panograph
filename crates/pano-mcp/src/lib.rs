@@ -85,6 +85,9 @@ pub enum McpError {
     #[error("file watcher error: {0}")]
     Watcher(String),
 
+    #[error("invalid parameters: {0}")]
+    InvalidParams(String),
+
     #[error("http server error: {0}")]
     Http(String),
 

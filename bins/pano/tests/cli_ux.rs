@@ -4263,3 +4263,418 @@ fn qa_v14_p1_and_p2_regressions() {
         "P2-5 self-rename must still resolve target foo: {self_rename}"
     );
 }
+
+#[test]
+fn qa_v15_p0_p1_and_p2_regressions() {
+    use std::process::Command;
+
+    let run_git = |dir: std::path::PathBuf, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let run_pano_in = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(dir)
+            .arg("--no-daemon")
+            .args(args)
+            .output()
+            .expect("run pano");
+        assert!(
+            out.status.success(),
+            "pano {:?} failed in {}:\nstdout:{}\nstderr:{}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // 1. P0-1 + P0-2 + P1-2: pytest autouse=True toggle (both directions across sync,
+    // --force-compact, and linked worktree), class-level @pytest.mark.usefixtures surviving
+    // conftest.py edits, and non-test-case helpers/fixtures under tests/ in blast direct_callers.
+    let r1 = repo_of(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/m2.py", "def plain_helper():\n    return 1\n"),
+        (
+            "tests/conftest.py",
+            concat!(
+                "import pytest\n",
+                "from pkg.m2 import plain_helper\n",
+                "@pytest.fixture\n",
+                "def svc():\n",
+                "    return plain_helper()\n",
+            ),
+        ),
+        (
+            "tests/util.py",
+            "from pkg.m2 import plain_helper\ndef mk():\n    return plain_helper()\n",
+        ),
+        ("tests/test_a.py", "def test_x():\n    pass\n"),
+        ("tests/test_dict.py", "def test_dict():\n    assert 1 == 1\n"),
+        (
+            "tests/test_cls.py",
+            concat!(
+                "import pytest\n",
+                "@pytest.mark.usefixtures('svc')\n",
+                "class TestC:\n",
+                "    def test_in_c(self):\n",
+                "        pass\n",
+            ),
+        ),
+    ]);
+    run_git(r1.root(), &["init", "-q"]);
+    run_git(r1.root(), &["config", "user.email", "t@example.com"]);
+    run_git(r1.root(), &["config", "user.name", "T"]);
+    run_git(r1.root(), &["add", "."]);
+    run_git(r1.root(), &["commit", "-q", "-m", "init"]);
+
+    // P1-2: blast plain_helper includes non-test-case callers svc and mk under tests/.
+    let b_helper = r1.ok(&["blast", "plain_helper"]);
+    assert!(
+        b_helper.contains("svc") && b_helper.contains("mk"),
+        "P1-2 blast plain_helper must include fixture svc and helper mk:\n{b_helper}"
+    );
+
+    // P0-2: Appending an unrelated fixture to conftest.py keeps class-level usefixtures.
+    fs::write(
+        r1.root().join("tests/conftest.py"),
+        concat!(
+            "import pytest\n",
+            "from pkg.m2 import plain_helper\n",
+            "@pytest.fixture\n",
+            "def svc():\n",
+            "    return plain_helper()\n",
+            "@pytest.fixture\n",
+            "def extra():\n",
+            "    return 2\n",
+        ),
+    )
+    .unwrap();
+    let t_cls_sync = r1.ok(&["blast", "plain_helper", "--tests"]);
+    assert!(
+        t_cls_sync.contains("test_in_c"),
+        "P0-2 class usefixtures lost after conftest edit + sync:\n{t_cls_sync}"
+    );
+    r1.ok(&["sync", "--force-compact"]);
+    let t_cls_cmp = r1.ok(&["blast", "plain_helper", "--tests", "--no-sync"]);
+    assert!(
+        t_cls_cmp.contains("test_in_c"),
+        "P0-2 class usefixtures lost after --force-compact:\n{t_cls_cmp}"
+    );
+
+    // P0-1: Toggle @pytest.fixture -> @pytest.fixture(autouse=True) and back across sync,
+    // --force-compact, and a linked worktree.
+    let wt_tmp = tempfile::tempdir().unwrap();
+    let wt_dir = wt_tmp.path().join("wt1");
+    run_git(
+        r1.root(),
+        &["worktree", "add", "-q", "-b", "wt1", wt_dir.to_str().unwrap()],
+    );
+    // Add autouse=True in worktree first.
+    fs::write(
+        wt_dir.join("tests/conftest.py"),
+        concat!(
+            "import pytest\n",
+            "from pkg.m2 import plain_helper\n",
+            "@pytest.fixture(autouse=True)\n",
+            "def svc():\n",
+            "    return plain_helper()\n",
+        ),
+    )
+    .unwrap();
+    let wt_on = run_pano_in(&wt_dir, &["blast", "plain_helper", "--tests"]);
+    assert!(
+        wt_on.contains("test_x") && wt_on.contains("test_dict"),
+        "P0-1 worktree adding autouse=True must include test_x and test_dict:\n{wt_on}"
+    );
+
+    // Now toggle autouse=True ON in main -> sync -> compact -> OFF -> sync -> compact.
+    fs::write(
+        r1.root().join("tests/conftest.py"),
+        concat!(
+            "import pytest\n",
+            "from pkg.m2 import plain_helper\n",
+            "@pytest.fixture(autouse=True)\n",
+            "def svc():\n",
+            "    return plain_helper()\n",
+        ),
+    )
+    .unwrap();
+    let main_on = r1.ok(&["blast", "plain_helper", "--tests"]);
+    assert!(
+        main_on.contains("test_x") && main_on.contains("test_dict"),
+        "P0-1 main sync adding autouse=True missed test_x:\n{main_on}"
+    );
+    r1.ok(&["sync", "--force-compact"]);
+    let main_on_cmp = r1.ok(&["blast", "plain_helper", "--tests", "--no-sync"]);
+    assert!(
+        main_on_cmp.contains("test_x"),
+        "P0-1 compact adding autouse=True missed test_x:\n{main_on_cmp}"
+    );
+
+    // Toggle autouse=True OFF in worktree while main has it ON!
+    fs::write(
+        wt_dir.join("tests/conftest.py"),
+        concat!(
+            "import pytest\n",
+            "from pkg.m2 import plain_helper\n",
+            "@pytest.fixture\n",
+            "def svc():\n",
+            "    return plain_helper()\n",
+        ),
+    )
+    .unwrap();
+    let wt_off = run_pano_in(&wt_dir, &["blast", "plain_helper", "--tests"]);
+    assert!(
+        !wt_off.contains("test_x") && !wt_off.contains("test_dict") && wt_off.contains("test_in_c"),
+        "P0-1 worktree removing autouse=True kept stale test_x/test_dict:\n{wt_off}"
+    );
+
+    // Toggle autouse=True OFF in main -> sync -> compact.
+    fs::write(
+        r1.root().join("tests/conftest.py"),
+        concat!(
+            "import pytest\n",
+            "from pkg.m2 import plain_helper\n",
+            "@pytest.fixture\n",
+            "def svc():\n",
+            "    return plain_helper()\n",
+        ),
+    )
+    .unwrap();
+    let main_off = r1.ok(&["blast", "plain_helper", "--tests"]);
+    assert!(
+        !main_off.contains("test_x") && !main_off.contains("test_dict") && main_off.contains("test_in_c"),
+        "P0-1 main sync removing autouse=True kept stale test_x/test_dict:\n{main_off}"
+    );
+    r1.ok(&["sync", "--force-compact"]);
+    let main_off_cmp = r1.ok(&["blast", "plain_helper", "--tests", "--no-sync"]);
+    assert!(
+        !main_off_cmp.contains("test_x") && !main_off_cmp.contains("test_dict") && main_off_cmp.contains("test_in_c"),
+        "P0-1 compact removing autouse=True kept stale test_x/test_dict:\n{main_off_cmp}"
+    );
+
+    // 2. P0-3 + P1-3: `export { default as eps } from './m1'` shadows `export * from './m0'`.
+    let r2 = repo_of(&[
+        ("src/m1.ts", "export default function def1() { return 1; }\n"),
+        (
+            "src/index.ts",
+            "export { default as eps } from './m1';\nexport * from './m0';\n",
+        ),
+        (
+            "src/use.ts",
+            "import { eps as q } from './index';\nexport function runUse() { return q(); }\n",
+        ),
+    ]);
+    fs::write(r2.root().join("src/m0.ts"), "const dep = () => 0;\n").unwrap();
+    r2.ok(&["sync"]);
+    fs::write(
+        r2.root().join("src/m0.ts"),
+        "const dep = () => 0;\nexport function eps() { return dep(); }\n",
+    )
+    .unwrap();
+    r2.ok(&["sync"]);
+    let s_eps_sync = r2.ok(&["simulate", "eps", "--sim", "remove", "--no-sync"]);
+    let s_def1_sync = r2.ok(&["simulate", "def1", "--sim", "remove", "--no-sync"]);
+    r2.ok(&["index", "--force"]);
+    let s_eps_idx = r2.ok(&["simulate", "eps", "--sim", "remove", "--no-sync"]);
+    let s_def1_idx = r2.ok(&["simulate", "def1", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s_eps_sync.contains("breaking=false") && s_eps_idx.contains("breaking=false"),
+        "P0-3/P1-3 shadowed m0.eps must not break on sync or index:\nsync:{s_eps_sync}\nidx:{s_eps_idx}"
+    );
+    assert!(
+        s_def1_sync.contains("breaking=true")
+            && s_def1_sync.contains("runUse")
+            && s_def1_idx.contains("breaking=true")
+            && s_def1_idx.contains("runUse"),
+        "P0-3/P1-3 def1 must break runUse on sync and index:\nsync:{s_def1_sync}\nidx:{s_def1_idx}"
+    );
+
+    // 3. P0-4: Python `from . import m0` without `__init__.py` never imports sibling `config.py`.
+    let r3 = repo_of(&[
+        ("pkg/m0.py", "PREFIX = '/v0'\n"),
+        ("pkg/m1.py", "from . import m0\ndef go():\n    return m0.PREFIX\n"),
+    ]);
+    fs::write(r3.root().join("pkg/config.py"), "from .m0 import PREFIX\n").unwrap();
+    r3.ok(&["sync"]);
+    let b3_sync = r3.ok(&["blast", "PREFIX", "--no-sync"]);
+    r3.ok(&["index", "--force"]);
+    let b3_idx = r3.ok(&["blast", "PREFIX", "--no-sync"]);
+    assert!(
+        !b3_sync.contains("m1.py (imports)") && !b3_idx.contains("m1.py (imports)"),
+        "P0-4 false m1.py -> config.py directory import:\nsync:{b3_sync}\nidx:{b3_idx}"
+    );
+
+    // 4. P0-5 + P2-6: `.ts` wins over `.js` deterministically across fresh index and linked worktree.
+    let r4 = repo_of(&[
+        ("src/m2.ts", "export function f() { return 1; }\n"),
+        ("src/m2.js", "export function f() { return 2; }\n"),
+        (
+            "src/app.ts",
+            "export async function run() { const m = await import('./m2'); return m.f(); }\n",
+        ),
+    ]);
+    run_git(r4.root(), &["init", "-q"]);
+    run_git(r4.root(), &["config", "user.email", "t@example.com"]);
+    run_git(r4.root(), &["config", "user.name", "T"]);
+    run_git(r4.root(), &["add", "."]);
+    run_git(r4.root(), &["commit", "-q", "-m", "init"]);
+    let orph_idx = r4.ok(&["check", "--orphans"]);
+    assert!(
+        orph_idx.contains("src/m2.js") && !orph_idx.contains("src/m2.ts"),
+        "P2-6 .ts must win over .js:\n{orph_idx}"
+    );
+    let wt4_tmp = tempfile::tempdir().unwrap();
+    let wt4_dir = wt4_tmp.path().join("wt4");
+    run_git(
+        r4.root(),
+        &["worktree", "add", "-q", "-b", "wt4", wt4_dir.to_str().unwrap()],
+    );
+    fs::write(
+        wt4_dir.join("src/app.ts"),
+        "export async function run() { const m = await import('./m2'); return m.f() + 1; }\n",
+    )
+    .unwrap();
+    let orph_wt = run_pano_in(&wt4_dir, &["check", "--orphans"]);
+    assert!(
+        orph_wt.contains("src/m2.js") && !orph_wt.contains("src/m2.ts"),
+        "P0-5 worktree must match fresh index (.ts wins over .js):\n{orph_wt}"
+    );
+
+    // 5. P1-1 + P2-3 + P2-7: env-prefixed callers in blast + simulate remove, path-forwarding
+    // wrapper (both ?? fallback and pure env) with zero orphan `/{param}`, and unconsumed route
+    // remove must NOT count its own synthetic Route node as a broken caller.
+    let r5 = repo_of(&[
+        ("package.json", r#"{"name":"web","dependencies":{"next":"15.0.0"}}"#),
+        (
+            "app/api/items/route.ts",
+            "export async function GET() { return Response.json([]); }\n",
+        ),
+        (
+            "app/api/unused/route.ts",
+            "export async function DELETE() { return Response.json({}); }\n",
+        ),
+        (
+            "app/api/health/route.ts",
+            "export async function GET() { return Response.json({ ok: true }); }\n",
+        ),
+        (
+            "lib/a.ts",
+            "export const loadItems = () => fetch(`${process.env.NEXT_PUBLIC_API_URL}/api/items`);\n",
+        ),
+        (
+            "lib/wrap.ts",
+            concat!(
+                "const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8000';\n",
+                "export function apiFetch(path: string) { return fetch(`${API}${path}`); }\n",
+                "const ENV_API = process.env.API_BASE;\n",
+                "export function envFetch(path: string) { return fetch(`${ENV_API}${path}`); }\n",
+                "export const checkHealth = () => apiFetch('/api/health');\n",
+                "export const checkHealthEnv = () => envFetch('/api/health');\n",
+            ),
+        ),
+    ]);
+    let b_items = r5.ok(&["blast", "GET /api/items"]);
+    assert!(
+        b_items.contains("loadItems"),
+        "P1-1 blast GET /api/items missed env-prefixed loadItems:\n{b_items}"
+    );
+    let rm_items = r5.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    assert!(
+        rm_items.contains("breaking=true") && rm_items.contains("loadItems"),
+        "P1-1 simulate remove GET /api/items missed env-prefixed loadItems:\n{rm_items}"
+    );
+    let rm_unused = r5.ok(&["simulate", "DELETE /api/unused", "--sim", "remove"]);
+    assert!(
+        rm_unused.contains("breaking=false") && rm_unused.contains("0 broken caller(s)"),
+        "P2-7 unused route remove must not count its own Route node as broken:\n{rm_unused}"
+    );
+    let c_http = r5.ok(&["check", "--contracts", "http"]);
+    assert!(
+        !c_http.contains("http::GET::/{param}"),
+        "P2-3 wrapper leaked orphan http::GET::/{{param}}:\n{c_http}"
+    );
+    let mv_health = r5.ok(&[
+        "simulate",
+        "GET /api/health",
+        "--sim",
+        "change_route",
+        "--to",
+        "/api/v2/health",
+    ]);
+    assert!(
+        mv_health.contains("breaking=true")
+            && mv_health.contains("checkHealth")
+            && mv_health.contains("checkHealthEnv"),
+        "P2-3 change_route missed wrapper callers:\n{mv_health}"
+    );
+
+    // 6. P2-1 + P2-4 + P2-5: no-op change_sig with bare `*`, `??=` and destructured dynamic
+    // import forms, and deterministic `(closest: ...)` hint across sync and index --force.
+    let r6 = repo_of(&[
+        (
+            "py_sig.py",
+            concat!(
+                "def f(a, b=1, *, k=0):\n    return a + b + k\n",
+                "def call_star(xs, d):\n    return f(*xs) + f(**d) + f(1, **d)\n",
+            ),
+        ),
+        ("v.ts", "export function foo() { return 1; }\n"),
+        (
+            "u.ts",
+            concat!(
+                "let c: any;\n",
+                "export async function useNullish() { c ??= await import('./v'); return c.foo(); }\n",
+                "export async function useDestr() { const m = await import('./v'); const { foo } = m; return foo(); }\n",
+            ),
+        ),
+        (
+            "near.ts",
+            "export function zetaTarget() { return 1; }\nexport function alphaTarget() { return 2; }\nexport function betaTarget() { return 3; }\nexport function gammaTarget() { return 4; }\n",
+        ),
+    ]);
+    let s_noop = r6.ok(&[
+        "simulate",
+        "f",
+        "--sim",
+        "change_sig",
+        "--to",
+        "(a, b=1, *, k=0)",
+    ]);
+    assert!(
+        s_noop.contains("breaking=false") && s_noop.contains("0 broken caller(s)"),
+        "P2-1 no-op change_sig with bare `*` must not break:\n{s_noop}"
+    );
+    let s_dyn = r6.ok(&["simulate", "foo", "--sim", "remove"]);
+    assert!(
+        s_dyn.contains("breaking=true")
+            && s_dyn.contains("useNullish")
+            && s_dyn.contains("useDestr"),
+        "P2-4 ??= and destructured dynamic import callers missed:\n{s_dyn}"
+    );
+    fs::write(
+        r6.root().join("near.ts"),
+        "export function zetaTarget() { return 10; }\nexport function alphaTarget() { return 2; }\nexport function betaTarget() { return 3; }\nexport function gammaTarget() { return 4; }\n",
+    )
+    .unwrap();
+    r6.ok(&["sync"]);
+    let miss_sync = r6.pano(&["simulate", "Target", "--sim", "remove", "--no-sync"]);
+    r6.ok(&["index", "--force"]);
+    let miss_idx = r6.pano(&["simulate", "Target", "--sim", "remove", "--no-sync"]);
+    assert_eq!(
+        String::from_utf8_lossy(&miss_sync.stderr),
+        String::from_utf8_lossy(&miss_idx.stderr),
+        "P2-5 closest hint must match between sync and index --force"
+    );
+}

@@ -117,7 +117,7 @@ static RE_JS_LAZY_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid JS lazy import regex")
 });
 static RE_JS_ASSIGN_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*=\s*(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*(?:\?\?|\|\|)?=\s*(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
         .expect("valid JS assigned dynamic import regex")
 });
 static RE_JS_ASSIGN_DYN_IMPORT_PROP: LazyLock<Regex> = LazyLock::new(|| {
@@ -137,8 +137,12 @@ static RE_JS_SAVED_LOADER_CALL: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid JS saved loader call regex")
 });
 static RE_JS_AWAIT_SAVED_PROMISE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*=\s*await\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(\(\s*\))?"#)
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*(?:\?\?|\|\|)?=\s*await\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(\(\s*\))?"#)
         .expect("valid JS await saved promise regex")
+});
+static RE_JS_DESTRUCTURE_IDENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)(?:const|let|var)\s+(\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:;|$|\n)"#)
+        .expect("valid JS destructure ident regex")
 });
 static RE_JS_AWAIT_SAVED_PROMISE_PROP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?\b([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*\(+\s*await\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(\(\s*\))?\s*\)+\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
@@ -1527,6 +1531,27 @@ fn extract_js_dynamic_imports(
                 continue;
             };
             push_scoped_then_param(module_path, lhs_el.trim(), line, end_line);
+        }
+    }
+
+    // 2f. Destructuring a previously bound dynamic-import namespace:
+    // `const m = await import('./h'); const { foo, bar: baz } = m;`
+    let ns_modules: HashMap<String, String> = facts
+        .import_bindings
+        .iter()
+        .filter(|b| b.exported.as_deref() == Some("*") && b.scope_lines.is_none())
+        .map(|b| (b.local.clone(), b.module.clone()))
+        .collect();
+    if !ns_modules.is_empty() {
+        for caps in RE_JS_DESTRUCTURE_IDENT.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let lhs = caps[1].trim();
+            let rhs = caps[2].trim();
+            let Some(module_path) = ns_modules.get(rhs).cloned() else {
+                continue;
+            };
+            let line = line_number_at_byte(source, full.start());
+            bind_js_dynamic_lhs(lhs, &module_path, line, None, facts, seen_imports);
         }
     }
 

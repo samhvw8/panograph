@@ -1610,7 +1610,8 @@ impl<'a> WorkspaceIndex<'a> {
         }
 
         let mut file_by_path = HashMap::with_capacity(files.len());
-        let mut file_by_stem: HashMap<String, FileId> = HashMap::with_capacity(files.len() * 2);
+        let mut stem_best: HashMap<String, (u8, &'a str, FileId)> =
+            HashMap::with_capacity(files.len() * 2);
         let mut path_by_file: HashMap<FileId, &'a str> = HashMap::with_capacity(files.len());
         let mut files_by_dir: HashMap<String, Vec<FileId>> = HashMap::new();
         let mut test_files: HashSet<FileId> = HashSet::new();
@@ -1632,7 +1633,7 @@ impl<'a> WorkspaceIndex<'a> {
         for file in files {
             file_by_path.insert(file.rel_path.clone(), file.file_id);
             path_by_file.insert(file.file_id, file.rel_path.as_str());
-            register_file_stems(&file.rel_path, file.file_id, &mut file_by_stem);
+            register_file_stems(&file.rel_path, file.file_id, &mut stem_best);
             if file.is_test_file {
                 test_files.insert(file.file_id);
             }
@@ -1822,6 +1823,11 @@ impl<'a> WorkspaceIndex<'a> {
             }
         }
 
+        let file_by_stem: HashMap<String, FileId> = stem_best
+            .into_iter()
+            .map(|(k, (_, _, fid))| (k, fid))
+            .collect();
+
         Self {
             repo_root,
             packages,
@@ -1884,34 +1890,57 @@ fn nearest_types(
     namesakes.iter().filter(|s| Some(depth(s)) == nearest).map(|s| s.nid).collect()
 }
 
-pub(crate) fn register_file_stems(
-    rel_path: &str,
+fn insert_ranked_stem<'a>(
+    stem_best: &mut HashMap<String, (u8, &'a str, FileId)>,
+    stem: &str,
+    rank: u8,
+    rel_path: &'a str,
     fid: FileId,
-    file_by_stem: &mut HashMap<String, FileId>,
+) {
+    match stem_best.get_mut(stem) {
+        Some(entry) => {
+            if (rank, rel_path) < (entry.0, entry.1) {
+                *entry = (rank, rel_path, fid);
+            }
+        }
+        None => {
+            stem_best.insert(stem.to_owned(), (rank, rel_path, fid));
+        }
+    }
+}
+
+pub(crate) fn register_file_stems<'a>(
+    rel_path: &'a str,
+    fid: FileId,
+    stem_best: &mut HashMap<String, (u8, &'a str, FileId)>,
 ) {
     const EXTS: &[&str] = &[
         ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".vue", ".astro",
         ".rs", ".py", ".go", ".java", ".cs", ".kt", ".rb", ".php", ".swift", ".h", ".hpp", ".c",
         ".cpp",
     ];
-    for ext in EXTS {
+    for (idx, ext) in EXTS.iter().enumerate() {
         if let Some(stem) = rel_path.strip_suffix(ext) {
-            file_by_stem.entry(stem.to_owned()).or_insert(fid);
+            insert_ranked_stem(stem_best, stem, idx as u8, rel_path, fid);
             break;
         }
     }
     const INDEXES: &[&str] = &[
         "/index.ts",
         "/index.tsx",
+        "/index.mts",
+        "/index.cts",
         "/index.js",
         "/index.jsx",
+        "/index.mjs",
+        "/index.cjs",
         "/mod.rs",
         "/lib.rs",
         "/__init__.py",
     ];
-    for suffix in INDEXES {
+    for (idx, suffix) in INDEXES.iter().enumerate() {
         if let Some(dir) = rel_path.strip_suffix(suffix) {
-            file_by_stem.entry(dir.to_owned()).or_insert(fid);
+            insert_ranked_stem(stem_best, dir, 30 + idx as u8, rel_path, fid);
             break;
         }
     }
@@ -2171,12 +2200,11 @@ impl ModuleExportGraph {
                         queue.push_back((*tfid, orig.clone(), depth + 1));
                     }
                 }
-            }
-            // In ESM, `export *` re-exports named exports (not `default`, unless explicitly
-            // forwarded via `export { default } from ...`).
-            if name != "default"
+            } else if name != "default"
                 && let Some(next_files) = self.wildcard_reexports.get(&fid)
             {
+                // In ESM, explicit named re-exports shadow `export *`, and `export *`
+                // re-exports named exports (not `default`, unless explicitly forwarded).
                 for &nfid in next_files {
                     if visited.insert((nfid, name.clone())) {
                         queue.push_back((nfid, name.clone(), depth + 1));
@@ -2214,8 +2242,7 @@ impl ModuleExportGraph {
                         queue.push_back((*tfid, orig.clone(), depth + 1));
                     }
                 }
-            }
-            if let Some(next_files) = self.wildcard_reexports.get(&fid) {
+            } else if let Some(next_files) = self.wildcard_reexports.get(&fid) {
                 for &nfid in next_files {
                     if visited.insert((nfid, cur_name.clone())) {
                         queue.push_back((nfid, cur_name.clone(), depth + 1));
@@ -3139,7 +3166,7 @@ fn resolve_import_specifier(
     // 1. Relative POSIX imports (`./foo`, `../bar`)
     if spec.starts_with("./") || spec.starts_with("../") {
         let joined = normalize_posix_join(caller_dir, spec)?;
-        if let Some(fids) = probe_file_candidates(idx, &joined) {
+        if let Some(fids) = probe_file_candidates(idx, &joined, &caller.language) {
             return Some(fids);
         }
     }
@@ -3152,7 +3179,7 @@ fn resolve_import_specifier(
             .ts_aliases
             .expand_candidates(spec, &caller.rel_path, pkg_root)
         {
-            if let Some(fids) = probe_file_candidates(idx, &candidate) {
+            if let Some(fids) = probe_file_candidates(idx, &candidate, &caller.language) {
                 return Some(fids);
             }
         }
@@ -3174,7 +3201,7 @@ fn resolve_import_specifier(
         } else {
             format!("{base}/{rel}")
         };
-        if let Some(fids) = probe_file_candidates(idx, &joined) {
+        if let Some(fids) = probe_file_candidates(idx, &joined, &caller.language) {
             return Some(fids);
         }
     }
@@ -3187,8 +3214,10 @@ fn resolve_import_specifier(
             // A lone `super` also stands for `use super::*` in an inline module, which means
             // this very file. See `resolve_module_prefix` for `super::name`.
             if !path.is_module_only()
-                && let Some(fids) =
-                    path.candidates().iter().find_map(|c| probe_file_candidates(idx, c))
+                && let Some(fids) = path
+                    .candidates()
+                    .iter()
+                    .find_map(|c| probe_file_candidates(idx, c, &caller.language))
             {
                 return Some(fids);
             }
@@ -3199,7 +3228,7 @@ fn resolve_import_specifier(
             let rel_path = rest.replace("::", "/");
             for base in [join_prefix(pkg_root, "src"), pkg_root.to_owned()] {
                 let candidate = join_prefix(&base, &rel_path);
-                if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                if let Some(fids) = probe_file_candidates(idx, &candidate, &caller.language) {
                     return Some(fids);
                 }
             }
@@ -3219,14 +3248,14 @@ fn resolve_import_specifier(
                 join_prefix(&pkg.root_path, "lib"),
                 pkg.root_path.clone(),
             ] {
-                if let Some(fids) = probe_file_candidates(idx, &entry) {
+                if let Some(fids) = probe_file_candidates(idx, &entry, &caller.language) {
                     return Some(fids);
                 }
             }
         } else if let Some(sub) = spec.strip_prefix(&pkg.name).and_then(|s| s.strip_prefix('/')) {
             for base in [join_prefix(&pkg.root_path, "src"), pkg.root_path.clone()] {
                 let candidate = join_prefix(&base, sub);
-                if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                if let Some(fids) = probe_file_candidates(idx, &candidate, &caller.language) {
                     return Some(fids);
                 }
             }
@@ -3266,7 +3295,7 @@ fn resolve_import_specifier(
         loop {
             for base in [dir.to_owned(), join_prefix(dir, "src")] {
                 let candidate = join_prefix(&base, &slashed);
-                if let Some(fids) = probe_file_candidates(idx, &candidate) {
+                if let Some(fids) = probe_file_candidates(idx, &candidate, &caller.language) {
                     return Some(fids);
                 }
             }
@@ -3280,7 +3309,7 @@ fn resolve_import_specifier(
     // 6. Python / Java / C# dotted module imports (`pkg.sub.mod` -> `pkg/sub/mod.py` / `.java` / `.cs`)
     if spec.contains('.') && !spec.contains('/') && !spec.starts_with('.') {
         let slashed = spec.replace('.', "/");
-        if let Some(fids) = probe_file_candidates(idx, &slashed) {
+        if let Some(fids) = probe_file_candidates(idx, &slashed, &caller.language) {
             return Some(fids);
         }
         let pkg_root = package_root_for(idx, caller.pkg_id);
@@ -3290,14 +3319,14 @@ fn resolve_import_specifier(
             pkg_root.to_owned(),
         ] {
             let candidate = join_prefix(&base, &slashed);
-            if let Some(fids) = probe_file_candidates(idx, &candidate) {
+            if let Some(fids) = probe_file_candidates(idx, &candidate, &caller.language) {
                 return Some(fids);
             }
         }
     }
 
     // 7. Repo-root-relative path (`src/utils/auth` or exact file path)
-    if let Some(fids) = probe_file_candidates(idx, spec) {
+    if let Some(fids) = probe_file_candidates(idx, spec, &caller.language) {
         return Some(fids);
     }
 
@@ -3410,7 +3439,11 @@ where
     best.map(|(_, _, fid)| fid)
 }
 
-fn probe_file_candidates(idx: &WorkspaceIndex<'_>, base: &str) -> Option<Vec<FileId>> {
+fn probe_file_candidates(
+    idx: &WorkspaceIndex<'_>,
+    base: &str,
+    caller_language: &str,
+) -> Option<Vec<FileId>> {
     let trimmed = base.trim_start_matches("./").trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
@@ -3437,8 +3470,10 @@ fn probe_file_candidates(idx: &WorkspaceIndex<'_>, base: &str) -> Option<Vec<Fil
         return Some(vec![fid]);
     }
 
-    // 4. Directory match (e.g., Go package directory)
-    if let Some(dir_files) = idx.files_by_dir.get(trimmed)
+    // 4. Directory match (Go package directories only; Python/JS/TS directories require
+    //    an explicit `__init__.py` or `index.*` barrel registered in `file_by_stem`).
+    if caller_language == "go"
+        && let Some(dir_files) = idx.files_by_dir.get(trimmed)
         && !dir_files.is_empty()
     {
         return Some(dir_files.clone());
@@ -5668,7 +5703,20 @@ fn pick_best_candidate(
             (score, nid)
         })
         .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let sort_key = |nid: NodeId| {
+        idx.node_by_id
+            .get(&nid)
+            .map(|s| {
+                (
+                    idx.path_by_file.get(&s.file_id).copied().unwrap_or(""),
+                    s.start_line,
+                    s.qualified_name.as_str(),
+                    nid,
+                )
+            })
+            .unwrap_or(("", u32::MAX, "", nid))
+    };
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| sort_key(a.1).cmp(&sort_key(b.1))));
     scored.first().map(|(_, nid)| *nid)
 }
 
@@ -6276,14 +6324,14 @@ impl<'a> PathOnlyIndex<'a> {
             pkg_by_name.insert(pkg.name.replace('-', "_"), pkg.id);
         }
         let mut file_by_path = HashMap::new();
-        let mut file_by_stem = HashMap::new();
+        let mut stem_best: HashMap<String, (u8, &'a str, FileId)> = HashMap::new();
         let mut files_by_dir: HashMap<String, Vec<FileId>> = HashMap::new();
         let mut test_files = HashSet::new();
         let mut all_rel_paths: Vec<&'a str> = Vec::new();
         for (fid, rel_path) in files {
             all_rel_paths.push(rel_path);
             file_by_path.insert(rel_path.to_owned(), fid);
-            register_file_stems(rel_path, fid, &mut file_by_stem);
+            register_file_stems(rel_path, fid, &mut stem_best);
             if is_test_rel_path(rel_path) {
                 test_files.insert(fid);
             }
@@ -6292,6 +6340,10 @@ impl<'a> PathOnlyIndex<'a> {
                 .or_default()
                 .push(fid);
         }
+        let file_by_stem: HashMap<String, FileId> = stem_best
+            .into_iter()
+            .map(|(k, (_, _, fid))| (k, fid))
+            .collect();
         let ts_aliases = WorkspaceTsAliases::load(repo_root, packages, all_rel_paths.into_iter());
         Self {
             packages,
@@ -6324,7 +6376,7 @@ impl<'a> PathOnlyIndex<'a> {
 
         if spec.starts_with("./") || spec.starts_with("../") {
             let joined = normalize_posix_join(caller_dir, spec)?;
-            if let Some(fids) = self.probe(&joined) {
+            if let Some(fids) = self.probe(&joined, caller_language) {
                 return Some(fids);
             }
         }
@@ -6337,7 +6389,7 @@ impl<'a> PathOnlyIndex<'a> {
                 .ts_aliases
                 .expand_candidates(spec, caller_rel_path, pkg_root)
             {
-                if let Some(fids) = self.probe(&candidate) {
+                if let Some(fids) = self.probe(&candidate, caller_language) {
                     return Some(fids);
                 }
             }
@@ -6358,14 +6410,18 @@ impl<'a> PathOnlyIndex<'a> {
             } else {
                 format!("{base}/{rel}")
             };
-            if let Some(fids) = self.probe(&joined) {
+            if let Some(fids) = self.probe(&joined, caller_language) {
                 return Some(fids);
             }
         }
 
         if caller_language == "rust" || spec.contains("::") {
             if let Some(path) = RustPath::parse(spec, caller_rel_path, pkg_root) {
-                if let Some(fids) = path.candidates().iter().find_map(|c| self.probe(c)) {
+                if let Some(fids) = path
+                    .candidates()
+                    .iter()
+                    .find_map(|c| self.probe(c, caller_language))
+                {
                     return Some(fids);
                 }
             } else if let Some((crate_name, rest)) = spec.split_once("::")
@@ -6379,7 +6435,7 @@ impl<'a> PathOnlyIndex<'a> {
                 let rel_path = rest.replace("::", "/");
                 for base in [join_prefix(troot, "src"), troot.to_owned()] {
                     let candidate = join_prefix(&base, &rel_path);
-                    if let Some(fids) = self.probe(&candidate) {
+                    if let Some(fids) = self.probe(&candidate, caller_language) {
                         return Some(fids);
                     }
                 }
@@ -6398,7 +6454,7 @@ impl<'a> PathOnlyIndex<'a> {
                     join_prefix(&pkg.root_path, "lib"),
                     pkg.root_path.clone(),
                 ] {
-                    if let Some(fids) = self.probe(&entry) {
+                    if let Some(fids) = self.probe(&entry, caller_language) {
                         return Some(fids);
                     }
                 }
@@ -6408,7 +6464,7 @@ impl<'a> PathOnlyIndex<'a> {
             {
                 for base in [join_prefix(&pkg.root_path, "src"), pkg.root_path.clone()] {
                     let candidate = join_prefix(&base, sub);
-                    if let Some(fids) = self.probe(&candidate) {
+                    if let Some(fids) = self.probe(&candidate, caller_language) {
                         return Some(fids);
                     }
                 }
@@ -6444,7 +6500,7 @@ impl<'a> PathOnlyIndex<'a> {
             loop {
                 for base in [dir.to_owned(), join_prefix(dir, "src")] {
                     let candidate = join_prefix(&base, &slashed);
-                    if let Some(fids) = self.probe(&candidate) {
+                    if let Some(fids) = self.probe(&candidate, caller_language) {
                         return Some(fids);
                     }
                 }
@@ -6457,7 +6513,7 @@ impl<'a> PathOnlyIndex<'a> {
 
         if spec.contains('.') && !spec.contains('/') && !spec.starts_with('.') {
             let slashed = spec.replace('.', "/");
-            if let Some(fids) = self.probe(&slashed) {
+            if let Some(fids) = self.probe(&slashed, caller_language) {
                 return Some(fids);
             }
             for base in [
@@ -6466,16 +6522,16 @@ impl<'a> PathOnlyIndex<'a> {
                 pkg_root.to_owned(),
             ] {
                 let candidate = join_prefix(&base, &slashed);
-                if let Some(fids) = self.probe(&candidate) {
+                if let Some(fids) = self.probe(&candidate, caller_language) {
                     return Some(fids);
                 }
             }
         }
 
-        self.probe(spec)
+        self.probe(spec, caller_language)
     }
 
-    fn probe(&self, base: &str) -> Option<Vec<FileId>> {
+    fn probe(&self, base: &str, caller_language: &str) -> Option<Vec<FileId>> {
         let trimmed = base.trim_start_matches("./").trim_end_matches('/');
         if trimmed.is_empty() {
             return None;
@@ -6495,7 +6551,8 @@ impl<'a> PathOnlyIndex<'a> {
         {
             return Some(vec![fid]);
         }
-        if let Some(dir_files) = self.files_by_dir.get(trimmed)
+        if caller_language == "go"
+            && let Some(dir_files) = self.files_by_dir.get(trimmed)
             && !dir_files.is_empty()
         {
             return Some(dir_files.clone());
@@ -6830,6 +6887,7 @@ fn synthesize_pytest_fixture_edges(
         }
 
         let mut class_usefixtures: HashMap<&str, Vec<String>> = HashMap::new();
+        let mut class_usefixtures_by_name: HashMap<&str, Vec<String>> = HashMap::new();
         for cls in &file.nodes {
             if cls.kind != NodeKind::Class {
                 continue;
@@ -6855,6 +6913,7 @@ fn synthesize_pytest_fixture_edges(
                 }
             }
             if !names.is_empty() {
+                class_usefixtures_by_name.insert(cls.name.as_str(), names.clone());
                 class_usefixtures.insert(cls.local_key.as_str(), names);
             }
         }
@@ -6907,8 +6966,14 @@ fn synthesize_pytest_fixture_edges(
                     }
                 }
             }
-            if let Some(pk) = sym.parent_key.as_deref()
-                && let Some(cf) = class_usefixtures.get(pk)
+            if let Some(cf) = sym
+                .parent_key
+                .as_deref()
+                .and_then(|pk| class_usefixtures.get(pk))
+                .or_else(|| {
+                    owner_name_from_qname(&sym.qualified_name, &sym.name)
+                        .and_then(|owner| class_usefixtures_by_name.get(owner))
+                })
             {
                 requested_names.extend(cf.iter().cloned());
             }

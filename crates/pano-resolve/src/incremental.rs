@@ -102,10 +102,17 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
         ));
     }
     for a in &file.file_facts.attrs {
+        let mut named: Vec<String> = a
+            .named_args
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        named.sort();
         contract_entries.push(format!(
-            "AT|{}|{}|{}",
+            "AT|{}|{}|{}|{}",
             a.name,
             a.args.join(","),
+            named.join(","),
             a.target_symbol.as_deref().unwrap_or(""),
         ));
     }

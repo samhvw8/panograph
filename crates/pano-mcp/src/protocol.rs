@@ -879,6 +879,10 @@ impl McpServerState {
             .trim()
             .to_ascii_lowercase();
 
+        if let Err(err) = validate_pano_query_bounds(&mode, &input) {
+            return map_error_to_tool_result(err);
+        }
+
         if format == "json" {
             let val = serde_json::to_value(&input).unwrap_or(Value::Null);
             return match self.exec_pano_query_envelope(val, false) {
@@ -903,7 +907,7 @@ impl McpServerState {
         let max_chars = input
             .max_chars
             .unwrap_or(DEFAULT_MAX_CHARS)
-            .clamp(512, 64_000);
+            .clamp(MIN_QUERY_CHARS, MAX_QUERY_CHARS);
 
         match mode.as_str() {
             "auto" => {
@@ -1108,6 +1112,8 @@ impl McpServerState {
             .unwrap_or("auto")
             .trim()
             .to_ascii_lowercase();
+        validate_pano_query_bounds(&mode, &input)?;
+        let repo_root_str = repo_root.display().to_string();
 
         let (cmd, data, is_truncated, extra_warnings) = match mode.as_str() {
             "flow" => {
@@ -1144,10 +1150,10 @@ impl McpServerState {
                 let max_chars = input
                     .max_chars
                     .unwrap_or(DEFAULT_MAX_CHARS)
-                    .clamp(512, 64_000);
+                    .clamp(MIN_QUERY_CHARS, MAX_QUERY_CHARS);
                 let limit = match input.limit {
                     Some(0) => 0,
-                    Some(n) => n.clamp(1, 10_000),
+                    Some(n) => n.clamp(1, MAX_QUERY_LIMIT),
                     None => 25,
                 };
                 let opts = FindOptions {
@@ -1155,7 +1161,18 @@ impl McpServerState {
                     max_chars,
                     ..FindOptions::default()
                 };
-                let res: FindResult = engine.find(&effective_query, &opts)?;
+                let mut res: FindResult = engine.find(&effective_query, &opts)?;
+                if let Some(budget) = input.max_chars {
+                    trim_find_result_to_json_budget(
+                        &mut res,
+                        budget,
+                        &input.query,
+                        &repo_root_str,
+                        epoch,
+                        &freshness,
+                        &warnings,
+                    );
+                }
                 let is_truncated = res.omitted_matches > 0
                     || res.omitted_neighbors > 0
                     || res.omitted_flows > 0;
@@ -1172,7 +1189,7 @@ impl McpServerState {
         let mut env = PanoEnvelope::new(
             cmd,
             Some(input.query),
-            repo_root.display().to_string(),
+            repo_root_str,
             epoch,
             freshness,
             data,
@@ -1209,8 +1226,22 @@ impl McpServerState {
         };
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
+        if let Some(lim) = input.limit
+            && lim > MAX_QUERY_LIMIT
+        {
+            return ToolCallResult::recoverable(format!(
+                "Invalid limit={lim}: exceeds maximum {MAX_QUERY_LIMIT} (pass limit: 0 for all rows)."
+            ));
+        }
+        if let Some(d) = input.depth
+            && !(1..=10).contains(&d)
+        {
+            return ToolCallResult::recoverable(format!(
+                "Invalid depth={d}: must be between 1 and 10."
+            ));
+        }
         let depth = input.depth.unwrap_or(DEFAULT_IMPACT_DEPTH).clamp(1, 10);
-        let row_limit = input.limit.unwrap_or(0).min(10_000);
+        let row_limit = input.limit.unwrap_or(0).min(MAX_QUERY_LIMIT);
         let action = input.action.trim().to_ascii_lowercase();
 
         match action.as_str() {
@@ -1859,7 +1890,7 @@ pub fn tools_list_payload() -> Value {
                         "max_chars": {
                             "type": "integer",
                             "minimum": 512,
-                            "maximum": 64000,
+                            "maximum": 200000,
                             "default": 22000
                         },
                         "epoch": {
@@ -2122,9 +2153,186 @@ fn map_error_to_tool_result(err: McpError) -> ToolCallResult {
         }) => ToolCallResult::recoverable(format!(
             "Index requires pano >= {required_min_ver} (current {current_ver}). Ask the user to run `{upgrade_cmd}`."
         )),
+        McpError::InvalidParams(msg) => ToolCallResult::recoverable(msg),
         other => ToolCallResult::recoverable(format!(
             "Could not complete Panograph request: {other}"
         )),
+    }
+}
+
+const MIN_QUERY_CHARS: usize = 512;
+const MAX_QUERY_CHARS: usize = 200_000;
+const MAX_QUERY_LIMIT: usize = 10_000;
+const MAX_READ_LIMIT: usize = 500;
+
+fn validate_pano_query_bounds(mode: &str, input: &PanoQueryInput) -> McpResult<()> {
+    if let Some(mc) = input.max_chars
+        && !(MIN_QUERY_CHARS..=MAX_QUERY_CHARS).contains(&mc)
+    {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid max_chars={mc}: must be between {MIN_QUERY_CHARS} and {MAX_QUERY_CHARS}."
+        )));
+    }
+    if let Some(lim) = input.limit {
+        if mode == "read" {
+            if lim == 0 || lim > MAX_READ_LIMIT {
+                return Err(McpError::InvalidParams(format!(
+                    "Invalid limit={lim} for mode=\"read\": must be between 1 and {MAX_READ_LIMIT}."
+                )));
+            }
+        } else if lim > MAX_QUERY_LIMIT {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid limit={lim}: exceeds maximum {MAX_QUERY_LIMIT} (pass limit: 0 for all matches)."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn measure_find_envelope_len(
+    res: &FindResult,
+    query: &str,
+    repo_root: &str,
+    epoch: u64,
+    freshness: &Freshness,
+    base_warnings: &[String],
+    extra_warning: Option<&str>,
+) -> usize {
+    let Ok(data) = serde_json::to_value(res) else {
+        return usize::MAX;
+    };
+    let is_truncated = res.omitted_matches > 0
+        || res.omitted_neighbors > 0
+        || res.omitted_flows > 0
+        || extra_warning.is_some();
+    let mut env = PanoEnvelope::new(
+        "query",
+        Some(query.to_owned()),
+        repo_root.to_owned(),
+        epoch,
+        freshness.clone(),
+        data,
+    )
+    .with_truncated(is_truncated);
+    for w in base_warnings.iter().chain(res.warnings.iter()) {
+        env = env.with_warning(w.clone());
+    }
+    if let Some(w) = extra_warning {
+        env = env.with_warning(w.to_owned());
+    }
+    serde_json::to_string(&env)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn trim_find_result_to_json_budget(
+    res: &mut FindResult,
+    budget: usize,
+    query: &str,
+    repo_root: &str,
+    epoch: u64,
+    freshness: &Freshness,
+    base_warnings: &[String],
+) {
+    if measure_find_envelope_len(res, query, repo_root, epoch, freshness, base_warnings, None)
+        <= budget
+    {
+        return;
+    }
+
+    let orig_neighbors = res.neighbors.clone();
+    let orig_matches = res.matches.clone();
+    let base_omitted_neighbors = res.omitted_neighbors;
+    let base_omitted_matches = res.omitted_matches;
+
+    let trim_warning = |om_m: usize, om_n: usize| -> String {
+        format!(
+            "JSON output trimmed to max_chars={budget} (omitted {om_m} match(es), {om_n} neighbor(s); raise max_chars up to {MAX_QUERY_CHARS} or omit max_chars for full JSON)."
+        )
+    };
+
+    // 1. Trim neighbors first while preserving all matches.
+    if !orig_neighbors.is_empty() {
+        let mut lo = 0usize;
+        let mut hi = orig_neighbors.len();
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            res.neighbors.clear();
+            res.neighbors.extend_from_slice(&orig_neighbors[..mid]);
+            res.omitted_neighbors = base_omitted_neighbors + (orig_neighbors.len() - mid);
+            let w = trim_warning(res.omitted_matches, res.omitted_neighbors);
+            if measure_find_envelope_len(
+                res,
+                query,
+                repo_root,
+                epoch,
+                freshness,
+                base_warnings,
+                Some(&w),
+            ) <= budget
+            {
+                best = mid;
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        res.neighbors.clear();
+        res.neighbors.extend_from_slice(&orig_neighbors[..best]);
+        res.omitted_neighbors = base_omitted_neighbors + (orig_neighbors.len() - best);
+    }
+
+    // 2. If still over budget with 0 neighbors, trim matches down to at least 1 match.
+    let w_after_n = trim_warning(res.omitted_matches, res.omitted_neighbors);
+    if orig_matches.len() > 1
+        && measure_find_envelope_len(
+            res,
+            query,
+            repo_root,
+            epoch,
+            freshness,
+            base_warnings,
+            Some(&w_after_n),
+        ) > budget
+    {
+        let mut lo = 1usize;
+        let mut hi = orig_matches.len();
+        let mut best = 1usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            res.matches.clear();
+            res.matches.extend_from_slice(&orig_matches[..mid]);
+            res.omitted_matches = base_omitted_matches + (orig_matches.len() - mid);
+            let w = trim_warning(res.omitted_matches, res.omitted_neighbors);
+            if measure_find_envelope_len(
+                res,
+                query,
+                repo_root,
+                epoch,
+                freshness,
+                base_warnings,
+                Some(&w),
+            ) <= budget
+            {
+                best = mid;
+                lo = mid + 1;
+            } else if mid <= 1 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        res.matches.clear();
+        res.matches.extend_from_slice(&orig_matches[..best]);
+        res.omitted_matches = base_omitted_matches + (orig_matches.len() - best);
+    }
+
+    if res.neighbors.len() < orig_neighbors.len() || res.matches.len() < orig_matches.len() {
+        res.warnings
+            .push(trim_warning(res.omitted_matches, res.omitted_neighbors));
     }
 }
 

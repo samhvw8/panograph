@@ -631,7 +631,7 @@ fn byte_offset_to_line(content: &str, offset: usize) -> u32 {
 ///
 /// `NodeDetail::is_test` alone is too wide here. It covers every symbol in a test file, so
 /// fixtures, fakes and builders would be reported as tests to run.
-fn is_test_case(engine: &QueryEngine, detail: &crate::NodeDetail) -> bool {
+pub(crate) fn is_test_case(engine: &QueryEngine, detail: &crate::NodeDetail) -> bool {
     if !detail.is_test {
         return false;
     }
@@ -718,10 +718,24 @@ fn is_test_file_name(path: &str) -> bool {
 #[must_use]
 pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8) -> TiaReport {
     let max_depth = depth.clamp(1, MAX_TRAVERSAL_DEPTH);
+    let mut ordered_seeds: Vec<NodeId> = changed_nids.to_vec();
+    ordered_seeds.sort_by(|&a, &b| {
+        let key = |nid: NodeId| {
+            let f = engine.node_facts(nid);
+            let path = f.as_ref().map(|d| d.file_path.clone()).unwrap_or_default();
+            let line = f.as_ref().map_or(u32::MAX, |d| d.start_line);
+            let qname = f
+                .as_ref()
+                .map(|d| d.qualified_name.clone())
+                .unwrap_or_default();
+            (path, line, qname, nid)
+        };
+        key(a).cmp(&key(b))
+    });
     let mut by_key: BTreeMap<String, AffectedTest> = BTreeMap::new();
 
     // 1. Passive `[OBS]` runtime/test evidence from `observed_edges`
-    for &target_nid in changed_nids {
+    for &target_nid in &ordered_seeds {
         let target_name = engine
             .get_node(target_nid)
             .map(|r| r.qualified_name)
@@ -761,10 +775,10 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
     // explored so tests that import a module via dynamic `import('./+server')` or barrel
     // re-exports are reached from any impacted symbol in that module without dragging in
     // unrelated sibling symbols.
-    let mut visited: HashSet<NodeId> = changed_nids.iter().copied().collect();
+    let mut visited: HashSet<NodeId> = ordered_seeds.iter().copied().collect();
     let mut visited_import_files: HashSet<FileId> = HashSet::new();
     let mut queue: VecDeque<(NodeId, u8, String)> = VecDeque::new();
-    for &nid in changed_nids {
+    for &nid in &ordered_seeds {
         let tname = engine
             .get_node(nid)
             .map(|r| r.qualified_name)

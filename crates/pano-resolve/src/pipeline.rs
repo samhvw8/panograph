@@ -4186,6 +4186,7 @@ fn dependent_file_input(
         if let Some(&i) = position.get(&(enode.kind, enode.qualified_name.clone(), arity)) {
             local_key_map.insert(enode.local_key.clone(), syms[i].nid);
             live.insert(syms[i].nid);
+            syms[i].local_key.clone_from(&enode.local_key);
             syms[i].parent_key.clone_from(&enode.parent_key);
         }
     }

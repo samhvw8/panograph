@@ -8537,20 +8537,105 @@ impl QueryEngine {
             .collect()
     }
 
+    /// Find HTTP client consumers whose URL carries an unresolved base-URL prefix
+    /// (`/{unresolved_prefix}/...`) matching one of the given producer `(method, path)` routes.
+    fn unresolved_prefix_consumers_for_http_routes(
+        &self,
+        groups: &[ContractGroup],
+        producer_routes: &[(String, String, Option<&ContractEndpoint>)],
+        exclude_keys: &HashSet<&str>,
+    ) -> (Vec<(NodeId, EdgeKind)>, Vec<ImpactedContractConsumer>) {
+        let mut linked: Vec<(NodeId, EdgeKind)> = Vec::new();
+        let mut consumers: Vec<ImpactedContractConsumer> = Vec::new();
+        if producer_routes.is_empty() {
+            return (linked, consumers);
+        }
+        let mut seen_linked: HashSet<NodeId> = HashSet::new();
+        let mut seen_consumers: HashSet<(String, String, u32)> = HashSet::new();
+        let unresolved_marker = pano_contracts::escape::UNRESOLVED_PREFIX;
+        for other in groups {
+            if other.contract_type != ContractKind::Http
+                || other.consumers.is_empty()
+                || exclude_keys.contains(other.key.as_str())
+            {
+                continue;
+            }
+            let Some((cons_verb, cons_path)) = split_http_method_and_path(&other.key) else {
+                continue;
+            };
+            let Some(suffix) = cons_path.strip_prefix(unresolved_marker) else {
+                continue;
+            };
+            if suffix.is_empty() || suffix == "/" || !suffix.starts_with('/') {
+                continue;
+            }
+            let max_segments =
+                crate::simulate::unresolved_prefix_max_segments(groups, &cons_verb, suffix);
+            let matched = producer_routes.iter().find(|(prod_verb, prod_path, _)| {
+                let verb_matches = cons_verb == *prod_verb
+                    || cons_verb == "ANY"
+                    || *prod_verb == "ANY";
+                verb_matches
+                    && crate::simulate::unresolved_suffix_matches_route(prod_path, suffix)
+                    && crate::simulate::http_path_segment_count(prod_path) == max_segments
+            });
+            let Some((_, _, producer_ep)) = matched else {
+                continue;
+            };
+            for cons in &other.consumers {
+                if seen_consumers.insert((other.key.clone(), cons.file_path.clone(), cons.line)) {
+                    consumers.push(impacted_consumer(other, cons, *producer_ep));
+                }
+                if let Some(rec) = self.resolve_contract_endpoint_node(cons)
+                    && seen_linked.insert(rec.nid)
+                {
+                    linked.push((rec.nid, EdgeKind::Calls));
+                }
+            }
+        }
+        (linked, consumers)
+    }
+
     /// Impact radius of contracts: seeds are their definitions, direct callers their consumers.
     fn blast_contracts(&self, groups: &[&ContractGroup], depth: u8) -> BlastResult {
         let max_depth = depth.clamp(1, MAX_TRAVERSAL_DEPTH);
-        let (definitions, consumers) = self.contract_sides(groups);
+        let (definitions, mut consumers) = self.contract_sides(groups);
         let starts = self.without_files(&definitions);
-        let (direct_callers, transitive_callers) =
-            self.caller_radius(&starts, &consumers, max_depth);
-        let contract_consumers = groups
+        let mut contract_consumers: Vec<ImpactedContractConsumer> = groups
             .iter()
             .flat_map(|group| {
                 let producer = group.producers.first().or_else(|| group.schemas.first());
                 group.consumers.iter().map(move |cons| impacted_consumer(group, cons, producer))
             })
             .collect();
+
+        let producer_routes: Vec<(String, String, Option<&ContractEndpoint>)> = groups
+            .iter()
+            .filter(|g| g.contract_type == ContractKind::Http)
+            .filter_map(|g| {
+                let (m, p) = split_http_method_and_path(&g.key)?;
+                let producer = g.producers.first().or_else(|| g.schemas.first());
+                Some((m, p, producer))
+            })
+            .collect();
+        if !producer_routes.is_empty() {
+            let exclude_keys: HashSet<&str> = groups.iter().map(|g| g.key.as_str()).collect();
+            let (all_groups, _) = self.all_contract_groups();
+            let (extra_linked, extra_consumers) = self.unresolved_prefix_consumers_for_http_routes(
+                all_groups,
+                &producer_routes,
+                &exclude_keys,
+            );
+            for (nid, kind) in extra_linked {
+                if !consumers.iter().any(|(n, _)| *n == nid) {
+                    consumers.push((nid, kind));
+                }
+            }
+            contract_consumers.extend(extra_consumers);
+        }
+
+        let (direct_callers, transitive_callers) =
+            self.caller_radius(&starts, &consumers, max_depth);
         let mut tested = starts.clone();
         tested.extend(consumers.iter().map(|(n, _)| *n));
 
@@ -8576,7 +8661,30 @@ impl QueryEngine {
         if groups.is_empty() {
             return blast.seeds.iter().map(|s| s.nid).collect();
         }
-        let (definitions, consumers) = self.contract_sides(&groups);
+        let (definitions, mut consumers) = self.contract_sides(&groups);
+        let producer_routes: Vec<(String, String, Option<&ContractEndpoint>)> = groups
+            .iter()
+            .filter(|g| g.contract_type == ContractKind::Http)
+            .filter_map(|g| {
+                let (m, p) = split_http_method_and_path(&g.key)?;
+                let producer = g.producers.first().or_else(|| g.schemas.first());
+                Some((m, p, producer))
+            })
+            .collect();
+        if !producer_routes.is_empty() {
+            let exclude_keys: HashSet<&str> = groups.iter().map(|g| g.key.as_str()).collect();
+            let (all_groups, _) = self.all_contract_groups();
+            let (extra_linked, _) = self.unresolved_prefix_consumers_for_http_routes(
+                all_groups,
+                &producer_routes,
+                &exclude_keys,
+            );
+            for (nid, kind) in extra_linked {
+                if !consumers.iter().any(|(n, _)| *n == nid) {
+                    consumers.push((nid, kind));
+                }
+            }
+        }
         let mut seeds = self.without_files(&definitions);
         seeds.extend(consumers.iter().map(|(n, _)| *n));
         seeds
@@ -8612,12 +8720,10 @@ impl QueryEngine {
             .filter_map(|&n| self.get_node_detail(n))
             .collect();
 
-        let (direct_callers, transitive_callers) = self.caller_radius(seeds, &[], max_depth);
-        let callees = self.callees_of(seeds);
-
         // Cross-tier contract consumers linked to seed files or seed nodes
         let seed_files: HashSet<FileId> = seed_details.iter().map(|d| d.file_id).collect();
         let mut contract_consumers = Vec::new();
+        let mut extra_linked: Vec<(NodeId, EdgeKind)> = Vec::new();
         {
             let (groups, _) = self.all_contract_groups();
             let (served, handler_nids) = self.http_routes_served_by(&seed_details, groups);
@@ -8627,6 +8733,9 @@ impl QueryEngine {
                 .filter(|d| !handler_nids.contains(&d.nid))
                 .map(|d| d.file_id)
                 .collect();
+            let mut touched_http_routes: Vec<(String, String, Option<&ContractEndpoint>)> =
+                Vec::new();
+            let mut touched_keys: HashSet<&str> = HashSet::new();
             for group in groups {
                 let is_http = group.contract_type == ContractKind::Http;
                 let is_served = is_http
@@ -8649,6 +8758,12 @@ impl QueryEngine {
                             || files.contains(&ep.file_id)
                     });
                 if let Some(prod) = touched_producer {
+                    if is_http
+                        && let Some((m, p)) = split_http_method_and_path(&group.key)
+                    {
+                        touched_keys.insert(group.key.as_str());
+                        touched_http_routes.push((m, p, Some(prod)));
+                    }
                     for cons in &group.consumers {
                         // A consumer can be a seed too: it still consumes the contract.
                         if cons.nid.is_some() && cons.nid == prod.nid {
@@ -8658,10 +8773,34 @@ impl QueryEngine {
                     }
                 }
             }
+            if !touched_http_routes.is_empty() {
+                let (unresolved_linked, unresolved_consumers) = self
+                    .unresolved_prefix_consumers_for_http_routes(
+                        groups,
+                        &touched_http_routes,
+                        &touched_keys,
+                    );
+                extra_linked.extend(
+                    unresolved_linked
+                        .into_iter()
+                        .filter(|(nid, _)| !seed_set.contains(nid)),
+                );
+                contract_consumers.extend(unresolved_consumers);
+            }
         }
 
+        let (direct_callers, transitive_callers) =
+            self.caller_radius(seeds, &extra_linked, max_depth);
+        let callees = self.callees_of(seeds);
+
         // Affected tests (static + [OBS] observed via TIA)
-        let tia = tia_for_symbols(self, seeds, max_depth);
+        let mut tia_seeds: Vec<NodeId> = seeds.to_vec();
+        for (nid, _) in &extra_linked {
+            if !tia_seeds.contains(nid) {
+                tia_seeds.push(*nid);
+            }
+        }
+        let tia = tia_for_symbols(self, &tia_seeds, max_depth);
 
         BlastResult {
             seeds: seed_details,
@@ -8694,7 +8833,10 @@ impl QueryEngine {
             if reached.insert(nid)
                 && let Some(detail) = self.node_facts(nid)
             {
-                if !detail.is_test {
+                if !(detail.is_test
+                    && (detail.kind == NodeKind::File
+                        || crate::observed::is_test_case(self, &detail)))
+                {
                     direct.push(impacted_symbol(detail, 1, kind, EdgeFlags::CROSS_TIER));
                 }
                 if !seed_set.contains(&nid) {
@@ -8718,7 +8860,10 @@ impl QueryEngine {
                 let Some(detail) = self.node_facts(edge.peer) else {
                     continue;
                 };
-                if !detail.is_test {
+                if !(detail.is_test
+                    && (detail.kind == NodeKind::File
+                        || crate::observed::is_test_case(self, &detail)))
+                {
                     let item = impacted_symbol(detail, dist + 1, edge.kind, edge.flags);
                     if dist == 0 {
                         direct.push(item);
@@ -10660,7 +10805,10 @@ pub(crate) fn estimate_arity_from_signature(sig: &str) -> u8 {
         .filter(|p| {
             let clean = p.trim();
             !clean.is_empty()
-                && !matches!(clean, "self" | "&self" | "&mut self" | "mut self" | "this" | "cls")
+                && !matches!(
+                    clean,
+                    "self" | "&self" | "&mut self" | "mut self" | "this" | "cls" | "*" | "/"
+                )
                 && !clean.starts_with("self:")
         })
         .count();

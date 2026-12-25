@@ -513,7 +513,7 @@ struct WrapperBodyInfo {
     prefix_symbol: Option<String>,
     default_method: String,
     opts_param_idx: Option<usize>,
-    inner_line: u32,
+    inner_lines: [u32; 2],
 }
 
 impl<'t> Doc<'t> {
@@ -1634,10 +1634,10 @@ impl<'t> Doc<'t> {
                         prefix_symbol,
                         default_method,
                         opts_param_idx,
-                        inner_line,
+                        inner_lines,
                     }) = self.inspect_wrapper_body(body, &params)
                 {
-                    suppressed_lines.insert(inner_line);
+                    suppressed_lines.extend(inner_lines);
                     if is_top {
                         out.mounts.push(RouterMount {
                             pack_id: "http-clients".to_owned(),
@@ -1939,7 +1939,7 @@ impl<'t> Doc<'t> {
                         prefix_symbol: prefix_sym,
                         default_method,
                         opts_param_idx,
-                        inner_line: self.call_line(url_arg),
+                        inner_lines: [self.line_of(node), self.call_line(url_arg)],
                     });
                 }
             }
@@ -1994,17 +1994,32 @@ impl<'t> Doc<'t> {
                         .eval_url_expr(left, &self.url_defs)
                         .or_else(|| self.literal(left))
                     {
+                        let p = if p == "/" { String::new() } else { p };
                         if !p.ends_with('/') {
                             return Some((p, None));
                         }
                         return None;
                     }
                     if let Some(sym) = self.constant_name(left) {
-                        let head = sym.split('.').next().unwrap_or(&sym);
+                        let resolved = self.resolve_symbol_alias(&sym);
+                        if resolved.starts_with("process.env.")
+                            || resolved.starts_with("import.meta.env.")
+                            || resolved.starts_with("Deno.env.")
+                        {
+                            return Some((
+                                pano_contracts::escape::UNRESOLVED_PREFIX.to_owned(),
+                                None,
+                            ));
+                        }
+                        let head = resolved.split('.').next().unwrap_or(&resolved);
                         if !self.is_locally_shadowed(left, head) {
-                            return Some((String::new(), Some(sym)));
+                            return Some((String::new(), Some(resolved)));
                         }
                     }
+                    return Some((
+                        pano_contracts::escape::UNRESOLVED_PREFIX.to_owned(),
+                        None,
+                    ));
                 }
             }
         }
@@ -2035,17 +2050,29 @@ impl<'t> Doc<'t> {
                                 .eval_url_expr(sub, &self.url_defs)
                                 .or_else(|| self.literal(sub))
                             {
-                                prefix.push_str(&val);
+                                if val != "/" {
+                                    prefix.push_str(&val);
+                                }
                                 at_start = false;
-                            } else if at_start
-                                && prefix_sym.is_none()
-                                && let Some(sym) = self.constant_name(sub)
-                                && !self.is_locally_shadowed(
-                                    sub,
-                                    sym.split('.').next().unwrap_or(&sym),
-                                )
-                            {
-                                prefix_sym = Some(sym);
+                            } else if at_start && prefix_sym.is_none() {
+                                if let Some(sym) = self.constant_name(sub) {
+                                    let resolved = self.resolve_symbol_alias(&sym);
+                                    if resolved.starts_with("process.env.")
+                                        || resolved.starts_with("import.meta.env.")
+                                        || resolved.starts_with("Deno.env.")
+                                    {
+                                        prefix.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
+                                    } else if !self.is_locally_shadowed(
+                                        sub,
+                                        resolved.split('.').next().unwrap_or(&resolved),
+                                    ) {
+                                        prefix_sym = Some(resolved);
+                                    } else {
+                                        prefix.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
+                                    }
+                                } else {
+                                    prefix.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
+                                }
                                 at_start = false;
                             } else {
                                 return None;
@@ -2053,6 +2080,9 @@ impl<'t> Doc<'t> {
                         }
                         _ => return None,
                     }
+                }
+                if prefix == "/" {
+                    prefix.clear();
                 }
                 if !prefix.ends_with('/') {
                     return Some((prefix, prefix_sym));

@@ -278,12 +278,17 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 p.nid.is_some_and(|n| seed_set.contains(&n))
             });
             let dynamic = dynamic_method_callers(&report.groups, &seed_set, &served);
+            let target_is_contract = crate::engine::is_contract_shaped(symbol.trim());
             for &tid in &seed_nids {
                 for edge in engine.reverse_neighbors(tid) {
                     if edge.kind == EdgeKind::Contains || seed_set.contains(&edge.peer) {
                         continue;
                     }
                     if let Some(caller) = engine.get_node_detail(edge.peer) {
+                        if caller.kind == NodeKind::Route && target_is_contract {
+                            unaffected.insert((tid, caller.nid));
+                            continue;
+                        }
                         let (severity, note) = consumer_severity(
                             edge.flags.contains(EdgeFlags::CROSS_TIER)
                                 && dynamic.contains(&caller.nid),
@@ -319,6 +324,81 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 |group| is_served(group, &served),
                 &mut drifted_contracts,
             )?;
+
+            // Flag HTTP consumers whose URL has an unresolved base-URL prefix
+            // (`/{unresolved_prefix}/...`) whose suffix matches a removed producer route.
+            let unresolved_marker = pano_contracts::escape::UNRESOLVED_PREFIX;
+            let mut seen_unresolved: HashSet<(String, String, u32)> = HashSet::new();
+            for group in &report.groups {
+                if group.contract_type != ContractKind::Http || !defines_contract(group, &seed_set) {
+                    continue;
+                }
+                let Some((prod_verb, prod_path)) = split_http_method_and_path(&group.key) else {
+                    continue;
+                };
+                let prod_label = route_label(group);
+                for other in &report.groups {
+                    if other.contract_type != ContractKind::Http || other.consumers.is_empty() {
+                        continue;
+                    }
+                    let Some((cons_verb, cons_path)) = split_http_method_and_path(&other.key) else {
+                        continue;
+                    };
+                    let Some(suffix) = cons_path.strip_prefix(unresolved_marker) else {
+                        continue;
+                    };
+                    if suffix.is_empty() || suffix == "/" || !suffix.starts_with('/') {
+                        continue;
+                    }
+                    let verb_matches = cons_verb == prod_verb
+                        || cons_verb == "ANY"
+                        || prod_verb == "ANY";
+                    if !verb_matches
+                        || !unresolved_suffix_matches_route(&prod_path, suffix)
+                        || http_path_segment_count(&prod_path)
+                            != unresolved_prefix_max_segments(&report.groups, &cons_verb, suffix)
+                    {
+                        continue;
+                    }
+                    for cons in &other.consumers {
+                        if seen_unresolved.insert((
+                            other.key.clone(),
+                            cons.file_path.clone(),
+                            cons.line,
+                        )) {
+                            drifted_contracts.push(DriftedContract {
+                                contract_type: other.contract_type,
+                                key: other.key.clone(),
+                                consumer_file: cons.file_path.clone(),
+                                consumer_line: cons.line,
+                                consumer_nid: cons.nid,
+                                consumer_symbol: cons.symbol_name.clone(),
+                                severity: BreakSeverity::Breaking,
+                                reason: format!(
+                                    "[Unresolved base URL] consumer calls `{cons_verb} {cons_path}` whose suffix matches removed `{prod_label}`"
+                                ),
+                            });
+                        }
+                        if let Some(cnid) = cons.nid
+                            && !seed_set.contains(&cnid)
+                            && let Some(cd) = engine.get_node_detail(cnid)
+                        {
+                            broken_callers.push(BrokenCaller {
+                                nid: cd.nid,
+                                name: cd.name,
+                                qualified_name: cd.qualified_name,
+                                file_path: cd.file_path,
+                                line: cons.line,
+                                edge_kind: EdgeKind::Calls,
+                                severity: BreakSeverity::Breaking,
+                                reason: format!(
+                                    "[Unresolved base URL] calls `{cons_verb} {cons_path}` which may target removed `{prod_label}`"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
         }
 
         VirtualEdit::ChangeSig { symbol, new_sig } => {
@@ -331,7 +411,8 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 .filter_map(|&n| engine.get_node_detail(n))
                 .collect();
             let seed_set: HashSet<NodeId> = seed_nids.iter().copied().collect();
-            let new_arity = ParsedSig::parse(new_sig).map_or_else(
+            let new_parsed = ParsedSig::parse(new_sig);
+            let new_arity = new_parsed.as_ref().map_or_else(
                 || estimate_arity_from_signature(new_sig),
                 |p| {
                     u8::try_from(
@@ -344,7 +425,27 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             );
 
             for target in &resolved_targets {
-                let arity_changed = target.arity != 255 && new_arity != 255 && target.arity != new_arity;
+                let old_parsed = target.signature.as_deref().and_then(ParsedSig::parse);
+                let is_noop = target
+                    .signature
+                    .as_deref()
+                    .is_some_and(|s| s.trim() == new_sig.trim())
+                    || (old_parsed.is_some() && old_parsed == new_parsed);
+                if is_noop {
+                    for edge in engine.reverse_neighbors(target.nid) {
+                        unaffected.insert((target.nid, edge.peer));
+                    }
+                    continue;
+                }
+                let old_arity = old_parsed.as_ref().map_or(target.arity, |p| {
+                    u8::try_from(
+                        p.regular_params.len()
+                            + usize::from(p.has_var_pos)
+                            + usize::from(p.has_var_kwargs),
+                    )
+                    .unwrap_or(255)
+                });
+                let arity_changed = old_arity != 255 && new_arity != 255 && old_arity != new_arity;
                 let sig_changed = target.signature.as_deref() != Some(new_sig.as_str());
                 let optional_only =
                     is_backward_compatible_sig_addition(target.signature.as_deref(), new_sig);
@@ -394,7 +495,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                             format!(
                                 "arity change on `{}` ({} -> {} params) breaks {} site",
                                 target.qualified_name,
-                                target.arity,
+                                old_arity,
                                 new_arity,
                                 edge.kind.as_str()
                             )
@@ -686,7 +787,32 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
 
 /// True when an unresolved-prefix client path suffix (e.g. `/things/3`) matches a producer
 /// route template (`/things/{param}` or `/api/v1/things/{param}`).
-fn unresolved_suffix_matches_route(prod_path: &str, suffix: &str) -> bool {
+pub(crate) fn http_path_segment_count(path: &str) -> usize {
+    path.split('/').filter(|s| !s.is_empty()).count()
+}
+
+pub(crate) fn unresolved_prefix_max_segments(
+    groups: &[ContractGroup],
+    cons_verb: &str,
+    suffix: &str,
+) -> usize {
+    groups
+        .iter()
+        .filter(|g| {
+            g.contract_type == ContractKind::Http
+                && (!g.producers.is_empty() || !g.schemas.is_empty())
+        })
+        .filter_map(|g| split_http_method_and_path(&g.key))
+        .filter(|(g_verb, g_path)| {
+            (cons_verb == g_verb || cons_verb == "ANY" || g_verb == "ANY")
+                && unresolved_suffix_matches_route(g_path, suffix)
+        })
+        .map(|(_, g_path)| http_path_segment_count(&g_path))
+        .max()
+        .unwrap_or(0)
+}
+
+pub(crate) fn unresolved_suffix_matches_route(prod_path: &str, suffix: &str) -> bool {
     if prod_path == suffix || prod_path.ends_with(suffix) {
         return true;
     }
@@ -704,7 +830,7 @@ fn unresolved_suffix_matches_route(prod_path: &str, suffix: &str) -> bool {
     false
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedParam {
     name: String,
     type_norm: Option<String>,
@@ -714,7 +840,7 @@ struct ParsedParam {
     keyword_only: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedSig {
     regular_params: Vec<ParsedParam>,
     has_var_pos: bool,
@@ -1464,7 +1590,7 @@ fn resolve_symbol_targets(
             || qualified.ends_with(&suffix)
         {
             exact.push(nid);
-        } else if near.len() < 3 && !near.contains(&rec.qualified_name) {
+        } else {
             near.push(rec.qualified_name);
         }
     }
@@ -1488,6 +1614,9 @@ fn resolve_symbol_targets(
         }
     }
     let mut reason = format!("no symbol named `{}` in the index", symbol.trim());
+    near.sort();
+    near.dedup();
+    near.truncate(3);
     if !near.is_empty() {
         reason.push_str(&format!(" (closest: `{}`)", near.join("`, `")));
     }

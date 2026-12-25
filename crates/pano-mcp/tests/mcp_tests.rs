@@ -1860,6 +1860,7 @@ fn qa_v14_mcp_json_limit_blast_and_schema() {
     let pq = tools_arr.iter().find(|t| t["name"] == "pano_query").unwrap();
     assert_eq!(pq["inputSchema"]["properties"]["limit"]["minimum"], json!(0));
     assert_eq!(pq["inputSchema"]["properties"]["limit"]["maximum"], json!(10000));
+    assert_eq!(pq["inputSchema"]["properties"]["max_chars"]["maximum"], json!(200000));
     let pi = tools_arr.iter().find(|t| t["name"] == "pano_impact").unwrap();
     assert_eq!(pi["inputSchema"]["properties"]["limit"]["minimum"], json!(0));
     assert_eq!(pi["inputSchema"]["properties"]["limit"]["default"], json!(0));
@@ -1886,7 +1887,7 @@ fn qa_v14_mcp_json_limit_blast_and_schema() {
             json!({
                 "query": "hot <-1",
                 "format": "json",
-                "max_chars": 60000,
+                "max_chars": 120000,
                 "limit": limit
             }),
             "s",
@@ -1938,4 +1939,134 @@ fn qa_v14_mcp_json_limit_blast_and_schema() {
     let cap_text = &blast_capped.content[0].text;
     assert_eq!(cap_text.lines().filter(|l| l.contains("CALLER(d=")).count(), 10);
     assert!(cap_text.contains("MORE: +") && cap_text.contains("limit=10"), "{cap_text}");
+}
+
+#[tokio::test]
+async fn qa_v15_mcp_json_max_chars_bounds_and_conftest_sync() {
+    // 1. P2-2: JSON mode honors explicit max_chars budget and rejects out-of-range limit/max_chars.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("hot.ts"), "export function hot(a: number) { return a; }\n").unwrap();
+    let mut callers = String::from("import { hot } from './hot';\n");
+    for i in 1..=150 {
+        callers.push_str(&format!("export function c{i}() {{ return hot({i}); }}\n"));
+    }
+    fs::write(root.join("u.ts"), callers).unwrap();
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+
+    let state = probe_state(&root);
+    let tight = state.dispatch_tool(
+        "pano_query",
+        json!({
+            "query": "hot <-1",
+            "format": "json",
+            "max_chars": 2000,
+            "limit": 0
+        }),
+        "s",
+    );
+    assert!(!tight.is_error, "{}", tight.content[0].text);
+    let tight_raw = &tight.content[0].text;
+    assert!(
+        tight_raw.len() <= 2000,
+        "P2-2 JSON max_chars=2000 must bound output <=2000 bytes, got {}",
+        tight_raw.len()
+    );
+    let tight_json: Value = serde_json::from_str(tight_raw).unwrap();
+    assert_eq!(tight_json["truncated"], json!(true), "{tight_json}");
+    assert!(
+        !tight_json["warnings"].as_array().unwrap().is_empty(),
+        "P2-2 trimmed JSON must carry a warning: {tight_json}"
+    );
+
+    let bad_lim = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "hot", "limit": 10001 }),
+        "s",
+    );
+    assert!(!bad_lim.is_error);
+    assert!(
+        bad_lim.content[0].text.contains("Invalid limit=10001"),
+        "P2-2 limit=10001 must return validation error: {}",
+        bad_lim.content[0].text
+    );
+
+    let bad_mc = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "hot", "max_chars": 300000 }),
+        "s",
+    );
+    assert!(!bad_mc.is_error);
+    assert!(
+        bad_mc.content[0].text.contains("Invalid max_chars=300000"),
+        "P2-2 max_chars=300000 must return validation error: {}",
+        bad_mc.content[0].text
+    );
+
+    // 2. P0-1 & P0-2 over one live auto_sync MCP server: conftest.py autouse=True toggle (both
+    // directions) and unrelated fixture edit with class-level @pytest.mark.usefixtures.
+    let py_tmp = TempDir::new().unwrap();
+    let py_root = py_tmp.path().to_path_buf();
+    fs::create_dir_all(py_root.join("pkg")).unwrap();
+    fs::create_dir_all(py_root.join("tests")).unwrap();
+    fs::write(py_root.join("pkg/__init__.py"), "").unwrap();
+    fs::write(py_root.join("pkg/m2.py"), "def plain_helper():\n    return 1\n").unwrap();
+    fs::write(
+        py_root.join("tests/conftest.py"),
+        "import pytest\nfrom pkg.m2 import plain_helper\n@pytest.fixture\ndef svc():\n    return plain_helper()\n",
+    )
+    .unwrap();
+    fs::write(py_root.join("tests/test_a.py"), "def test_x():\n    pass\n").unwrap();
+    fs::write(
+        py_root.join("tests/test_cls.py"),
+        "import pytest\n@pytest.mark.usefixtures('svc')\nclass TestC:\n    def test_in_c(self):\n        pass\n",
+    )
+    .unwrap();
+    index_project(&py_root, &default_effective_config(), &IndexOptions::default()).unwrap();
+
+    let live = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(py_root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: default_effective_config(),
+    });
+    let tests_for = |target: &str| -> String {
+        let res = live.dispatch_tool(
+            "pano_impact",
+            json!({ "action": "tests", "target": target }),
+            "live-py",
+        );
+        assert!(!res.is_error, "{}", res.content[0].text);
+        res.content[0].text.clone()
+    };
+
+    let t0 = tests_for("plain_helper");
+    assert!(t0.contains("test_in_c") && !t0.contains("test_x"), "{t0}");
+
+    // P0-2: append unrelated fixture to conftest.py -> TestC::test_in_c must stay present!
+    fs::write(
+        py_root.join("tests/conftest.py"),
+        "import pytest\nfrom pkg.m2 import plain_helper\n@pytest.fixture\ndef svc():\n    return plain_helper()\n@pytest.fixture\ndef extra():\n    return 2\n",
+    )
+    .unwrap();
+    let t1 = tests_for("plain_helper");
+    assert!(t1.contains("test_in_c") && !t1.contains("test_x"), "P0-2 live MCP: {t1}");
+
+    // P0-1 ON: toggle autouse=True -> test_x must appear!
+    fs::write(
+        py_root.join("tests/conftest.py"),
+        "import pytest\nfrom pkg.m2 import plain_helper\n@pytest.fixture(autouse=True)\ndef svc():\n    return plain_helper()\n",
+    )
+    .unwrap();
+    let t2 = tests_for("plain_helper");
+    assert!(t2.contains("test_x") && t2.contains("test_in_c"), "P0-1 ON live MCP: {t2}");
+
+    // P0-1 OFF: remove autouse=True -> test_x must disappear!
+    fs::write(
+        py_root.join("tests/conftest.py"),
+        "import pytest\nfrom pkg.m2 import plain_helper\n@pytest.fixture\ndef svc():\n    return plain_helper()\n",
+    )
+    .unwrap();
+    let t3 = tests_for("plain_helper");
+    assert!(!t3.contains("test_x") && t3.contains("test_in_c"), "P0-1 OFF live MCP: {t3}");
 }
