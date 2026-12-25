@@ -3,10 +3,10 @@ type: Architecture
 title: Panograph Architecture Overview
 description: Layered 11-crate Rust workspace, zero-tokio CLI boundary, D1 hybrid storage engine, and unified local/MCP/remote surfaces.
 tags: [architecture, workspace, d1-storage, zero-tokio, mcp]
-keywords: [crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst, seen, epoch, ranking, blast, drop_column, dead code, orphans]
+keywords: [receiver gate, package links, module variable, value_reads, overlay.state, worktree, gitignore, conversation token, viz, crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst, seen, epoch, ranking, blast, drop_column, dead code, orphans]
 covers: ["Cargo.toml", "deny.toml", "crates/**", "bins/**", ".github/workflows/release.yml"]
 status: stable
-generated: { by: process:panograph-v3.6, at: "2026-12-25T07:38:00+07:00" }
+generated: { by: process:panograph-v3.6, at: "2026-12-25T12:52:00+07:00" }
 ---
 
 # Overview
@@ -55,11 +55,46 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 4. **Clamped CSR Slices:** Guard every CSR slice with `start <= end && end <= col_dst.len()` via `.get()`. Corrupt `.cg` files return `Err(StorageError::CorruptSnapshot)` and fall back to `panograph.db` cleanly.
 5. **`yoke` Lifetime Binding:** Wrap `GraphView` in `Yoke<GraphView<'static>, Arc<Mmap>>` so all zero-copy slices and `fst::Map` views borrow safely from `Arc<Mmap>` with zero hand-rolled self-referential `unsafe`.
 
+# Index Directory and Linked Worktrees
+
+## What git sees
+
+`index`, `sync`, a worktree sync and `migrate` write `.panograph/.gitignore` when it is absent (`ensure_index_dir` in `pano-storage`). It hides every index file. Git still sees `config.toml`, `frameworks/` and the ignore file itself, because a team commits them. So the first index of a repository shows **one** new file, `.panograph/.gitignore`. An ignore file that exists is **never** changed.
+
+## Repeat sync of a worktree
+
+`overlay.state` holds one hash of everything that the overlay depends on: the epoch, nonce and `delta_seq` of the main index, the checked-out commit, the ignore rules, the framework packs, the package manifests, and the size and time of each file that differs from the main checkout. A sync with the same hash returns **without** a rebuild: about `4 ms` (`elapsed_ms`) on this repository with `60` changed files, where the first sync takes about `300 ms`. A missing or damaged state file means a rebuild, **not** an error.
+
+## Status
+
+`pano status` and the MCP action `pano_audit(action="health")` give one report. In a linked worktree it names the index of the main checkout, the pinned base epoch and the state of its own overlay. It writes nothing. The overlay does not exist before the first query.
+
+# How a Call Binds to a Symbol
+
+A name alone is weak evidence, because `filter_map`, `Contains` and `post` exist in every standard library. `ReceiverGate` in `pano-resolve` checks each candidate that was found by name. A call without a candidate that passes stays unresolved.
+
+1. **Reach.** The caller can name the candidate at all. Rust follows `Cargo.toml` and JS/TS follows `package.json`, also through other workspace packages (`package_links.rs`). Dev-dependencies count for test code **only**. A package without a manifest has no limit. A symbol inside the body of another function is out of reach.
+2. **Receiver.** A bare call reaches functions. A call on a module reaches the functions of that module. A call on a value reaches a method **only** when its declared type or its name points at the owner. For a name that standard libraries do not share, a mention of the type in the file is enough. A receiver from outside the repository, such as Go `strings`, reaches nothing.
+
+- **Keywords** are checked per language, so a Python function named `go` has callers.
+- **Python packages:** an import of `a.b.c` also imports `a/__init__.py` and `a/b/__init__.py`.
+- **Module variables:** a function that reads a module-level variable has a `References` edge to it, with the line of the read (`crates/pano-extract/src/value_reads.rs`, for Python, TS/JS and Go). A parameter or a local declaration with the same name hides the variable. So `simulate logger --sim remove` lists the readers.
+- A manifest edit that changes what a package can link starts a full index.
+
 # Query, Session and Hygiene Behavior
 
 ## `@seen` freshness
 
-An MCP session stores `(body_hash, covered_ranges)` for each printed body, **not** only its node id. An incremental sync keeps the epoch, so the epoch alone cannot show that a body changed. A body becomes a one-line `@seen` reference **only** when both conditions hold:
+The stored bodies belong to one conversation, **not** to the server. A `pano_query` call without `epoch` starts a conversation and prints its token (`PANO: epoch=N`). The next call passes that token back.
+
+- An unknown number returns full bodies, a `WARN` line and a new token.
+- A session name keeps its own table from its first call.
+- A boolean, a negative number, a float, an array, an object or an empty string returns guidance with `isError: false`.
+- One counter serves all repositories, so a token **never** names a conversation in another one. The counter starts at `1` with the server, so a token from before a restart can name a new conversation.
+- The server keeps the `128` most recently used conversations. An older one gets full bodies again.
+- The `@seen` line prints the token of its conversation. The index epoch is printed as `snapshot`.
+
+A conversation stores `(body_hash, covered_ranges)` for each printed body, **not** only its node id. An incremental sync keeps the epoch, so the epoch alone cannot show that a body changed. A body becomes a one-line `@seen` reference **only** when both conditions hold:
 
 - The content hash is the same as before.
 - Every line that would print now was printed before.
@@ -74,7 +109,7 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 - **Outline:** methods of a matched type count as query-related. Full signatures go to `8` demoted matches, `5` graph neighbors and `8` query-related siblings. The rest are `name:line` entries grouped by file, and a last line counts what does not fit. Siblings without any relation to the query are capped per file, and a query of one symbol shows none.
 - **Notes:** `Where the graph stops` covers **only** the printed bodies. Boundaries without candidates share one line.
 - **Enclosed children:** symbols inside a body that is already printed share one line (`Also matched in the bodies above`). A module does **not** print again when its members already cover half of it.
-- **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A printed body of up to `120` lines is **never** sliced. A longer body is sliced, and each gap names the command that reads the missing lines.
+- **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A query for one function prints up to `400` lines or `14,000` characters of it. A printed body of up to `120` lines is **never** sliced. A longer body is sliced, and each gap names the command that reads the missing lines.
 
 ## Query speed
 
@@ -85,11 +120,23 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 
 ## `blast` and `simulate`
 
+- **Targets:** a symbol, a file, a route (`/api/orders`, `POST /api/orders`), a contract key (`http::POST::/api/shipments`) or a table (`table::orders`).
+- **Case:** an exact spelling wins, so `blast create_shipment` has one seed and lists the client `createShipment`. Without an exact spelling, every case form is a seed.
+- **Unknown target:** the CLI prints `MISSING:` and exits with `1`, in text and in JSON. The MCP tool prints the same line, and the JSON form has it as a warning. A known name with an empty answer is no miss.
+- **`FLOW:`** shows **only** the contract flows of the matches, or of the contract that the query names.
 - `blast` of an HTTP handler lists **only** the consumers of the method and path that it serves. An `ANY` side matches every method.
-- `drop_column` skips a query that names its columns **without** the dropped one. `SELECT *` and a positional `INSERT` stay as warnings.
+- **Clients of unknown method** (`fetch(url, init)`): `remove` and `change_route` report them as a `[Dynamic method]` warning while another handler stays on the path. When **no** handler is left, they break.
+- `pano_impact` takes `to` or `value` for `new_name`, `new_sig`, `new_route` and `column`, and `tools/list` describes each field of `edit`.
+- `drop_column` lists each SQL site **once**, in `drifted_contracts`, and the reason names the symbol around it. `broken_callers` stays empty. It skips a query that names its columns **without** the dropped one. `SELECT *` and a positional `INSERT` stay as warnings.
 - `--limit <N>` sets the rows per list (default `15`, `0` = all), and the output says how many rows are hidden. JSON is one compact line, ignores `--limit`, and leaves out empty optional fields.
 - `--tests --json` lists the tests (`blast.affected_tests`, with evidence in `tia.affected_tests`) and the first `10` seeds. A `tia` row leaves out a zero `hit_count`, and the `file_path` of a test that is named by its file. The payload only **counts** callers, callees and consumers. Drop `--tests`, or add `--sim`, to list them.
 - `--kind` is an alias of `--sim`.
+
+## `viz`
+
+- An edge label stays on the midpoint of its edge. When that place is taken, the edge takes another route.
+- With a query, the first match has the focus. Unrelated cards use opacity `0.85`, so their text keeps a contrast of at least `4.5:1`, and unrelated edges use `0.08`.
+- The overview (`viz` without a query) has **no** focus, so nothing in it is dimmed.
 
 ## `check --dead` and `check --orphans`
 
