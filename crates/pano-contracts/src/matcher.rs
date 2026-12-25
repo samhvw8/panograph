@@ -285,7 +285,11 @@ pub fn normalize_http_path(raw: &str) -> NormalizedHttpPath {
                     let inner = &s[i + 2..i + 2 + rel_end];
                     counter += 1;
                     param_names.push(clean_param_name(inner, counter));
-                    out.push_str(&format!("{{p{counter}}}"));
+                    if inner.trim().starts_with("...") {
+                        out.push_str(&format!("{{**p{counter}}}"));
+                    } else {
+                        out.push_str(&format!("{{p{counter}}}"));
+                    }
                     i += 2 + rel_end + 2;
                     continue;
                 }
@@ -293,19 +297,27 @@ pub fn normalize_http_path(raw: &str) -> NormalizedHttpPath {
                 let inner = &s[i + 1..i + 1 + rel_end];
                 counter += 1;
                 param_names.push(clean_param_name(inner, counter));
-                out.push_str(&format!("{{p{counter}}}"));
+                if inner.trim().starts_with("...") {
+                    out.push_str(&format!("{{*p{counter}}}"));
+                } else {
+                    out.push_str(&format!("{{p{counter}}}"));
+                }
                 i += 1 + rel_end + 1;
                 continue;
             }
         }
 
-        // 4. `<int:id>` / `<id>` (Flask / Django)
+        // 4. `<int:id>` / `<path:subpath>` / `<id>` (Flask / Django)
         if b == b'<' {
             if let Some(rel_end) = s[i + 1..].find('>') {
                 let inner = &s[i + 1..i + 1 + rel_end];
                 counter += 1;
                 param_names.push(clean_param_name(inner, counter));
-                out.push_str(&format!("{{p{counter}}}"));
+                if inner.trim().starts_with("path:") {
+                    out.push_str(&format!("{{*p{counter}}}"));
+                } else {
+                    out.push_str(&format!("{{p{counter}}}"));
+                }
                 i += 1 + rel_end + 1;
                 continue;
             }
@@ -319,13 +331,20 @@ pub fn normalize_http_path(raw: &str) -> NormalizedHttpPath {
             continue;
         }
 
-        // 5. `{id}` / `{id:int}` (FastAPI / Axum / Spring / OpenAPI / ASP.NET)
+        // 5. `{id}` / `{id:int}` / `{id:path}` / `{*filepath}` / `{**filepath}`
         if b == b'{' {
             if let Some(rel_end) = s[i + 1..].find('}') {
                 let inner = &s[i + 1..i + 1 + rel_end];
+                let trimmed_inner = inner.trim();
                 counter += 1;
                 param_names.push(clean_param_name(inner, counter));
-                out.push_str(&format!("{{p{counter}}}"));
+                if trimmed_inner.starts_with("**") {
+                    out.push_str(&format!("{{**p{counter}}}"));
+                } else if trimmed_inner.starts_with('*') || trimmed_inner.ends_with(":path") {
+                    out.push_str(&format!("{{*p{counter}}}"));
+                } else {
+                    out.push_str(&format!("{{p{counter}}}"));
+                }
                 i += 1 + rel_end + 1;
                 continue;
             }
@@ -341,6 +360,27 @@ pub fn normalize_http_path(raw: &str) -> NormalizedHttpPath {
             counter += 1;
             param_names.push(clean_param_name(&s[start..end], counter));
             out.push_str(&format!("{{p{counter}}}"));
+            i = end;
+            continue;
+        }
+
+        // 6b. `*filepath` / `/*` wildcard segment (Express / Gin / Go ServeMux)
+        if b == b'*' && (i == 0 || bytes[i - 1] == b'/') {
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end] != b'/' {
+                end += 1;
+            }
+            let raw_name = &s[i + 1..end];
+            counter += 1;
+            param_names.push(clean_param_name(
+                if raw_name.is_empty() { "wildcard" } else { raw_name },
+                counter,
+            ));
+            if end == bytes.len() {
+                out.push_str(&format!("{{*p{counter}}}"));
+            } else {
+                out.push_str(&format!("{{p{counter}}}"));
+            }
             i = end;
             continue;
         }
@@ -2273,11 +2313,17 @@ pub fn http_template_specificity(template_path: &str, concrete_path: &str) -> Op
     if t_segs.is_empty() || c_segs.is_empty() {
         return None;
     }
-    let is_catch_all = t_segs
-        .last()
-        .is_some_and(|s| s.starts_with("{*") && s.ends_with('}'));
-    if is_catch_all {
+    let last_seg = t_segs.last().copied().unwrap_or("");
+    let is_optional_catch_all = last_seg.starts_with("{**") && last_seg.ends_with('}');
+    let is_required_catch_all =
+        !is_optional_catch_all && last_seg.starts_with("{*") && last_seg.ends_with('}');
+    let is_catch_all = is_optional_catch_all || is_required_catch_all;
+    if is_optional_catch_all {
         if c_segs.len() < t_segs.len().saturating_sub(1) {
+            return None;
+        }
+    } else if is_required_catch_all {
+        if c_segs.len() < t_segs.len() {
             return None;
         }
     } else if t_segs.len() != c_segs.len() {

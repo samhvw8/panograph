@@ -145,6 +145,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     let mut drifted_contracts = Vec::new();
     let mut name_collisions = Vec::new();
     let seed_nids: Vec<NodeId>;
+    let mut custom_prop_seeds: Option<Vec<NodeId>> = None;
     // Edges (target, source) that the edit leaves intact.
     let mut unaffected: HashSet<(NodeId, NodeId)> = HashSet::new();
 
@@ -159,85 +160,107 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 .filter_map(|&n| engine.get_node_detail(n))
                 .collect();
 
-            // Check same-file / same-package name collisions with `new_name`.
-            let target_files: HashSet<_> = resolved_targets.iter().map(|d| d.file_id).collect();
-            let seed_set: HashSet<NodeId> = seed_nids.iter().copied().collect();
-            for existing_nid in engine.lookup_symbol_nodes(new_name) {
-                if seed_set.contains(&existing_nid) {
-                    continue;
+            let trimmed_new = new_name.trim();
+            for target in &resolved_targets {
+                if target.name == trimmed_new {
+                    for edge in engine.reverse_neighbors(target.nid) {
+                        unaffected.insert((target.nid, edge.peer));
+                    }
                 }
-                if let Some(ed) = engine.get_node_detail(existing_nid) {
-                    if target_files.contains(&ed.file_id) && ed.name == *new_name {
-                        name_collisions.push(NameCollision {
-                            existing_nid: ed.nid,
-                            existing_qualified_name: ed.qualified_name,
-                            file_path: ed.file_path,
-                            line: ed.start_line,
-                        });
+            }
+            let changed_targets: Vec<&NodeDetail> = resolved_targets
+                .iter()
+                .filter(|d| d.name != trimmed_new)
+                .collect();
+            let changed_nids: Vec<NodeId> = changed_targets.iter().map(|d| d.nid).collect();
+            let changed_set: HashSet<NodeId> = changed_nids.iter().copied().collect();
+
+            // Check same-file / same-package name collisions with `new_name`.
+            let target_files: HashSet<_> = changed_targets.iter().map(|d| d.file_id).collect();
+            let seed_set: HashSet<NodeId> = seed_nids.iter().copied().collect();
+            if !target_files.is_empty() {
+                for existing_nid in engine.lookup_symbol_nodes(trimmed_new) {
+                    if seed_set.contains(&existing_nid) {
+                        continue;
+                    }
+                    if let Some(ed) = engine.get_node_detail(existing_nid) {
+                        if target_files.contains(&ed.file_id) && ed.name == trimmed_new {
+                            name_collisions.push(NameCollision {
+                                existing_nid: ed.nid,
+                                existing_qualified_name: ed.qualified_name,
+                                file_path: ed.file_path,
+                                line: ed.start_line,
+                            });
+                        }
                     }
                 }
             }
 
             let old_names: HashSet<&str> =
-                resolved_targets.iter().map(|d| d.name.as_str()).collect();
-            let report = engine.contracts(&ContractQuery::default())?;
-            let mut name_consumers: HashSet<NodeId> = HashSet::new();
-            for group in &report.groups {
-                if defines_contract(group, &seed_set) && is_keyed_by_name(group, &old_names) {
-                    name_consumers.extend(group.consumers.iter().filter_map(|c| c.nid));
-                }
-            }
-            for target in &resolved_targets {
-                for edge in engine.reverse_neighbors(target.nid) {
-                    let spells_name = if edge.flags.contains(EdgeFlags::CROSS_TIER) {
-                        name_consumers.contains(&edge.peer)
-                    } else {
-                        !is_decorator_of(engine, edge.peer, target)
-                    };
-                    if !spells_name {
-                        unaffected.insert((target.nid, edge.peer));
-                    }
-                }
-            }
-            for &tid in &seed_nids {
-                for edge in engine.reverse_neighbors(tid) {
-                    if edge.kind == EdgeKind::Contains
-                        || seed_set.contains(&edge.peer)
-                        || unaffected.contains(&(tid, edge.peer))
+                changed_targets.iter().map(|d| d.name.as_str()).collect();
+            if !changed_set.is_empty() {
+                let report = engine.contracts(&ContractQuery::default())?;
+                let mut name_consumers: HashSet<NodeId> = HashSet::new();
+                for group in &report.groups {
+                    if defines_contract(group, &changed_set) && is_keyed_by_name(group, &old_names)
                     {
-                        continue;
-                    }
-                    if let Some(caller) = engine.get_node_detail(edge.peer) {
-                        broken_callers.push(BrokenCaller {
-                            nid: caller.nid,
-                            name: caller.name,
-                            qualified_name: caller.qualified_name,
-                            file_path: caller.file_path,
-                            line: if edge.callsite_line > 0 {
-                                edge.callsite_line
-                            } else {
-                                caller.start_line
-                            },
-                            edge_kind: edge.kind,
-                            severity: BreakSeverity::Breaking,
-                            reason: format!(
-                                "{} references `{symbol}` which would be renamed to `{new_name}`",
-                                edge.kind.as_str()
-                            ),
-                        });
+                        name_consumers.extend(group.consumers.iter().filter_map(|c| c.nid));
                     }
                 }
-            }
+                for target in &changed_targets {
+                    for edge in engine.reverse_neighbors(target.nid) {
+                        let spells_name = if edge.flags.contains(EdgeFlags::CROSS_TIER) {
+                            name_consumers.contains(&edge.peer)
+                        } else {
+                            !is_decorator_of(engine, edge.peer, target)
+                        };
+                        if !spells_name {
+                            unaffected.insert((target.nid, edge.peer));
+                        }
+                    }
+                }
+                for &tid in &changed_nids {
+                    for edge in engine.reverse_neighbors(tid) {
+                        if edge.kind == EdgeKind::Contains
+                            || seed_set.contains(&edge.peer)
+                            || unaffected.contains(&(tid, edge.peer))
+                        {
+                            continue;
+                        }
+                        if let Some(caller) = engine.get_node_detail(edge.peer) {
+                            broken_callers.push(BrokenCaller {
+                                nid: caller.nid,
+                                name: caller.name,
+                                qualified_name: caller.qualified_name,
+                                file_path: caller.file_path,
+                                line: if edge.callsite_line > 0 {
+                                    edge.callsite_line
+                                } else {
+                                    caller.start_line
+                                },
+                                edge_kind: edge.kind,
+                                severity: BreakSeverity::Breaking,
+                                reason: format!(
+                                    "{} references `{symbol}` which would be renamed to `{new_name}`",
+                                    edge.kind.as_str()
+                                ),
+                            });
+                        }
+                    }
+                }
 
-            collect_bound_contract_drift(
-                engine,
-                &seed_set,
-                &format!("symbol `{symbol}` renamed to `{new_name}`"),
-                BreakSeverity::Warning,
-                |group| is_keyed_by_name(group, &old_names),
-                |_| true,
-                &mut drifted_contracts,
-            )?;        }
+                collect_bound_contract_drift(
+                    engine,
+                    &changed_set,
+                    &format!("symbol `{symbol}` renamed to `{new_name}`"),
+                    BreakSeverity::Warning,
+                    |group| is_keyed_by_name(group, &old_names),
+                    |_| true,
+                    &mut drifted_contracts,
+                )?;
+            }
+            custom_prop_seeds = Some(changed_nids);
+        }
 
         VirtualEdit::Remove { symbol } => {
             seed_nids = match resolve_symbol_targets(engine, symbol) {
@@ -589,7 +612,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     }
 
     // Propagate transitive impact (2 hops beyond broken callers / seeds)
-    let mut prop_seeds: Vec<NodeId> = seed_nids.clone();
+    let mut prop_seeds: Vec<NodeId> = custom_prop_seeds.unwrap_or_else(|| seed_nids.clone());
     for bc in &broken_callers {
         if !prop_seeds.contains(&bc.nid) {
             prop_seeds.push(bc.nid);
@@ -1343,6 +1366,40 @@ fn resolve_symbol_targets(
     symbol: &str,
 ) -> std::result::Result<Vec<NodeId>, String> {
     let trimmed = symbol.trim();
+    if crate::engine::is_contract_shaped(trimmed) {
+        let groups = engine.contract_target_groups(trimmed);
+        let mut route_nids: Vec<NodeId> = Vec::new();
+        for group in &groups {
+            for ep in group.producers.iter().chain(&group.schemas) {
+                if let Some(rec) = engine.resolve_contract_endpoint_node(ep)
+                    && !route_nids.contains(&rec.nid)
+                {
+                    route_nids.push(rec.nid);
+                }
+            }
+        }
+        if !route_nids.is_empty() {
+            return Ok(route_nids);
+        }
+        // Fallback if a `NodeKind::Route` node exists without a ContractGroup: follow its
+        // outgoing `Calls` edge(s) to the underlying handler function/method.
+        for nid in engine.lookup_symbol_nodes(trimmed) {
+            let Some(rec) = engine.get_node(nid) else {
+                continue;
+            };
+            if rec.kind == NodeKind::Route && fold_symbol(&rec.name) == fold_symbol(trimmed) {
+                for edge in engine.forward_neighbors(nid) {
+                    if edge.kind == EdgeKind::Calls && !route_nids.contains(&edge.peer) {
+                        route_nids.push(edge.peer);
+                    }
+                }
+            }
+        }
+        if !route_nids.is_empty() {
+            return Ok(route_nids);
+        }
+        return Err(format!("no symbol or contract named `{trimmed}` in the index"));
+    }
     // Support scoped Selector Algebra expressions (e.g. `ff file:lib/x.ts`, `ff & ~test:`)
     // with the same exactness rules as `blast`.
     if !crate::engine::is_contract_shaped(trimmed)

@@ -6704,7 +6704,9 @@ fn extract_py_param_names(sig: &str) -> Vec<String> {
 }
 
 /// Synthesize `Calls` edges from Python `test_*` functions/methods and `@pytest.fixture`
-/// functions to visible `@pytest.fixture` providers matching their parameter names.
+/// functions to visible `@pytest.fixture` providers matching their parameter names,
+/// `@pytest.mark.usefixtures(...)` markers (function, class, or module `pytestmark`), or
+/// `autouse=True` fixture scope.
 fn synthesize_pytest_fixture_edges(
     files: &[ResolvedFileInput],
     import_table: &HashMap<FileId, FileImportBindings>,
@@ -6716,7 +6718,25 @@ fn synthesize_pytest_fixture_edges(
         rel_path: &'a str,
         dir: &'a str,
         is_conftest: bool,
+        autouse: bool,
+        class_parent_key: Option<&'a str>,
         nid: NodeId,
+    }
+
+    fn parse_usefixtures_from_decorator(dec: &str) -> Vec<String> {
+        let clean = dec.trim().trim_start_matches('@');
+        let Some((head, rest)) = clean.split_once('(') else {
+            return Vec::new();
+        };
+        if head.trim().rsplit('.').next() != Some("usefixtures") {
+            return Vec::new();
+        }
+        let inner = rest.trim().trim_end_matches(')');
+        inner
+            .split(',')
+            .map(|p| p.trim().trim_matches(['"', '\'']).to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
     }
 
     let mut fixtures_by_name: HashMap<String, Vec<FixtureInfo<'_>>> = HashMap::new();
@@ -6738,7 +6758,7 @@ fn synthesize_pytest_fixture_edges(
                 leaf == "fixture"
                     && (a.target_symbol.as_deref() == Some(sym.name.as_str())
                         || (a.line <= sym.start_line
-                            && sym.start_line.saturating_sub(a.line) <= 6))
+                            && sym.start_line.saturating_sub(a.line) <= 12))
             });
             let dec_match = sym.decorators.iter().any(|d| {
                 let clean = d.trim().trim_start_matches('@');
@@ -6748,6 +6768,17 @@ fn synthesize_pytest_fixture_edges(
             if attr_match.is_none() && !dec_match {
                 continue;
             }
+            let autouse = attr_match.is_some_and(|a| {
+                a.named_args
+                    .iter()
+                    .any(|(k, v)| k == "autouse" && v.trim() == "True")
+            }) || sym.decorators.iter().any(|d| {
+                let clean = d.trim().trim_start_matches('@');
+                let head = clean.split('(').next().unwrap_or(clean).trim();
+                head.rsplit('.').next() == Some("fixture")
+                    && clean.contains("autouse")
+                    && clean.contains("True")
+            });
             let exposed_name = attr_match
                 .and_then(|a| {
                     a.named_args
@@ -6766,6 +6797,10 @@ fn synthesize_pytest_fixture_edges(
                     rel_path: &file.rel_path,
                     dir,
                     is_conftest,
+                    autouse,
+                    class_parent_key: (sym.kind == NodeKind::Method)
+                        .then_some(sym.parent_key.as_deref())
+                        .flatten(),
                     nid: sym.nid,
                 });
         }
@@ -6780,20 +6815,109 @@ fn synthesize_pytest_fixture_edges(
             continue;
         }
         let bindings = import_table.get(&file.file_id);
+
+        let mut module_usefixtures: Vec<String> = Vec::new();
+        for a in &file.file_facts.attrs {
+            let leaf = a.name.rsplit('.').next().unwrap_or(&a.name);
+            if leaf == "usefixtures" && a.target_symbol.as_deref() == Some("__module__") {
+                for arg in &a.args {
+                    let clean = arg.trim().trim_matches(['"', '\'']);
+                    if !clean.is_empty() {
+                        module_usefixtures.push(clean.to_owned());
+                    }
+                }
+            }
+        }
+
+        let mut class_usefixtures: HashMap<&str, Vec<String>> = HashMap::new();
+        for cls in &file.nodes {
+            if cls.kind != NodeKind::Class {
+                continue;
+            }
+            let mut names = Vec::new();
+            for d in &cls.decorators {
+                names.extend(parse_usefixtures_from_decorator(d));
+            }
+            for a in &file.file_facts.attrs {
+                let leaf = a.name.rsplit('.').next().unwrap_or(&a.name);
+                if leaf == "usefixtures"
+                    && (a.target_symbol.as_deref() == Some(cls.name.as_str())
+                        || (a.target_symbol.is_none()
+                            && a.line <= cls.start_line
+                            && cls.start_line.saturating_sub(a.line) <= 12))
+                {
+                    for arg in &a.args {
+                        let clean = arg.trim().trim_matches(['"', '\'']);
+                        if !clean.is_empty() {
+                            names.push(clean.to_owned());
+                        }
+                    }
+                }
+            }
+            if !names.is_empty() {
+                class_usefixtures.insert(cls.local_key.as_str(), names);
+            }
+        }
+
+        let visible_autouse: Vec<&FixtureInfo<'_>> = fixtures_by_name
+            .values()
+            .flatten()
+            .filter(|f| {
+                f.autouse
+                    && (f.file_id == file.file_id
+                        || (f.is_conftest
+                            && (f.dir.is_empty()
+                                || file.rel_path.starts_with(&format!("{}/", f.dir)))))
+            })
+            .collect();
+
         for sym in &file.nodes {
             if !matches!(sym.kind, NodeKind::Function | NodeKind::Method) {
                 continue;
             }
-            let is_consumer = sym.name.starts_with("test_")
-                || sym.name.ends_with("_test")
-                || fixture_nids.contains(&sym.nid);
-            if !is_consumer {
+            let is_test_fn = sym.name.starts_with("test_") || sym.name.ends_with("_test");
+            let is_fixture_fn = fixture_nids.contains(&sym.nid);
+            if !is_test_fn && !is_fixture_fn {
                 continue;
             }
-            let Some(sig) = sym.signature.as_deref() else {
-                continue;
-            };
-            for pname in extract_py_param_names(sig) {
+
+            let mut requested_names: Vec<String> = sym
+                .signature
+                .as_deref()
+                .map(extract_py_param_names)
+                .unwrap_or_default();
+
+            for d in &sym.decorators {
+                requested_names.extend(parse_usefixtures_from_decorator(d));
+            }
+            for a in &file.file_facts.attrs {
+                let leaf = a.name.rsplit('.').next().unwrap_or(&a.name);
+                if leaf == "usefixtures"
+                    && a.target_symbol.as_deref() != Some("__module__")
+                    && (a.target_symbol.as_deref() == Some(sym.name.as_str())
+                        || (a.target_symbol.is_none()
+                            && a.line <= sym.start_line
+                            && sym.start_line.saturating_sub(a.line) <= 12))
+                {
+                    for arg in &a.args {
+                        let clean = arg.trim().trim_matches(['"', '\'']);
+                        if !clean.is_empty() {
+                            requested_names.push(clean.to_owned());
+                        }
+                    }
+                }
+            }
+            if let Some(pk) = sym.parent_key.as_deref()
+                && let Some(cf) = class_usefixtures.get(pk)
+            {
+                requested_names.extend(cf.iter().cloned());
+            }
+            if is_test_fn {
+                requested_names.extend(module_usefixtures.iter().cloned());
+            }
+
+            let mut emitted_targets: HashSet<NodeId> = HashSet::new();
+            for pname in requested_names {
                 let Some(cands) = fixtures_by_name.get(&pname) else {
                     continue;
                 };
@@ -6824,7 +6948,9 @@ fn synthesize_pytest_fixture_edges(
                                     .find(|&n| n != sym.nid && fixture_nids.contains(&n))
                             })
                     });
-                if let Some(target_nid) = chosen {
+                if let Some(target_nid) = chosen
+                    && emitted_targets.insert(target_nid)
+                {
                     insert_edge(ResolvedEdge {
                         src: sym.nid,
                         dst: target_nid,
@@ -6836,6 +6962,32 @@ fn synthesize_pytest_fixture_edges(
                         pass: 3,
                         meta: None,
                     });
+                }
+            }
+
+            if is_test_fn {
+                for f in &visible_autouse {
+                    if f.nid == sym.nid {
+                        continue;
+                    }
+                    if f.class_parent_key.is_some()
+                        && f.class_parent_key != sym.parent_key.as_deref()
+                    {
+                        continue;
+                    }
+                    if emitted_targets.insert(f.nid) {
+                        insert_edge(ResolvedEdge {
+                            src: sym.nid,
+                            dst: f.nid,
+                            kind: EdgeKind::Calls,
+                            callsite_line: sym.start_line,
+                            col: 0,
+                            flags: EdgeFlags::SYNTHESIZED,
+                            confidence: 95,
+                            pass: 3,
+                            meta: None,
+                        });
+                    }
                 }
             }
         }

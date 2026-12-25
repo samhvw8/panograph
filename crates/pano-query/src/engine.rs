@@ -8399,6 +8399,25 @@ impl QueryEngine {
         if !groups.is_empty() {
             return Ok(self.blast_contracts(&groups, depth));
         }
+        if is_contract_shaped(target) {
+            let trimmed = target.trim();
+            let exact_non_route: Vec<NodeId> = self
+                .lookup_symbol_nodes(trimmed)
+                .into_iter()
+                .filter(|&nid| {
+                    self.get_node(nid).is_some_and(|rec| {
+                        !matches!(
+                            rec.kind,
+                            NodeKind::File
+                                | NodeKind::Import
+                                | NodeKind::Export
+                                | NodeKind::Route
+                        ) && rec.name.eq_ignore_ascii_case(trimmed)
+                    })
+                })
+                .collect();
+            return Ok(self.blast_nodes(&exact_non_route, depth));
+        }
         let expr = match parse_selector(target) {
             Ok(expr) => expr,
             // `/api/orders/{id}` is no selector, but it is a well-formed route that nobody serves.
@@ -10019,17 +10038,93 @@ fn show_unresolved_prefix(key: String, records: &[PersistedContract]) -> String 
         .join("/")
 }
 
-/// Normalize HTTP/RPC/SQL contract keys so `:id` and `{id}` templates group cleanly.
+fn normalize_http_like_path_for_contract_key(raw_path: &str) -> String {
+    let norm = pano_contracts::normalize_http_path(raw_path).norm_path;
+    let unresolved = UNRESOLVED_PREFIX.trim_start_matches('/');
+    let mut parts = Vec::new();
+    for seg in norm.split('/') {
+        if seg == unresolved {
+            parts.push(seg);
+        } else if seg.starts_with("{**") && seg.ends_with('}') {
+            parts.push("{**param}");
+        } else if seg.starts_with("{*") && seg.ends_with('}') {
+            parts.push("{*param}");
+        } else if seg.starts_with(':') || (seg.starts_with('{') && seg.ends_with('}')) {
+            parts.push("{param}");
+        } else {
+            parts.push(seg);
+        }
+    }
+    parts.join("/")
+}
+
+/// Normalize HTTP/RPC/SQL contract keys so `:id`, `{id}`, `[id]`, `[...slug]`, `<int:id>`, and
+/// `{id:path}` templates group cleanly.
 #[must_use]
 pub fn normalize_contract_key(ctype: ContractKind, key: &str) -> String {
     let trimmed = key.trim();
     match ctype {
-        ContractKind::Http | ContractKind::Ws => {
+        ContractKind::Http => {
+            if trimmed.starts_with("http::")
+                && let Some((verb, path)) = split_http_method_and_path(trimmed)
+            {
+                return format!(
+                    "http::{verb}::{}",
+                    normalize_http_like_path_for_contract_key(&path)
+                );
+            }
+            if let Some((verb, path)) = split_http_method_and_path(trimmed) {
+                return format!(
+                    "{verb} {}",
+                    normalize_http_like_path_for_contract_key(&path)
+                );
+            }
+            if trimmed.starts_with('/') {
+                return normalize_http_like_path_for_contract_key(trimmed);
+            }
             let unresolved = UNRESOLVED_PREFIX.trim_start_matches('/');
             let mut parts = Vec::new();
             for seg in trimmed.split('/') {
                 if seg == unresolved {
                     parts.push(seg);
+                } else if seg.starts_with("{**") && seg.ends_with('}') {
+                    parts.push("{**param}");
+                } else if seg.starts_with("{*") && seg.ends_with('}') {
+                    parts.push("{*param}");
+                } else if seg.starts_with(':') || (seg.starts_with('{') && seg.ends_with('}')) {
+                    parts.push("{param}");
+                } else {
+                    parts.push(seg);
+                }
+            }
+            parts.join("/")
+        }
+        ContractKind::Ws => {
+            if let Some(rest) = trimmed.strip_prefix("ws::")
+                && rest.starts_with('/')
+            {
+                return format!("ws::{}", normalize_http_like_path_for_contract_key(rest));
+            }
+            if let Some(rest) = trimmed.strip_prefix("web_socket::")
+                && rest.starts_with('/')
+            {
+                return format!(
+                    "web_socket::{}",
+                    normalize_http_like_path_for_contract_key(rest)
+                );
+            }
+            if trimmed.starts_with('/') {
+                return normalize_http_like_path_for_contract_key(trimmed);
+            }
+            let unresolved = UNRESOLVED_PREFIX.trim_start_matches('/');
+            let mut parts = Vec::new();
+            for seg in trimmed.split('/') {
+                if seg == unresolved {
+                    parts.push(seg);
+                } else if seg.starts_with("{**") && seg.ends_with('}') {
+                    parts.push("{**param}");
+                } else if seg.starts_with("{*") && seg.ends_with('}') {
+                    parts.push("{*param}");
                 } else if seg.starts_with(':') || (seg.starts_with('{') && seg.ends_with('}')) {
                     parts.push("{param}");
                 } else {

@@ -35,7 +35,7 @@ File-system routers accept an exported verb **only** in upper case (`const head 
 
 # How Clients, Routes and Handlers Are Matched
 
-A value that the source does not state for certain is stored as unknown. It is never guessed. Concrete HTTP client path segments (such as `fetch('/things/1')` or FastAPI `TestClient` `client.get('/v1/orders/1')`) match the highest-specificity parameterized producer template (`/things/{param}`, requiring at least one literal segment match) strictly when no exact static producer serves the concrete path (so `/u/me` always wins over `/u/{id}`).
+A value that the source does not state for certain is stored as unknown. It is never guessed. Concrete HTTP client path segments (such as `fetch('/things/1')`, `fetch('/api/f/a/b')`, or FastAPI `TestClient` `client.get('/v1/orders/1')`) match the highest-specificity parameterized producer template (`/things/{param}` for single-segment `[id]`/`<int:id>`/`:id`/`{id}`, `/api/f/{*param}` for required catch-alls `[...slug]`/`<path:...>`/`{id:path}`/`/*filepath`, and `/api/f/{**param}` for optional catch-alls `[[...slug]]`, requiring at least one literal segment match) strictly when no exact static producer serves the concrete path (so `/u/me` always wins over `/u/{id}`, and single-segment `{param}` beats catch-all `{*param}`).
 
 ## JSX tags
 

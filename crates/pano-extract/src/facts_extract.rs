@@ -117,12 +117,32 @@ static RE_JS_LAZY_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid JS lazy import regex")
 });
 static RE_JS_ASSIGN_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})\s*=\s*(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*=\s*(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
         .expect("valid JS assigned dynamic import regex")
 });
 static RE_JS_ASSIGN_DYN_IMPORT_PROP: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*\(*\s*await\s+import\(\s*["']([^"']+)["']\s*\)\s*\)*\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*\(*\s*await\s+import\(\s*["']([^"']+)["']\s*\)\s*\)*\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
         .expect("valid JS assigned dynamic import prop regex")
+});
+static RE_JS_ARROW_LOADER_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?\b([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*(?:async\s*)?\(\s*\)\s*=>\s*(?:\{\s*return\s+)?(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
+        .expect("valid JS arrow loader dynamic import regex")
+});
+static RE_JS_FN_LOADER_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?ms)\b(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*\)\s*\{\s*return\s+(?:await\s+)?import\(\s*["']([^"']+)["']\s*\)"#)
+        .expect("valid JS function loader dynamic import regex")
+});
+static RE_JS_SAVED_LOADER_CALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?\b([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*\)"#)
+        .expect("valid JS saved loader call regex")
+});
+static RE_JS_AWAIT_SAVED_PROMISE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})(?:\s*:[^=!<>=\n;]+)?\s*=\s*await\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(\(\s*\))?"#)
+        .expect("valid JS await saved promise regex")
+});
+static RE_JS_AWAIT_SAVED_PROMISE_PROP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)(?:(?:const|let|var)\s+)?\b([A-Za-z_$][A-Za-z0-9_$]*)(?:\s*:[^=!<>=\n;]+)?\s*=\s*\(+\s*await\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(\(\s*\))?\s*\)+\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)"#)
+        .expect("valid JS await saved promise prop regex")
 });
 static RE_JS_DYN_IMPORT_THEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\bimport\(\s*["']([^"']+)["']\s*\)\s*\.\s*then\s*\(\s*(?:async\s+)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})"#)
@@ -131,6 +151,22 @@ static RE_JS_DYN_IMPORT_THEN: LazyLock<Regex> = LazyLock::new(|| {
 static RE_JS_IDENT_THEN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*then\s*\(\s*(?:async\s+)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})"#)
         .expect("valid JS promise variable then regex")
+});
+static RE_JS_LOADER_THEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(\s*\)\s*\.\s*then\s*\(\s*(?:async\s+)?(?:function\s*\(\s*|\(\s*)?([A-Za-z_$][A-Za-z0-9_$]*|\{[^{}=]+\})"#)
+        .expect("valid JS loader then regex")
+});
+static RE_JS_PROMISE_ALL_AWAIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?ms)(?:(?:const|let|var)\s+)?\[([^\[\]=]+)\](?:\s*:[^=!<>=\n;]+)?\s*=\s*await\s+Promise\.all\s*\(\s*\[([^\[\]]+)\]\s*\)"#)
+        .expect("valid JS Promise.all await regex")
+});
+static RE_JS_PROMISE_ALL_THEN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?s)Promise\.all\s*\(\s*\[([^\[\]]+)\]\s*\)\s*\.\s*then\s*\(\s*(?:async\s+)?(?:function\s*)?\(\s*\[([^\[\]]+)\]"#)
+        .expect("valid JS Promise.all then regex")
+});
+static RE_PY_MODULE_USEFIXTURES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^[ \t]*pytestmark\b[^\n]*?\busefixtures\s*\(([^)]*)\)")
+        .expect("valid Python pytestmark usefixtures regex")
 });
 static RE_JS_BARE_DYN_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\bimport\(\s*["']([^"']+)["']\s*\)"#)
@@ -789,6 +825,8 @@ pub fn extract_code_facts(
     if is_js_like {
         populate_js_module_surface(source, &mut facts);
         extract_js_dynamic_imports(source, &mut facts, &mut seen_imports);
+    } else if is_py && source.contains("usefixtures") {
+        extract_py_module_usefixtures(source, &mut facts.attrs);
     }
 
     facts
@@ -977,20 +1015,21 @@ pub fn populate_py_module_surface(source: &str, facts: &mut FileFacts) {
             };
             let name = caps[1].to_owned();
             let leaf = name.rsplit('.').next().unwrap_or(&name);
-            if leaf != "fixture" {
+            if !matches!(leaf, "fixture" | "usefixtures") {
                 continue;
             }
             let raw_args = caps.get(2).map_or("", |m| m.as_str());
             let (args, named_args) = parse_attr_args(raw_args);
             let mut target_sym = None;
-            for next_line in lines.iter().skip(idx + 1).take(8) {
+            for next_line in lines.iter().skip(idx + 1).take(12) {
                 let t = next_line.trim();
                 if t.is_empty() || t.starts_with('#') || t.starts_with('@') {
                     continue;
                 }
                 let rest = t
                     .strip_prefix("async def ")
-                    .or_else(|| t.strip_prefix("def "));
+                    .or_else(|| t.strip_prefix("def "))
+                    .or_else(|| t.strip_prefix("class "));
                 if let Some(rest) = rest {
                     let fname = rest
                         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -1009,6 +1048,34 @@ pub fn populate_py_module_surface(source: &str, facts: &mut FileFacts) {
                 target_symbol: target_sym,
                 enclosing_symbol: None,
                 line: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+            });
+        }
+    }
+    if source.contains("usefixtures") {
+        extract_py_module_usefixtures(source, &mut facts.attrs);
+    }
+}
+
+fn extract_py_module_usefixtures(source: &str, attrs: &mut Vec<AttrFact>) {
+    for caps in RE_PY_MODULE_USEFIXTURES.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let raw_args = caps.get(1).map_or("", |m| m.as_str());
+        let (args, named_args) = parse_attr_args(raw_args);
+        if args.is_empty() {
+            continue;
+        }
+        let line = line_number_at_byte(source, full.start());
+        let already = attrs.iter().any(|a| {
+            a.line == line && a.target_symbol.as_deref() == Some("__module__") && a.args == args
+        });
+        if !already {
+            attrs.push(AttrFact {
+                name: "pytest.mark.usefixtures".to_owned(),
+                args,
+                named_args,
+                target_symbol: Some("__module__".to_owned()),
+                enclosing_symbol: None,
+                line,
             });
         }
     }
@@ -1057,6 +1124,110 @@ fn enclosing_then_end_line(source: &str, search_from: usize, fallback_line: u32)
     fallback_line
 }
 
+fn is_js_lhs_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "await"
+            | "throw"
+            | "if"
+            | "while"
+            | "for"
+            | "switch"
+            | "case"
+            | "yield"
+            | "default"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "export"
+            | "import"
+            | "const"
+            | "let"
+            | "var"
+    )
+}
+
+fn bind_js_dynamic_lhs(
+    lhs: &str,
+    module_path: &str,
+    line: u32,
+    scope: Option<(u32, u32)>,
+    facts: &mut FileFacts,
+    seen_imports: &mut HashSet<(u32, String)>,
+) {
+    let lhs = lhs.trim();
+    if lhs.starts_with('{') && lhs.ends_with('}') {
+        let mut imported_names = Vec::new();
+        for item in lhs[1..lhs.len() - 1].split(',') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let (orig, local) = item
+                .split_once(':')
+                .or_else(|| item.split_once(" as "))
+                .map_or((item, item), |(a, b)| (a.trim(), b.trim()));
+            let local = local.split('=').next().unwrap_or(local).trim();
+            if !orig.is_empty() && !local.is_empty() && !is_js_lhs_keyword(local) {
+                imported_names.push(orig.to_owned());
+                facts.import_bindings.push(ImportBinding {
+                    local: local.to_owned(),
+                    module: module_path.to_owned(),
+                    exported: Some(orig.to_owned()),
+                    scope_lines: scope,
+                });
+            }
+        }
+        if seen_imports.insert((line, module_path.to_owned())) {
+            facts.imports.push(ImportFact {
+                module_path: module_path.to_owned(),
+                imported_names,
+                alias: None,
+                is_default: false,
+                line,
+            });
+        }
+    } else if !lhs.is_empty() && !is_js_lhs_keyword(lhs) {
+        if seen_imports.insert((line, module_path.to_owned())) {
+            facts.imports.push(ImportFact {
+                module_path: module_path.to_owned(),
+                imported_names: Vec::new(),
+                alias: Some(lhs.to_owned()),
+                is_default: false,
+                line,
+            });
+        }
+        facts.import_bindings.push(ImportBinding {
+            local: lhs.to_owned(),
+            module: module_path.to_owned(),
+            exported: Some("*".to_owned()),
+            scope_lines: scope,
+        });
+    }
+}
+
+fn resolve_promise_all_rhs_module(
+    expr: &str,
+    promise_vars: &HashMap<String, String>,
+    loader_fns: &HashMap<String, String>,
+) -> Option<String> {
+    let trimmed = expr.trim();
+    if let Some(caps) = RE_JS_BARE_DYN_IMPORT.captures(trimmed) {
+        return Some(caps[1].trim().to_owned());
+    }
+    if let Some(m) = promise_vars.get(trimmed) {
+        return Some(m.clone());
+    }
+    if let Some(head) = trimmed.strip_suffix(')').and_then(|s| s.trim_end().strip_suffix('(')) {
+        if let Some(m) = loader_fns.get(head.trim()) {
+            return Some(m.clone());
+        }
+    }
+    None
+}
+
 fn extract_js_dynamic_imports(
     source: &str,
     facts: &mut FileFacts,
@@ -1089,73 +1260,74 @@ fn extract_js_dynamic_imports(
         });
     }
 
-    // 2. `const m = await import('./h')`, `const p = import('./h')`, and `const { a, b: c } = await import('./h')`
+    // 1b. Zero-arg loader functions returning `import('./v')`:
+    // `const load = () => import('./v')` / `function load() { return import('./v'); }`
+    let mut loader_fns: HashMap<String, String> = HashMap::new();
+    for caps in RE_JS_ARROW_LOADER_DYN_IMPORT
+        .captures_iter(source)
+        .chain(RE_JS_FN_LOADER_DYN_IMPORT.captures_iter(source))
+    {
+        let Some(full) = caps.get(0) else { continue };
+        let fn_name = caps[1].trim();
+        let module_path = caps[2].trim().to_owned();
+        if fn_name.is_empty() || is_js_lhs_keyword(fn_name) {
+            continue;
+        }
+        loader_fns.insert(fn_name.to_owned(), module_path.clone());
+        let line = line_number_at_byte(source, full.start());
+        if seen_imports.insert((line, module_path.clone())) {
+            facts.imports.push(ImportFact {
+                module_path,
+                imported_names: Vec::new(),
+                alias: None,
+                is_default: false,
+                line,
+            });
+        }
+    }
+
+    // 2. `const m = await import('./h')`, `m = await import('./h')`, `const p = import('./h')`,
+    // and `const { a, b: c } = await import('./h')`
     let mut promise_vars: HashMap<String, String> = HashMap::new();
     for caps in RE_JS_ASSIGN_DYN_IMPORT.captures_iter(source) {
         let Some(full) = caps.get(0) else { continue };
         let lhs = caps[1].trim();
         let module_path = caps[2].trim().to_owned();
         let line = line_number_at_byte(source, full.start());
-        if lhs.starts_with('{') && lhs.ends_with('}') {
-            let mut imported_names = Vec::new();
-            for item in lhs[1..lhs.len() - 1].split(',') {
-                let item = item.trim();
-                if item.is_empty() {
-                    continue;
-                }
-                let (orig, local) = item
-                    .split_once(':')
-                    .or_else(|| item.split_once(" as "))
-                    .map_or((item, item), |(a, b)| (a.trim(), b.trim()));
-                let local = local.split('=').next().unwrap_or(local).trim();
-                if !orig.is_empty() && !local.is_empty() {
-                    imported_names.push(orig.to_owned());
-                    facts.import_bindings.push(ImportBinding {
-                        local: local.to_owned(),
-                        module: module_path.clone(),
-                        exported: Some(orig.to_owned()),
-                        scope_lines: None,
-                    });
-                }
+        if !lhs.starts_with('{') && !lhs.is_empty() && !is_js_lhs_keyword(lhs) && !full.as_str().contains("await") {
+            promise_vars.insert(lhs.to_owned(), module_path.clone());
+        }
+        bind_js_dynamic_lhs(lhs, &module_path, line, None, facts, seen_imports);
+    }
+
+    // 2a. Saved promise from calling a loader function without `await`: `const p = load()`
+    if !loader_fns.is_empty() {
+        for caps in RE_JS_SAVED_LOADER_CALL.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            if full.as_str().contains("await") {
+                continue;
             }
-            if seen_imports.insert((line, module_path.clone())) {
-                facts.imports.push(ImportFact {
-                    module_path,
-                    imported_names,
-                    alias: None,
-                    is_default: false,
-                    line,
-                });
+            let lhs = caps[1].trim();
+            let rhs_fn = caps[2].trim();
+            if is_js_lhs_keyword(lhs) {
+                continue;
             }
-        } else if !lhs.is_empty() {
-            if !full.as_str().contains("await") {
-                promise_vars.insert(lhs.to_owned(), module_path.clone());
-            }
-            if seen_imports.insert((line, module_path.clone())) {
-                facts.imports.push(ImportFact {
-                    module_path: module_path.clone(),
-                    imported_names: Vec::new(),
-                    alias: Some(lhs.to_owned()),
-                    is_default: false,
-                    line,
-                });
-            }
-            facts.import_bindings.push(ImportBinding {
-                local: lhs.to_owned(),
-                module: module_path,
-                exported: Some("*".to_owned()),
-                scope_lines: None,
-            });
+            let Some(module_path) = loader_fns.get(rhs_fn).cloned() else {
+                continue;
+            };
+            promise_vars.insert(lhs.to_owned(), module_path.clone());
+            let line = line_number_at_byte(source, full.start());
+            bind_js_dynamic_lhs(lhs, &module_path, line, None, facts, seen_imports);
         }
     }
 
-    // 2b. `const fn = (await import('./h')).lazyOnly`
+    // 2b. `const fn = (await import('./h')).lazyOnly` (and bare reassignment)
     for caps in RE_JS_ASSIGN_DYN_IMPORT_PROP.captures_iter(source) {
         let Some(full) = caps.get(0) else { continue };
         let local = caps[1].trim().to_owned();
         let module_path = caps[2].trim().to_owned();
         let prop = caps[3].trim().to_owned();
-        if matches!(prop.as_str(), "then" | "catch" | "finally") {
+        if is_js_lhs_keyword(&local) || matches!(prop.as_str(), "then" | "catch" | "finally") {
             continue;
         }
         let line = line_number_at_byte(source, full.start());
@@ -1174,6 +1346,79 @@ fn extract_js_dynamic_imports(
             exported: Some(prop),
             scope_lines: None,
         });
+    }
+
+    // 2b2. Awaiting a saved `import()` promise or zero-arg loader:
+    // `const m = await p`, `m = await p`, `const { foo } = await p`, `const m = await load()`
+    if !promise_vars.is_empty() || !loader_fns.is_empty() {
+        for caps in RE_JS_AWAIT_SAVED_PROMISE.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let lhs = caps[1].trim();
+            let rhs = caps[2].trim();
+            let is_call = caps.get(3).is_some();
+            let module_path = if is_call {
+                loader_fns.get(rhs).cloned()
+            } else {
+                promise_vars.get(rhs).cloned()
+            };
+            let Some(module_path) = module_path else {
+                continue;
+            };
+            let line = line_number_at_byte(source, full.start());
+            bind_js_dynamic_lhs(lhs, &module_path, line, None, facts, seen_imports);
+        }
+
+        // `const fn = (await p).foo` / `const fn = (await load()).foo`
+        for caps in RE_JS_AWAIT_SAVED_PROMISE_PROP.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let local = caps[1].trim().to_owned();
+            let rhs = caps[2].trim();
+            let is_call = caps.get(3).is_some();
+            let prop = caps[4].trim().to_owned();
+            if is_js_lhs_keyword(&local) || matches!(prop.as_str(), "then" | "catch" | "finally") {
+                continue;
+            }
+            let module_path = if is_call {
+                loader_fns.get(rhs).cloned()
+            } else {
+                promise_vars.get(rhs).cloned()
+            };
+            let Some(module_path) = module_path else {
+                continue;
+            };
+            let line = line_number_at_byte(source, full.start());
+            if seen_imports.insert((line, module_path.clone())) {
+                facts.imports.push(ImportFact {
+                    module_path: module_path.clone(),
+                    imported_names: vec![prop.clone()],
+                    alias: None,
+                    is_default: false,
+                    line,
+                });
+            }
+            facts.import_bindings.push(ImportBinding {
+                local,
+                module: module_path,
+                exported: Some(prop),
+                scope_lines: None,
+            });
+        }
+    }
+
+    // 2b3. `const [m1, m2] = await Promise.all([import('./v1'), import('./v2')])`
+    for caps in RE_JS_PROMISE_ALL_AWAIT.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let lhs_elems = split_top_level_args(&caps[1]);
+        let rhs_elems = split_top_level_args(&caps[2]);
+        let line = line_number_at_byte(source, full.start());
+        for (lhs_el, rhs_el) in lhs_elems.iter().zip(rhs_elems.iter()) {
+            let Some(module_path) =
+                resolve_promise_all_rhs_module(rhs_el, &promise_vars, &loader_fns)
+            else {
+                continue;
+            };
+            bind_js_dynamic_lhs(lhs_el, &module_path, line, None, facts, seen_imports);
+        }
     }
 
     // 2c. `import('./h').then(m => m.lazyOnly())` and `import('./h').then(({ lazyOnly, a: b }) => ...)`
@@ -1240,7 +1485,7 @@ fn extract_js_dynamic_imports(
         push_scoped_then_param(module_path, param, line, end_line);
     }
 
-    // 2d. Saved dynamic-import promise: `const p = import('./h'); return p.then(m => m.lazyOnly());`
+    // 2d. Saved dynamic-import promise or loader: `p.then(m => ...)` / `load().then(m => ...)`
     if !promise_vars.is_empty() {
         for caps in RE_JS_IDENT_THEN.captures_iter(source) {
             let Some(full) = caps.get(0) else { continue };
@@ -1252,6 +1497,36 @@ fn extract_js_dynamic_imports(
             let line = line_number_at_byte(source, full.start());
             let end_line = enclosing_then_end_line(source, full.start(), line);
             push_scoped_then_param(module_path, param, line, end_line);
+        }
+    }
+    if !loader_fns.is_empty() {
+        for caps in RE_JS_LOADER_THEN.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let fn_name = caps[1].trim();
+            let Some(module_path) = loader_fns.get(fn_name).cloned() else {
+                continue;
+            };
+            let param = caps[2].trim();
+            let line = line_number_at_byte(source, full.start());
+            let end_line = enclosing_then_end_line(source, full.start(), line);
+            push_scoped_then_param(module_path, param, line, end_line);
+        }
+    }
+
+    // 2e. `Promise.all([import('./v1'), import('./v2')]).then(([m1, m2]) => ...)`
+    for caps in RE_JS_PROMISE_ALL_THEN.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let rhs_elems = split_top_level_args(&caps[1]);
+        let lhs_elems = split_top_level_args(&caps[2]);
+        let line = line_number_at_byte(source, full.start());
+        let end_line = enclosing_then_end_line(source, full.start(), line);
+        for (lhs_el, rhs_el) in lhs_elems.iter().zip(rhs_elems.iter()) {
+            let Some(module_path) =
+                resolve_promise_all_rhs_module(rhs_el, &promise_vars, &loader_fns)
+            else {
+                continue;
+            };
+            push_scoped_then_param(module_path, lhs_el.trim(), line, end_line);
         }
     }
 
@@ -2165,7 +2440,7 @@ fn next_decorated_symbol(
     attr_line: u32,
     fallback_enclosing: Option<String>,
 ) -> (Option<String>, Option<String>) {
-    // Look for a declaration starting on or within 4 lines after the attribute.
+    // Look for a declaration starting on or within 12 lines after the attribute.
     let target = nodes
         .iter()
         .filter(|n| {
@@ -2173,7 +2448,7 @@ fn next_decorated_symbol(
                 n.kind,
                 NodeKind::File | NodeKind::Import | NodeKind::Export | NodeKind::Parameter
             ) && n.span.start_line >= attr_line
-                && n.span.start_line <= attr_line.saturating_add(4)
+                && n.span.start_line <= attr_line.saturating_add(12)
         })
         .min_by_key(|n| (n.span.start_line, n.span.start_col));
 

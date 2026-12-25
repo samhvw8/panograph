@@ -1851,3 +1851,91 @@ async fn stdio_seen_never_hides_edited_or_unsent_lines() {
     drop(w);
     server.await.unwrap().unwrap();
 }
+
+#[test]
+fn qa_v14_mcp_json_limit_blast_and_schema() {
+    // P2-1: tools/list declares limit.minimum = 0 for pano_query and default 0 for pano_impact.
+    let tools = tools_list_payload();
+    let tools_arr = tools["tools"].as_array().unwrap();
+    let pq = tools_arr.iter().find(|t| t["name"] == "pano_query").unwrap();
+    assert_eq!(pq["inputSchema"]["properties"]["limit"]["minimum"], json!(0));
+    assert_eq!(pq["inputSchema"]["properties"]["limit"]["maximum"], json!(10000));
+    let pi = tools_arr.iter().find(|t| t["name"] == "pano_impact").unwrap();
+    assert_eq!(pi["inputSchema"]["properties"]["limit"]["minimum"], json!(0));
+    assert_eq!(pi["inputSchema"]["properties"]["limit"]["default"], json!(0));
+
+    // P1-4 & P1-5: 150-caller repo checking JSON `limit: 0` / `truncated` / `warnings` and
+    // lossless default `pano_impact(action="blast")`.
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("hot.ts"), "export function hot(a: number) { return a; }\n").unwrap();
+    let mut callers = String::from("import { hot } from './hot';\n");
+    for i in 1..=150 {
+        callers.push_str(&format!("export function c{i}() {{ return hot({i}); }}\n"));
+    }
+    fs::write(root.join("u.ts"), callers).unwrap();
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+
+    let state = probe_state(&root);
+
+    // P1-4: format="json" with limit=25 cuts and marks truncated=true + top-level warnings;
+    // limit=0 and limit=500 return all matches with truncated=false and warnings=[].
+    let call_json = |limit: usize| -> Value {
+        let res = state.dispatch_tool(
+            "pano_query",
+            json!({
+                "query": "hot <-1",
+                "format": "json",
+                "max_chars": 60000,
+                "limit": limit
+            }),
+            "s",
+        );
+        assert!(!res.is_error, "{}", res.content[0].text);
+        serde_json::from_str(&res.content[0].text).unwrap()
+    };
+
+    let j25 = call_json(25);
+    assert_eq!(j25["data"]["matches"].as_array().unwrap().len(), 25);
+    assert_eq!(j25["truncated"], json!(true), "{j25}");
+    assert!(!j25["warnings"].as_array().unwrap().is_empty(), "{j25}");
+
+    let j0 = call_json(0);
+    let total_matches = j0["data"]["matches"].as_array().unwrap().len();
+    assert!(total_matches >= 151, "expected >=151 matches for limit=0, got {total_matches}: {j0}");
+    assert!(j0["data"].get("omitted_matches").is_none(), "{j0}");
+    assert_eq!(j0["truncated"], json!(false), "{j0}");
+    assert!(j0["warnings"].as_array().unwrap().is_empty(), "{j0}");
+
+    let j500 = call_json(500);
+    assert_eq!(j500["data"]["matches"].as_array().unwrap().len(), total_matches);
+    assert!(j500["data"].get("omitted_matches").is_none(), "{j500}");
+    assert_eq!(j500["truncated"], json!(true), "{j500}");
+    assert!(!j500["warnings"].as_array().unwrap().is_empty(), "{j500}");
+
+    // P1-5: pano_impact(action="blast") returns ALL 150 direct callers by default (limit=0),
+    // and prints an explicit MORE: line when a positive limit cuts the list.
+    let blast_all = state.dispatch_tool(
+        "pano_impact",
+        json!({ "action": "blast", "target": "hot" }),
+        "s",
+    );
+    assert!(!blast_all.is_error);
+    let blast_text = &blast_all.content[0].text;
+    let caller_lines = blast_text.lines().filter(|l| l.contains("CALLER(d=")).count();
+    assert!(
+        caller_lines >= 150,
+        "P1-5 default blast must list all >=150 callers without silent 25-row cut; got {caller_lines}"
+    );
+    assert!(!blast_text.contains("MORE:"), "{blast_text}");
+
+    let blast_capped = state.dispatch_tool(
+        "pano_impact",
+        json!({ "action": "blast", "target": "hot", "limit": 10 }),
+        "s",
+    );
+    assert!(!blast_capped.is_error);
+    let cap_text = &blast_capped.content[0].text;
+    assert_eq!(cap_text.lines().filter(|l| l.contains("CALLER(d=")).count(), 10);
+    assert!(cap_text.contains("MORE: +") && cap_text.contains("limit=10"), "{cap_text}");
+}

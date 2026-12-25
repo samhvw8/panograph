@@ -4052,3 +4052,214 @@ fn qa_v13_p0_p1_and_p2_regressions() {
     let s_bad = m6.ok(&["simulate", "s", "--sim", "change_sig", "--to", "(...n: string[])"]);
     assert!(s_bad.contains("breaking=true"), "P2-3 s(...xs) must break on (...n: string[]):\n{s_bad}");
 }
+
+#[test]
+fn qa_v14_p1_and_p2_regressions() {
+    // 1. P1-1 & P2-2: native framework route spellings (`[id]`, `[...slug]`, `<int:id>`,
+    // `{id:path}`) work identically in `simulate`, `blast`, and `check --contracts` including
+    // multi-segment catch-all matching (`/api/f/a/b` -> `/api/f/{*param}`).
+    let r1 = repo_of(&[
+        ("package.json", r#"{"name":"n","dependencies":{"next":"14"}}"#),
+        (
+            "app/api/things/[id]/route.ts",
+            "export async function GET(){ return Response.json(1); }\n",
+        ),
+        (
+            "app/api/f/[...slug]/route.ts",
+            "export async function GET(){ return Response.json(2); }\n",
+        ),
+        (
+            "app/page.tsx",
+            "export default function Page(){ fetch('/api/things/1'); fetch('/api/f/a/b'); return null; }\n",
+        ),
+    ]);
+    let sim_next_id = r1.ok(&["simulate", "GET /api/things/[id]", "--sim", "remove"]);
+    assert!(
+        sim_next_id.contains("breaking=true") && sim_next_id.contains("Page"),
+        "P1-1 Next.js [id] remove should break Page:\n{sim_next_id}"
+    );
+    let blast_next_id = r1.ok(&["blast", "GET /api/things/[id]"]);
+    assert!(
+        !blast_next_id.contains("MISSING:") && blast_next_id.contains("Page"),
+        "P1-1 blast GET /api/things/[id] should resolve and list Page:\n{blast_next_id}"
+    );
+    let contracts_next = r1.ok(&["check", "--contracts", "http"]);
+    assert!(
+        contracts_next.contains("[Matched] http http::GET::/api/f/{*param}")
+            && !contracts_next.contains("[Orphan] http http::GET::/api/f/a/b"),
+        "P2-2 catch-all [...slug] must match /api/f/a/b:\n{contracts_next}"
+    );
+    let sim_catch_all = r1.ok(&["simulate", "GET /api/f/[...slug]", "--sim", "remove"]);
+    assert!(
+        sim_catch_all.contains("breaking=true") && sim_catch_all.contains("Page"),
+        "P1-1 + P2-2 catch-all GET /api/f/[...slug] remove should break Page:\n{sim_catch_all}"
+    );
+    let blast_missing_route = r1.pano(&["blast", "GET /no/such/route"]);
+    assert_eq!(
+        blast_missing_route.status.code(),
+        Some(1),
+        "Unserved route must exit 1 instead of matching unrelated GET handlers:\n{}",
+        String::from_utf8_lossy(&blast_missing_route.stdout)
+    );
+
+    let r1b = repo_of(&[
+        (
+            "s.py",
+            "from flask import Flask\napp = Flask(__name__)\n@app.route('/things/<int:id>')\ndef thing(id):\n    return 1\n",
+        ),
+        (
+            "fa.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/files/{id:path}')\ndef get_file(id: str):\n    return id\n",
+        ),
+        (
+            "c.ts",
+            "export function c(){ fetch('/things/1'); return fetch('/files/docs/readme.md'); }\n",
+        ),
+    ]);
+    let sim_flask = r1b.ok(&["simulate", "GET /things/<int:id>", "--sim", "remove"]);
+    assert!(
+        sim_flask.contains("breaking=true") && sim_flask.contains("c ("),
+        "P1-1 Flask <int:id> remove should break c:\n{sim_flask}"
+    );
+    let sim_fastapi_path = r1b.ok(&["simulate", "GET /files/{id:path}", "--sim", "remove"]);
+    assert!(
+        sim_fastapi_path.contains("breaking=true") && sim_fastapi_path.contains("c ("),
+        "P1-1 + P2-2 FastAPI {{id:path}} remove should break c:\n{sim_fastapi_path}"
+    );
+
+    // 2. P1-2 & P2-3: saved `import()` promises awaited into variables, reassignment,
+    // `Promise.all([import(...)])`, and zero-arg loader functions (`index`, `sync`, `--force-compact`).
+    let r2 = repo_of(&[
+        ("v.ts", "export function foo(){ return 1; }\n"),
+        (
+            "u.ts",
+            "export async function b(){ const p = import('./v'); const m = await p; return m.foo(); }\n",
+        ),
+    ]);
+    for (label, body) in [
+        (
+            "saved-promise-local",
+            "export async function b(){ const p = import('./v'); const m = await p; return m.foo(); }\n",
+        ),
+        (
+            "saved-promise-module",
+            "const p = import('./v');\nexport async function b(){ const m = await p; return m.foo(); }\n",
+        ),
+        (
+            "reassigned-await-import",
+            "export async function b(){ let m: any; m = await import('./v'); return m.foo(); }\n",
+        ),
+        (
+            "promise-all",
+            "export async function b(){ const [m] = await Promise.all([import('./v')]); return m.foo(); }\n",
+        ),
+        (
+            "loader-fn",
+            "const load = () => import('./v');\nexport async function b(){ const m = await load(); return m.foo(); }\n",
+        ),
+    ] {
+        fs::write(r2.root().join("u.ts"), body).unwrap();
+        let sim_sync = r2.ok(&["simulate", "foo", "--sim", "remove"]);
+        assert!(
+            sim_sync.contains("breaking=true") && sim_sync.contains("b ("),
+            "P1-2/P2-3 ({label}) sync should break b:\n{sim_sync}"
+        );
+        r2.ok(&["sync", "--force-compact"]);
+        let sim_cmp = r2.ok(&["simulate", "foo", "--sim", "remove", "--no-sync"]);
+        assert!(
+            sim_cmp.contains("breaking=true") && sim_cmp.contains("b ("),
+            "P1-2/P2-3 ({label}) compact should break b:\n{sim_cmp}"
+        );
+    }
+
+    // 3. P1-3: pytest `@pytest.mark.usefixtures`, `pytestmark`, and `@pytest.fixture(autouse=True)`
+    // across `index`, `sync`, and `sync --force-compact`.
+    let r3 = repo_of(&[
+        ("main.py", "def plain_helper():\n    return 3\n"),
+        (
+            "conftest.py",
+            "import pytest\nfrom main import plain_helper\n@pytest.fixture\ndef svc():\n    return plain_helper()\n",
+        ),
+        (
+            "test_a.py",
+            "import pytest\n@pytest.mark.usefixtures('svc')\ndef test_uf():\n    pass\n",
+        ),
+        (
+            "test_cls.py",
+            "import pytest\n@pytest.mark.usefixtures('svc')\nclass TestBox:\n    def test_in_cls(self):\n        pass\n",
+        ),
+        (
+            "test_mod.py",
+            "import pytest\npytestmark = pytest.mark.usefixtures('svc')\ndef test_mod_mark():\n    pass\n",
+        ),
+    ]);
+    let t3_uf = r3.ok(&["blast", "plain_helper", "--tests"]);
+    assert!(
+        t3_uf.contains("test_uf") && t3_uf.contains("test_in_cls") && t3_uf.contains("test_mod_mark"),
+        "P1-3 usefixtures (fn/class/pytestmark) must appear in blast --tests:\n{t3_uf}"
+    );
+    // Compact after an unrelated edit to verify untouched test files keep their `usefixtures` edges.
+    fs::write(r3.root().join("unrelated.py"), "X = 1\n").unwrap();
+    r3.ok(&["sync", "--force-compact"]);
+    let t3_cmp = r3.ok(&["blast", "plain_helper", "--tests", "--no-sync"]);
+    assert!(
+        t3_cmp.contains("test_uf") && t3_cmp.contains("test_in_cls") && t3_cmp.contains("test_mod_mark"),
+        "P1-3 usefixtures must survive sync --force-compact:\n{t3_cmp}"
+    );
+    // Switch conftest.py to autouse=True and drop explicit markers on test_a.py.
+    fs::write(
+        r3.root().join("conftest.py"),
+        "import pytest\nfrom main import plain_helper\n@pytest.fixture(autouse=True)\ndef svc():\n    return plain_helper()\n",
+    )
+    .unwrap();
+    fs::write(r3.root().join("test_a.py"), "def test_auto():\n    pass\n").unwrap();
+    let t3_auto = r3.ok(&["blast", "plain_helper", "--tests"]);
+    assert!(
+        t3_auto.contains("test_auto"),
+        "P1-3 autouse=True fixture must link test_auto on sync:\n{t3_auto}"
+    );
+    r3.ok(&["sync", "--force-compact"]);
+    let t3_auto_cmp = r3.ok(&["blast", "plain_helper", "--tests", "--no-sync"]);
+    assert!(
+        t3_auto_cmp.contains("test_auto"),
+        "P1-3 autouse=True fixture must survive sync --force-compact:\n{t3_auto_cmp}"
+    );
+
+    // 4. P2-4 & P2-5: PEP 562 `__getattr__`/`__dir__` not flagged as dead code; no-op self-rename
+    // `simulate foo --sim rename --to foo` reports `breaking=false` with `target_resolved: true`.
+    let r4 = repo_of(&[
+        ("v.ts", "export function foo(){ return 1; }\n"),
+        ("u.ts", "import { foo } from './v';\nexport const z = foo();\n"),
+        ("v2.py", "x = 1\n"),
+        (
+            "lazy.py",
+            "import v2\ndef __getattr__(name):\n    return v2\ndef __dir__():\n    return ['v2']\n",
+        ),
+    ]);
+    let dead = r4.ok(&["check", "--dead"]);
+    assert!(
+        !dead.contains("__getattr__") && !dead.contains("__dir__"),
+        "P2-4 PEP 562 __getattr__/__dir__ must not be listed in check --dead:\n{dead}"
+    );
+    let self_rename_raw = r4.ok(&["simulate", "foo", "--sim", "rename", "--to", "foo", "--json"]);
+    let self_rename: serde_json::Value =
+        serde_json::from_str(&self_rename_raw).expect("valid JSON");
+    assert_eq!(
+        self_rename["data"]["simulation"]["is_breaking"],
+        serde_json::json!(false),
+        "P2-5 self-rename must not break: {self_rename}"
+    );
+    assert_eq!(
+        self_rename["data"]["simulation"]["broken_callers"]
+            .as_array()
+            .map(Vec::len),
+        Some(0),
+        "P2-5 self-rename must have 0 broken callers: {self_rename}"
+    );
+    assert!(
+        !self_rename["data"]["simulation"]["resolved_targets"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "P2-5 self-rename must still resolve target foo: {self_rename}"
+    );
+}

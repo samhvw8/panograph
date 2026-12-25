@@ -1109,11 +1109,11 @@ impl McpServerState {
             .trim()
             .to_ascii_lowercase();
 
-        let (cmd, data) = match mode.as_str() {
+        let (cmd, data, is_truncated, extra_warnings) = match mode.as_str() {
             "flow" => {
                 let (from, to) = split_flow_query(&input.query);
                 let res: FlowResult = engine.flow(&from, &to, &FlowOptions::default())?;
-                ("flow", serde_json::to_value(res)?)
+                ("flow", serde_json::to_value(res)?, false, Vec::new())
             }
             "map" => {
                 let filter = if input.query.trim().is_empty() || input.query.trim() == "*" {
@@ -1122,7 +1122,7 @@ impl McpServerState {
                     Some(input.query.trim())
                 };
                 let res: MapResult = engine.map(filter)?;
-                ("map", serde_json::to_value(res)?)
+                ("map", serde_json::to_value(res)?, false, Vec::new())
             }
             "read" => {
                 let rel = input.query.trim();
@@ -1135,16 +1135,37 @@ impl McpServerState {
                 (
                     "read",
                     json!({ "file_path": rel, "start_line": start, "end_line": end, "lines": lines }),
+                    false,
+                    Vec::new(),
                 )
             }
             _ => {
                 let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
+                let max_chars = input
+                    .max_chars
+                    .unwrap_or(DEFAULT_MAX_CHARS)
+                    .clamp(512, 64_000);
+                let limit = match input.limit {
+                    Some(0) => 0,
+                    Some(n) => n.clamp(1, 10_000),
+                    None => 25,
+                };
                 let opts = FindOptions {
-                    limit: input.limit.unwrap_or(25).clamp(1, 200),
+                    limit,
+                    max_chars,
                     ..FindOptions::default()
                 };
                 let res: FindResult = engine.find(&effective_query, &opts)?;
-                ("query", serde_json::to_value(res)?)
+                let is_truncated = res.omitted_matches > 0
+                    || res.omitted_neighbors > 0
+                    || res.omitted_flows > 0;
+                let extra_warnings = res.warnings.clone();
+                (
+                    "query",
+                    serde_json::to_value(res)?,
+                    is_truncated,
+                    extra_warnings,
+                )
             }
         };
 
@@ -1155,8 +1176,9 @@ impl McpServerState {
             epoch,
             freshness,
             data,
-        );
-        for w in warnings {
+        )
+        .with_truncated(is_truncated);
+        for w in warnings.into_iter().chain(extra_warnings) {
             env = env.with_warning(w);
         }
         Ok(env)
@@ -1188,12 +1210,13 @@ impl McpServerState {
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
         let depth = input.depth.unwrap_or(DEFAULT_IMPACT_DEPTH).clamp(1, 10);
+        let row_limit = input.limit.unwrap_or(0).min(10_000);
         let action = input.action.trim().to_ascii_lowercase();
 
         match action.as_str() {
             "blast" => match engine.blast(&input.target, depth) {
                 Ok(res) => {
-                    let mut text = format_blast_text(&res, epoch);
+                    let mut text = format_blast_text(&res, epoch, row_limit);
                     if engine.is_blast_target_missing(&input.target, &res) {
                         text.push_str(&engine.missing_report(&[input.target.trim().to_string()]));
                     }
@@ -1207,7 +1230,9 @@ impl McpServerState {
                     Err(msg) => return ToolCallResult::recoverable(msg),
                 };
                 match simulate_edit(&engine, vedit) {
-                    Ok(report) => ToolCallResult::success(format_simulation_text(&report, epoch)),
+                    Ok(report) => {
+                        ToolCallResult::success(format_simulation_text(&report, epoch, row_limit))
+                    }
                     Err(err) => map_error_to_tool_result(McpError::Query(err)),
                 }
             }
@@ -1687,6 +1712,8 @@ struct PanoImpactInput {
     #[serde(default)]
     depth: Option<u8>,
     #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
     edit: Option<Value>,
     #[serde(default, alias = "projectPath")]
     project_path: Option<String>,
@@ -1854,8 +1881,9 @@ pub fn tools_list_payload() -> Value {
                         },
                         "limit": {
                             "type": "integer",
-                            "minimum": 1,
-                            "maximum": 500
+                            "minimum": 0,
+                            "maximum": 10000,
+                            "description": "Maximum ranked matches in mode=\"auto\" (default 25; 0 = all matches), or line count in mode=\"read\" (default 120, max 500)."
                         }
                     },
                     "required": ["query"]
@@ -1883,6 +1911,13 @@ pub fn tools_list_payload() -> Value {
                             "minimum": 1,
                             "maximum": 10,
                             "default": DEFAULT_IMPACT_DEPTH
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 10000,
+                            "default": 0,
+                            "description": "Maximum rows per section in text output (default 0 = all rows, zero truncation)."
                         },
                         "edit": {
                             "type": "object",
@@ -2286,7 +2321,7 @@ fn format_map_text(res: &MapResult, epoch: u64, max_chars: usize) -> String {
     out
 }
 
-fn format_blast_text(res: &BlastResult, epoch: u64) -> String {
+fn format_blast_text(res: &BlastResult, epoch: u64, limit: usize) -> String {
     let mut out = format!(
         "BLAST (epoch={epoch}, depth={}): seeds={} direct_callers={} transitive_callers={} callees={} contract_consumers={} affected_tests={}\n",
         res.depth,
@@ -2297,25 +2332,46 @@ fn format_blast_text(res: &BlastResult, epoch: u64) -> String {
         res.contract_consumers.len(),
         res.affected_tests.len()
     );
+    for w in &res.warnings {
+        out.push_str(&format!("WARN: {w}\n"));
+    }
     for s in &res.seeds {
         out.push_str(&format!(
             "SEED: {} ({}:{}-{})\n",
             s.qualified_name, s.file_path, s.start_line, s.end_line
         ));
     }
-    for c in res.direct_callers.iter().take(25) {
+    let cap = |len: usize| if limit == 0 { len } else { len.min(limit) };
+    let direct_show = cap(res.direct_callers.len());
+    for c in &res.direct_callers[..direct_show] {
         out.push_str(&format!(
             "  CALLER(d={}): {} ({}:{})\n",
             c.distance, c.qualified_name, c.file_path, c.start_line
         ));
     }
-    for c in res.transitive_callers.iter().take(25) {
+    if res.direct_callers.len() > direct_show {
+        out.push_str(&format!(
+            "  MORE: +{} more direct caller(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            res.direct_callers.len() - direct_show,
+            res.direct_callers.len()
+        ));
+    }
+    let trans_show = cap(res.transitive_callers.len());
+    for c in &res.transitive_callers[..trans_show] {
         out.push_str(&format!(
             "  TRANSITIVE(d={}): {} ({}:{})\n",
             c.distance, c.qualified_name, c.file_path, c.start_line
         ));
     }
-    for cc in &res.contract_consumers {
+    if res.transitive_callers.len() > trans_show {
+        out.push_str(&format!(
+            "  MORE: +{} more transitive caller(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            res.transitive_callers.len() - trans_show,
+            res.transitive_callers.len()
+        ));
+    }
+    let cc_show = cap(res.contract_consumers.len());
+    for cc in &res.contract_consumers[..cc_show] {
         out.push_str(&format!(
             "  CONTRACT[{}]: {} consumer={}:{}\n",
             cc.contract_type.as_str(),
@@ -2324,16 +2380,31 @@ fn format_blast_text(res: &BlastResult, epoch: u64) -> String {
             cc.consumer_line
         ));
     }
-    for t in res.affected_tests.iter().take(20) {
+    if res.contract_consumers.len() > cc_show {
+        out.push_str(&format!(
+            "  MORE: +{} more contract consumer(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            res.contract_consumers.len() - cc_show,
+            res.contract_consumers.len()
+        ));
+    }
+    let tests_show = cap(res.affected_tests.len());
+    for t in &res.affected_tests[..tests_show] {
         out.push_str(&format!(
             "  TEST[{:?}]: {} ({})\n",
             t.evidence, t.test_name, t.file_path
         ));
     }
+    if res.affected_tests.len() > tests_show {
+        out.push_str(&format!(
+            "  MORE: +{} more affected test(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            res.affected_tests.len() - tests_show,
+            res.affected_tests.len()
+        ));
+    }
     out
 }
 
-fn format_simulation_text(report: &SimulationReport, epoch: u64) -> String {
+fn format_simulation_text(report: &SimulationReport, epoch: u64, limit: usize) -> String {
     if let Some(reason) = &report.unresolved_reason {
         return format!(
             "ERROR: SIMULATE target not resolved, breaking=unknown (epoch={epoch}): {reason}.\n\
@@ -2344,13 +2415,23 @@ fn format_simulation_text(report: &SimulationReport, epoch: u64) -> String {
         "SIMULATE (epoch={epoch}, {}us, breaking={}): {}\n",
         report.elapsed_us, report.breaking_label(), report.summary
     );
-    for bc in &report.broken_callers {
+    let cap = |len: usize| if limit == 0 { len } else { len.min(limit) };
+    let bc_show = cap(report.broken_callers.len());
+    for bc in &report.broken_callers[..bc_show] {
         out.push_str(&format!(
             "  BROKEN[{:?}]: {} ({}:{}) — {}\n",
             bc.severity, bc.qualified_name, bc.file_path, bc.line, bc.reason
         ));
     }
-    for dc in &report.drifted_contracts {
+    if report.broken_callers.len() > bc_show {
+        out.push_str(&format!(
+            "  MORE: +{} more broken caller(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            report.broken_callers.len() - bc_show,
+            report.broken_callers.len()
+        ));
+    }
+    let dc_show = cap(report.drifted_contracts.len());
+    for dc in &report.drifted_contracts[..dc_show] {
         out.push_str(&format!(
             "  DRIFT[{:?}]: {} {} ({}:{}) — {}\n",
             dc.severity,
@@ -2361,16 +2442,39 @@ fn format_simulation_text(report: &SimulationReport, epoch: u64) -> String {
             dc.reason
         ));
     }
-    for col in &report.name_collisions {
+    if report.drifted_contracts.len() > dc_show {
+        out.push_str(&format!(
+            "  MORE: +{} more drifted contract(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            report.drifted_contracts.len() - dc_show,
+            report.drifted_contracts.len()
+        ));
+    }
+    let col_show = cap(report.name_collisions.len());
+    for col in &report.name_collisions[..col_show] {
         out.push_str(&format!(
             "  COLLISION: {} ({}:{})\n",
             col.existing_qualified_name, col.file_path, col.line
         ));
     }
-    for t in report.affected_tests.iter().take(20) {
+    if report.name_collisions.len() > col_show {
+        out.push_str(&format!(
+            "  MORE: +{} more collision(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            report.name_collisions.len() - col_show,
+            report.name_collisions.len()
+        ));
+    }
+    let tests_show = cap(report.affected_tests.len());
+    for t in &report.affected_tests[..tests_show] {
         out.push_str(&format!(
             "  TEST[{:?}]: {} ({})\n",
             t.evidence, t.test_name, t.file_path
+        ));
+    }
+    if report.affected_tests.len() > tests_show {
+        out.push_str(&format!(
+            "  MORE: +{} more affected test(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            report.affected_tests.len() - tests_show,
+            report.affected_tests.len()
         ));
     }
     out
