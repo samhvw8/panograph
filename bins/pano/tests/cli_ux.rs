@@ -427,6 +427,210 @@ fn drop_column_skips_queries_that_do_not_use_the_column() {
     assert!(!shown.contains("server/db.js:3)"), "{shown}");
 }
 
+/// Python handlers and TypeScript clients whose names differ only in case style, with a client of
+/// unknown method, clients of a method that nobody serves, and a table without a handler.
+fn polyglot() -> Repo {
+    let repo = Repo {
+        dir: TempDir::new().unwrap(),
+    };
+    for (path, text) in [
+        (
+            "svc/shipments.py",
+            "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/api/shipments\")\ndef list_shipments():\n    return []\n\n\n@app.post(\"/api/shipments\")\ndef create_shipment():\n    return {}\n",
+        ),
+        (
+            "svc/orders.py",
+            "from fastapi import FastAPI\nfrom svc.db import fetch_orders, insert_order\n\napp = FastAPI()\n\n\n@app.get(\"/api/orders\")\ndef list_orders():\n    return fetch_orders()\n\n\n@app.post(\"/api/orders\")\ndef create_order(payload: dict):\n    return insert_order(payload)\n\n\n@app.get(\"/api/unused\")\ndef unused_route():\n    return []\n",
+        ),
+        (
+            "svc/db.py",
+            "def fetch_orders():\n    return conn.execute(\"SELECT id, total FROM orders\")\n\n\ndef insert_order(o):\n    conn.execute(\"INSERT INTO orders (id, total) VALUES (?, ?)\", o)\n\n\ndef fetch_users():\n    return conn.execute(\"SELECT id FROM users\")\n\n\ndef read_all():\n    return conn.execute(\"SELECT id FROM ledger\")\n",
+        ),
+        (
+            "svc/schema.sql",
+            "CREATE TABLE orders (id INTEGER, total INTEGER);\nCREATE TABLE users (id INTEGER);\nCREATE TABLE ledger (id INTEGER);\n",
+        ),
+        (
+            "tests/test_orders.py",
+            "from svc.orders import create_order\n\n\ndef test_create_order():\n    create_order({\"id\": 1})\n",
+        ),
+        (
+            "web/api.ts",
+            "export async function createShipment() {\n  return fetch('/api/shipments', { method: 'POST' });\n}\nexport async function readShipments() {\n  return fetch('/api/shipments');\n}\nexport async function listOrders() {\n  return fetch('/api/orders');\n}\nexport async function saveOrder(o: unknown) {\n  return fetch('/api/orders', { method: 'PUT', body: JSON.stringify(o) });\n}\nexport async function sendDynamic(init: RequestInit) {\n  return fetch('/api/orders', init);\n}\n",
+        ),
+        (
+            "web/page.ts",
+            "import { createShipment, listOrders } from './api';\nexport function shipmentPage() {\n  return createShipment();\n}\nexport function orderPage() {\n  return listOrders();\n}\n",
+        ),
+    ] {
+        let full = repo.root().join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, text).unwrap();
+    }
+    fs::create_dir_all(repo.home()).unwrap();
+    assert!(repo.pano(&["index"]).status.success());
+    repo
+}
+
+/// Sorted `field` values of a JSON list.
+fn field(list: &Value, field: &str) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v[field].as_str().unwrap_or_default().to_string())
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn blast_keeps_the_consumer_that_differs_from_its_handler_only_in_case() {
+    let repo = polyglot();
+    let blast = repo.json(&["blast", "create_shipment"])["data"]["blast"].clone();
+    assert_eq!(field(&blast["seeds"], "name"), ["create_shipment"], "{blast}");
+    assert_eq!(field(&blast["contract_consumers"], "consumer_name"), ["createShipment"]);
+    assert!(field(&blast["direct_callers"], "name").contains(&"createShipment".to_string()));
+    assert_eq!(field(&blast["transitive_callers"], "name"), ["page.ts", "shipmentPage"]);
+
+    // The other spelling is the client. With both as seeds, one still calls the other.
+    let client = repo.json(&["blast", "createShipment"])["data"]["blast"].clone();
+    assert_eq!(field(&client["seeds"], "name"), ["createShipment"]);
+    let both = repo.json(&["blast", "create_shipment | createShipment"])["data"]["blast"].clone();
+    assert_eq!(both["seeds"].as_array().unwrap().len(), 2);
+    assert_eq!(field(&both["contract_consumers"], "consumer_name"), ["createShipment"]);
+    assert!(field(&both["direct_callers"], "name").contains(&"createShipment".to_string()));
+}
+
+#[test]
+fn blast_accepts_routes_contract_keys_and_tables() {
+    let repo = polyglot();
+    let blast = |target: &str| {
+        let out = repo.pano(&["blast", target, "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{target}: {}", text(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["data"]["blast"].clone()
+    };
+    for (target, seeds, consumers) in [
+        ("POST /api/shipments", vec!["create_shipment"], vec!["createShipment"]),
+        ("http::POST::/api/shipments", vec!["create_shipment"], vec!["createShipment"]),
+        (
+            "/api/shipments",
+            vec!["create_shipment", "list_shipments"],
+            vec!["createShipment", "readShipments"],
+        ),
+        ("table::orders", vec!["schema.sql"], vec!["fetch_orders", "insert_order"]),
+        ("table::users", vec!["schema.sql"], vec!["fetch_users"]),
+        // No symbol has this name, so the bare word is the table.
+        ("ledger", vec!["schema.sql"], vec!["read_all"]),
+        ("/api/unused", vec!["unused_route"], vec![]),
+        // Nobody serves PUT, so the clients are all there is.
+        ("PUT /api/orders", vec![], vec!["saveOrder", "sendDynamic"]),
+    ] {
+        let got = blast(target);
+        assert_eq!(field(&got["seeds"], "name"), seeds, "{target}");
+        assert_eq!(field(&got["contract_consumers"], "consumer_name"), consumers, "{target}");
+        let direct = field(&got["direct_callers"], "name");
+        assert!(consumers.iter().all(|c| direct.contains(&c.to_string())), "{target}: {direct:?}");
+    }
+    // The file that defines `orders` also defines `users`.
+    assert!(!field(&blast("table::orders")["direct_callers"], "name").contains(&"fetch_users".into()));
+    assert!(field(&blast("/api/orders")["transitive_callers"], "name").contains(&"orderPage".into()));
+    assert_eq!(field(&blast("table::orders")["affected_tests"], "test_name"), ["test_create_order"]);
+    let tests = repo.ok(&["blast", "table::orders", "--tests"]);
+    assert!(tests.contains("test_create_order"), "{tests}");
+}
+
+/// For each contract of the index, a blast of its key finds exactly the consumers that
+/// `check --contracts` lists, and removing nothing else changes that.
+#[test]
+fn blast_of_every_contract_key_finds_the_consumers_of_that_contract() {
+    let repo = polyglot();
+    let report = repo.json(&["check", "--contracts"])["data"]["contracts"].clone();
+    let groups = report["groups"].as_array().unwrap();
+    assert!(groups.len() >= 7, "{report}");
+    for group in groups {
+        let key = group["key"].as_str().unwrap();
+        let out = repo.pano(&["blast", key, "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{key}: {}", text(&out));
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let mut found: Vec<(String, u64)> = v["data"]["blast"]["contract_consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["key"] == key && c["contract_type"] == group["contract_type"])
+            .map(|c| {
+                (c["consumer_file"].as_str().unwrap().into(), c["consumer_line"].as_u64().unwrap())
+            })
+            .collect();
+        let mut known: Vec<(String, u64)> = group["consumers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["file_path"].as_str().unwrap().into(), c["line"].as_u64().unwrap()))
+            .collect();
+        found.sort();
+        known.sort();
+        assert_eq!(found, known, "{key}");
+    }
+}
+
+#[test]
+fn blast_of_an_unknown_target_fails() {
+    let repo = polyglot();
+    for target in ["nonexistent_xyz", "/api/nope", "GET /api/nope/{id}", "table::nope", "file:no.py"] {
+        let out = repo.pano(&["blast", target]);
+        assert_eq!(out.status.code(), Some(1), "{target}: {}", text(&out));
+        assert!(text(&out).contains(&format!("MISSING: {target}")), "{}", text(&out));
+        let out = repo.pano(&["blast", target, "--json"]);
+        assert_eq!(out.status.code(), Some(1), "{target}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(v["warnings"][0].as_str().unwrap().starts_with("MISSING: "), "{v}");
+    }
+    // Known names with an empty answer are no miss.
+    for target in ["create_order & kind:class", "diff:", "cycles:", "GET /api/unused"] {
+        let shown = repo.ok(&["blast", target]);
+        assert!(!shown.contains("MISSING"), "{target}: {shown}");
+    }
+}
+
+#[test]
+fn find_shows_only_the_contract_flows_of_its_matches() {
+    let repo = polyglot();
+    let flows = |query: &str| -> Vec<String> {
+        let shown = repo.ok(&["find", query]);
+        shown
+            .lines()
+            .filter(|l| l.contains("-[cross-tier"))
+            .map(|l| {
+                let to = l.split("]-> ").nth(1).unwrap();
+                let name = |s: &str| s.trim().split(' ').next().unwrap().to_string();
+                format!("{} {}", name(l), name(to))
+            })
+            .collect()
+    };
+    let only = ["createShipment create_shipment"];
+    for query in ["create_shipment <-1", "http::POST::/api/shipments", "POST /api/shipments"] {
+        assert_eq!(flows(query), only, "{query}");
+    }
+    assert!(!flows("create_shipment").iter().any(|f| f.contains("rder")));
+
+    let first_contract = |query: &str| -> String {
+        let shown = repo.ok(&["find", query]);
+        let at = shown.lines().position(|l| l == "CONTRACTS:");
+        let at = at.unwrap_or_else(|| panic!("{query}: {shown}"));
+        shown.lines().nth(at + 1).unwrap().to_string()
+    };
+    assert!(first_contract("listOrders ~> list_orders").contains("http::GET::/api/orders "));
+    assert!(first_contract("http::POST::/api/shipments").contains("http::POST::/api/shipments "));
+
+    // Both handlers of the path are on the other side of the drift.
+    for handler in ["list_orders", "create_order"] {
+        let shown = repo.ok(&["find", &format!("saveOrder ~> {handler}")]);
+        assert!(shown.contains("PUT /api/orders (drift)]-> "), "{shown}");
+        assert!(shown.contains(&format!("(drift)]-> {handler} ")), "{shown}");
+    }
+}
+
 #[test]
 fn a_fastapi_app_is_not_dead_code() {
     let repo = Repo::new();
@@ -542,6 +746,13 @@ fn malformed_selectors_warn_first_and_plain_language_does_not() {
         }
         let v = repo.json(&["find", query]);
         assert!(v["warnings"][0].as_str().unwrap().starts_with("WARNING: selector syntax error"));
+        // Matches for the words of a broken selector would pass for its answer.
+        let shown = repo.ok(&["find", query]);
+        assert!(shown.contains("| 0 match(es) "), "{query}: {shown}");
+        for section in ["SRC:", "FLOW:", "OUTLINE:", "MISSING:"] {
+            assert!(!shown.contains(section), "{query}: {shown}");
+        }
+        assert_eq!(repo.pano(&["find", query, "--strict-selector"]).status.code(), Some(1));
     }
     for query in [
         "How does Gin's Context bind JSON?",
@@ -793,9 +1004,10 @@ fn a_wrong_name_or_value_gets_the_next_step() {
         &["blast", "notificatonBell"],
         &["check", "--impl", "notificatonBell"],
     ] {
-        assert!(repo.ok(args).contains(hint), "{args:?}: {}", repo.ok(args));
+        let shown = text(&repo.pano(args));
+        assert!(shown.contains(hint), "{args:?}: {shown}");
     }
-    assert!(!repo.ok(&["blast", "zzqqxxyy"]).contains("did you mean"));
+    assert!(!text(&repo.pano(&["blast", "zzqqxxyy"])).contains("did you mean"));
     assert!(repo.ok(&["find", "kind:clas"]).contains("did you mean `class`?"));
     assert!(repo.ok(&["check", "--contracts", "zzz"]).contains("nothing matches `zzz`"));
 

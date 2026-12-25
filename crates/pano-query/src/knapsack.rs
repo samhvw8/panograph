@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::{
     ContractGroup, DynamicBoundary, FindResult, FlowPath, ImpactedSymbol, NO_PATH_PREFIX,
-    NodeDetail, QueryEngine, SYNTAX_WARNING_PREFIX,
+    NodeDetail, QueryEngine, SYNTAX_WARNING_PREFIX, contract_in_flows, contract_relevance,
+    is_contract_shaped,
 };
 use crate::observed::{AffectedTest, TestEvidence};
 
@@ -1332,26 +1333,34 @@ fn render_tier3(
         }
     }
 
-    // 3. CONTRACTS: omit `Matched` (linked) contracts already represented in `FLOW:` as
-    // cross-tier hops, prioritizing `Drift` warnings ahead of `Orphan`/`Undef`/`Matched`.
+    // 3. CONTRACTS: the contracts of the answer first, then those that only share a file with it.
+    // Within each, `Drift` comes before `Orphan`/`Undef`/`Matched`. A `Matched` contract that
+    // `FLOW:` already shows is left out.
     // `Undef` (a consumer with no indexed definition, such as an env var) is noise here unless
     // the query asks for contracts.
     if !result.contracts.is_empty() {
         let show_undef = result.query.contains("contract:");
+        // A flow query and a contract key ask for the contract itself, so `FLOW:` does not replace it.
+        let asks_for_contract =
+            result.query.contains("~>") || is_contract_shaped(&result.query);
         let mut ordered: Vec<&ContractGroup> = result
             .contracts
             .iter()
             .filter(|c| show_undef || c.status != crate::engine::ContractStatus::Undef)
             .filter(|c| {
                 !(c.status == crate::engine::ContractStatus::Matched
-                    && contract_shown_in_flows(c, &result.flows))
+                    && contract_shown_in_flows(c, &result.flows)
+                    && !(asks_for_contract && contract_in_flows(c, &result.flows)))
             })
             .collect();
-        ordered.sort_by_key(|c| match c.status {
-            crate::engine::ContractStatus::Drift => 0u8,
-            crate::engine::ContractStatus::Orphan => 1u8,
-            crate::engine::ContractStatus::Undef => 2u8,
-            crate::engine::ContractStatus::Matched => 3u8,
+        ordered.sort_by_cached_key(|c| {
+            let status = match c.status {
+                crate::engine::ContractStatus::Drift => 0u8,
+                crate::engine::ContractStatus::Orphan => 1u8,
+                crate::engine::ContractStatus::Undef => 2u8,
+                crate::engine::ContractStatus::Matched => 3u8,
+            };
+            (contract_relevance(c, &result.query, &result.flows, &result.matches), status)
         });
         let mut buf = String::from("CONTRACTS:\n");
         let mut added = 0usize;

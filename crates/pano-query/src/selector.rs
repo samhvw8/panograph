@@ -387,6 +387,27 @@ impl SelectorExpr {
         }
     }
 
+    /// True when the expression asks for a state of the repository (`diff:`, `dead:`), for which
+    /// "nothing" is a valid answer.
+    #[must_use]
+    pub fn mentions_state(&self) -> bool {
+        match self {
+            Self::Predicate(p) => matches!(
+                p,
+                Predicate::Diff(_)
+                    | Predicate::Dead(_)
+                    | Predicate::Orphans(_)
+                    | Predicate::Observed(_)
+                    | Predicate::Cycles
+            ),
+            Self::Not(inner) | Self::Traverse { expr: inner, .. } => inner.mentions_state(),
+            Self::Flow { from: a, to: b, .. }
+            | Self::And { lhs: a, rhs: b, .. }
+            | Self::Diff { lhs: a, rhs: b }
+            | Self::Or { lhs: a, rhs: b } => a.mentions_state() || b.mentions_state(),
+        }
+    }
+
     /// Return `true` if `test:` appears explicitly anywhere in this expression.
     #[must_use]
     pub fn mentions_test(&self) -> bool {

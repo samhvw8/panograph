@@ -622,7 +622,11 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
     }
 
     let tia = if args.tests || coverage_import.is_some() {
-        let seed_nids: Vec<NodeId> = blast.seeds.iter().map(|s| s.nid).collect();
+        let seed_nids = if simulated_by_column {
+            blast.seeds.iter().map(|s| s.nid).collect()
+        } else {
+            engine.blast_test_seeds(&expr, &blast)
+        };
         Some(tia_for_symbols(engine, &seed_nids, args.depth))
     } else {
         None
@@ -631,6 +635,11 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
     let unresolved = simulation
         .as_ref()
         .and_then(|sim: &SimulationReport| sim.unresolved_reason.clone());
+
+    // A simulation that resolved its target proves that the target exists.
+    let missing = (simulation.as_ref().is_none_or(|sim| !sim.target_resolved)
+        && engine.is_blast_target_missing(&expr, &blast))
+    .then(|| engine.missing_report(std::slice::from_ref(&expr)).trim_end().to_string());
 
     let report = BlastCliReport {
         target: expr.clone(),
@@ -642,7 +651,7 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
     };
 
     if wants_json(cli) {
-        let env = PanoEnvelope::new(
+        let mut env = PanoEnvelope::new(
             "blast",
             Some(expr),
             opened.repo_root.display().to_string(),
@@ -661,20 +670,22 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
                 tia: report.tia.as_ref().map(TiaJson::new),
             },
         );
+        let failed = unresolved.is_some() || missing.is_some();
+        if let Some(missing) = missing {
+            env = env.with_warning(missing);
+        }
         let code = emit_json(&env);
-        return Ok(if unresolved.is_some() {
+        return Ok(if failed {
             ExitCode::from(1)
         } else {
             code
         });
     }
 
-    let missing = (!simulated_by_column
-        && engine.is_blast_target_missing(&report.target, &report.blast))
-    .then(|| engine.missing_report(std::slice::from_ref(&report.target)));
     print_blast_report(&report, missing.as_deref(), args.limit);
     match unresolved {
         Some(reason) => Err(format!("simulation target not resolved: {reason}")),
+        None if missing.is_some() => Ok(ExitCode::from(1)),
         None => Ok(ExitCode::SUCCESS),
     }
 }
@@ -762,7 +773,7 @@ fn print_blast_report(report: &BlastCliReport, missing: Option<&str>, limit: usi
         report.blast.seeds.len()
     );
     if let Some(missing) = missing {
-        outln!("{}", missing.trim_end());
+        outln!("{missing}");
     }
     for s in &report.blast.seeds {
         outln!(

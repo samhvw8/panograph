@@ -402,6 +402,10 @@ pub struct ContractEndpoint {
     pub source_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta_json: Option<String>,
+    /// The code does not say which HTTP method this side uses (`fetch(url, init)`), or it serves
+    /// every method.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_method: bool,
 }
 
 /// Grouped contract across all producers, consumers, schemas, and ordered migrations.
@@ -522,6 +526,32 @@ pub struct FindResult {
     pub missing_symbols: Vec<String>,
     pub warnings: Vec<String>,
     pub elapsed_us: u64,
+}
+
+/// Best matches whose contracts a `find` answer follows.
+const FLOW_ANCHOR_MATCHES: usize = 25;
+
+/// Which contract flows belong to a `find` answer: those of a matched symbol or its direct
+/// neighbor, and those of a contract that the query names.
+#[derive(Default)]
+struct ContractFlowScope<'a> {
+    /// Contracts that the query names by route or key.
+    groups: Vec<&'a ContractGroup>,
+    /// Symbols on either side of `groups`.
+    endpoints: HashSet<NodeId>,
+    /// The query is nothing but one contract, so its text matches say nothing about others.
+    key_only: bool,
+}
+
+impl ContractFlowScope<'_> {
+    /// True when one named contract connects `src` and `dst`.
+    fn names(&self, src: NodeId, dst: NodeId) -> bool {
+        self.endpoints.contains(&src) && self.endpoints.contains(&dst)
+    }
+
+    fn allows(&self, near: &HashSet<NodeId>, src: NodeId, dst: NodeId) -> bool {
+        self.names(src, dst) || (!self.key_only && (near.contains(&src) || near.contains(&dst)))
+    }
 }
 
 /// Full output of evaluating a [`SelectorExpr`] via [`QueryEngine::eval_selector`].
@@ -3272,15 +3302,33 @@ impl QueryEngine {
         let include_tests = opts.include_tests || expr.mentions_positive_test();
         let include_gen = opts.include_generated || expr.mentions_positive_gen();
 
-        let mut warnings = Vec::new();
         if !opts.strict_selector
             && let Some(err) = crate::selector::lenient_syntax_warning(query)
         {
-            warnings.push(format!(
-                "{SYNTAX_WARNING_PREFIX}: the query ran as plain words, not as a selector\n{}",
-                err.format_rustc().trim_end()
-            ));
+            // Matches for the words of a broken selector look like its answer, so there are none.
+            return Ok(FindResult {
+                query: query.to_string(),
+                matches: Vec::new(),
+                literal_hits: Vec::new(),
+                flows: Vec::new(),
+                neighbors: Vec::new(),
+                contracts: Vec::new(),
+                affected_tests: Vec::new(),
+                dynamic_boundaries: Vec::new(),
+                missing_symbols: Vec::new(),
+                warnings: vec![format!(
+                    "{SYNTAX_WARNING_PREFIX}: no search ran, correct the selector and run it again\n{}",
+                    err.format_rustc().trim_end()
+                )],
+                elapsed_us: start.elapsed().as_micros() as u64,
+            });
         }
+        let mut warnings = Vec::new();
+        let flow_scope = if opts.include_flows {
+            self.contract_flow_scope(query)
+        } else {
+            ContractFlowScope::default()
+        };
         let mut literal_hits = Vec::new();
         let mut missing_symbols = Vec::new();
         let mut flows = Vec::new();
@@ -3311,6 +3359,7 @@ impl QueryEngine {
                     None,
                     include_tests,
                     opts,
+                    &flow_scope,
                 );
             }
         } else if let Some((scope_expr, raw_tokens)) = expr.as_scoped_bag() {
@@ -3363,6 +3412,7 @@ impl QueryEngine {
                         exclude_opt,
                         eff_include_tests,
                         opts,
+                        &flow_scope,
                     );
                 }
             } else {
@@ -3400,6 +3450,7 @@ impl QueryEngine {
                         exclude_opt,
                         eff_include_tests,
                         opts,
+                        &flow_scope,
                     );
                 }
             }
@@ -3710,6 +3761,10 @@ impl QueryEngine {
                 })
                 .collect();
             let keep_nb = |item: &ImpactedSymbol| -> bool {
+                // A match that calls another match is in the answer already.
+                if top_nids.contains(&item.nid) {
+                    return false;
+                }
                 if matches!(
                     item.kind,
                     NodeKind::File | NodeKind::Import | NodeKind::Export | NodeKind::Parameter
@@ -3773,7 +3828,7 @@ impl QueryEngine {
             for m in &ranked {
                 file_set.insert(m.detail.file_id);
             }
-            let c_report = self
+            let mut c_report = self
                 .contracts(&ContractQuery {
                     file_ids: Some(file_set),
                     ..ContractQuery::default()
@@ -3781,6 +3836,14 @@ impl QueryEngine {
                 .ok()
                 .map(|r| r.groups)
                 .unwrap_or_default();
+            if flow_scope.key_only {
+                c_report.clear();
+            }
+            for group in &flow_scope.groups {
+                if !c_report.iter().any(|g| same_contract(g, group)) {
+                    c_report.push((*group).clone());
+                }
+            }
             (nb, blast.affected_tests, c_report)
         } else {
             (Vec::new(), Vec::new(), Vec::new())
@@ -3792,8 +3855,18 @@ impl QueryEngine {
                 &ranked,
                 &eff_exclude_files,
                 eff_include_tests,
+                &flow_scope,
                 &mut flows,
             );
+        }
+        if flow_scope.key_only && !is_explicit_flow_query {
+            flows.retain(|path| {
+                path.nodes.iter().any(|n| flow_scope.endpoints.contains(n))
+                    && path
+                        .hops
+                        .iter()
+                        .all(|hop| !hop.cross_tier || flow_scope.names(hop.from_nid, hop.to_nid))
+            });
         }
 
         let mut seen_sequences: HashSet<Vec<NodeId>> = HashSet::new();
@@ -3824,17 +3897,34 @@ impl QueryEngine {
         })
     }
 
-    /// True when a blast target names nothing in the index: no symbol, route or table.
+    /// True when a blast target names nothing in the index: no symbol, file, route or table.
+    ///
+    /// An empty result alone is no proof. `diff:` on a clean tree and `create_order & test:` name
+    /// known things, and a contract without consumers is a contract.
     #[must_use]
     pub fn is_blast_target_missing(&self, target: &str, blast: &BlastResult) -> bool {
-        if !blast.seeds.is_empty() || !blast.contract_consumers.is_empty() {
+        if !blast.seeds.is_empty()
+            || !blast.contract_consumers.is_empty()
+            || !blast.direct_callers.is_empty()
+            || !self.contract_target_groups(target).is_empty()
+        {
             return false;
         }
-        let by_key = ContractQuery {
-            key_contains: Some(target.trim().to_string()),
-            ..ContractQuery::default()
+        // A route or key that no contract has. Its words can still match unrelated symbols.
+        if is_contract_shaped(target) {
+            return true;
+        }
+        let Ok(expr) = parse_selector(target) else {
+            return true;
         };
-        !self.contracts(&by_key).is_ok_and(|r| !r.groups.is_empty())
+        let mut requested = Vec::new();
+        expr.requested_symbols(&mut requested);
+        if requested.is_empty() {
+            return !expr.mentions_state();
+        }
+        let mut missing = Vec::new();
+        self.collect_missing_symbols(&expr, &mut missing);
+        !missing.is_empty()
     }
 
     /// Append the symbols `expr` asks for that match nothing in the index.
@@ -4012,6 +4102,66 @@ impl QueryEngine {
         true
     }
 
+    /// The contracts that `query` names by route or key, see [`ContractFlowScope`].
+    fn contract_flow_scope(&self, query: &str) -> ContractFlowScope<'_> {
+        let mut groups: Vec<&ContractGroup> = Vec::new();
+        let mut key_only = false;
+        if is_contract_shaped(query) {
+            groups = self.contract_groups_named(query);
+            key_only = !groups.is_empty();
+        }
+        if !key_only {
+            let words: Vec<&str> = query
+                .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '&' | '|' | ','))
+                .filter(|w| !w.is_empty())
+                .collect();
+            for (i, word) in words.iter().enumerate().filter(|(_, w)| is_contract_shaped(w)) {
+                let with_verb = i
+                    .checked_sub(1)
+                    .map(|before| format!("{} {word}", words[before]))
+                    .filter(|route| split_http_method_and_path(route).is_some());
+                for group in self.contract_groups_named(with_verb.as_deref().unwrap_or(word)) {
+                    if !groups.iter().any(|g| same_contract(g, group)) {
+                        groups.push(group);
+                    }
+                }
+            }
+        }
+        let endpoints = groups
+            .iter()
+            .flat_map(|g| g.producers.iter().chain(&g.consumers).chain(&g.schemas))
+            .filter_map(|ep| self.resolve_contract_endpoint_node(ep))
+            .map(|rec| rec.nid)
+            .collect();
+        ContractFlowScope {
+            groups,
+            endpoints,
+            key_only,
+        }
+    }
+
+    /// The matched symbols and their direct neighbors inside one tier.
+    fn contract_flow_anchors(&self, ranked: &[RankedMatch]) -> HashSet<NodeId> {
+        let mut near = HashSet::new();
+        for m in ranked.iter().take(FLOW_ANCHOR_MATCHES) {
+            near.insert(m.detail.nid);
+            // A file reaches every symbol that it imports or runs.
+            if m.detail.kind == NodeKind::File {
+                continue;
+            }
+            for edge in self
+                .forward_neighbors(m.detail.nid)
+                .into_iter()
+                .chain(self.reverse_neighbors(m.detail.nid))
+            {
+                if edge.kind != EdgeKind::Contains && !edge.flags.contains(EdgeFlags::CROSS_TIER) {
+                    near.insert(edge.peer);
+                }
+            }
+        }
+        near
+    }
+
     /// Fold `Matched` and `Drift` cross-language [`ContractGroup`]s (`HTTP`, `gRPC`,
     /// `GraphQL`, `WS`, `Topic`, `Temporal`, `Table`) directly into `flows` when not already
     /// represented by a CSR `CROSS_TIER` edge.
@@ -4021,8 +4171,10 @@ impl QueryEngine {
         ranked: &[RankedMatch],
         exclude_files: &HashSet<FileId>,
         include_tests: bool,
+        flow_scope: &ContractFlowScope<'_>,
         flows: &mut Vec<FlowPath>,
     ) {
+        let near = self.contract_flow_anchors(ranked);
         let mut seen_pairs: HashSet<(NodeId, NodeId)> = HashSet::new();
         let mut seen_file_labels: HashSet<(String, String, String)> = HashSet::new();
         for fp in flows.iter() {
@@ -4039,7 +4191,6 @@ impl QueryEngine {
         }
 
         let ranked_nids: HashSet<NodeId> = ranked.iter().take(12).map(|m| m.detail.nid).collect();
-        let ranked_files: HashSet<FileId> = ranked.iter().take(12).map(|m| m.detail.file_id).collect();
 
         struct FoldCand {
             priority: u8,
@@ -4109,19 +4260,18 @@ impl QueryEngine {
                     {
                         continue;
                     }
-                    if seen_pairs.contains(&(src_rec.nid, dst_rec.nid)) {
+                    if seen_pairs.contains(&(src_rec.nid, dst_rec.nid))
+                        || !flow_scope.allows(&near, src_rec.nid, dst_rec.nid)
+                    {
                         continue;
                     }
                     let touches_ranked = ranked_nids.contains(&src_rec.nid)
                         || ranked_nids.contains(&dst_rec.nid);
-                    let touches_file = ranked_files.contains(&src_rec.file_id)
-                        || ranked_files.contains(&dst_rec.file_id);
-                    let priority = match (group.status == ContractStatus::Matched, touches_ranked, touches_file) {
-                        (true, true, _) => 0,
-                        (true, false, true) => 1,
-                        (false, true, _) => 2,
-                        (false, false, true) => 3,
-                        _ => 4,
+                    let priority = match (group.status == ContractStatus::Matched, touches_ranked) {
+                        (true, true) => 0,
+                        (true, false) => 1,
+                        (false, true) => 2,
+                        (false, false) => 3,
                     };
                     cands.push(FoldCand {
                         priority,
@@ -4459,6 +4609,7 @@ impl QueryEngine {
         exclude_files: Option<&HashSet<FileId>>,
         include_tests: bool,
         opts: &FindOptions,
+        flow_scope: &ContractFlowScope<'_>,
     ) -> Vec<FlowPath> {
         let mut flows: Vec<FlowPath> = Vec::new();
         let mut flow_seen: HashSet<Vec<NodeId>> = HashSet::new();
@@ -4797,6 +4948,7 @@ impl QueryEngine {
             turn: usize,
         }
 
+        let near = self.contract_flow_anchors(ranked);
         let mut synth_links: Vec<SynthCandidate> = Vec::new();
         let mut seen_pair: HashSet<(NodeId, NodeId)> = HashSet::new();
         let mut turns: HashMap<(NodeId, bool, u8), usize> = HashMap::new();
@@ -4815,6 +4967,11 @@ impl QueryEngine {
                         (edge.peer, anchor)
                     };
                     if src == dst || chain_edges.contains(&(src, dst)) {
+                        continue;
+                    }
+                    if edge.flags.contains(EdgeFlags::CROSS_TIER)
+                        && !flow_scope.allows(&near, src, dst)
+                    {
                         continue;
                     }
                     let is_flagged_synth = edge.flags.contains(EdgeFlags::SYNTHESIZED)
@@ -7691,22 +7848,168 @@ impl QueryEngine {
 
     /// Compute transitive caller/callee impact radius partitioned into production callers,
     /// cross-tier contract consumers, and affected tests (static + `[OBS]`).
+    ///
+    /// `target` is a selector, or a contract: a route (`/api/orders`, `POST /api/orders`), a
+    /// contract key (`http::POST::/api/orders`, `table::orders`), or the bare name of a contract
+    /// that no symbol matches.
     pub fn blast(&self, target: &str, depth: u8) -> Result<BlastResult> {
-        let expr = parse_selector(target)?;
+        let groups = self.contract_target_groups(target);
+        if !groups.is_empty() {
+            return Ok(self.blast_contracts(&groups, depth));
+        }
+        let expr = match parse_selector(target) {
+            Ok(expr) => expr,
+            // `/api/orders/{id}` is no selector, but it is a well-formed route that nobody serves.
+            Err(_) if is_contract_shaped(target) => return Ok(self.blast_nodes(&[], depth)),
+            Err(err) => return Err(err.into()),
+        };
         let eval = self.eval_selector(&expr)?;
-        let mut res = self.blast_nodes(&eval.node_ids, depth);
+        let seeds = self.prefer_exact_case(target, eval.node_ids);
+        let mut res = self.blast_nodes(&seeds, depth);
         res.warnings.extend(eval.warnings);
         Ok(res)
+    }
+
+    /// Keep only the symbols spelled exactly like `target`, when there are any.
+    ///
+    /// The symbol lookup folds case styles, so `create_shipment` also finds the `createShipment`
+    /// that calls it. A blast radius must not start from its own caller.
+    pub(crate) fn prefer_exact_case(&self, target: &str, nids: Vec<NodeId>) -> Vec<NodeId> {
+        let target = target.trim();
+        let qualified = target.replace('.', "::");
+        let exact: Vec<NodeId> = nids
+            .iter()
+            .copied()
+            .filter(|&n| {
+                self.get_node(n).is_some_and(|r| {
+                    r.name == target || r.qualified_name.replace('.', "::") == qualified
+                })
+            })
+            .collect();
+        if exact.is_empty() { nids } else { exact }
+    }
+
+    /// Contract groups that `target` names, see [`contract_group_matches`].
+    fn contract_groups_named(&self, target: &str) -> Vec<&ContractGroup> {
+        self.all_contract_groups()
+            .0
+            .iter()
+            .filter(|g| contract_group_matches(g, target))
+            .collect()
+    }
+
+    /// Contract groups that a blast of `target` starts from. A bare word names a contract only
+    /// when it matches no symbol.
+    fn contract_target_groups(&self, target: &str) -> Vec<&ContractGroup> {
+        let groups = self.contract_groups_named(target);
+        if groups.is_empty()
+            || is_contract_shaped(target)
+            || self.lookup_symbol_nodes(target.trim()).is_empty()
+        {
+            groups
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Nodes on both sides of `groups`: the definitions, and each consumer with the kind of its
+    /// link. In a group with method drift the producers serve another method, so they are left out.
+    fn contract_sides(&self, groups: &[&ContractGroup]) -> (Vec<NodeId>, Vec<(NodeId, EdgeKind)>) {
+        let mut definitions: Vec<NodeId> = Vec::new();
+        let mut consumers: Vec<(NodeId, EdgeKind)> = Vec::new();
+        for group in groups {
+            if !is_method_drift(group) {
+                for ep in group.producers.iter().chain(&group.schemas) {
+                    if let Some(rec) = self.resolve_contract_endpoint_node(ep)
+                        && !definitions.contains(&rec.nid)
+                    {
+                        definitions.push(rec.nid);
+                    }
+                }
+            }
+            let kind = match group.contract_type {
+                ContractKind::Table | ContractKind::Migration | ContractKind::Env => {
+                    EdgeKind::References
+                }
+                _ => EdgeKind::Calls,
+            };
+            for ep in &group.consumers {
+                if let Some(rec) = self.resolve_contract_endpoint_node(ep)
+                    && !consumers.iter().any(|(n, _)| *n == rec.nid)
+                {
+                    consumers.push((rec.nid, kind));
+                }
+            }
+        }
+        (definitions, consumers)
+    }
+
+    /// A file that holds a definition (`schema.sql`) holds others too, so its dependents say
+    /// nothing about this one.
+    fn without_files(&self, nids: &[NodeId]) -> Vec<NodeId> {
+        nids.iter()
+            .copied()
+            .filter(|&n| self.get_node(n).is_some_and(|r| r.kind != NodeKind::File))
+            .collect()
+    }
+
+    /// Impact radius of contracts: seeds are their definitions, direct callers their consumers.
+    fn blast_contracts(&self, groups: &[&ContractGroup], depth: u8) -> BlastResult {
+        let max_depth = depth.clamp(1, MAX_TRAVERSAL_DEPTH);
+        let (definitions, consumers) = self.contract_sides(groups);
+        let starts = self.without_files(&definitions);
+        let (direct_callers, transitive_callers) =
+            self.caller_radius(&starts, &consumers, max_depth);
+        let contract_consumers = groups
+            .iter()
+            .flat_map(|group| {
+                let producer = group.producers.first().or_else(|| group.schemas.first());
+                group.consumers.iter().map(move |cons| impacted_consumer(group, cons, producer))
+            })
+            .collect();
+        let mut tested = starts.clone();
+        tested.extend(consumers.iter().map(|(n, _)| *n));
+
+        let mut blast = BlastResult {
+            seeds: definitions.iter().filter_map(|&n| self.get_node_detail(n)).collect(),
+            depth: max_depth,
+            direct_callers,
+            transitive_callers,
+            callees: self.callees_of(&starts),
+            contract_consumers,
+            affected_tests: tia_for_symbols(self, &tested, max_depth).affected_tests,
+            warnings: Vec::new(),
+        };
+        self.load_blast_signatures(&mut blast);
+        blast
+    }
+
+    /// Symbols whose tests a change to `target` can affect: the seeds of its blast, and for a
+    /// contract also the consumers.
+    #[must_use]
+    pub fn blast_test_seeds(&self, target: &str, blast: &BlastResult) -> Vec<NodeId> {
+        let groups = self.contract_target_groups(target);
+        if groups.is_empty() {
+            return blast.seeds.iter().map(|s| s.nid).collect();
+        }
+        let (definitions, consumers) = self.contract_sides(&groups);
+        let mut seeds = self.without_files(&definitions);
+        seeds.extend(consumers.iter().map(|(n, _)| *n));
+        seeds
     }
 
     /// Compute transitive impact radius from an explicit list of seed `NodeId`s.
     #[must_use]
     pub fn blast_nodes(&self, seeds: &[NodeId], depth: u8) -> BlastResult {
         let mut blast = self.blast_without_signatures(seeds, depth);
+        self.load_blast_signatures(&mut blast);
+        blast
+    }
+
+    fn load_blast_signatures(&self, blast: &mut BlastResult) {
         self.load_signatures(&mut blast.direct_callers);
         self.load_signatures(&mut blast.transitive_callers);
         self.load_signatures(&mut blast.callees);
-        blast
     }
 
     fn load_signatures(&self, symbols: &mut [ImpactedSymbol]) {
@@ -7725,81 +8028,8 @@ impl QueryEngine {
             .filter_map(|&n| self.get_node_detail(n))
             .collect();
 
-        let mut direct_callers = Vec::new();
-        let mut transitive_callers = Vec::new();
-        let mut visited: HashSet<NodeId> = seed_set.clone();
-        let mut queue: VecDeque<(NodeId, u8)> = VecDeque::new();
-        for &s in seeds {
-            queue.push_back((s, 0));
-        }
-
-        while let Some((curr, dist)) = queue.pop_front() {
-            if dist >= max_depth {
-                continue;
-            }
-            for edge in self.reverse_neighbors(curr) {
-                if edge.kind == EdgeKind::Contains {
-                    continue;
-                }
-                if !visited.insert(edge.peer) {
-                    continue;
-                }
-                let next_dist = dist + 1;
-                if let Some(detail) = self.node_facts(edge.peer) {
-                    if !detail.is_test {
-                        let item = ImpactedSymbol {
-                            nid: detail.nid,
-                            name: detail.name,
-                            qualified_name: detail.qualified_name,
-                            kind: detail.kind,
-                            file_path: detail.file_path,
-                            start_line: detail.start_line,
-                            end_line: detail.end_line,
-                            distance: next_dist,
-                            via_edge_kind: edge.kind,
-                            observed: edge.flags.contains(EdgeFlags::OBSERVED),
-                            cross_tier: edge.flags.contains(EdgeFlags::CROSS_TIER),
-                            signature: None,
-                        };
-                        if next_dist == 1 {
-                            direct_callers.push(item);
-                        } else {
-                            transitive_callers.push(item);
-                        }
-                    }
-                    queue.push_back((edge.peer, next_dist));
-                }
-            }
-        }
-
-        // 1-hop callees for context
-        let mut callees = Vec::new();
-        let mut callee_seen = HashSet::new();
-        for &s in seeds {
-            for edge in self.forward_neighbors(s) {
-                if edge.kind == EdgeKind::Contains || seed_set.contains(&edge.peer) {
-                    continue;
-                }
-                if callee_seen.insert(edge.peer) {
-                    if let Some(detail) = self.node_facts(edge.peer) {
-                        callees.push(ImpactedSymbol {
-                            nid: detail.nid,
-                            name: detail.name,
-                            qualified_name: detail.qualified_name,
-                            kind: detail.kind,
-                            file_path: detail.file_path,
-                            start_line: detail.start_line,
-                            end_line: detail.end_line,
-                            distance: 1,
-                            via_edge_kind: edge.kind,
-                            observed: edge.flags.contains(EdgeFlags::OBSERVED),
-                            cross_tier: edge.flags.contains(EdgeFlags::CROSS_TIER),
-                            signature: None,
-                        });
-                    }
-                }
-            }
-        }
+        let (direct_callers, transitive_callers) = self.caller_radius(seeds, &[], max_depth);
+        let callees = self.callees_of(seeds);
 
         // Cross-tier contract consumers linked to seed files or seed nodes
         let seed_files: HashSet<FileId> = seed_details.iter().map(|d| d.file_id).collect();
@@ -7836,19 +8066,11 @@ impl QueryEngine {
                     });
                 if let Some(prod) = touched_producer {
                     for cons in &group.consumers {
-                        if cons.nid.is_some_and(|n| seed_set.contains(&n)) {
+                        // A consumer can be a seed too: it still consumes the contract.
+                        if cons.nid.is_some() && cons.nid == prod.nid {
                             continue;
                         }
-                        contract_consumers.push(ImpactedContractConsumer {
-                            contract_type: group.contract_type,
-                            key: group.key.clone(),
-                            consumer_file: cons.file_path.clone(),
-                            consumer_line: cons.line,
-                            consumer_nid: cons.nid,
-                            consumer_name: cons.symbol_name.clone(),
-                            producer_file: prod.file_path.clone(),
-                            producer_line: prod.line,
-                        });
+                        contract_consumers.push(impacted_consumer(group, cons, Some(prod)));
                     }
                 }
             }
@@ -7856,23 +8078,6 @@ impl QueryEngine {
 
         // Affected tests (static + [OBS] observed via TIA)
         let tia = tia_for_symbols(self, seeds, max_depth);
-
-        direct_callers.sort_by(|a, b| {
-            a.file_path
-                .cmp(&b.file_path)
-                .then_with(|| a.start_line.cmp(&b.start_line))
-        });
-        transitive_callers.sort_by(|a, b| {
-            a.distance
-                .cmp(&b.distance)
-                .then_with(|| a.file_path.cmp(&b.file_path))
-                .then_with(|| a.start_line.cmp(&b.start_line))
-        });
-        callees.sort_by(|a, b| {
-            a.file_path
-                .cmp(&b.file_path)
-                .then_with(|| a.start_line.cmp(&b.start_line))
-        });
 
         BlastResult {
             seeds: seed_details,
@@ -7884,6 +8089,85 @@ impl QueryEngine {
             affected_tests: tia.affected_tests,
             warnings: Vec::new(),
         }
+    }
+
+    /// Direct and transitive callers of `seeds` within `max_depth` hops. `linked` are further
+    /// direct callers that a contract connects and that may have no graph edge.
+    ///
+    /// A seed that calls another seed is one of its direct callers.
+    fn caller_radius(
+        &self,
+        seeds: &[NodeId],
+        linked: &[(NodeId, EdgeKind)],
+        max_depth: u8,
+    ) -> (Vec<ImpactedSymbol>, Vec<ImpactedSymbol>) {
+        let seed_set: HashSet<NodeId> = seeds.iter().copied().collect();
+        let mut direct = Vec::new();
+        let mut transitive = Vec::new();
+        let mut reached: HashSet<NodeId> = HashSet::new();
+        let mut queue: VecDeque<(NodeId, u8)> = seeds.iter().map(|&s| (s, 0)).collect();
+        for &(nid, kind) in linked {
+            if reached.insert(nid)
+                && let Some(detail) = self.node_facts(nid)
+            {
+                if !detail.is_test {
+                    direct.push(impacted_symbol(detail, 1, kind, EdgeFlags::CROSS_TIER));
+                }
+                if !seed_set.contains(&nid) {
+                    queue.push_back((nid, 1));
+                }
+            }
+        }
+
+        while let Some((curr, dist)) = queue.pop_front() {
+            if dist >= max_depth {
+                continue;
+            }
+            for edge in self.reverse_neighbors(curr) {
+                let is_seed = seed_set.contains(&edge.peer);
+                if edge.kind == EdgeKind::Contains
+                    || (is_seed && (dist > 0 || edge.peer == curr))
+                    || !reached.insert(edge.peer)
+                {
+                    continue;
+                }
+                let Some(detail) = self.node_facts(edge.peer) else {
+                    continue;
+                };
+                if !detail.is_test {
+                    let item = impacted_symbol(detail, dist + 1, edge.kind, edge.flags);
+                    if dist == 0 {
+                        direct.push(item);
+                    } else {
+                        transitive.push(item);
+                    }
+                }
+                if !is_seed {
+                    queue.push_back((edge.peer, dist + 1));
+                }
+            }
+        }
+        sort_impacted(&mut direct);
+        sort_impacted(&mut transitive);
+        (direct, transitive)
+    }
+
+    /// Symbols that `seeds` use directly, without the seeds themselves.
+    fn callees_of(&self, seeds: &[NodeId]) -> Vec<ImpactedSymbol> {
+        let mut seen: HashSet<NodeId> = seeds.iter().copied().collect();
+        let mut callees = Vec::new();
+        for &s in seeds {
+            for edge in self.forward_neighbors(s) {
+                if edge.kind != EdgeKind::Contains
+                    && seen.insert(edge.peer)
+                    && let Some(detail) = self.node_facts(edge.peer)
+                {
+                    callees.push(impacted_symbol(detail, 1, edge.kind, edge.flags));
+                }
+            }
+        }
+        sort_impacted(&mut callees);
+        callees
     }
 
     /// `(method, path)` of each HTTP route that a seed serves, and the seeds that serve one.
@@ -7902,12 +8186,7 @@ impl QueryEngine {
                 .filter(|d| d.kind == NodeKind::Route)
                 .collect();
             for group in groups.iter().filter(|g| g.contract_type == ContractKind::Http) {
-                // In a group with method drift the producers serve another method than the key says.
-                let drifted = group
-                    .drift_reason
-                    .as_deref()
-                    .is_some_and(|r| r.starts_with("HTTP method drift"));
-                let serves = !drifted
+                let serves = !is_method_drift(group)
                     && group.producers.iter().any(|ep| {
                         ep.nid == Some(seed.nid)
                             || routes.iter().any(|r| {
@@ -8264,7 +8543,10 @@ impl QueryEngine {
                     .nid
                     .and_then(|n| self.get_node(n))
                     .map(|node| node.qualified_name);
+                let any_method = ctype == ContractKind::Http
+                    && split_http_method_and_path(&r.key).is_some_and(|(verb, _)| verb == "ANY");
                 let ep = ContractEndpoint {
+                    any_method,
                     file_id: r.file_id,
                     file_path: r.file_path,
                     line: r.line,
@@ -8324,12 +8606,15 @@ impl QueryEngine {
                 && let Some((c_verb, path)) = split_http_method_and_path(&g.key)
                 && c_verb != "ANY"
                 && let Some(prods) = prod_by_http_path.get(&path)
-                && let Some((p_verb, p_eps)) = prods.iter().find(|(pv, _)| pv != &c_verb)
             {
-                g.producers.extend(p_eps.iter().cloned());
+                // Each producer of the path is a side of the drift. Verbs differ from `c_verb`,
+                // because a group of that verb would hold its producer.
+                let verbs: Vec<&str> = prods.iter().map(|(verb, _)| verb.as_str()).collect();
+                g.producers.extend(prods.iter().flat_map(|(_, eps)| eps.iter().cloned()));
                 g.status = ContractStatus::Drift;
                 g.drift_reason = Some(format!(
-                    "HTTP method drift on {path}: consumer uses {c_verb}, producer serves {p_verb}"
+                    "{METHOD_DRIFT_PREFIX} on {path}: consumer uses {c_verb}, producer serves {}",
+                    verbs.join(", ")
                 ));
             }
         }
@@ -8745,6 +9030,203 @@ pub(crate) fn split_http_method_and_path(key: &str) -> Option<(String, String)> 
         }
     }
     None
+}
+
+/// Start of the `drift_reason` of a group whose consumers use a method that no producer serves.
+const METHOD_DRIFT_PREFIX: &str = "HTTP method drift";
+
+/// True when the producers of `group` serve other methods than its key says.
+pub(crate) fn is_method_drift(group: &ContractGroup) -> bool {
+    group
+        .drift_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(METHOD_DRIFT_PREFIX))
+}
+
+/// Split a contract key (`table::orders`) into its kind and the rest. `None` for other text, such
+/// as the Rust path `std::fs`.
+fn split_contract_key(target: &str) -> Option<(ContractKind, &str)> {
+    let (prefix, rest) = target.trim().split_once("::")?;
+    let kind = match prefix {
+        "graph_ql" => ContractKind::GraphQl,
+        "web_socket" => ContractKind::Ws,
+        other => other.parse().ok()?,
+    };
+    (!rest.is_empty()).then_some((kind, rest))
+}
+
+/// True for text that reads as a route or a contract key, not as a symbol: `/api/orders`,
+/// `POST /api/orders`, `topic::orders.created`.
+pub(crate) fn is_contract_shaped(target: &str) -> bool {
+    let target = target.trim();
+    target.starts_with('/')
+        || split_contract_key(target).is_some()
+        || split_http_method_and_path(target).is_some()
+}
+
+/// True when `target` names this contract group: a route or its path, a contract key, or the
+/// name in such a key.
+pub(crate) fn contract_group_matches(group: &ContractGroup, target: &str) -> bool {
+    let is_table = |k| matches!(k, ContractKind::Table | ContractKind::Migration);
+    let key = split_contract_key(target);
+    if let Some((kind, _)) = key
+        && kind != group.contract_type
+        && !(is_table(kind) && is_table(group.contract_type))
+    {
+        return false;
+    }
+    match group.contract_type {
+        ContractKind::Http | ContractKind::Ws | ContractKind::Grpc => route_matches(group, target),
+        ContractKind::Table | ContractKind::Migration => same_table(
+            &normalize_table_name(&group.key),
+            &normalize_table_name(target),
+        ),
+        _ => {
+            let name = split_contract_key(&group.key).map_or(group.key.as_str(), |(_, n)| n);
+            name == key.map_or(target.trim(), |(_, n)| n)
+        }
+    }
+}
+
+/// True when `route` (`/api/orders`, `POST /api/orders`, `http::POST::/api/orders` or a
+/// gRPC/WS key) names this contract group. Compares whole paths, never path suffixes.
+pub(crate) fn route_matches(group: &ContractGroup, route: &str) -> bool {
+    let norm = |raw: &str| {
+        normalize_contract_key(group.contract_type, raw)
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let key = norm(&group.key);
+    let want = norm(route);
+    if want.is_empty() {
+        return false;
+    }
+    if key == want {
+        return true;
+    }
+    if group.contract_type == ContractKind::Http {
+        let Some((key_verb, key_path)) = split_http_method_and_path(&key) else {
+            return false;
+        };
+        return match split_http_method_and_path(&want) {
+            Some((verb, path)) => {
+                path == key_path && (verb == key_verb || verb == "ANY" || key_verb == "ANY")
+            }
+            None => key_path.trim_start_matches('/') == want.trim_start_matches('/'),
+        };
+    }
+    key.strip_suffix(&want)
+        .is_some_and(|head| head.ends_with([':', '/', '.', ' ']))
+}
+
+/// Strip a `table::` contract prefix and identifier quotes, lowercased.
+pub(crate) fn normalize_table_name(raw: &str) -> String {
+    raw.trim()
+        .rsplit("::")
+        .next()
+        .unwrap_or(raw)
+        .replace(['"', '`', '[', ']'], "")
+        .to_ascii_lowercase()
+}
+
+/// True when two table names match, treating a missing schema (`orders` / `public.orders`)
+/// as a wildcard.
+pub(crate) fn same_table(a: &str, b: &str) -> bool {
+    match (a.rsplit_once('.'), b.rsplit_once('.')) {
+        (Some((_, leaf)), None) => leaf == b,
+        (None, Some((_, leaf))) => leaf == a,
+        _ => a == b,
+    }
+}
+
+/// Contract consumer entry of a blast. A consumer of an undefined contract has no producer: its
+/// file is empty and its line is 0.
+fn impacted_consumer(
+    group: &ContractGroup,
+    cons: &ContractEndpoint,
+    producer: Option<&ContractEndpoint>,
+) -> ImpactedContractConsumer {
+    ImpactedContractConsumer {
+        contract_type: group.contract_type,
+        key: group.key.clone(),
+        consumer_file: cons.file_path.clone(),
+        consumer_line: cons.line,
+        consumer_nid: cons.nid,
+        consumer_name: cons.symbol_name.clone(),
+        producer_file: producer.map(|p| p.file_path.clone()).unwrap_or_default(),
+        producer_line: producer.map_or(0, |p| p.line),
+    }
+}
+
+fn same_contract(a: &ContractGroup, b: &ContractGroup) -> bool {
+    a.contract_type == b.contract_type && a.key == b.key
+}
+
+/// True when a hop of `flows` crosses this contract.
+pub(crate) fn contract_in_flows(group: &ContractGroup, flows: &[FlowPath]) -> bool {
+    let label = contract_group_hop_label(group);
+    let has = |eps: &[ContractEndpoint], nid| eps.iter().any(|ep| ep.nid == Some(nid));
+    flows.iter().flat_map(|p| &p.hops).filter(|h| h.cross_tier).any(|h| {
+        h.dynamic_label.as_deref() == Some(label.as_str())
+            || [(h.from_nid, h.to_nid), (h.to_nid, h.from_nid)].iter().any(|&(user, def)| {
+                has(&group.consumers, user)
+                    && (has(&group.producers, def) || has(&group.schemas, def))
+            })
+    })
+}
+
+/// Place of a contract in the answer to `query`: `0` when the query names it or a flow crosses
+/// it, `1` when a matched symbol is one of its sides, `2` when it only shares a file with one.
+pub(crate) fn contract_relevance(
+    group: &ContractGroup,
+    query: &str,
+    flows: &[FlowPath],
+    matches: &[RankedMatch],
+) -> u8 {
+    if contract_in_flows(group, flows)
+        || (is_contract_shaped(query) && contract_group_matches(group, query))
+    {
+        return 0;
+    }
+    let matched = group
+        .producers
+        .iter()
+        .chain(&group.consumers)
+        .chain(&group.schemas)
+        .filter_map(|ep| ep.nid)
+        .any(|nid| matches.iter().any(|m| m.detail.nid == nid));
+    if matched { 1 } else { 2 }
+}
+
+fn impacted_symbol(
+    detail: NodeDetail,
+    distance: u8,
+    via_edge_kind: EdgeKind,
+    flags: EdgeFlags,
+) -> ImpactedSymbol {
+    ImpactedSymbol {
+        nid: detail.nid,
+        name: detail.name,
+        qualified_name: detail.qualified_name,
+        kind: detail.kind,
+        file_path: detail.file_path,
+        start_line: detail.start_line,
+        end_line: detail.end_line,
+        distance,
+        via_edge_kind,
+        observed: flags.contains(EdgeFlags::OBSERVED),
+        cross_tier: flags.contains(EdgeFlags::CROSS_TIER),
+        signature: None,
+    }
+}
+
+fn sort_impacted(symbols: &mut [ImpactedSymbol]) {
+    symbols.sort_by(|a, b| {
+        a.distance
+            .cmp(&b.distance)
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
 }
 
 /// `ANY` stands for every method.
