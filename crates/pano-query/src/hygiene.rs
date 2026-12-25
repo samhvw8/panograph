@@ -582,6 +582,10 @@ pub fn find_unreachable_files(engine: &QueryEngine, mode: OrphanMode) -> Unreach
         }
     }
 
+    // Seed roots from `package.json` (`main`, `module`, `source`, `bin`, `exports`) and
+    // `index.html` `<script src="...">` entrypoints.
+    seed_manifest_and_html_entrypoints(engine, &by_path, &mut roots);
+
     // BFS from all root files.
     let mut reachable: HashSet<FileId> = roots.clone();
     let mut queue: VecDeque<FileId> = roots.iter().copied().collect();
@@ -627,6 +631,135 @@ pub fn find_unreachable_files(engine: &QueryEngine, mode: OrphanMode) -> Unreach
         reachable_files_count: reachable.len(),
         excluded_test_files,
         excluded_generated_files,
+    }
+}
+
+/// Seed orphan-reachability roots from `package.json` (`main`, `module`, `source`, `bin`,
+/// `exports`) and `index.html` `<script ... src="...">` tags.
+fn seed_manifest_and_html_entrypoints(
+    engine: &QueryEngine,
+    by_path: &HashMap<&str, FileId>,
+    roots: &mut HashSet<FileId>,
+) {
+    let resolve_rel = |base_dir: &str, raw: &str| -> Option<FileId> {
+        let cleaned = raw
+            .trim()
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_start_matches("./")
+            .trim_start_matches('/');
+        if cleaned.is_empty()
+            || cleaned.starts_with("http://")
+            || cleaned.starts_with("https://")
+            || cleaned.contains("..")
+        {
+            return None;
+        }
+        let joined = if base_dir.is_empty() {
+            cleaned.to_owned()
+        } else {
+            format!("{base_dir}/{cleaned}")
+        };
+        if let Some(&fid) = by_path.get(joined.as_str()) {
+            return Some(fid);
+        }
+        for ext in [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", "/index.ts", "/index.tsx", "/index.js"] {
+            let cand = format!("{joined}{ext}");
+            if let Some(&fid) = by_path.get(cand.as_str()) {
+                return Some(fid);
+            }
+        }
+        // Dist-to-src heuristic for compiled JS entrypoints (`dist/main.js` -> `src/main.ts`).
+        if let Some(stem) = joined
+            .strip_prefix("dist/")
+            .or_else(|| joined.strip_prefix("build/"))
+            .and_then(|s| s.strip_suffix(".js").or_else(|| s.strip_suffix(".mjs")).or_else(|| s.strip_suffix(".cjs")))
+        {
+            for ext in [".ts", ".tsx", ".js", ".jsx"] {
+                let cand = format!("src/{stem}{ext}");
+                if let Some(&fid) = by_path.get(cand.as_str()) {
+                    return Some(fid);
+                }
+            }
+        }
+        None
+    };
+
+    fn collect_json_strings(val: &serde_json::Value, out: &mut Vec<String>) {
+        match val {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    collect_json_strings(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for v in map.values() {
+                    collect_json_strings(v, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 1. Collect candidate directories (repo root + discovered package roots).
+    let mut dirs: Vec<String> = vec![String::new()];
+    for pkg in engine.all_packages() {
+        let root = pkg.root_path.trim_matches('/').to_owned();
+        if !dirs.contains(&root) {
+            dirs.push(root);
+        }
+    }
+    for dir in &dirs {
+        let pkg_path = if dir.is_empty() {
+            engine.repo_root().join("package.json")
+        } else {
+            engine.repo_root().join(dir).join("package.json")
+        };
+        if let Ok(raw) = std::fs::read_to_string(&pkg_path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            let mut entries = Vec::new();
+            for key in ["main", "module", "source", "browser", "bin", "exports"] {
+                if let Some(v) = val.get(key) {
+                    collect_json_strings(v, &mut entries);
+                }
+            }
+            for entry in entries {
+                if let Some(fid) = resolve_rel(dir, &entry) {
+                    roots.insert(fid);
+                }
+            }
+        }
+        for html_name in ["index.html", "public/index.html"] {
+            let html_path = if dir.is_empty() {
+                engine.repo_root().join(html_name)
+            } else {
+                engine.repo_root().join(dir).join(html_name)
+            };
+            if let Ok(raw) = std::fs::read_to_string(&html_path) {
+                let mut rest = raw.as_str();
+                while let Some(pos) = rest.find("<script") {
+                    rest = &rest[pos + 7..];
+                    let end = rest.find('>').unwrap_or(rest.len());
+                    let tag = &rest[..end];
+                    for attr in ["src=\"", "src='"] {
+                        if let Some(spos) = tag.find(attr) {
+                            let after = &tag[spos + attr.len()..];
+                            let q = attr.as_bytes()[attr.len() - 1] as char;
+                            if let Some(qend) = after.find(q) {
+                                let src_val = &after[..qend];
+                                if let Some(fid) = resolve_rel(dir, src_val) {
+                                    roots.insert(fid);
+                                }
+                            }
+                        }
+                    }
+                    rest = &rest[end..];
+                }
+            }
+        }
     }
 }
 

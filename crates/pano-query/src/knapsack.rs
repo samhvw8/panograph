@@ -593,7 +593,7 @@ pub fn pack_find_result(
     opts: &KnapsackOptions,
     mut seen: Option<&mut SeenSession>,
 ) -> KnapsackOutput {
-    let max_chars = opts.max_chars.max(512);
+    let max_chars = opts.max_chars.max(256);
     let epoch = engine.snapshot_epoch();
     if let Some(ref mut sess) = seen {
         sess.sync_epoch(epoch);

@@ -2620,6 +2620,51 @@ impl QueryEngine {
                             }
                         }
                     }
+                    // Worktree overlay nodes (Bit-31) are not written to main's read-only SQLite
+                    // `nodes_fts`: match whole alphanumeric words across `name`, `qualified_name`,
+                    // `signature`, and `docstring` so overlay `Import` and signature-referencing
+                    // nodes match a fresh index identically.
+                    if d1.is_worktree_overlay && !lower.is_empty() {
+                        let fts_word_match = |haystack: &str, needle: &str| -> bool {
+                            !needle.is_empty()
+                                && haystack
+                                    .split(|c: char| !c.is_alphanumeric())
+                                    .any(|w| w == needle)
+                        };
+                        for rec in &d1.delta_nodes {
+                            if !rec.nid.is_overlay() || !d1.stacked.contains_node(rec.nid) {
+                                continue;
+                            }
+                            let n_low = rec.name.to_ascii_lowercase();
+                            let q_low = rec.qualified_name.to_ascii_lowercase();
+                            let mut hit = fts_word_match(&n_low, &lower)
+                                || fts_word_match(&q_low, &lower)
+                                || (!snake.is_empty()
+                                    && (fts_word_match(&n_low, &snake)
+                                        || fts_word_match(&q_low, &snake)))
+                                || (!compact.is_empty()
+                                    && (fts_word_match(&n_low, &compact)
+                                        || fts_word_match(&q_low, &compact)));
+                            if !hit
+                                && let Some(detail) = self.get_node_detail(rec.nid)
+                            {
+                                for field in [detail.signature, detail.docstring].into_iter().flatten()
+                                {
+                                    let f_low = field.to_ascii_lowercase();
+                                    if fts_word_match(&f_low, &lower)
+                                        || (!snake.is_empty() && fts_word_match(&f_low, &snake))
+                                        || (!compact.is_empty() && fts_word_match(&f_low, &compact))
+                                    {
+                                        hit = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if hit {
+                                seen.insert(rec.nid);
+                            }
+                        }
+                    }
                 }
             }
             EngineBackend::Legacy(leg) => {
@@ -3562,7 +3607,7 @@ impl QueryEngine {
         best.map(|(_, id)| id).unwrap_or(PackageId::ROOT)
     }
 
-    fn match_files_by_pattern(&self, pattern: &str) -> Vec<FileId> {
+    pub(crate) fn match_files_by_pattern(&self, pattern: &str) -> Vec<FileId> {
         let norm = normalize_rel_path(pattern);
         let lower = norm.to_ascii_lowercase();
         let mut out = BTreeSet::new();
@@ -3666,11 +3711,21 @@ impl QueryEngine {
     /// filtering, automatic named-symbol flow, and bounded dynamic boundary slicing.
     pub fn find(&self, query: &str, opts: &FindOptions) -> Result<FindResult> {
         let start = Instant::now();
-        let expr = if opts.strict_selector {
+        let mut expr = if opts.strict_selector {
             parse_selector(query)?
         } else {
             parse_selector_lenient(query)?
         };
+        if !query.trim_start().starts_with("file:")
+            && let SelectorExpr::Predicate(Predicate::File(ref pat)) = expr
+            && !pat.contains('/')
+            && self.match_files_by_pattern(pat).is_empty()
+        {
+            expr = SelectorExpr::Predicate(Predicate::Sym {
+                name: pat.clone(),
+                bare: true,
+            });
+        }
         let include_tests = opts.include_tests || expr.mentions_positive_test();
         let include_gen = opts.include_generated || expr.mentions_positive_gen();
 
@@ -8418,12 +8473,22 @@ impl QueryEngine {
                 .collect();
             return Ok(self.blast_nodes(&exact_non_route, depth));
         }
-        let expr = match parse_selector(target) {
+        let mut expr = match parse_selector(target) {
             Ok(expr) => expr,
             // `/api/orders/{id}` is no selector, but it is a well-formed route that nobody serves.
             Err(_) if is_contract_shaped(target) => return Ok(self.blast_nodes(&[], depth)),
             Err(err) => return Err(err.into()),
         };
+        if !target.trim_start().starts_with("file:")
+            && let SelectorExpr::Predicate(Predicate::File(ref pat)) = expr
+            && !pat.contains('/')
+            && self.match_files_by_pattern(pat).is_empty()
+        {
+            expr = SelectorExpr::Predicate(Predicate::Sym {
+                name: pat.clone(),
+                bare: true,
+            });
+        }
         let eval = self.eval_selector(&expr)?;
         let mut seeds = self.prefer_exact_case(target, eval.node_ids);
         if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
@@ -8639,8 +8704,19 @@ impl QueryEngine {
         let mut tested = starts.clone();
         tested.extend(consumers.iter().map(|(n, _)| *n));
 
+        let mut seeds: Vec<NodeDetail> = definitions
+            .iter()
+            .filter_map(|&n| self.get_node_detail(n))
+            .collect();
+        seeds.sort_by(|a, b| {
+            a.file_path
+                .cmp(&b.file_path)
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+                .then_with(|| a.nid.cmp(&b.nid))
+        });
         let mut blast = BlastResult {
-            seeds: definitions.iter().filter_map(|&n| self.get_node_detail(n)).collect(),
+            seeds,
             depth: max_depth,
             direct_callers,
             transitive_callers,
@@ -8715,10 +8791,17 @@ impl QueryEngine {
     fn blast_without_signatures(&self, seeds: &[NodeId], depth: u8) -> BlastResult {
         let max_depth = depth.clamp(1, MAX_TRAVERSAL_DEPTH);
         let seed_set: HashSet<NodeId> = seeds.iter().copied().collect();
-        let seed_details: Vec<NodeDetail> = seeds
+        let mut seed_details: Vec<NodeDetail> = seeds
             .iter()
             .filter_map(|&n| self.get_node_detail(n))
             .collect();
+        seed_details.sort_by(|a, b| {
+            a.file_path
+                .cmp(&b.file_path)
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+                .then_with(|| a.nid.cmp(&b.nid))
+        });
 
         // Cross-tier contract consumers linked to seed files or seed nodes
         let seed_files: HashSet<FileId> = seed_details.iter().map(|d| d.file_id).collect();
@@ -9399,6 +9482,40 @@ impl QueryEngine {
                 g.drift_reason = Some(format!(
                     "{METHOD_DRIFT_PREFIX} on {path}: consumer uses {c_verb}, producer serves {}",
                     verbs.join(", ")
+                ));
+            }
+        }
+
+        // Env-prefixed HTTP consumer groups (`/{unresolved_prefix}/...`) whose suffix matches
+        // an existing HTTP producer route at max segment depth are linked via unresolved base URL
+        // rather than true orphan endpoints.
+        let prod_http_routes: Vec<(String, String, String)> = raw_groups
+            .iter()
+            .filter(|g| g.contract_type == ContractKind::Http && !g.producers.is_empty())
+            .filter_map(|g| {
+                let (v, p) = split_http_method_and_path(&g.key)?;
+                Some((v, p, g.key.clone()))
+            })
+            .collect();
+        let unresolved_marker = pano_contracts::escape::UNRESOLVED_PREFIX;
+        for g in &mut raw_groups {
+            if g.contract_type == ContractKind::Http
+                && g.status == ContractStatus::Orphan
+                && g.producers.is_empty()
+                && !g.consumers.is_empty()
+                && let Some((c_verb, c_path)) = split_http_method_and_path(&g.key)
+                && let Some(suffix) = c_path.strip_prefix(unresolved_marker)
+                && !suffix.is_empty()
+                && suffix != "/"
+                && suffix.starts_with('/')
+                && let Some((_, _, prod_key)) = prod_http_routes.iter().find(|(p_verb, p_path, _)| {
+                    (c_verb == *p_verb || c_verb == "ANY" || p_verb == "ANY")
+                        && crate::simulate::unresolved_suffix_matches_route(p_path, suffix)
+                })
+            {
+                g.status = ContractStatus::Matched;
+                g.drift_reason = Some(format!(
+                    "matched `{prod_key}` via unresolved base URL suffix"
                 ));
             }
         }
@@ -10473,6 +10590,11 @@ pub(crate) fn file_looks_like_entrypoint(path: &str) -> bool {
             | "main.go"
             | "main.py"
             | "__main__.py"
+            | "main.ts"
+            | "main.tsx"
+            | "main.js"
+            | "main.jsx"
+            | "mod.ts"
             | "index.ts"
             | "index.tsx"
             | "index.js"
@@ -10481,6 +10603,7 @@ pub(crate) fn file_looks_like_entrypoint(path: &str) -> bool {
             | "server.ts"
             | "server.js"
             | "cli.ts"
+            | "cli.js"
             | "build.rs"
     ) || lower.contains("/bin/")
         || lower.starts_with("bin/")

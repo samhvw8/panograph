@@ -140,7 +140,7 @@ impl SimulationReport {
 /// Simulate a [`VirtualEdit`] purely in memory without modifying disk.
 pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<SimulationReport> {
     let start = Instant::now();
-    let resolved_targets: Vec<NodeDetail>;
+    let mut resolved_targets: Vec<NodeDetail>;
     let mut broken_callers = Vec::new();
     let mut drifted_contracts = Vec::new();
     let mut name_collisions = Vec::new();
@@ -279,13 +279,35 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             });
             let dynamic = dynamic_method_callers(&report.groups, &seed_set, &served);
             let target_is_contract = crate::engine::is_contract_shaped(symbol.trim());
+            let target_groups = if target_is_contract {
+                engine.contract_target_groups(symbol)
+            } else {
+                Vec::new()
+            };
+            let target_keys: HashSet<&str> =
+                target_groups.iter().map(|g| g.key.as_str()).collect();
+            let mut target_consumer_nids: HashSet<NodeId> = HashSet::new();
+            for g in &target_groups {
+                for cons in &g.consumers {
+                    if let Some(n) = cons.nid {
+                        target_consumer_nids.insert(n);
+                    }
+                    if let Some(rec) = engine.resolve_contract_endpoint_node(cons) {
+                        target_consumer_nids.insert(rec.nid);
+                    }
+                }
+            }
             for &tid in &seed_nids {
                 for edge in engine.reverse_neighbors(tid) {
                     if edge.kind == EdgeKind::Contains || seed_set.contains(&edge.peer) {
                         continue;
                     }
                     if let Some(caller) = engine.get_node_detail(edge.peer) {
-                        if caller.kind == NodeKind::Route && target_is_contract {
+                        if target_is_contract
+                            && (caller.kind == NodeKind::Route
+                                || !edge.flags.contains(EdgeFlags::CROSS_TIER)
+                                || !target_consumer_nids.contains(&caller.nid))
+                        {
                             unaffected.insert((tid, caller.nid));
                             continue;
                         }
@@ -320,7 +342,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 &seed_set,
                 &format!("producer symbol `{symbol}` removed"),
                 BreakSeverity::Breaking,
-                |_| true,
+                |group| !target_is_contract || target_keys.contains(group.key.as_str()),
                 |group| is_served(group, &served),
                 &mut drifted_contracts,
             )?;
@@ -330,7 +352,10 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             let unresolved_marker = pano_contracts::escape::UNRESOLVED_PREFIX;
             let mut seen_unresolved: HashSet<(String, String, u32)> = HashSet::new();
             for group in &report.groups {
-                if group.contract_type != ContractKind::Http || !defines_contract(group, &seed_set) {
+                if group.contract_type != ContractKind::Http
+                    || !defines_contract(group, &seed_set)
+                    || (target_is_contract && !target_keys.contains(group.key.as_str()))
+                {
                     continue;
                 }
                 let Some((prod_verb, prod_path)) = split_http_method_and_path(&group.key) else {
@@ -398,6 +423,9 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                         }
                     }
                 }
+            }
+            if target_is_contract {
+                custom_prop_seeds = Some(Vec::new());
             }
         }
 
@@ -767,6 +795,14 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
         tia.affected_tests.len(),
         (elapsed_us as f64) / 1000.0
     );
+
+    resolved_targets.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.start_line.cmp(&b.start_line))
+            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+            .then_with(|| a.nid.cmp(&b.nid))
+    });
 
     Ok(SimulationReport {
         edit,
@@ -1507,30 +1543,21 @@ fn resolve_symbol_targets(
         if !route_nids.is_empty() {
             return Ok(route_nids);
         }
-        // Fallback if a `NodeKind::Route` node exists without a ContractGroup: follow its
-        // outgoing `Calls` edge(s) to the underlying handler function/method.
-        for nid in engine.lookup_symbol_nodes(trimmed) {
-            let Some(rec) = engine.get_node(nid) else {
-                continue;
-            };
-            if rec.kind == NodeKind::Route && fold_symbol(&rec.name) == fold_symbol(trimmed) {
-                for edge in engine.forward_neighbors(nid) {
-                    if edge.kind == EdgeKind::Calls && !route_nids.contains(&edge.peer) {
-                        route_nids.push(edge.peer);
-                    }
-                }
-            }
-        }
-        if !route_nids.is_empty() {
-            return Ok(route_nids);
-        }
         return Err(format!("no symbol or contract named `{trimmed}` in the index"));
     }
     // Support scoped Selector Algebra expressions (e.g. `ff file:lib/x.ts`, `ff & ~test:`)
-    // with the same exactness rules as `blast`.
+    // with the same exactness rules as `blast`. When a bare slash-less token like `A.go`
+    // matches no file in the repository, treat it as a qualified symbol (`A.go`) instead of
+    // an empty `file:` selector.
     if !crate::engine::is_contract_shaped(trimmed)
         && let Ok(expr) = crate::selector::parse_selector(trimmed)
         && expr.as_bare_symbol_bag().as_deref() != Some(&[trimmed])
+        && !(!trimmed.starts_with("file:")
+            && matches!(
+                expr,
+                crate::selector::SelectorExpr::Predicate(crate::selector::Predicate::File(ref pat))
+                    if !pat.contains('/') && engine.match_files_by_pattern(pat).is_empty()
+            ))
     {
         if let Ok(eval) = engine.eval_selector(&expr) {
             let mut requested = Vec::new();
