@@ -587,6 +587,37 @@ fn blast_of_every_contract_key_finds_the_consumers_of_that_contract() {
 }
 
 #[test]
+fn a_route_under_an_unknown_prefix_does_not_look_like_a_path_parameter() {
+    let repo = Repo { dir: TempDir::new().unwrap() };
+    fs::create_dir_all(repo.root()).unwrap();
+    for (path, text) in [
+        (
+            "main.py",
+            "import os\n\nfrom fastapi import FastAPI\n\nimport admin\n\napp = FastAPI()\napp.include_router(admin.router, prefix=os.environ[\"P\"])\n",
+        ),
+        (
+            "admin.py",
+            "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n@router.get(\"/users/{user_id}\")\ndef one_user(user_id: str) -> dict:\n    return {}\n",
+        ),
+    ] {
+        fs::write(repo.root().join(path), text).unwrap();
+    }
+    fs::create_dir_all(repo.home()).unwrap();
+    repo.ok(&["index"]);
+    let key = "http::GET::/{unresolved_prefix}/users/{param}";
+    for args in [&["check", "--contracts"][..], &["find", "one_user"], &["check", "--contracts", "--json"]] {
+        let shown = repo.ok(args);
+        assert!(shown.contains(key), "{args:?}: {shown}");
+        assert!(!shown.contains("/{param}/users"), "{args:?}: {shown}");
+    }
+    for target in [key, "GET /{unresolved_prefix}/users/{user_id}"] {
+        assert!(repo.ok(&["blast", target]).contains("one_user"), "{target}");
+    }
+    // Without the prefix the path is one that the server does not serve.
+    assert_eq!(repo.pano(&["blast", "GET /users/{user_id}"]).status.code(), Some(1));
+}
+
+#[test]
 fn blast_of_an_unknown_target_fails() {
     let repo = polyglot();
     for target in ["nonexistent_xyz", "/api/nope", "GET /api/nope/{id}", "table::nope", "file:no.py"] {

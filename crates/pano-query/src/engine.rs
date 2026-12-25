@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use pano_contracts::ContractRole;
+use pano_contracts::escape::UNRESOLVED_PREFIX;
 use pano_core::{
     ContractKind, EdgeFlags, EdgeKind, FileId, Freshness, FreshnessMode, NodeId, NodeKind,
     PackageId,
@@ -8533,6 +8534,7 @@ impl QueryEngine {
         // Build raw groups with full repo endpoints so status classification is exact.
         let mut raw_groups: Vec<ContractGroup> = Vec::new();
         for ((ctype, key), records) in grouped {
+            let key = show_unresolved_prefix(key, &records);
             let mut producers = Vec::new();
             let mut consumers = Vec::new();
             let mut schemas = Vec::new();
@@ -9335,6 +9337,24 @@ fn describe_synthesized_hop(ann: &EdgeAnnotation) -> Option<(String, Option<Stri
         other => other.replace('-', " "),
     };
     Some((label, ann.registered_at.clone()))
+}
+
+/// Put the marker of a router prefix that the code does not state back into a normalized `key`. As
+/// `{param}` it would read as a path parameter of the route.
+fn show_unresolved_prefix(key: String, records: &[PersistedContract]) -> String {
+    let marker = UNRESOLVED_PREFIX.trim_start_matches('/');
+    let mut producers = records.iter().filter(|r| r.role == ContractRole::Producer).peekable();
+    let Some(raw) = producers.peek().map(|r| r.key.trim()) else {
+        return key;
+    };
+    if !producers.clone().all(|r| r.key.split('/').any(|seg| seg == marker)) {
+        return key;
+    }
+    key.split('/')
+        .zip(raw.split('/'))
+        .map(|(seg, raw_seg)| if raw_seg == marker { marker } else { seg })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Normalize HTTP/RPC/SQL contract keys so `:id` and `{id}` templates group cleanly.
