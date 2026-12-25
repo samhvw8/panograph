@@ -1507,3 +1507,86 @@ async fn wait_for_ignore_reconcile(
     }
     None
 }
+
+// =============================================================================
+// `@seen` over stdio: edits and larger budgets
+// =============================================================================
+
+/// One `pano_query` round trip over the stdio transport; returns the tool text.
+async fn stdio_pano_query(
+    arguments: Value,
+    w: &mut tokio::io::DuplexStream,
+    r: &mut BufReader<tokio::io::DuplexStream>,
+) -> String {
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "pano_query", "arguments": arguments }
+    });
+    w.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    w.flush().await.unwrap();
+    let mut line = String::new();
+    r.read_line(&mut line).await.unwrap();
+    let response: Value = serde_json::from_str(&line).expect("valid JSON-RPC response");
+    assert_eq!(response["result"]["isError"], false, "{response}");
+    response["result"]["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stdio_seen_never_hides_edited_or_unsent_lines() {
+    let (_tmp, root) = create_indexed_fixture_repo();
+    let fee = "export function computeFee(total: number): number {\n  const fee = 1;\n  return total * fee;\n}\n";
+    fs::write(root.join("src/fee.ts"), fee).unwrap();
+    let mut ledger = String::from("export function settleLedger(input: number): number {\n");
+    for i in 0..100 {
+        ledger.push_str(&format!("  input += Math.max(input, {i}); // entry-{i}.\n"));
+    }
+    ledger.push_str("  return input;\n}\n");
+    fs::write(root.join("src/ledger.ts"), ledger).unwrap();
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+    let before = CurrentManifest::read_from(&root.join(".panograph/current.manifest")).unwrap();
+
+    let state = Arc::new(McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: default_effective_config(),
+    }));
+    let (mut w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let server = tokio::spawn(run_stdio_with_io(state, server_r, server_w));
+    let mut r = BufReader::new(client_r);
+    let epoch = before.epoch;
+
+    // 1. An edit between turns: the sync raises `delta_seq` only, so the epoch token still fits.
+    let ask = json!({ "query": "computeFee" });
+    let ask_again = json!({ "query": "computeFee", "epoch": epoch });
+    let first = stdio_pano_query(ask, &mut w, &mut r).await;
+    assert!(first.contains("const fee = 1;"), "{first}");
+    fs::write(root.join("src/fee.ts"), fee.replace("fee = 1", "fee = 2")).unwrap();
+    let second = stdio_pano_query(ask_again.clone(), &mut w, &mut r).await;
+    assert!(second.contains("const fee = 2;") && !second.contains("@seen"), "{second}");
+    let after = CurrentManifest::read_from(&root.join(".panograph/current.manifest")).unwrap();
+    assert_eq!(after.epoch, before.epoch, "the edit must stay inside one epoch");
+    assert!(after.delta_seq > before.delta_seq, "the edit must be synced");
+    let third = stdio_pano_query(ask_again, &mut w, &mut r).await;
+    assert!(third.contains("@seen") && !third.contains("const fee"), "{third}");
+
+    // 2. A tight first turn: the larger second turn must bring the lines that were cut.
+    let tight = json!({ "query": "settleLedger", "max_chars": 1500 });
+    let wide = json!({ "query": "settleLedger", "max_chars": 22000, "epoch": epoch });
+    let first = stdio_pano_query(tight, &mut w, &mut r).await;
+    assert!(first.contains("entry-0.") && !first.contains("entry-99."), "{first}");
+    assert!(first.contains("pano_query(query=\"src/ledger.ts\", mode=\"read\", offset="), "{first}");
+    let second = stdio_pano_query(wide.clone(), &mut w, &mut r).await;
+    assert!(!second.contains("@seen"), "{second}");
+    for i in 0..100 {
+        assert!(second.contains(&format!("entry-{i}.")), "line {i} is missing: {second}");
+    }
+    let third = stdio_pano_query(wide, &mut w, &mut r).await;
+    assert!(third.contains("@seen"), "{third}");
+
+    drop(w);
+    server.await.unwrap().unwrap();
+}

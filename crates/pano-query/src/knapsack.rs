@@ -12,6 +12,7 @@
 //!   (zero silent drops).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::path::Path;
 
 use pano_core::{FileId, NodeId};
@@ -29,12 +30,13 @@ pub const DEFAULT_MAX_CHARS: usize = 22_000;
 /// Line-count threshold above which Tier 1 bodies switch to callsite-sliced hunks.
 pub const CALLSITE_SLICE_THRESHOLD: usize = 120;
 
-/// Highest-ranked matches shown whole past [`CALLSITE_SLICE_THRESHOLD`] when budget allows.
+/// Large bodies shown whole past [`CALLSITE_SLICE_THRESHOLD`] when budget allows, in rank order.
+/// Symbols that need no exemption do not use up this count.
 const TOP_RANK_COUNT: usize = 2;
 /// Line limit for a whole top-ranked body.
-const TOP_RANK_MAX_LINES: usize = 200;
+const TOP_RANK_MAX_LINES: usize = 220;
 /// Character limit for a whole top-ranked body.
-const TOP_RANK_MAX_CHARS: usize = 6_500;
+const TOP_RANK_MAX_CHARS: usize = 7_500;
 /// Share of Tier 1 the top-ranked bodies may fill before rank 2 is sliced, so that bodies
 /// from other files still fit.
 const TOP_RANK_SHARE_PERCENT: usize = 65;
@@ -76,12 +78,54 @@ impl Default for TtyStyle {
     }
 }
 
+/// What one session already received of one symbol body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeenEntry {
+    /// Hash of the full body text, its path and its line span at the time it was emitted.
+    pub body_hash: u64,
+    /// Emitted 1-based inclusive line ranges: sorted, merged, never touching each other.
+    pub covered_ranges: Vec<(u32, u32)>,
+}
+
+impl SeenEntry {
+    /// True when every line of every range in `planned` was already emitted.
+    #[must_use]
+    pub fn covers_all(&self, planned: &[(u32, u32)]) -> bool {
+        planned.iter().all(|&(lo, hi)| {
+            self.covered_ranges
+                .iter()
+                .any(|&(have_lo, have_hi)| have_lo <= lo && hi <= have_hi)
+        })
+    }
+
+    fn add_ranges(&mut self, emitted: &[(u32, u32)]) {
+        self.covered_ranges.extend_from_slice(emitted);
+        self.covered_ranges = merge_ranges(std::mem::take(&mut self.covered_ranges));
+    }
+}
+
+/// Sort `ranges` and join the ones that overlap or touch.
+fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    merged
+}
+
 /// Session-scoped deduplication state compressing already-emitted bodies at the
 /// same `snapshot_epoch` into 1-line `@seen` pointers.
+///
+/// The epoch alone cannot prove that a body is unchanged, because an incremental sync raises
+/// only `delta_seq`. Each entry therefore carries a content hash and the line ranges sent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SeenSession {
     pub epoch: u64,
-    pub seen_nids: HashSet<NodeId>,
+    pub seen_entries: HashMap<NodeId, SeenEntry>,
 }
 
 impl SeenSession {
@@ -89,15 +133,38 @@ impl SeenSession {
     pub fn new(epoch: u64) -> Self {
         Self {
             epoch,
-            seen_nids: HashSet::new(),
+            seen_entries: HashMap::new(),
         }
+    }
+
+    /// True when the session holds this exact body and every line in `planned`.
+    #[must_use]
+    pub fn has_seen(&self, nid: NodeId, body_hash: u64, planned: &[(u32, u32)]) -> bool {
+        !planned.is_empty()
+            && self
+                .seen_entries
+                .get(&nid)
+                .is_some_and(|e| e.body_hash == body_hash && e.covers_all(planned))
+    }
+
+    /// Record emitted line ranges of a body. Ranges of an older version of it are dropped.
+    pub fn record(&mut self, nid: NodeId, body_hash: u64, emitted: &[(u32, u32)]) {
+        if emitted.is_empty() {
+            return;
+        }
+        let entry = self.seen_entries.entry(nid).or_default();
+        if entry.body_hash != body_hash {
+            entry.body_hash = body_hash;
+            entry.covered_ranges.clear();
+        }
+        entry.add_ranges(emitted);
     }
 
     /// Reset tracked symbols if the snapshot epoch advanced.
     pub fn sync_epoch(&mut self, current_epoch: u64) {
         if self.epoch != current_epoch {
             self.epoch = current_epoch;
-            self.seen_nids.clear();
+            self.seen_entries.clear();
         }
     }
 }
@@ -505,6 +572,7 @@ pub fn pack_find_result(
     let mut bodies_included = 0usize;
     let mut bodies_sliced = 0usize;
     let mut bodies_seen_deduped = 0usize;
+    let mut emitted_bodies: Vec<EmittedBody> = Vec::new();
 
     if !spine_order.is_empty() {
         let src_header = match opts.format {
@@ -526,85 +594,120 @@ pub fn pack_find_result(
         } else {
             effective_t1_budget
         };
+        // Bodies printed whole so far: `(file, first line, last line, name)`.
+        let mut emitted_full_spans: Vec<(FileId, u32, u32, String)> = Vec::new();
+        let mut whole_large_bodies_used = 0usize;
         for (idx, (detail, callsites)) in spine_order.into_iter().enumerate() {
-            // Session `@seen` dedup: compress unchanged already-emitted bodies into 1-line pointer!
-            if let Some(ref sess) = seen {
-                if opts.compress_seen && sess.epoch == epoch && sess.seen_nids.contains(&detail.nid) {
-                    let line = render_seen_pointer(
-                        engine.repo_root(),
-                        &detail,
-                        epoch,
-                        &legend,
-                        opts,
-                    );
-                    if tier1_buf.len() + line.len() <= effective_t1_budget || idx == 0 {
-                        tier1_buf.push_str(&line);
-                        bodies_seen_deduped += 1;
-                    } else {
-                        overflow_nodes.push(detail);
-                    }
-                    continue;
+            let body = SymbolBody::load(engine, &detail, &legend, opts);
+
+            // A child of a body printed whole above needs no second copy of its lines.
+            let parent = emitted_full_spans.iter().find(|(fid, lo, hi, _)| {
+                *fid == detail.file_id && *lo <= detail.start_line && body.last_line <= *hi
+            });
+            if let Some((_, _, _, parent_name)) = parent {
+                let line = render_included_pointer(
+                    engine.repo_root(),
+                    &detail,
+                    parent_name,
+                    &legend,
+                    opts,
+                );
+                if tier1_buf.len() + line.len() <= effective_t1_budget {
+                    emitted_bodies.push(EmittedBody {
+                        nid: detail.nid,
+                        body_hash: body.hash,
+                        first_line: count_lines(&tier1_buf),
+                        rows: vec![RowSpan::Shown(body.first_line, body.last_line)],
+                        body,
+                    });
+                    tier1_buf.push_str(&line);
+                } else {
+                    overflow_nodes.push(detail);
                 }
+                continue;
             }
 
-            let whole_top_body = if idx < TOP_RANK_COUNT {
+            let selected = body.select(&callsites, opts.slice_threshold_lines, opts);
+            // A body past the slice threshold or the per-body cap prints whole only while the
+            // top-rank exemption lasts. Smaller bodies never use it up.
+            let whole_large_body = if whole_large_bodies_used < TOP_RANK_COUNT
+                && (selected.sliced || selected.text.len() > single_body_cap)
+            {
                 let allowed = if idx == 0 || total_spine <= TOP_RANK_COUNT {
                     effective_t1_budget
                 } else {
                     effective_t1_budget * TOP_RANK_SHARE_PERCENT / 100
                 };
-                let top_opts = KnapsackOptions {
-                    slice_threshold_lines: opts.slice_threshold_lines.max(TOP_RANK_MAX_LINES),
-                    ..opts.clone()
-                };
-                Some(render_symbol_body(engine, &detail, &callsites, &legend, &top_opts)).filter(
-                    |(body, sliced)| {
-                        !sliced
-                            && body.len() <= TOP_RANK_MAX_CHARS
-                            && tier1_buf.len() + body.len() <= allowed
-                    },
-                )
+                Some(body.select(
+                    &callsites,
+                    opts.slice_threshold_lines.max(TOP_RANK_MAX_LINES),
+                    opts,
+                ))
+                .filter(|whole| {
+                    !whole.sliced
+                        && whole.text.len() <= TOP_RANK_MAX_CHARS
+                        && tier1_buf.len() + whole.text.len() <= allowed
+                })
             } else {
                 None
             };
-            let single_body_cap = if whole_top_body.is_some() {
-                single_body_cap.max(TOP_RANK_MAX_CHARS)
+            let used_exemption = whole_large_body.is_some();
+            // Prevent one oversized container/class (e.g. a 5,000-line app class) from
+            // monopolizing all of Tier 1 and starving the remaining matched targets.
+            // Invariant: NEVER drop the primary (idx == 0) target body! It is shortened to the
+            // whole remaining Tier 1 instead.
+            let body_cap = if idx == 0 {
+                let avail = effective_t1_budget.saturating_sub(tier1_buf.len());
+                single_body_cap.min(avail.max(200))
             } else {
                 single_body_cap
             };
-            let (mut rendered_body, mut was_sliced) = whole_top_body.unwrap_or_else(|| {
-                render_symbol_body(engine, &detail, &callsites, &legend, opts)
-            });
-            // Prevent one oversized container/class (e.g. a 5,000-line app class) from
-            // monopolizing all of Tier 1 and starving the remaining matched targets.
-            if rendered_body.len() > single_body_cap {
-                rendered_body = clamp_body_preserving_header(&rendered_body, single_body_cap);
-                was_sliced = true;
-            }
+            let rendered = match whole_large_body {
+                Some(whole) => whole,
+                None => body.clamp(selected, body_cap, opts),
+            };
 
-            // Invariant: NEVER drop the primary (idx == 0) target body!
-            // If primary body alone exceeds effective_t1_budget, slice it tightly to fit.
-            if idx == 0 && tier1_buf.len() + rendered_body.len() > effective_t1_budget {
-                let avail = effective_t1_budget.saturating_sub(tier1_buf.len());
-                let clamped = clamp_body_preserving_header(&rendered_body, avail.max(200));
-                tier1_buf.push_str(&clamped);
-                bodies_included += 1;
-                bodies_sliced += 1;
-                if let Some(ref mut sess) = seen {
-                    sess.seen_nids.insert(detail.nid);
+            // Session `@seen` dedup: only when the session holds this exact text and every line
+            // this call would print.
+            if opts.compress_seen
+                && seen.as_deref().is_some_and(|sess| {
+                    sess.epoch == epoch
+                        && sess.has_seen(detail.nid, body.hash, &shown_ranges(&rendered.rows))
+                })
+            {
+                let line = render_seen_pointer(engine.repo_root(), &detail, epoch, &legend, opts);
+                if tier1_buf.len() + line.len() <= effective_t1_budget || idx == 0 {
+                    tier1_buf.push_str(&line);
+                    bodies_seen_deduped += 1;
+                } else {
+                    overflow_nodes.push(detail);
                 }
                 continue;
             }
 
-            if tier1_buf.len() + rendered_body.len() <= effective_t1_budget {
-                tier1_buf.push_str(&rendered_body);
+            if idx == 0 || tier1_buf.len() + rendered.text.len() <= effective_t1_budget {
                 bodies_included += 1;
-                if was_sliced {
+                if rendered.sliced {
                     bodies_sliced += 1;
+                } else {
+                    emitted_full_spans.push((
+                        detail.file_id,
+                        body.first_line,
+                        body.last_line,
+                        detail.qualified_name.clone(),
+                    ));
                 }
-                if let Some(ref mut sess) = seen {
-                    sess.seen_nids.insert(detail.nid);
+                if used_exemption {
+                    whole_large_bodies_used += 1;
                 }
+                emitted_bodies.push(EmittedBody {
+                    nid: detail.nid,
+                    body_hash: body.hash,
+                    first_line: count_lines(&tier1_buf),
+                    rows: rendered.rows,
+                    body,
+                });
+                tier1_buf.push_str(&rendered.text);
             } else {
                 overflow_nodes.push(detail);
             }
@@ -901,30 +1004,53 @@ pub fn pack_find_result(
     body.push_str(&tier2_buf);
     body.push_str(&tier4_buf);
 
+    // Shorten from the end until header and body fit. A body cut here keeps its recovery command,
+    // and only lines that survive count as seen.
+    let tier1_offset = count_lines(&tier3_block);
     let mut final_truncated = truncated;
-    let (final_header, final_body) = if opts.format == WireFormat::Tree {
-        let (mut pruned_legend, mut rewritten_body) = legend.prune_and_renumber(&body);
-        let mut hdr = render_header_and_paths(engine, result, &pruned_legend, opts);
-        if hdr.len() + rewritten_body.len() > max_chars {
-            let body_cap = max_chars.saturating_sub(hdr.len());
-            rewritten_body = truncate_utf8_at_line_boundary(&rewritten_body, body_cap);
-            final_truncated = true;
-            // Re-prune after truncation so directories from truncated lines never linger in PATHS.
-            let (re_legend, re_body) = pruned_legend.prune_and_renumber(&rewritten_body);
-            pruned_legend = re_legend;
-            rewritten_body = re_body;
-            hdr = render_header_and_paths(engine, result, &pruned_legend, opts);
-        }
-        (hdr, rewritten_body)
+    let (full_legend, full_body) = if opts.format == WireFormat::Tree {
+        legend.prune_and_renumber(&body)
     } else {
-        (header_block, body)
+        (legend.clone(), body)
     };
+    let mut body_cap = usize::MAX;
+    let (final_header, final_body, kept_lines) = loop {
+        let (cut_body, kept_lines) =
+            cut_to_cap(&full_body, body_cap, tier1_offset, &emitted_bodies, opts);
+        // Re-prune after a cut so directories from cut lines never linger in PATHS.
+        let (final_legend, final_body) =
+            if opts.format == WireFormat::Tree && cut_body.len() < full_body.len() {
+                full_legend.prune_and_renumber(&cut_body)
+            } else {
+                (full_legend.clone(), cut_body)
+            };
+        let header = if opts.format == WireFormat::Tree {
+            render_header_and_paths(engine, result, &final_legend, opts)
+        } else {
+            header_block.clone()
+        };
+        let total = header.len() + final_body.len();
+        if total <= max_chars || body_cap == 0 {
+            break (header, final_body, kept_lines);
+        }
+        final_truncated = true;
+        body_cap = body_cap
+            .min(final_body.len())
+            .saturating_sub(total - max_chars);
+    };
+    if let Some(sess) = seen {
+        for emitted in &emitted_bodies {
+            let first = tier1_offset + emitted.first_line;
+            let kept = kept_lines.saturating_sub(first).min(emitted.rows.len());
+            sess.record(emitted.nid, emitted.body_hash, &shown_ranges(&emitted.rows[..kept]));
+        }
+    }
 
     let mut text = String::with_capacity(final_header.len() + final_body.len());
     text.push_str(&final_header);
     text.push_str(&final_body);
 
-    // Final hard ceiling guard.
+    // Final hard ceiling guard (a header that alone exceeds the budget).
     if text.len() > max_chars {
         text = truncate_utf8_at_line_boundary(&text, max_chars);
         final_truncated = true;
@@ -1352,124 +1478,313 @@ fn render_seen_pointer(
     )
 }
 
-fn render_symbol_body(
-    engine: &QueryEngine,
+/// One-line stand-in for a symbol whose lines are all inside a body printed above.
+fn render_included_pointer(
+    repo_root: &Path,
     detail: &NodeDetail,
-    callsites: &[u32],
+    parent_name: &str,
     legend: &PathLegend,
     opts: &KnapsackOptions,
-) -> (String, bool) {
-    // Include up to 14 contiguous leading doc-comment lines directly above the symbol so
-    // contract notes matched by `nodes_fts` / docstrings stay visible alongside the signature.
-    let effective_start = if detail.start_line > 1 {
-        let probe_lo = detail.start_line.saturating_sub(14).max(1);
-        let probe_hi = detail.start_line - 1;
-        let above = engine
-            .read_source_lines(&detail.file_path, probe_lo, probe_hi)
-            .unwrap_or_default();
-        let mut doc_start = detail.start_line;
-        for (ln, txt) in above.iter().rev() {
-            let t = txt.trim();
-            let is_doc_line = t.starts_with("//")
-                || t.starts_with("/*")
-                || t.starts_with('*')
-                || t.ends_with("*/")
-                || t.starts_with('#');
-            if is_doc_line {
-                doc_start = *ln;
-            } else {
-                break;
-            }
-        }
-        doc_start
-    } else {
-        detail.start_line
-    };
-
-    let lines = engine
-        .read_source_lines(&detail.file_path, effective_start, detail.end_line)
-        .unwrap_or_default();
-
+) -> String {
     let loc = format_span_loc(
-        engine.repo_root(),
+        repo_root,
         &detail.file_path,
-        effective_start,
+        detail.start_line,
         detail.end_line,
         legend,
         opts,
     );
+    format!("  {loc} ({}, included in {parent_name} above)\n", detail.qualified_name)
+}
 
-    if lines.is_empty() {
-        let sig = detail
-            .signature
-            .as_deref()
-            .unwrap_or(detail.qualified_name.as_str());
-        return (
-            format!("  {loc} ({} {})\n  {}\t{sig}\n", detail.kind.as_str(), detail.qualified_name, detail.start_line),
-            false,
+/// Source lines that one rendered output line stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowSpan {
+    /// Header, fence or blank line.
+    Meta,
+    /// These 1-based inclusive source lines are readable in the output.
+    Shown(u32, u32),
+    /// These source lines are replaced by a recovery command.
+    Omitted(u32, u32),
+}
+
+/// Merged source ranges that `rows` make readable.
+fn shown_ranges(rows: &[RowSpan]) -> Vec<(u32, u32)> {
+    merge_ranges(
+        rows.iter()
+            .filter_map(|row| match *row {
+                RowSpan::Shown(lo, hi) => Some((lo, hi)),
+                RowSpan::Meta | RowSpan::Omitted(..) => None,
+            })
+            .collect(),
+    )
+}
+
+fn count_lines(text: &str) -> usize {
+    text.bytes().filter(|b| *b == b'\n').count()
+}
+
+/// Rendered text of one symbol, with one [`RowSpan`] per output line.
+struct RenderedBody {
+    text: String,
+    rows: Vec<RowSpan>,
+    sliced: bool,
+}
+
+/// A body in `tier1_buf`: where it starts and which source lines each output line stands for.
+struct EmittedBody {
+    nid: NodeId,
+    body_hash: u64,
+    /// Output line of `tier1_buf` (0-based) that holds the header of this body.
+    first_line: usize,
+    rows: Vec<RowSpan>,
+    body: SymbolBody,
+}
+
+/// Current source of one symbol, read once and rendered under several budgets.
+struct SymbolBody {
+    loc: String,
+    qualified_name: String,
+    file_path: String,
+    first_line: u32,
+    last_line: u32,
+    lines: Vec<(u32, String)>,
+    /// Replaces the whole body when the source cannot be read.
+    signature_only: Option<String>,
+    hash: u64,
+}
+
+impl SymbolBody {
+    fn load(
+        engine: &QueryEngine,
+        detail: &NodeDetail,
+        legend: &PathLegend,
+        opts: &KnapsackOptions,
+    ) -> Self {
+        // Include up to 14 contiguous leading doc-comment lines directly above the symbol so
+        // contract notes matched by `nodes_fts` / docstrings stay visible alongside the signature.
+        let first_line = if detail.start_line > 1 {
+            let probe_lo = detail.start_line.saturating_sub(14).max(1);
+            let probe_hi = detail.start_line - 1;
+            let above = engine
+                .read_source_lines(&detail.file_path, probe_lo, probe_hi)
+                .unwrap_or_default();
+            let mut doc_start = detail.start_line;
+            for (ln, txt) in above.iter().rev() {
+                let t = txt.trim();
+                let is_doc_line = t.starts_with("//")
+                    || t.starts_with("/*")
+                    || t.starts_with('*')
+                    || t.ends_with("*/")
+                    || t.starts_with('#');
+                if is_doc_line {
+                    doc_start = *ln;
+                } else {
+                    break;
+                }
+            }
+            doc_start
+        } else {
+            detail.start_line
+        };
+
+        let lines = engine
+            .read_source_lines(&detail.file_path, first_line, detail.end_line)
+            .unwrap_or_default();
+        // A file node ends one line past its text when the file closes with a newline.
+        let last_line = lines.last().map_or(detail.end_line, |(ln, _)| *ln);
+        let loc = format_span_loc(
+            engine.repo_root(),
+            &detail.file_path,
+            first_line,
+            last_line,
+            legend,
+            opts,
         );
+        let signature_only = lines.is_empty().then(|| {
+            let sig = detail
+                .signature
+                .as_deref()
+                .unwrap_or(detail.qualified_name.as_str())
+                .replace('\n', " ");
+            format!(
+                "  {loc} ({} {})\n  {}\t{sig}\n",
+                detail.kind.as_str(),
+                detail.qualified_name,
+                detail.start_line
+            )
+        });
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(detail.file_path.as_bytes());
+        hasher.update(&first_line.to_le_bytes());
+        hasher.update(&last_line.to_le_bytes());
+        for (_, txt) in &lines {
+            hasher.update(txt.as_bytes());
+            hasher.update(b"\n");
+        }
+        if let Some(sig) = &signature_only {
+            hasher.update(sig.as_bytes());
+        }
+        let mut hash = [0u8; 8];
+        hash.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+
+        Self {
+            loc,
+            qualified_name: detail.qualified_name.clone(),
+            file_path: detail.file_path.clone(),
+            first_line,
+            last_line,
+            lines,
+            signature_only,
+            hash: u64::from_le_bytes(hash),
+        }
     }
 
-    let line_count = lines.len();
-    let (selected, sliced) = if line_count <= opts.slice_threshold_lines {
-        (lines.into_iter().map(BodyLine::Code).collect::<Vec<_>>(), false)
-    } else {
-        (
-            slice_huge_body(
-                &lines,
-                callsites,
-                opts.callsite_context_lines,
-                &detail.file_path,
-                opts.read_hint,
-            ),
-            true,
-        )
-    };
+    /// Render the body whole, or as callsite hunks when it is longer than `threshold` lines.
+    fn select(&self, callsites: &[u32], threshold: usize, opts: &KnapsackOptions) -> RenderedBody {
+        if let Some(text) = &self.signature_only {
+            return RenderedBody {
+                text: text.clone(),
+                rows: vec![RowSpan::Meta, RowSpan::Shown(self.first_line, self.last_line)],
+                sliced: false,
+            };
+        }
+        if self.lines.len() <= threshold {
+            let all = 0..self.lines.len();
+            self.render(&[all], false, None, opts)
+        } else {
+            let hunks = slice_huge_body(&self.lines, callsites, opts.callsite_context_lines);
+            self.render(&hunks, true, None, opts)
+        }
+    }
 
-    let mode_tag = if sliced { "sliced" } else { "full" };
-    let mut out = String::new();
-    match opts.format {
-        WireFormat::Raw => {
-            out.push_str(&format!(
+    /// Shorten `rendered` to `max_bytes` at a line boundary. The last line then names the exact
+    /// command that reads the rest.
+    fn clamp(&self, rendered: RenderedBody, max_bytes: usize, opts: &KnapsackOptions) -> RenderedBody {
+        if rendered.text.len() <= max_bytes || self.signature_only.is_some() {
+            return rendered;
+        }
+        let kept = shown_ranges(&rendered.rows);
+        let hunks: Vec<Range<usize>> = kept
+            .iter()
+            .map(|&(lo, hi)| {
+                (lo - self.first_line) as usize..(hi - self.first_line) as usize + 1
+            })
+            .collect();
+        self.render(&hunks, true, Some(max_bytes), opts)
+    }
+
+    /// Render `hunks` (sorted index ranges into `lines`) with a recovery command for each gap.
+    fn render(
+        &self,
+        hunks: &[Range<usize>],
+        sliced: bool,
+        max_bytes: Option<usize>,
+        opts: &KnapsackOptions,
+    ) -> RenderedBody {
+        let raw = opts.format == WireFormat::Raw;
+        let mode_tag = if sliced { "sliced" } else { "full" };
+        let (mut text, indent, footer) = if raw {
+            let head = format!(
                 "### `{}` ({}:L{}-L{}, {mode_tag})\n\n```\n",
-                detail.qualified_name, detail.file_path, detail.start_line, detail.end_line
-            ));
-            for item in selected {
-                match item {
-                    BodyLine::Code((ln, txt)) => out.push_str(&format!("{ln}\t{txt}\n")),
-                    BodyLine::Omitted(msg) => out.push_str(&format!("{msg}\n")),
-                }
+                self.qualified_name, self.file_path, self.first_line, self.last_line
+            );
+            (head, "", "```\n\n")
+        } else {
+            let head = format!("  {} ({}, {mode_tag}):\n", self.loc, self.qualified_name);
+            (head, "  ", "")
+        };
+        let mut rows = vec![RowSpan::Meta; count_lines(&text)];
+
+        let total = self.lines.len();
+        let mut items: Vec<(String, RowSpan)> = Vec::new();
+        let mut next = 0usize;
+        for hunk in hunks {
+            if hunk.start > next {
+                items.push(self.gap(next, hunk.start, "omitted", indent, opts.read_hint));
             }
-            out.push_str("```\n\n");
+            for (ln, txt) in &self.lines[hunk.clone()] {
+                items.push((format!("{indent}{ln}\t{txt}\n"), RowSpan::Shown(*ln, *ln)));
+            }
+            next = hunk.end;
         }
-        WireFormat::Tree | WireFormat::Tty => {
-            out.push_str(&format!(
-                "  {loc} ({}, {mode_tag}):\n",
-                detail.qualified_name
-            ));
-            for item in selected {
-                match item {
-                    BodyLine::Code((ln, txt)) => out.push_str(&format!("  {ln}\t{txt}\n")),
-                    BodyLine::Omitted(msg) => out.push_str(&format!("  {msg}\n")),
-                }
+        if next < total {
+            items.push(self.gap(next, total, "omitted", indent, opts.read_hint));
+        }
+
+        let budget = max_bytes.map_or(usize::MAX, |m| m.saturating_sub(text.len() + footer.len()));
+        let mut keep = items.len();
+        if items.iter().map(|(t, _)| t.len()).sum::<usize>() > budget {
+            // The hint starts at a later line than any it is measured for, so a few spare bytes
+            // cover the digits that differ.
+            let hint_len = self.gap(0, total, CUT, indent, opts.read_hint).0.len() + 8;
+            let mut used = hint_len;
+            keep = items
+                .iter()
+                .take_while(|(t, _)| {
+                    used += t.len();
+                    used <= budget
+                })
+                .count();
+            // A gap directly before the cut joins the final hint.
+            while keep > 0 && matches!(items[keep - 1].1, RowSpan::Omitted(..)) {
+                keep -= 1;
             }
+        }
+        let resume = items.get(keep).and_then(|(_, row)| match *row {
+            RowSpan::Shown(lo, _) | RowSpan::Omitted(lo, _) => Some((lo - self.first_line) as usize),
+            RowSpan::Meta => None,
+        });
+        items.truncate(keep);
+        if let Some(from) = resume {
+            items.push(self.gap(from, total, CUT, indent, opts.read_hint));
+        }
+        for (line, row) in items {
+            text.push_str(&line);
+            rows.push(row);
+        }
+        text.push_str(footer);
+        rows.extend(vec![RowSpan::Meta; count_lines(footer)]);
+        RenderedBody { text, rows, sliced }
+    }
+
+    /// Placeholder for `lines[from..to]` with the command that reads them.
+    fn gap(
+        &self,
+        from: usize,
+        to: usize,
+        why: &str,
+        indent: &str,
+        read_hint: ReadHint,
+    ) -> (String, RowSpan) {
+        let start = self.first_line + from as u32;
+        let end = (self.first_line + to as u32).saturating_sub(1).max(start);
+        let how = read_command(&self.file_path, start, end, read_hint);
+        (
+            format!("{indent}... [L{start}-L{end} {why} — {how}]\n"),
+            RowSpan::Omitted(start, end),
+        )
+    }
+}
+
+/// Reason shown when a budget, not the callsite slicer, removed the lines.
+const CUT: &str = "truncated to fit budget";
+
+/// Command that reads lines `start..=end` of an indexed file through the caller's interface.
+fn read_command(file_path: &str, start: u32, end: u32, read_hint: ReadHint) -> String {
+    match read_hint {
+        ReadHint::Cli => format!("pano find {file_path} --lines {start}..{end}"),
+        ReadHint::Mcp => {
+            let count = (end - start + 1).min(MCP_READ_MAX_LINES);
+            format!("pano_query(query=\"{file_path}\", mode=\"read\", offset={start}, limit={count})")
         }
     }
-    (out, sliced)
 }
 
-enum BodyLine {
-    Code((u32, String)),
-    Omitted(String),
-}
-
-fn slice_huge_body(
-    lines: &[(u32, String)],
-    callsites: &[u32],
-    ctx: usize,
-    file_path: &str,
-    read_hint: ReadHint,
-) -> Vec<BodyLine> {
+/// Choose the index ranges of a long body to show: its head, the callsites with `ctx` lines
+/// around each, and its tail when no callsite is known.
+fn slice_huge_body(lines: &[(u32, String)], callsites: &[u32], ctx: usize) -> Vec<Range<usize>> {
     let total = lines.len();
     let mut keep = vec![false; total];
     // Always preserve leading signature & doc block (first 18 lines).
@@ -1496,35 +1811,88 @@ fn slice_huge_body(
         }
     }
 
-    let mut out = Vec::new();
+    let mut hunks = Vec::new();
     let mut i = 0usize;
     while i < total {
-        if keep[i] {
-            out.push(BodyLine::Code(lines[i].clone()));
+        let start = i;
+        while i < total && keep[i] == keep[start] {
             i += 1;
-        } else {
-            let gap_start_line = lines[i].0;
-            while i < total && !keep[i] {
-                i += 1;
-            }
-            let gap_end_line = lines[i - 1].0;
-            let how = match read_hint {
-                ReadHint::Cli => {
-                    format!("pano find {file_path} --lines {gap_start_line}..{gap_end_line}")
-                }
-                ReadHint::Mcp => {
-                    let count = (gap_end_line - gap_start_line + 1).min(MCP_READ_MAX_LINES);
-                    format!(
-                        "pano_query(query=\"{file_path}\", mode=\"read\", offset={gap_start_line}, limit={count})"
-                    )
-                }
-            };
-            out.push(BodyLine::Omitted(format!(
-                "... [L{gap_start_line}-L{gap_end_line} omitted — {how}]"
-            )));
+        }
+        if keep[start] {
+            hunks.push(start..i);
         }
     }
-    out
+    hunks
+}
+
+/// Cut `text` to `cap` bytes at a line boundary. When the cut falls inside a body, end with the
+/// command that reads the rest of it. Returns the text and how many of its original lines remain.
+fn cut_to_cap(
+    text: &str,
+    cap: usize,
+    tier1_offset: usize,
+    bodies: &[EmittedBody],
+    opts: &KnapsackOptions,
+) -> (String, usize) {
+    if text.len() <= cap {
+        return (text.to_string(), count_lines(text));
+    }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut used = 0usize;
+    let mut kept = lines
+        .iter()
+        .take_while(|l| {
+            used += l.len();
+            used <= cap
+        })
+        .count();
+
+    let cut_body = bodies.iter().find(|b| {
+        let first = tier1_offset + b.first_line;
+        let last_source_row = b.rows.iter().rposition(|r| *r != RowSpan::Meta);
+        first < kept && last_source_row.is_some_and(|last| kept <= first + last)
+    });
+    let mut tail = String::new();
+    if let Some(b) = cut_body {
+        let first = tier1_offset + b.first_line;
+        let (indent, footer) = if opts.format == WireFormat::Raw {
+            ("", "```\n\n")
+        } else {
+            ("  ", "")
+        };
+        let head_rows = b.rows.iter().take_while(|r| **r == RowSpan::Meta).count();
+        loop {
+            // Too tight for the header and the hint: drop the body, not just its rest.
+            if kept < first + head_rows {
+                kept = first;
+                tail.clear();
+                break;
+            }
+            let from = match b.rows[kept - first] {
+                RowSpan::Shown(lo, _) | RowSpan::Omitted(lo, _) => (lo - b.body.first_line) as usize,
+                RowSpan::Meta => 0,
+            };
+            let to = (b.body.last_line - b.body.first_line) as usize + 1;
+            tail = b.body.gap(from, to, CUT, indent, opts.read_hint).0 + footer;
+            let len: usize = lines[..kept].iter().map(|l| l.len()).sum();
+            // The header may change from "full" to "sliced".
+            if len + tail.len() + 2 <= cap {
+                break;
+            }
+            kept -= 1;
+        }
+        let mut out = String::with_capacity(cap);
+        for (i, line) in lines[..kept].iter().enumerate() {
+            if i == first {
+                out.push_str(&line.replace(", full)", ", sliced)"));
+            } else {
+                out.push_str(line);
+            }
+        }
+        out.push_str(&tail);
+        return (out, kept);
+    }
+    (lines[..kept].concat(), kept)
 }
 
 fn render_neighbor_line(
@@ -1740,17 +2108,6 @@ fn format_span_loc(
             }
         }
     }
-}
-
-fn clamp_body_preserving_header(body: &str, max_bytes: usize) -> String {
-    if body.len() <= max_bytes {
-        return body.to_string();
-    }
-    let suffix = "\n  ... [truncated to fit budget]\n";
-    let cut = max_bytes.saturating_sub(suffix.len());
-    let mut prefix = truncate_utf8_at_line_boundary(body, cut);
-    prefix.push_str(suffix);
-    prefix
 }
 
 fn truncate_utf8_at_line_boundary(s: &str, max_bytes: usize) -> String {
