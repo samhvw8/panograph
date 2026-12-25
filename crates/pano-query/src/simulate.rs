@@ -13,8 +13,9 @@ use pano_core::{ContractKind, EdgeKind, NodeId, NodeKind};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
-    ContractGroup, ContractQuery, ImpactedSymbol, NodeDetail, QueryEngine,
-    estimate_arity_from_signature, normalize_contract_key, split_http_method_and_path,
+    ContractEndpoint, ContractGroup, ContractQuery, ImpactedSymbol, NodeDetail, QueryEngine,
+    estimate_arity_from_signature, is_method_drift, normalize_table_name, route_matches,
+    same_table, split_http_method_and_path,
 };
 use crate::observed::{AffectedTest, tia_for_symbols};
 use crate::Result;
@@ -224,6 +225,8 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 .collect();
             let seed_set: HashSet<NodeId> = seed_nids.iter().copied().collect();
 
+            let report = engine.contracts(&ContractQuery::default())?;
+            let dynamic = dynamic_method_callers(&report.groups, &seed_set);
             for &tid in &seed_nids {
                 for edge in engine.reverse_neighbors(tid) {
                     if edge.kind == EdgeKind::Contains || seed_set.contains(&edge.peer) {
@@ -233,6 +236,11 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                         if caller.is_test {
                             continue;
                         }
+                        let (severity, note) = consumer_severity(
+                            edge.flags.contains(pano_core::EdgeFlags::CROSS_TIER)
+                                && dynamic.contains(&caller.nid),
+                            BreakSeverity::Breaking,
+                        );
                         broken_callers.push(BrokenCaller {
                             nid: caller.nid,
                             name: caller.name,
@@ -244,9 +252,9 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                                 caller.start_line
                             },
                             edge_kind: edge.kind,
-                            severity: BreakSeverity::Breaking,
+                            severity,
                             reason: format!(
-                                "dangling {} to removed symbol `{symbol}`",
+                                "{note}dangling {} to removed symbol `{symbol}`",
                                 edge.kind.as_str()
                             ),
                         });
@@ -378,6 +386,8 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 }
                 let old_label = route_label(group);
                 for cons in &group.consumers {
+                    let (severity, note) =
+                        consumer_severity(cons.any_method, BreakSeverity::Breaking);
                     drifted_contracts.push(DriftedContract {
                         contract_type: group.contract_type,
                         key: group.key.clone(),
@@ -385,9 +395,9 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                         consumer_line: cons.line,
                         consumer_nid: cons.nid,
                         consumer_symbol: cons.symbol_name.clone(),
-                        severity: BreakSeverity::Breaking,
+                        severity,
                         reason: format!(
-                            "consumer still calls `{old_label}` after route change to `{new_route}`"
+                            "{note}consumer still calls `{old_label}` after route change to `{new_route}`"
                         ),
                     });
                     if let Some(cnid) = cons.nid {
@@ -400,9 +410,9 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                                 file_path: cd.file_path,
                                 line: cons.line,
                                 edge_kind: EdgeKind::Calls,
-                                severity: BreakSeverity::Breaking,
+                                severity,
                                 reason: format!(
-                                    "calls old route `{old_label}` (changed to `{new_route}`)"
+                                    "{note}calls old route `{old_label}` (changed to `{new_route}`)"
                                 ),
                             });
                         }
@@ -471,6 +481,38 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     })
 }
 
+/// Severity of a break at a consumer, with a note for its reason. The code of a `dynamic` consumer
+/// does not say which HTTP method it uses, so it breaks only if it uses the edited one.
+const fn consumer_severity(dynamic: bool, severity: BreakSeverity) -> (BreakSeverity, &'static str) {
+    if dynamic {
+        (BreakSeverity::Warning, "[Dynamic method] ")
+    } else {
+        (severity, "")
+    }
+}
+
+/// Symbols that consume a contract of `seeds` **only** through calls with an unknown HTTP method.
+fn dynamic_method_callers(groups: &[ContractGroup], seeds: &HashSet<NodeId>) -> HashSet<NodeId> {
+    let bound = groups.iter().filter(|g| defines_contract(g, seeds));
+    let (dynamic, known): (Vec<_>, Vec<_>) =
+        bound.flat_map(|g| &g.consumers).partition(|c| c.any_method);
+    let nids = |eps: Vec<&ContractEndpoint>| -> HashSet<NodeId> {
+        eps.into_iter().filter_map(|ep| ep.nid).collect()
+    };
+    &nids(dynamic) - &nids(known)
+}
+
+/// True when one of `seeds` defines the contract. With method drift the producers serve another
+/// method, so an edit of them changes nothing for the consumers.
+fn defines_contract(group: &ContractGroup, seeds: &HashSet<NodeId>) -> bool {
+    !is_method_drift(group)
+        && group
+            .producers
+            .iter()
+            .chain(&group.schemas)
+            .any(|ep| ep.nid.is_some_and(|n| seeds.contains(&n)))
+}
+
 fn collect_bound_contract_drift(
     engine: &QueryEngine,
     seed_set: &HashSet<NodeId>,
@@ -483,15 +525,11 @@ fn collect_bound_contract_drift(
     }
     let report = engine.contracts(&ContractQuery::default())?;
     for group in report.groups {
-        let touches_producer = group
-            .producers
-            .iter()
-            .chain(&group.schemas)
-            .any(|ep| ep.nid.is_some_and(|n| seed_set.contains(&n)));
-        if !touches_producer {
+        if !defines_contract(&group, seed_set) {
             continue;
         }
         for cons in &group.consumers {
+            let (severity, note) = consumer_severity(cons.any_method, severity);
             out.push(DriftedContract {
                 contract_type: group.contract_type,
                 key: group.key.clone(),
@@ -500,7 +538,7 @@ fn collect_bound_contract_drift(
                 consumer_nid: cons.nid,
                 consumer_symbol: cons.symbol_name.clone(),
                 severity,
-                reason: format!("{reason_prefix}; consumer on `{}` impacted", group.key),
+                reason: format!("{note}{reason_prefix}; consumer on `{}` impacted", group.key),
             });
         }
     }
@@ -598,7 +636,7 @@ fn resolve_symbol_targets(
         }
     }
     if !exact.is_empty() {
-        return Ok(exact);
+        return Ok(engine.prefer_exact_case(symbol, exact));
     }
     let mut reason = format!("no symbol named `{}` in the index", symbol.trim());
     if !near.is_empty() {
@@ -611,37 +649,6 @@ fn resolve_symbol_targets(
 fn route_label(group: &ContractGroup) -> String {
     split_http_method_and_path(&group.key)
         .map_or_else(|| group.key.clone(), |(verb, path)| format!("{verb} {path}"))
-}
-
-/// True when `route` (`/api/orders`, `POST /api/orders`, `http::POST::/api/orders` or a
-/// gRPC/WS key) names this contract group. Compares whole paths, never path suffixes.
-fn route_matches(group: &ContractGroup, route: &str) -> bool {
-    let norm = |raw: &str| {
-        normalize_contract_key(group.contract_type, raw)
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-    };
-    let key = norm(&group.key);
-    let want = norm(route);
-    if want.is_empty() {
-        return false;
-    }
-    if key == want {
-        return true;
-    }
-    if group.contract_type == ContractKind::Http {
-        let Some((key_verb, key_path)) = split_http_method_and_path(&key) else {
-            return false;
-        };
-        return match split_http_method_and_path(&want) {
-            Some((verb, path)) => {
-                path == key_path && (verb == key_verb || verb == "ANY" || key_verb == "ANY")
-            }
-            None => key_path.trim_start_matches('/') == want.trim_start_matches('/'),
-        };
-    }
-    key.strip_suffix(&want)
-        .is_some_and(|head| head.ends_with([':', '/', '.', ' ']))
 }
 
 /// Find the contract groups an edit's `old_route` names: a route path or key first, then the
@@ -717,26 +724,6 @@ const SQL_SCAN_FILE_LIMIT: usize = 2_000;
 const SQL_VERB_WINDOW: usize = 4_000;
 /// Files larger than this are generated or vendored; the scan skips them.
 const SQL_SCAN_MAX_BYTES: usize = 2 * 1024 * 1024;
-
-/// Strip a `table::` contract prefix and identifier quotes, lowercased.
-fn normalize_table_name(raw: &str) -> String {
-    raw.trim()
-        .rsplit("::")
-        .next()
-        .unwrap_or(raw)
-        .replace(['"', '`', '[', ']'], "")
-        .to_ascii_lowercase()
-}
-
-/// True when two table names match, treating a missing schema (`orders` / `public.orders`)
-/// as a wildcard.
-fn same_table(a: &str, b: &str) -> bool {
-    match (a.rsplit_once('.'), b.rsplit_once('.')) {
-        (Some((_, leaf)), None) => leaf == b,
-        (None, Some((_, leaf))) => leaf == a,
-        _ => a == b,
-    }
-}
 
 /// One SQL statement that references the target table.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -922,23 +909,26 @@ fn simulate_drop_column(
     hits.sort_by(|a, b| {
         (&a.consumer_file, a.consumer_line).cmp(&(&b.consumer_file, b.consumer_line))
     });
+    // Each site is one entry: a broken caller when a known symbol names the column, else a drifted
+    // contract to check.
     for hit in hits {
-        if let Some(cd) = hit.consumer_nid.and_then(|n| engine.get_node_detail(n)) {
+        let user = hit.consumer_nid.and_then(|n| engine.get_node_detail(n));
+        if let Some(cd) = &user {
             touched.insert(cd.nid);
-            if hit.severity == BreakSeverity::Breaking {
-                broken.push(BrokenCaller {
-                    nid: cd.nid,
-                    name: cd.name,
-                    qualified_name: cd.qualified_name,
-                    file_path: cd.file_path,
-                    line: hit.consumer_line,
-                    edge_kind: EdgeKind::References,
-                    severity: BreakSeverity::Breaking,
-                    reason: format!("uses dropped column `{key}`"),
-                });
-            }
         }
-        drifted.push(hit);
+        match user {
+            Some(cd) if hit.severity == BreakSeverity::Breaking => broken.push(BrokenCaller {
+                nid: cd.nid,
+                name: cd.name,
+                qualified_name: cd.qualified_name,
+                file_path: cd.file_path,
+                line: hit.consumer_line,
+                edge_kind: EdgeKind::References,
+                severity: BreakSeverity::Breaking,
+                reason: hit.reason,
+            }),
+            _ => drifted.push(hit),
+        }
     }
     Ok(Ok(()))
 }

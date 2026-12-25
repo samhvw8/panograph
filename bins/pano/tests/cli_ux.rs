@@ -283,14 +283,16 @@ fn drop_column_reports_every_sql_callsite_once_for_both_table_spellings() {
         let v = repo.json(&["blast", table, "--sim", "drop_column", "--to", "total_cents"]);
         let sim = v["data"]["simulation"].clone();
         assert_eq!(sim["is_breaking"], true, "{sim}");
-        sim["drifted_contracts"]
+        // Each site names its caller, so none is left to check by hand.
+        assert_eq!(sim["drifted_contracts"], json!([]));
+        sim["broken_callers"]
             .as_array()
             .unwrap()
             .iter()
-            .map(|d| {
+            .map(|c| {
                 let name = table.trim_start_matches("table::");
-                assert_eq!(d["key"], format!("{name}.total_cents"));
-                format!("{}:{}", d["consumer_file"].as_str().unwrap(), d["consumer_line"])
+                assert!(c["reason"].as_str().unwrap().contains(&format!("`{name}.total_cents`")));
+                format!("{}:{}", c["file_path"].as_str().unwrap(), c["line"])
             })
             .collect::<Vec<_>>()
     };
@@ -302,7 +304,10 @@ fn drop_column_reports_every_sql_callsite_once_for_both_table_spellings() {
 
     let shown = repo.ok(&["blast", "orders.total_cents", "--sim", "drop_column"]);
     for site in expected {
-        assert!(shown.contains(site), "{shown}");
+        let rows = shown.lines().filter(|l| {
+            (l.starts_with("  BROKEN") || l.starts_with("  DRIFT")) && l.contains(site)
+        });
+        assert_eq!(rows.count(), 1, "{site}: {shown}");
     }
 }
 
@@ -421,7 +426,10 @@ fn drop_column_skips_queries_that_do_not_use_the_column() {
     let using = ["dumpOrders", "insertOrder", "loadStatuses"];
     assert_eq!(names(&sim["resolved_targets"]), using);
     assert_eq!(names(&v["data"]["blast"]["seeds"]), using);
-    assert_eq!(sim["drifted_contracts"].as_array().unwrap().len(), 3);
+    let to_check = sim["drifted_contracts"].as_array().unwrap();
+    assert_eq!(to_check.len(), 1, "{sim}");
+    assert_eq!(to_check[0]["consumer_symbol"], "dumpOrders");
+    assert_eq!(to_check[0]["severity"], "warning");
     let shown = repo.ok(&["simulate", "orders", "--sim", "drop_column", "--to", "status"]);
     assert!(!shown.contains("seed: loadOrders"), "{shown}");
     assert!(!shown.contains("server/db.js:3)"), "{shown}");
@@ -500,6 +508,10 @@ fn blast_keeps_the_consumer_that_differs_from_its_handler_only_in_case() {
     assert_eq!(both["seeds"].as_array().unwrap().len(), 2);
     assert_eq!(field(&both["contract_consumers"], "consumer_name"), ["createShipment"]);
     assert!(field(&both["direct_callers"], "name").contains(&"createShipment".to_string()));
+
+    let sim = repo.json(&["simulate", "create_shipment", "--sim", "remove"])["data"]["simulation"]
+        .clone();
+    assert!(field(&sim["broken_callers"], "name").contains(&"createShipment".to_string()), "{sim}");
 }
 
 #[test]
@@ -591,6 +603,35 @@ fn blast_of_an_unknown_target_fails() {
         let shown = repo.ok(&["blast", target]);
         assert!(!shown.contains("MISSING"), "{target}: {shown}");
     }
+}
+
+#[test]
+fn a_client_of_unknown_method_is_a_warning_not_a_break() {
+    let repo = polyglot();
+    for args in [
+        ["create_order", "--sim", "remove", "--to", "x"],
+        ["/api/orders", "--sim", "change_route", "--to", "/api/v2/orders"],
+    ] {
+        let mut command = vec!["simulate"];
+        command.extend(args);
+        let sim = repo.json(&command)["data"]["simulation"].clone();
+        assert_eq!(sim["is_breaking"], true, "{args:?}: {sim}");
+        let mut seen = 0;
+        for (list, name) in [("broken_callers", "name"), ("drifted_contracts", "consumer_symbol")] {
+            for site in sim[list].as_array().unwrap() {
+                let dynamic = site[name] == "sendDynamic";
+                seen += u32::from(dynamic);
+                assert_eq!(site["severity"] == "warning", dynamic, "{args:?}: {site}");
+                let marked = site["reason"].as_str().unwrap().contains("[Dynamic method]");
+                assert_eq!(marked, dynamic, "{args:?}: {site}");
+            }
+        }
+        assert!(seen >= 2, "{args:?}: {sim}");
+    }
+    // The PUT client is broken already. The POST handler never served it.
+    let sim = repo.json(&["simulate", "create_order", "--sim", "remove"])["data"]["simulation"]
+        .clone();
+    assert!(!sim.to_string().contains("saveOrder"), "{sim}");
 }
 
 #[test]
