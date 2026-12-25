@@ -265,8 +265,8 @@ pub struct BlastArgs {
     #[arg(long = "coverage", value_name = "PATH")]
     pub coverage: Option<PathBuf>,
 
-    /// Maximum rows printed per list (`0` = all). `--json` ignores this limit.
-    #[arg(long = "limit", value_name = "N", default_value_t = 15)]
+    /// Maximum rows printed per list (`0` = all, default). `--json` ignores this limit.
+    #[arg(long = "limit", value_name = "N", default_value_t = 0)]
     pub limit: usize,
 
     /// Query the index as it is. By default a sync of changed files runs first.
@@ -296,8 +296,8 @@ pub struct SimulateArgs {
     #[arg(long = "depth", value_parser = clap::value_parser!(u8).range(1..=16), default_value_t = 3)]
     pub depth: u8,
 
-    /// Maximum rows printed per list (`0` = all). JSON output always holds every row.
-    #[arg(long = "limit", value_name = "N", default_value_t = 15)]
+    /// Maximum rows printed per list (`0` = all, default). JSON output always holds every row.
+    #[arg(long = "limit", value_name = "N", default_value_t = 0)]
     pub limit: usize,
 
     /// Query the index as it is. By default a sync of changed files runs first.

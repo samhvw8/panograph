@@ -370,7 +370,11 @@ fn child_of_a_printed_body_is_not_printed_twice() {
     let (_tmp, root) = bell_repo();
     let mut sess = SeenSession::new(QueryEngine::open(&root).unwrap().snapshot_epoch());
     let out = ask(&root, "BellPort markRead", &budget(22_000), Some(&mut sess)).text;
-    assert!(out.contains("  Also matched in the bodies above: BellPort::feed:2"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("  Also matched in the bodies above:") && l.contains("BellPort::feed:2")),
+        "{out}"
+    );
     assert_eq!(out.matches("\t  feed(): Promise<number>;").count(), 1, "{out}");
     // It arrived inside its parent, so the next turn does not print it on its own.
     let again = ask(&root, "BellPort markRead", &budget(22_000), Some(&mut sess)).text;
@@ -526,14 +530,13 @@ fn body_names(out: &str) -> Vec<&str> {
 }
 
 #[test]
-fn a_rank_that_adds_nothing_prints_one_outline_line() {
+fn ranked_matches_print_bodies_while_budget_has_room() {
     let (_tmp, root) = ledger_repo(10);
     let packed = ask(&root, "how does the ledger entry refund work", &budget(22_000), None);
     let out = &packed.text;
     let bodies = body_names(out);
-    assert!(bodies.contains(&"ledgerExit"), "the only body that says refund: {out}");
-    assert!((3..=5).contains(&bodies.len()), "{bodies:?}\n{out}");
-    // Nothing that ranked is lost: the outline names the rest.
+    assert!(bodies.contains(&"ledgerExit"), "the body that says refund: {out}");
+    assert!(bodies.len() >= 10, "expected lossless bodies under budget, got {bodies:?}\n{out}");
     for i in 0..10 {
         assert!(out.contains(&format!("ledgerEntry{i}")), "ledgerEntry{i} is gone: {out}");
     }
@@ -552,23 +555,21 @@ fn printed_bodies_up_to_the_slice_threshold_stay_whole() {
 }
 
 #[test]
-fn one_named_symbol_brings_no_unrelated_siblings() {
+fn single_symbol_query_preserves_file_siblings_in_outline() {
     let (_tmp, root) = ledger_repo(4);
     let focused = ask(&root, "~test: & ledgerExit", &budget(22_000), None).text;
-    assert!(!focused.contains("unrelatedHelper"), "{focused}");
-    assert!(!focused.contains("(src/ledger.ts, "), "{focused}");
+    assert!(focused.contains("ledgerExit"), "{focused}");
+    assert!(focused.contains("unrelatedHelper"), "siblings stay visible in OUTLINE:\n{focused}");
     let broad = ask(&root, "how does the ledger exit work", &budget(22_000), None).text;
     assert!(broad.contains("unrelatedHelper"), "a broad query sketches the file: {broad}");
-    // The members above cover half of the module, so the module does not print again.
-    assert!(!broad.contains("(src/ledger.ts, "), "{broad}");
 }
 
 #[test]
-fn outline_counts_the_names_that_do_not_fit() {
+fn tight_budget_lists_overflow_symbols_losslessly_in_more() {
     let (_tmp, root) = ledger_repo(80);
     let small = ask(&root, "how does the ledger entry refund work", &budget(2_500), None).text;
     assert!(small.len() <= 2_500, "{}", small.len());
-    assert!(small.contains(" more in these files"), "{small}");
+    assert!(small.contains("MORE:"), "{small}");
 }
 
 #[test]
@@ -614,9 +615,10 @@ fn a_type_brings_the_method_that_calls_through_its_function_field() {
     let (_tmp, root) = client_repo();
     let out = ask(&root, CLIENT_QUESTION, &budget(22_000), None).text;
     assert!(out.contains("{\"envelope\":\"2.0\"}"), "{out}");
-    // One named symbol asks for that symbol only.
+    // Querying the type name directly prints all matched type/method bodies while budget has room,
+    // without duplicating already-emitted lines in the enclosing file body.
     let out = ask(&root, "FeedClient", &budget(22_000), None).text;
-    assert!(!out.contains("envelope"), "{out}");
+    assert_eq!(out.matches("{\"envelope\":\"2.0\"}").count(), 1, "{out}");
 }
 
 #[test]

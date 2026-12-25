@@ -36,8 +36,8 @@ use serde_json::json;
 
 use crate::cli::{
     BlastArgs, CheckArgs, Cli, CliKeymap, CliMcpTransport, CliTuiTheme, CliVizMode, CliVizTheme,
-    DaemonAction, DaemonArgs, FindArgs, FindMode, LineRange, MapArgs, McpArgs, TuiArgs, VizArgs,
-    build_cli_overrides, resolve_cwd, resolve_wire_format, wants_json,
+    DaemonAction, DaemonArgs, FindArgs, FindMode, LineRange, MapArgs, McpArgs, OutputFormat,
+    TuiArgs, VizArgs, build_cli_overrides, resolve_cwd, resolve_wire_format, wants_json,
 };
 use crate::remote::remote_v1_query;
 use crate::{emit_json, resolve_remote_token};
@@ -547,7 +547,8 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
         });
     }
 
-    print_blast_report(&report, missing.as_deref(), args.limit);
+    let use_tree_paths = !matches!(cli.format, OutputFormat::Raw);
+    print_blast_report(&report, missing.as_deref(), args.limit, use_tree_paths);
     match unresolved {
         Some(reason) => Err(format!("simulation target not resolved: {reason}")),
         None if missing.is_some() => Ok(ExitCode::from(1)),
@@ -621,139 +622,385 @@ fn parse_virtual_edit(
     }
 }
 
-/// Print at most `limit` rows (`0` = all), then how many are hidden.
-fn print_limited<T>(rows: &[T], limit: usize, print: impl Fn(&T)) {
+/// Group caller/callee rows by file (preserving first-seen file order) and merge duplicate
+/// `(distance, name, via_edge_kind)` lines in the same file onto `:line1,line2`.
+fn format_grouped_impact_rows(
+    out: &mut String,
+    rows: &[pano_query::ImpactedSymbol],
+    limit: usize,
+    arrow: &str,
+    show_dist: bool,
+    compact_path: &impl Fn(&str) -> String,
+) {
+    use std::fmt::Write as _;
     let shown = if limit == 0 { rows.len() } else { limit.min(rows.len()) };
-    rows[..shown].iter().for_each(print);
+    type ImpactEntry<'a> = (u8, &'a str, &'a str, Vec<u32>);
+    let mut groups: Vec<(&str, Vec<ImpactEntry<'_>>)> = Vec::new();
+    for c in &rows[..shown] {
+        let entry_key = (c.distance, c.name.as_str(), c.via_edge_kind.as_str());
+        if let Some((_, entries)) = groups.iter_mut().find(|(fp, _)| *fp == c.file_path) {
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|(d, n, e, _)| (*d, *n, *e) == entry_key)
+            {
+                if !existing.3.contains(&c.start_line) {
+                    existing.3.push(c.start_line);
+                }
+            } else {
+                entries.push((entry_key.0, entry_key.1, entry_key.2, vec![c.start_line]));
+            }
+        } else {
+            groups.push((
+                &c.file_path,
+                vec![(entry_key.0, entry_key.1, entry_key.2, vec![c.start_line])],
+            ));
+        }
+    }
+    for (fp, entries) in groups {
+        let path_str = compact_path(fp);
+        if entries.len() == 1 {
+            let (dist, name, edge, lines) = &entries[0];
+            let line_str: String = lines
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            if show_dist {
+                let _ = writeln!(out, "  {arrow} [d={dist}] {name} ({edge}) {path_str}:{line_str}");
+            } else {
+                let _ = writeln!(out, "  {arrow} {name} ({edge}) {path_str}:{line_str}");
+            }
+        } else {
+            let _ = writeln!(out, "  {path_str}:");
+            for (dist, name, edge, lines) in entries {
+                let line_str: String = lines
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                if show_dist {
+                    let _ = writeln!(out, "  {arrow} [d={dist}] {name} ({edge}) :{line_str}");
+                } else {
+                    let _ = writeln!(out, "  {arrow} {name} ({edge}) :{line_str}");
+                }
+            }
+        }
+    }
     if rows.len() > shown {
-        outln!("  ... (+{} more; pass --limit 0 for all)", rows.len() - shown);
+        let _ = writeln!(
+            out,
+            "  ... (+{} more; pass --limit 0 for all)",
+            rows.len() - shown
+        );
     }
 }
 
-fn print_blast_report(report: &BlastCliReport, missing: Option<&str>, limit: usize) {
-    outln!(
-        "BLAST: {} (depth {}, {} seed(s))",
-        report.target,
-        report.depth,
-        report.blast.seeds.len()
-    );
-    if let Some(missing) = missing {
-        outln!("{missing}");
-    }
-    for s in &report.blast.seeds {
-        outln!(
-            "  seed: {} ({}) {}:{}",
-            s.qualified_name,
-            s.kind.as_str(),
-            s.file_path,
-            s.start_line
-        );
-    }
-    outln!(
-        "  direct callers: {}  transitive callers: {}  callees: {}  contract consumers: {}",
-        report.blast.direct_callers.len(),
-        report.blast.transitive_callers.len(),
-        report.blast.callees.len(),
-        report.blast.contract_consumers.len()
-    );
-    print_limited(&report.blast.direct_callers, limit, |c| {
-        outln!(
-            "  <- [d={}] {} ({}) {}:{}",
-            c.distance,
-            c.name,
-            c.via_edge_kind.as_str(),
-            c.file_path,
-            c.start_line
-        );
-    });
-    print_limited(&report.blast.transitive_callers, limit, |c| {
-        outln!(
-            "  << [d={}] {} ({}) {}:{}",
-            c.distance,
-            c.name,
-            c.via_edge_kind.as_str(),
-            c.file_path,
-            c.start_line
-        );
-    });
-    print_limited(&report.blast.callees, limit, |c| {
-        outln!(
-            "  -> {} ({}) {}:{}",
-            c.name,
-            c.via_edge_kind.as_str(),
-            c.file_path,
-            c.start_line
-        );
-    });
-    print_limited(&report.blast.contract_consumers, limit, |cc| {
-        outln!(
-            "  CONTRACT {} {} -> {}:{}",
-            cc.contract_type.as_str(),
-            cc.key,
-            cc.consumer_file,
-            cc.consumer_line
-        );
-    });
-
-    if let Some(cov) = &report.coverage_import {
-        outln!(
-            "COVERAGE IMPORT: {:?} — {} observed edges ({} files, {} symbols)",
-            cov.format, cov.edges_written, cov.files_matched, cov.symbols_covered
-        );
-    }
-
-    if let Some(sim) = &report.simulation {
-        outln!(
-            "SIMULATION ({} us, breaking={}): {}",
-            sim.elapsed_us, sim.breaking_label(), sim.summary
-        );
-        print_limited(&sim.broken_callers, limit, |bc| {
-            let tag = match bc.severity {
-                pano_query::BreakSeverity::Breaking => "BROKEN",
-                pano_query::BreakSeverity::Warning => "WARN",
-            };
-            outln!(
-                "  {tag} [{:?}] {} ({}:{}) — {}",
-                bc.severity, bc.name, bc.file_path, bc.line, bc.reason
-            );
-        });
-        print_limited(&sim.drifted_contracts, limit, |dc| {
-            outln!(
-                "  DRIFT [{:?}] {} {} ({}:{}) — {}",
-                dc.severity,
-                dc.contract_type.as_str(),
-                dc.key,
-                dc.consumer_file,
-                dc.consumer_line,
-                dc.reason
-            );
-        });
-        print_limited(&sim.name_collisions, limit, |nc| {
-            outln!(
-                "  COLLISION {} ({}:{})",
-                nc.existing_qualified_name, nc.file_path, nc.line
-            );
-        });
-    }
+fn print_blast_report(
+    report: &BlastCliReport,
+    missing: Option<&str>,
+    limit: usize,
+    use_tree_paths: bool,
+) {
+    use std::fmt::Write as _;
 
     let tests_slice = report
         .tia
         .as_ref()
         .map(|t| t.affected_tests.as_slice())
         .unwrap_or(report.blast.affected_tests.as_slice());
-    if !tests_slice.is_empty() {
-        outln!("TESTS ({}, within depth {}):", tests_slice.len(), report.depth);
-        print_limited(tests_slice, limit, |t| {
-            let tag = match t.evidence {
-                TestEvidence::Observed => "[OBS]",
-                TestEvidence::Both => "[OBS+STATIC]",
-                TestEvidence::Static => "[STATIC]",
-            };
-            outln!(
-                "  {} {} ({}, d={}, hits={})",
-                tag, t.test_name, t.file_path, t.distance, t.hit_count
+
+    let legend = if use_tree_paths {
+        let mut all_paths: Vec<&str> = Vec::new();
+        for s in &report.blast.seeds {
+            all_paths.push(&s.file_path);
+        }
+        for c in &report.blast.direct_callers {
+            all_paths.push(&c.file_path);
+        }
+        for c in &report.blast.transitive_callers {
+            all_paths.push(&c.file_path);
+        }
+        for c in &report.blast.callees {
+            all_paths.push(&c.file_path);
+        }
+        for cc in &report.blast.contract_consumers {
+            all_paths.push(&cc.consumer_file);
+        }
+        if let Some(sim) = &report.simulation {
+            for bc in &sim.broken_callers {
+                all_paths.push(&bc.file_path);
+            }
+            for dc in &sim.drifted_contracts {
+                all_paths.push(&dc.consumer_file);
+            }
+            for nc in &sim.name_collisions {
+                all_paths.push(&nc.file_path);
+            }
+        }
+        for t in tests_slice {
+            all_paths.push(&t.file_path);
+        }
+        pano_query::PathLegend::build(all_paths)
+    } else {
+        pano_query::PathLegend::default()
+    };
+    let compact_path = |p: &str| -> String {
+        if use_tree_paths {
+            legend.compact(p)
+        } else {
+            p.to_string()
+        }
+    };
+
+    let mut body = String::new();
+    if let Some(missing) = missing {
+        let _ = writeln!(body, "{missing}");
+    }
+    for s in &report.blast.seeds {
+        let _ = writeln!(
+            body,
+            "  seed: {} ({}) {}:{}",
+            s.qualified_name,
+            s.kind.as_str(),
+            compact_path(&s.file_path),
+            s.start_line
+        );
+    }
+    let _ = writeln!(
+        body,
+        "  direct callers: {}  transitive callers: {}  callees: {}  contract consumers: {}",
+        report.blast.direct_callers.len(),
+        report.blast.transitive_callers.len(),
+        report.blast.callees.len(),
+        report.blast.contract_consumers.len()
+    );
+    format_grouped_impact_rows(
+        &mut body,
+        &report.blast.direct_callers,
+        limit,
+        "<-",
+        true,
+        &compact_path,
+    );
+    format_grouped_impact_rows(
+        &mut body,
+        &report.blast.transitive_callers,
+        limit,
+        "<<",
+        true,
+        &compact_path,
+    );
+    format_grouped_impact_rows(
+        &mut body,
+        &report.blast.callees,
+        limit,
+        "->",
+        false,
+        &compact_path,
+    );
+
+    // Group contract consumers by `(contract_type, key, consumer_file)` merging line numbers.
+    {
+        let rows = &report.blast.contract_consumers;
+        let shown = if limit == 0 { rows.len() } else { limit.min(rows.len()) };
+        let mut cgroups: Vec<(&str, &str, &str, Vec<u32>)> = Vec::new();
+        for cc in &rows[..shown] {
+            let key = (
+                cc.contract_type.as_str(),
+                cc.key.as_str(),
+                cc.consumer_file.as_str(),
             );
-        });
+            if let Some(existing) = cgroups
+                .iter_mut()
+                .find(|(ct, k, fp, _)| (*ct, *k, *fp) == key)
+            {
+                if !existing.3.contains(&cc.consumer_line) {
+                    existing.3.push(cc.consumer_line);
+                }
+            } else {
+                cgroups.push((key.0, key.1, key.2, vec![cc.consumer_line]));
+            }
+        }
+        for (ct, key, fp, lines) in cgroups {
+            let line_str: String = lines
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let _ = writeln!(
+                body,
+                "  CONTRACT {ct} {key} -> {}:{line_str}",
+                compact_path(fp)
+            );
+        }
+        if rows.len() > shown {
+            let _ = writeln!(
+                body,
+                "  ... (+{} more; pass --limit 0 for all)",
+                rows.len() - shown
+            );
+        }
+    }
+
+    if let Some(cov) = &report.coverage_import {
+        let _ = writeln!(
+            body,
+            "COVERAGE IMPORT: {:?} — {} observed edges ({} files, {} symbols)",
+            cov.format, cov.edges_written, cov.files_matched, cov.symbols_covered
+        );
+    }
+
+    if let Some(sim) = &report.simulation {
+        let _ = writeln!(
+            body,
+            "SIMULATION ({} us, breaking={}): {}",
+            sim.elapsed_us,
+            sim.breaking_label(),
+            sim.summary
+        );
+        let bc_shown = if limit == 0 {
+            sim.broken_callers.len()
+        } else {
+            limit.min(sim.broken_callers.len())
+        };
+        for bc in &sim.broken_callers[..bc_shown] {
+            let tag = match bc.severity {
+                pano_query::BreakSeverity::Breaking => "BROKEN",
+                pano_query::BreakSeverity::Warning => "WARN",
+            };
+            let _ = writeln!(
+                body,
+                "  {tag} [{:?}] {} ({}:{}) — {}",
+                bc.severity,
+                bc.name,
+                compact_path(&bc.file_path),
+                bc.line,
+                bc.reason
+            );
+        }
+        if sim.broken_callers.len() > bc_shown {
+            let _ = writeln!(
+                body,
+                "  ... (+{} more; pass --limit 0 for all)",
+                sim.broken_callers.len() - bc_shown
+            );
+        }
+        let dc_shown = if limit == 0 {
+            sim.drifted_contracts.len()
+        } else {
+            limit.min(sim.drifted_contracts.len())
+        };
+        for dc in &sim.drifted_contracts[..dc_shown] {
+            let _ = writeln!(
+                body,
+                "  DRIFT [{:?}] {} {} ({}:{}) — {}",
+                dc.severity,
+                dc.contract_type.as_str(),
+                dc.key,
+                compact_path(&dc.consumer_file),
+                dc.consumer_line,
+                dc.reason
+            );
+        }
+        if sim.drifted_contracts.len() > dc_shown {
+            let _ = writeln!(
+                body,
+                "  ... (+{} more; pass --limit 0 for all)",
+                sim.drifted_contracts.len() - dc_shown
+            );
+        }
+        let nc_shown = if limit == 0 {
+            sim.name_collisions.len()
+        } else {
+            limit.min(sim.name_collisions.len())
+        };
+        for nc in &sim.name_collisions[..nc_shown] {
+            let _ = writeln!(
+                body,
+                "  COLLISION {} ({}:{})",
+                nc.existing_qualified_name,
+                compact_path(&nc.file_path),
+                nc.line
+            );
+        }
+        if sim.name_collisions.len() > nc_shown {
+            let _ = writeln!(
+                body,
+                "  ... (+{} more; pass --limit 0 for all)",
+                sim.name_collisions.len() - nc_shown
+            );
+        }
+    }
+
+    if !tests_slice.is_empty() {
+        let _ = writeln!(body, "TESTS ({}, within depth {}):", tests_slice.len(), report.depth);
+        let shown = if limit == 0 {
+            tests_slice.len()
+        } else {
+            limit.min(tests_slice.len())
+        };
+        let mut tgroups: Vec<(&str, Vec<&pano_query::AffectedTest>)> = Vec::new();
+        for t in &tests_slice[..shown] {
+            if let Some((_, list)) = tgroups.iter_mut().find(|(fp, _)| *fp == t.file_path) {
+                list.push(t);
+            } else {
+                tgroups.push((&t.file_path, vec![t]));
+            }
+        }
+        for (fp, list) in tgroups {
+            let path_str = compact_path(fp);
+            if list.len() == 1 {
+                let t = list[0];
+                let tag = match t.evidence {
+                    TestEvidence::Observed => "[OBS]",
+                    TestEvidence::Both => "[OBS+STATIC]",
+                    TestEvidence::Static => "[STATIC]",
+                };
+                let _ = writeln!(
+                    body,
+                    "  {tag} {} ({path_str}, d={}, hits={})",
+                    t.test_name, t.distance, t.hit_count
+                );
+            } else {
+                let _ = writeln!(body, "  {path_str}:");
+                for t in list {
+                    let tag = match t.evidence {
+                        TestEvidence::Observed => "[OBS]",
+                        TestEvidence::Both => "[OBS+STATIC]",
+                        TestEvidence::Static => "[STATIC]",
+                    };
+                    let _ = writeln!(
+                        body,
+                        "  {tag} {} (d={}, hits={})",
+                        t.test_name, t.distance, t.hit_count
+                    );
+                }
+            }
+        }
+        if tests_slice.len() > shown {
+            let _ = writeln!(
+                body,
+                "  ... (+{} more; pass --limit 0 for all)",
+                tests_slice.len() - shown
+            );
+        }
+    }
+
+    outln!(
+        "BLAST: {} (depth {}, {} seed(s))",
+        report.target,
+        report.depth,
+        report.blast.seeds.len()
+    );
+    if use_tree_paths {
+        let (pruned, rewritten) = legend.prune_and_renumber_profitable(&body);
+        let paths_header = pruned.render_header();
+        if !paths_header.is_empty() {
+            out!("{paths_header}");
+        }
+        out!("{rewritten}");
+    } else {
+        out!("{body}");
     }
 }
 
