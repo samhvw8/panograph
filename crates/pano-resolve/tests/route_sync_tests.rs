@@ -632,6 +632,12 @@ fn steps_of(files: Slots) -> impl Strategy<Value = (Vec<usize>, Vec<(usize, usiz
     )
 }
 
+#[test]
+fn python_non_barrel_reexport_survives_compaction_and_deletes() {
+    check_steps(PYTHON, false, &[1, 3, 0, 0, 0, 0], &[(2, 2), (3, 1), (0, 0)]);
+    check_steps(PYTHON, false, &[3, 1, 1, 1, 0, 0], &[(3, 0)]);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(64) })]
 

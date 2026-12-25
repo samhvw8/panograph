@@ -3394,11 +3394,6 @@ fn load_snapshot_slice_for_dirty_files(
                     }
                     hydrated_js_facts.insert(fid, ff);
                 } else if lang_str == "python"
-                    && (is_barrel
-                        || has_exports_edge
-                        || depth == 0
-                        || rel_path == "conftest.py"
-                        || rel_path.ends_with("/conftest.py"))
                     && let Ok(src) = fs::read_to_string(repo_root.join(rel_path))
                 {
                     let mut ff = FileFacts::new(fid, rel_path.to_owned(), lang_str);
@@ -3406,6 +3401,23 @@ fn load_snapshot_slice_for_dirty_files(
                     for b in &ff.import_bindings {
                         if let Some(targets) =
                             path_index.resolve_specifier(rel_path, lang_str, pkg_id, &b.module)
+                        {
+                            for tfid in targets {
+                                if tfid != fid
+                                    && !excluded_fids.contains(&tfid)
+                                    && imported_fids.insert(tfid)
+                                {
+                                    barrel_queue.push_back((tfid, depth + 1));
+                                }
+                            }
+                        }
+                        if let Some(orig) = b.exported.as_deref().filter(|n| *n != "*")
+                            && let Some(targets) = path_index.resolve_specifier(
+                                rel_path,
+                                lang_str,
+                                pkg_id,
+                                &format!("{}.{orig}", b.module),
+                            )
                         {
                             for tfid in targets {
                                 if tfid != fid
@@ -4432,10 +4444,6 @@ fn load_untouched_files_from_db(
             {
                 pano_extract::populate_js_module_surface(&src, &mut file_facts);
             } else if lang_str == "python"
-                && (is_barrel_file(&rel_path)
-                    || files_with_exports.contains(&fid)
-                    || rel_path == "conftest.py"
-                    || rel_path.ends_with("/conftest.py"))
                 && let Ok(src) = fs::read_to_string(repo_root.join(&rel_path))
             {
                 pano_extract::populate_py_module_surface(&src, &mut file_facts);
