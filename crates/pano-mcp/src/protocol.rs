@@ -909,7 +909,11 @@ impl McpServerState {
             "auto" => {
                 let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
                 let find_opts = FindOptions {
-                    limit: input.limit.unwrap_or(25).clamp(1, 200),
+                    limit: match input.limit {
+                        Some(0) => 0,
+                        Some(n) => n.clamp(1, 10_000),
+                        None => 25,
+                    },
                     max_chars,
                     ..FindOptions::default()
                 };
@@ -1260,11 +1264,12 @@ impl McpServerState {
                 };
 
                 match report {
-                    Ok(tia) => ToolCallResult::success(format_tia_text(
+                    Ok((tia, missing)) => ToolCallResult::success(format_tia_text(
                         &tia,
                         &input.target,
                         epoch,
                         depth,
+                        missing,
                     )),
                     Err(err) => map_error_to_tool_result(err),
                 }
@@ -1307,7 +1312,11 @@ impl McpServerState {
                 ("simulate", serde_json::to_value(res)?)
             }
             "tests" => {
-                let res: TiaReport = compute_tia(&engine, &target, depth)?;
+                let (res, missing) = compute_tia(&engine, &target, depth)?;
+                if missing {
+                    let report = engine.missing_report(&[target.trim().to_string()]);
+                    warnings.push(report.trim_end().to_string());
+                }
                 ("tests", serde_json::to_value(res)?)
             }
             other => {
@@ -2115,7 +2124,7 @@ fn split_flow_query(query: &str) -> (String, String) {
     }
 }
 
-fn compute_tia(engine: &QueryEngine, target: &str, depth: u8) -> McpResult<TiaReport> {
+fn compute_tia(engine: &QueryEngine, target: &str, depth: u8) -> McpResult<(TiaReport, bool)> {
     let trimmed = target.trim();
     if let Some(range) = trimmed.strip_prefix("diff:") {
         let opt_range = if range.trim().is_empty() {
@@ -2123,17 +2132,16 @@ fn compute_tia(engine: &QueryEngine, target: &str, depth: u8) -> McpResult<TiaRe
         } else {
             Some(range.trim())
         };
-        return Ok(tia_for_diff(engine, opt_range, depth)?);
+        return Ok((tia_for_diff(engine, opt_range, depth)?, false));
     }
-    let mut nids = engine.lookup_symbol_nodes(trimmed);
-    if nids.is_empty() {
-        if let Ok(expr) = parse_selector(trimmed) {
-            if let Ok(eval) = engine.eval_selector(&expr) {
-                nids = eval.node_ids;
-            }
-        }
-    }
-    Ok(tia_for_symbols(engine, &nids, depth))
+    let blast = engine.blast(trimmed, depth)?;
+    let missing = engine.is_blast_target_missing(trimmed, &blast);
+    let nids = if missing {
+        Vec::new()
+    } else {
+        engine.blast_test_seeds(trimmed, &blast)
+    };
+    Ok((tia_for_symbols(engine, &nids, depth), missing))
 }
 
 fn build_contract_query(filter: Option<&str>, orphans_only: bool) -> ContractQuery {
@@ -2368,14 +2376,20 @@ fn format_simulation_text(report: &SimulationReport, epoch: u64) -> String {
     out
 }
 
-fn format_tia_text(report: &TiaReport, target: &str, epoch: u64, depth: u8) -> String {
+fn format_tia_text(
+    report: &TiaReport,
+    target: &str,
+    epoch: u64,
+    depth: u8,
+    missing: bool,
+) -> String {
     let mut out = format!(
         "TESTS (target='{target}', epoch={epoch}): {} affected within depth {depth} (observed={}, static={})\n",
         report.affected_tests.len(),
         report.observed_test_count,
         report.static_test_count
     );
-    if report.changed_symbols.is_empty() && !target.trim().starts_with("diff:") {
+    if (missing || report.changed_symbols.is_empty()) && !target.trim().starts_with("diff:") {
         out.push_str(&format!("MISSING: {target}\n"));
     }
     for t in &report.affected_tests {

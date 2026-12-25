@@ -1043,8 +1043,43 @@ pub(crate) fn resolve_workspace_with_allocator(
                     }
                 }
             }
+
+            if file.language == "python" {
+                for imp in &file.file_facts.imports {
+                    if imp.imported_names.iter().any(|n| n == "*")
+                        && resolve_import_specifier(&idx, file, &imp.module_path).is_none()
+                    {
+                        let ref_name = imp.module_path.clone();
+                        let kind = EdgeKind::Imports as u8;
+                        if unresolved_dedup.insert((file_nid, kind, imp.line, ref_name.clone())) {
+                            out.unresolved_refs.push(UnresolvedOutcome {
+                                from_nid: file_nid,
+                                file_id: file.file_id,
+                                language: file.lang_code,
+                                reference_kind: kind,
+                                line: imp.line,
+                                col: 0,
+                                status: 1,
+                                reference_name: ref_name,
+                                name_tail: format!("module:{}", imp.module_path),
+                                candidates: None,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Pass 3b: Pytest Fixture Injection (`@pytest.fixture` -> `test_*` / fixtures)
+    // ------------------------------------------------------------------------
+    synthesize_pytest_fixture_edges(
+        files,
+        &import_table,
+        target_files,
+        &mut insert_edge,
+    );
 
     // ------------------------------------------------------------------------
     // Pass 4: Declarative Framework & Cross-Tier Contract Synthesis
@@ -2340,6 +2375,21 @@ fn build_import_table(
             }
         }
 
+        if file.language == "python" {
+            for imp in &file.file_facts.imports {
+                if imp.imported_names.iter().any(|n| n == "*")
+                    && let Some(target_files) = resolve_import_specifier(idx, file, &imp.module_path)
+                {
+                    export_graph
+                        .wildcard_reexports
+                        .entry(file.file_id)
+                        .or_default()
+                        .extend(target_files.into_iter().filter(|&t| t != file.file_id));
+                }
+            }
+            continue;
+        }
+
         if !barrel && !has_exports && !has_py_star {
             continue;
         }
@@ -2778,7 +2828,21 @@ fn build_import_table(
                     .file_facts
                     .imports
                     .iter()
-                    .find(|imp| imp.module_path == b.module)
+                    .find(|imp| {
+                        imp.module_path == b.module
+                            && (b
+                                .exported
+                                .as_deref()
+                                .is_some_and(|orig| imp.imported_names.iter().any(|n| n == orig))
+                                || imp.imported_names.iter().any(|n| n == &b.local)
+                                || imp.alias.as_deref() == Some(b.local.as_str()))
+                    })
+                    .or_else(|| {
+                        file.file_facts
+                            .imports
+                            .iter()
+                            .find(|imp| imp.module_path == b.module)
+                    })
                     .map(|imp| imp.line)
                     .or_else(|| {
                         file.refs
@@ -6557,6 +6621,225 @@ fn is_primitive_type(name: &str) -> bool {
             | "tuple"
             | "set"
     )
+}
+
+/// Extract plain parameter names from a Python function/method signature
+/// (e.g. `(self, client: TestClient, svc = None)` -> `["client", "svc"]`).
+fn extract_py_param_names(sig: &str) -> Vec<String> {
+    let Some(open) = sig.find('(') else {
+        return Vec::new();
+    };
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, ch) in sig[open..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return Vec::new();
+    };
+    let inner = sig[open + 1..close].trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut nesting = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '(' | '[' | '{' => {
+                nesting += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                nesting = nesting.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if nesting == 0 => {
+                let raw = cur.trim();
+                let name = raw
+                    .split('=')
+                    .next()
+                    .unwrap_or(raw)
+                    .split(':')
+                    .next()
+                    .unwrap_or(raw)
+                    .trim();
+                if !name.is_empty()
+                    && !matches!(name, "self" | "cls" | "*" | "/")
+                    && !name.starts_with('*')
+                {
+                    out.push(name.to_owned());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let raw = cur.trim();
+    let name = raw
+        .split('=')
+        .next()
+        .unwrap_or(raw)
+        .split(':')
+        .next()
+        .unwrap_or(raw)
+        .trim();
+    if !name.is_empty()
+        && !matches!(name, "self" | "cls" | "*" | "/")
+        && !name.starts_with('*')
+    {
+        out.push(name.to_owned());
+    }
+    out
+}
+
+/// Synthesize `Calls` edges from Python `test_*` functions/methods and `@pytest.fixture`
+/// functions to visible `@pytest.fixture` providers matching their parameter names.
+fn synthesize_pytest_fixture_edges(
+    files: &[ResolvedFileInput],
+    import_table: &HashMap<FileId, FileImportBindings>,
+    target_files: Option<&HashSet<FileId>>,
+    insert_edge: &mut impl FnMut(ResolvedEdge) -> bool,
+) {
+    struct FixtureInfo<'a> {
+        file_id: FileId,
+        rel_path: &'a str,
+        dir: &'a str,
+        is_conftest: bool,
+        nid: NodeId,
+    }
+
+    let mut fixtures_by_name: HashMap<String, Vec<FixtureInfo<'_>>> = HashMap::new();
+    let mut fixture_nids: HashSet<NodeId> = HashSet::new();
+
+    for file in files {
+        if file.language != "python" {
+            continue;
+        }
+        let is_conftest = file.rel_path == "conftest.py" || file.rel_path.ends_with("/conftest.py");
+        let dir = file.rel_path.rsplit_once('/').map_or("", |(d, _)| d);
+
+        for sym in &file.nodes {
+            if !matches!(sym.kind, NodeKind::Function | NodeKind::Method) {
+                continue;
+            }
+            let attr_match = file.file_facts.attrs.iter().find(|a| {
+                let leaf = a.name.rsplit('.').next().unwrap_or(&a.name);
+                leaf == "fixture"
+                    && (a.target_symbol.as_deref() == Some(sym.name.as_str())
+                        || (a.line <= sym.start_line
+                            && sym.start_line.saturating_sub(a.line) <= 6))
+            });
+            let dec_match = sym.decorators.iter().any(|d| {
+                let clean = d.trim().trim_start_matches('@');
+                let head = clean.split('(').next().unwrap_or(clean).trim();
+                head.rsplit('.').next() == Some("fixture")
+            });
+            if attr_match.is_none() && !dec_match {
+                continue;
+            }
+            let exposed_name = attr_match
+                .and_then(|a| {
+                    a.named_args
+                        .iter()
+                        .find(|(k, _)| k == "name")
+                        .map(|(_, v)| v.trim_matches(['"', '\'']).to_owned())
+                })
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| sym.name.clone());
+            fixture_nids.insert(sym.nid);
+            fixtures_by_name
+                .entry(exposed_name)
+                .or_default()
+                .push(FixtureInfo {
+                    file_id: file.file_id,
+                    rel_path: &file.rel_path,
+                    dir,
+                    is_conftest,
+                    nid: sym.nid,
+                });
+        }
+    }
+
+    if fixtures_by_name.is_empty() {
+        return;
+    }
+
+    for file in files {
+        if file.language != "python" || !should_resolve_file(file.file_id, target_files) {
+            continue;
+        }
+        let bindings = import_table.get(&file.file_id);
+        for sym in &file.nodes {
+            if !matches!(sym.kind, NodeKind::Function | NodeKind::Method) {
+                continue;
+            }
+            let is_consumer = sym.name.starts_with("test_")
+                || sym.name.ends_with("_test")
+                || fixture_nids.contains(&sym.nid);
+            if !is_consumer {
+                continue;
+            }
+            let Some(sig) = sym.signature.as_deref() else {
+                continue;
+            };
+            for pname in extract_py_param_names(sig) {
+                let Some(cands) = fixtures_by_name.get(&pname) else {
+                    continue;
+                };
+                // Precedence: same file > deepest ancestor `conftest.py` > explicitly imported fixture.
+                let same_file = cands
+                    .iter()
+                    .find(|f| f.file_id == file.file_id && f.nid != sym.nid)
+                    .map(|f| f.nid);
+                let chosen = same_file
+                    .or_else(|| {
+                        cands
+                            .iter()
+                            .filter(|f| {
+                                f.is_conftest
+                                    && f.nid != sym.nid
+                                    && (f.dir.is_empty()
+                                        || file.rel_path.starts_with(&format!("{}/", f.dir)))
+                            })
+                            .max_by_key(|f| (f.dir.len(), f.rel_path))
+                            .map(|f| f.nid)
+                    })
+                    .or_else(|| {
+                        bindings
+                            .and_then(|fb| fb.lookup_named_at(&pname, sym.start_line))
+                            .and_then(|nids| {
+                                nids.iter()
+                                    .copied()
+                                    .find(|&n| n != sym.nid && fixture_nids.contains(&n))
+                            })
+                    });
+                if let Some(target_nid) = chosen {
+                    insert_edge(ResolvedEdge {
+                        src: sym.nid,
+                        dst: target_nid,
+                        kind: EdgeKind::Calls,
+                        callsite_line: sym.start_line,
+                        col: 0,
+                        flags: EdgeFlags::SYNTHESIZED,
+                        confidence: 95,
+                        pass: 3,
+                        meta: None,
+                    });
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

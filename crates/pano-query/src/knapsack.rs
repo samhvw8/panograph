@@ -1272,6 +1272,8 @@ pub fn pack_find_result(
         engine.repo_root(),
         &overflow_nodes,
         &overflow_neighbors,
+        result.omitted_matches,
+        result.omitted_neighbors,
         &result.dynamic_boundaries,
         &result.warnings,
         &legend,
@@ -1292,7 +1294,11 @@ pub fn pack_find_result(
     // Shorten from the end until header and body fit. A body cut here keeps its recovery command,
     // and only lines that survive count as seen.
     let tier1_offset = count_lines(&tier3_block);
-    let mut final_truncated = truncated || tier3_truncated || result.omitted_flows > 0;
+    let mut final_truncated = truncated
+        || tier3_truncated
+        || result.omitted_flows > 0
+        || result.omitted_matches > 0
+        || result.omitted_neighbors > 0;
     let (full_legend, full_body) = if opts.format == WireFormat::Tree {
         legend.prune_and_renumber(&body)
     } else {
@@ -2462,6 +2468,8 @@ fn render_tier4(
     repo_root: &Path,
     overflow_nodes: &[NodeDetail],
     overflow_neighbors: &[&ImpactedSymbol],
+    omitted_matches: usize,
+    omitted_neighbors: usize,
     boundaries: &[DynamicBoundary],
     warnings: &[String],
     legend: &PathLegend,
@@ -2469,11 +2477,15 @@ fn render_tier4(
     budget: usize,
 ) -> (String, usize, bool) {
     let mut out = String::new();
-    let mut overflow_count = 0usize;
-    let mut truncated = false;
+    let mut overflow_count = omitted_matches + omitted_neighbors;
+    let mut truncated = omitted_matches > 0 || omitted_neighbors > 0;
 
     // 1. MORE: lossless overflow pointers in relevance order (zero silent drops!)
-    if !overflow_nodes.is_empty() || !overflow_neighbors.is_empty() {
+    if !overflow_nodes.is_empty()
+        || !overflow_neighbors.is_empty()
+        || omitted_matches > 0
+        || omitted_neighbors > 0
+    {
         let mut by_file: Vec<(&str, Vec<String>)> = Vec::new();
         let mut file_idx: HashMap<&str, usize> = HashMap::new();
         for n in overflow_nodes {
@@ -2508,12 +2520,28 @@ fn render_tier4(
                 format!("  - {loc}: {}\n", syms.join(", "))
             })
             .collect();
-        let full_len: usize = "MORE:\n".len() + full_lines.iter().map(String::len).sum::<usize>();
+        let mut extra_more_lines: Vec<String> = Vec::new();
+        if omitted_matches > 0 {
+            extra_more_lines.push(format!(
+                "  - +{omitted_matches} more match(es) omitted by limit; pass `--limit 0` (or `limit: 0` in MCP) or run `pano blast`\n"
+            ));
+        }
+        if omitted_neighbors > 0 {
+            extra_more_lines.push(format!(
+                "  - +{omitted_neighbors} more neighbor(s) omitted; pass `--limit 0` or run `pano blast`\n"
+            ));
+        }
+        let extra_len: usize = extra_more_lines.iter().map(String::len).sum();
+        let full_len: usize =
+            "MORE:\n".len() + full_lines.iter().map(String::len).sum::<usize>() + extra_len;
 
         let mut more_buf = String::from("MORE:\n");
         if out.len() + full_len <= budget {
             for line in full_lines {
                 more_buf.push_str(&line);
+            }
+            for line in &extra_more_lines {
+                more_buf.push_str(line);
             }
         } else {
             // Budget is tight: emit 10-symbol round-robin slices across files in relevance order
@@ -2553,6 +2581,11 @@ fn render_tier4(
                     format!("  - ... ({omitted_files} more file(s) omitted due to budget)\n");
                 if out.len() + more_buf.len() + tail.len() <= budget {
                     more_buf.push_str(&tail);
+                }
+            }
+            for line in &extra_more_lines {
+                if out.len() + more_buf.len() + line.len() <= budget {
+                    more_buf.push_str(line);
                 }
             }
         }

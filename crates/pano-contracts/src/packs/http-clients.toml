@@ -1,7 +1,7 @@
 schema_version = 1
 id = "http-clients"
 name = "HTTP Clients (fetch, axios, ky, HttpClient)"
-languages = ["typescript", "tsx", "javascript", "jsx", "vue", "svelte", "astro"]
+languages = ["typescript", "tsx", "javascript", "jsx", "vue", "svelte", "astro", "python"]
 detect_deps = []
 
 [[rules]]
@@ -79,4 +79,35 @@ query = '''
   right: (_) @mount.prefix
   (#eq? @_d "defaults")
   (#any-of? @_k "baseURL" "prefixUrl" "baseUrl"))
+'''
+
+[[rules]]
+id = "python-client-verb-calls"
+primitive = "ts_query"
+emit = "client"
+languages = ["python"]
+query = '''
+(call
+  function: (attribute
+    object: [(identifier) (attribute)] @client.receiver
+    attribute: (identifier) @client.method)
+  arguments: (argument_list . (_) @client.url)
+  (#any-of? @client.method "get" "post" "put" "patch" "delete" "head" "options"))
+'''
+
+[[rules]]
+id = "python-client-instances"
+primitive = "ts_query"
+emit = "mount"
+languages = ["python"]
+requires = ["AsyncClient", "Client", "TestClient"]
+query = '''
+(assignment
+  left: (identifier) @mount.target
+  right: (call
+    function: (_) @_fn
+    arguments: (argument_list
+      (keyword_argument name: (identifier) @_k value: (_) @mount.prefix)))
+  (#match? @_fn "(^|\\.)(AsyncClient|Client|TestClient)$")
+  (#eq? @_k "base_url"))
 '''

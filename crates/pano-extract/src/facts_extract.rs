@@ -921,10 +921,96 @@ pub fn populate_js_module_surface(source: &str, facts: &mut FileFacts) {
     }
 }
 
-/// Populate Python module import bindings from raw source text when hydrating untouched files.
+/// Populate Python module import bindings, imports (with exact line numbers and `*` wildcards),
+/// and `@pytest.fixture` attributes from raw source text when hydrating untouched files.
 pub fn populate_py_module_surface(source: &str, facts: &mut FileFacts) {
     if facts.import_bindings.is_empty() {
         facts.import_bindings = import_bindings(source, false, true, false);
+    }
+    if facts.imports.is_empty() {
+        for caps in RE_PY_BINDINGS.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let module_path = caps[1].trim().to_owned();
+            let line = line_number_at_byte(source, full.start());
+            let mut imported_names = Vec::new();
+            for item in caps[2]
+                .lines()
+                .flat_map(|l| l.split('#').next().unwrap_or("").split(','))
+            {
+                let item = item.trim().trim_matches(['(', ')']).trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let (name, _local) = item.split_once(" as ").unwrap_or((item, item));
+                let name = name.trim();
+                if !name.is_empty() {
+                    imported_names.push(name.to_owned());
+                }
+            }
+            facts.imports.push(ImportFact {
+                module_path,
+                imported_names,
+                alias: None,
+                is_default: false,
+                line,
+            });
+        }
+        for caps in RE_PY_IMPORT_LINE.captures_iter(source) {
+            let Some(full) = caps.get(0) else { continue };
+            let module_path = caps[1].trim().to_owned();
+            let alias = caps.get(2).map(|m| m.as_str().trim().to_owned());
+            let line = line_number_at_byte(source, full.start());
+            facts.imports.push(ImportFact {
+                module_path,
+                imported_names: Vec::new(),
+                alias,
+                is_default: false,
+                line,
+            });
+        }
+    }
+    if facts.attrs.is_empty() && source.contains("fixture") {
+        let lines: Vec<&str> = source.lines().collect();
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let Some(caps) = RE_AT_DECORATOR.captures(raw_line) else {
+                continue;
+            };
+            let name = caps[1].to_owned();
+            let leaf = name.rsplit('.').next().unwrap_or(&name);
+            if leaf != "fixture" {
+                continue;
+            }
+            let raw_args = caps.get(2).map_or("", |m| m.as_str());
+            let (args, named_args) = parse_attr_args(raw_args);
+            let mut target_sym = None;
+            for next_line in lines.iter().skip(idx + 1).take(8) {
+                let t = next_line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with('@') {
+                    continue;
+                }
+                let rest = t
+                    .strip_prefix("async def ")
+                    .or_else(|| t.strip_prefix("def "));
+                if let Some(rest) = rest {
+                    let fname = rest
+                        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("");
+                    if !fname.is_empty() {
+                        target_sym = Some(fname.to_owned());
+                    }
+                }
+                break;
+            }
+            facts.attrs.push(AttrFact {
+                name,
+                args,
+                named_args,
+                target_symbol: target_sym,
+                enclosing_symbol: None,
+                line: u32::try_from(idx + 1).unwrap_or(u32::MAX),
+            });
+        }
     }
 }
 

@@ -3793,3 +3793,262 @@ fn qa_v12_p0_p1_and_p2_regressions() {
         String::from_utf8_lossy(&b_del.stdout)
     );
 }
+
+#[test]
+fn qa_v13_p0_p1_and_p2_regressions() {
+    // P0-1 Repro A: Python PEP 562 lazy module (`from pk.m2 import foo as z0`) must not promote
+    // to a wildcard re-export on `sync` or `sync --force-compact` when `class baz` is added to `m2.py`.
+    let ma = repo_of(&[
+        ("pk/__init__.py", "from .lazy import baz\n"),
+        ("pk/lazy.py", "from pk.m2 import foo as z0\ndef __getattr__(name):\n    return z0\n"),
+        ("pk/m2.py", "def foo():\n    return 1\n"),
+    ]);
+    fs::write(ma.root().join("pk/m2.py"), "def foo():\n    return 1\nclass baz:\n    pass\n").unwrap();
+    assert!(ma.pano(&["sync"]).status.success());
+    let sa_sync = ma.ok(&["simulate", "baz", "--sim", "remove", "--no-sync"]);
+    assert!(
+        sa_sync.contains("breaking=false"),
+        "P0-1 Repro A sync falsely flagged baz breaking:\n{sa_sync}"
+    );
+    assert!(ma.pano(&["sync", "--force-compact"]).status.success());
+    let sa_cmp = ma.ok(&["simulate", "baz", "--sim", "remove", "--no-sync"]);
+    assert!(
+        sa_cmp.contains("breaking=false"),
+        "P0-1 Repro A --force-compact falsely flagged baz breaking:\n{sa_cmp}"
+    );
+
+    // P0-1 Repro B: gitignored generated module `from pk.api_pb2 import *` must never fall back to `pk/__init__.py`.
+    let mb = repo_of(&[
+        (".gitignore", "*_pb2.py\n"),
+        ("pk/__init__.py", ""),
+        ("pk/app.py", ""),
+        ("pk/api_pb2.py", "class User:\n    pass\n"),
+        ("pk/types.py", "from pk.api_pb2 import *\n"),
+    ]);
+    fs::write(mb.root().join("pk/__init__.py"), "class User:\n    pass\n").unwrap();
+    fs::write(mb.root().join("pk/app.py"), "from .types import User as ApiUser\n").unwrap();
+    assert!(mb.pano(&["sync"]).status.success());
+    let sb_sync = mb.ok(&["simulate", "User", "--sim", "remove", "--no-sync"]);
+    assert!(
+        sb_sync.contains("breaking=false"),
+        "P0-1 Repro B sync falsely linked pk.User:\n{sb_sync}"
+    );
+    assert!(mb.pano(&["index", "--force"]).status.success());
+    let sb_idx = mb.ok(&["simulate", "User", "--sim", "remove", "--no-sync"]);
+    assert!(
+        sb_idx.contains("breaking=false"),
+        "P0-1 Repro B index --force falsely linked pk.User:\n{sb_idx}"
+    );
+
+    // P1-1: Env-based client prefixes (`process.env`, env wrapper, `axios.create({ baseURL: process.env.API })`,
+    // and `process.env.X ?? 'http://localhost:8000'`) must break `change_route`.
+    let m1 = repo_of(&[
+        (
+            "main.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.get('/things/{id}')\ndef thing(id: int):\n    return 1\n",
+        ),
+        (
+            "cl_env.ts",
+            "const API_URL = process.env.NEXT_PUBLIC_API_URL;\nexport const loadEnv = () => fetch(`${API_URL}/things/3`);\n",
+        ),
+        (
+            "cl_wrap.ts",
+            "const BASE = process.env.API_BASE;\nconst api = (p: string) => fetch(`${BASE}${p}`);\nexport const loadWrap = () => api('/things/4');\n",
+        ),
+        (
+            "cl_axios.ts",
+            "import axios from 'axios';\nconst http = axios.create({ baseURL: process.env.API });\nexport const loadAx = () => http.get('/things/5');\n",
+        ),
+        (
+            "cl_nullish.ts",
+            "const API_URL = process.env.X ?? 'http://localhost:8000';\nexport const loadNullish = () => fetch(`${API_URL}/things/6`);\n",
+        ),
+    ]);
+    let s1 = m1.ok(&["simulate", "GET /things/{id}", "--sim", "change_route", "--to", "/v2/things/{id}"]);
+    assert!(s1.contains("breaking=true"), "P1-1 change_route must break:\n{s1}");
+    for caller in ["loadEnv", "loadWrap", "loadAx", "loadNullish"] {
+        assert!(s1.contains(caller), "P1-1 change_route missed {caller}:\n{s1}");
+    }
+
+    // P1-2 + P2-4: pytest fixtures (FastAPI TestClient fixture + plain non-HTTP fixture) &
+    // excluding unrelated `from main import app` test files (`test_dict.py`).
+    let m2 = repo_of(&[
+        (
+            "main.py",
+            concat!(
+                "from fastapi import FastAPI\n",
+                "app = FastAPI()\n",
+                "@app.get('/things/{id}')\n",
+                "def thing(id: int):\n",
+                "    return 1\n",
+                "@app.get('/u/me')\n",
+                "def me():\n",
+                "    return 'me'\n",
+                "def plain_helper():\n",
+                "    return 42\n",
+            ),
+        ),
+        (
+            "conftest.py",
+            concat!(
+                "import pytest\n",
+                "from fastapi.testclient import TestClient\n",
+                "from main import app, plain_helper\n",
+                "@pytest.fixture\n",
+                "def client():\n",
+                "    return TestClient(app)\n",
+                "@pytest.fixture\n",
+                "def svc():\n",
+                "    return plain_helper()\n",
+            ),
+        ),
+        (
+            "test_t.py",
+            concat!(
+                "def test_thing(client):\n",
+                "    assert client.get('/things/1').status_code == 200\n",
+                "def test_plain(svc):\n",
+                "    assert svc == 42\n",
+            ),
+        ),
+        (
+            "test_dict.py",
+            "from main import app\ndef test_dict():\n    assert {}.get('/k') is None\n",
+        ),
+    ]);
+    let b2_thing = m2.ok(&["blast", "thing", "--tests"]);
+    assert!(
+        b2_thing.contains("test_thing") && !b2_thing.contains("test_dict"),
+        "P1-2/P2-4 blast thing --tests expected test_thing and not test_dict:\n{b2_thing}"
+    );
+    let b2_plain = m2.ok(&["blast", "plain_helper", "--tests"]);
+    assert!(
+        b2_plain.contains("test_plain"),
+        "P1-2 blast plain_helper --tests missed plain fixture test_plain:\n{b2_plain}"
+    );
+    let b2_me = m2.ok(&["blast", "me", "--tests"]);
+    assert!(
+        !b2_me.contains("test_thing") && !b2_me.contains("test_dict"),
+        "P2-4 blast me --tests should not include /things/1 or test_dict:\n{b2_me}"
+    );
+
+    // P1-3: `find 'hot <-1'` & `find hot` report `MORE:` + warnings + `truncated: true`, and `--limit 0` returns all.
+    let mut files3: Vec<(String, String)> = vec![
+        ("hot.ts".to_owned(), "export function hot() { return 1; }\n".to_owned()),
+    ];
+    for i in 1..=60 {
+        files3.push((
+            format!("c{i:02}.ts"),
+            format!("import {{ hot }} from './hot';\nexport function caller{i:02}() {{ return hot(); }}\n"),
+        ));
+    }
+    let refs3: Vec<(&str, &str)> = files3.iter().map(|(p, s)| (p.as_str(), s.as_str())).collect();
+    let m3 = repo_of(&refs3);
+    let f3_def_json: Value = serde_json::from_slice(&m3.pano(&["find", "hot <-1", "--max-chars", "60000", "--json"]).stdout).unwrap();
+    assert_eq!(f3_def_json["data"]["result"]["matches"].as_array().unwrap().len(), 25, "P1-3 default limit should be 25");
+    assert_eq!(f3_def_json["truncated"], true, "P1-3 default find 'hot <-1' must report truncated=true: {f3_def_json}");
+    assert!(!f3_def_json["warnings"].as_array().unwrap().is_empty(), "P1-3 default find 'hot <-1' must emit overflow warning");
+    let f3_def_txt = m3.ok(&["find", "hot <-1"]);
+    assert!(f3_def_txt.contains("MORE:"), "P1-3 text output missing MORE: section:\n{f3_def_txt}");
+    let f3_all_json: Value = serde_json::from_slice(&m3.pano(&["find", "hot <-1", "--limit", "0", "--max-chars", "60000", "--json"]).stdout).unwrap();
+    let caller_matches = f3_all_json["data"]["result"]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| {
+            m["detail"]["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("caller"))
+        })
+        .count();
+    assert_eq!(caller_matches, 60, "P1-3 --limit 0 should return all 60 callers");
+    assert!(
+        f3_all_json["data"]["result"]["omitted_matches"].is_null(),
+        "P1-3 --limit 0 should have 0 omitted_matches: {}",
+        f3_all_json["data"]["result"]["omitted_matches"]
+    );
+    let f3_hot_json: Value = serde_json::from_slice(&m3.pano(&["find", "hot", "--json"]).stdout).unwrap();
+    assert_eq!(f3_hot_json["truncated"], true, "P1-3 find hot with 60 callers (>40 cap) must report truncated=true");
+
+    // P2-1: Scoped `blast 'foo file:v.ts'` when `foo` only exists as a dangling Import node in `u.ts`
+    // exits 1 with `MISSING: foo` on fresh index AND MCP `pano_impact(action="tests", target="foo")` reports MISSING.
+    let m4 = repo_of(&[
+        ("a.ts", "export const other = 2;\n"),
+        ("v.ts", "export const k = 1;\n"),
+        ("u.ts", "import { foo } from './a';\nexport const u = () => foo();\n"),
+    ]);
+    let b4 = m4.pano(&["blast", "foo file:v.ts", "--no-sync"]);
+    assert!(!b4.status.success(), "P2-1 fresh index blast 'foo file:v.ts' should exit 1");
+    assert!(
+        String::from_utf8_lossy(&b4.stdout).contains("MISSING: foo"),
+        "P2-1 fresh index missing MISSING: foo:\n{}",
+        String::from_utf8_lossy(&b4.stdout)
+    );
+
+    // P2-2: Worktree overlay route node retains `"signature": "GET /x/u/me"` in JSON.
+    let m5 = repo_of(&[
+        (".gitignore", ".panograph/\n"),
+        ("app.py", "from fastapi import FastAPI\nfrom api import r\napp = FastAPI()\napp.include_router(r, prefix='/x')\n"),
+        ("api.py", "from fastapi import APIRouter\nr = APIRouter()\n@r.get('/u/me')\ndef h0():\n    return 7\n@r.get('/u/me')\ndef h1():\n    return 4\n"),
+    ]);
+    assert!(Command::new("git").current_dir(m5.root()).args(["init", "-q"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(m5.root()).args(["config", "user.email", "t@t.io"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(m5.root()).args(["config", "user.name", "t"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(m5.root()).args(["add", "-A"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(m5.root()).args(["commit", "-q", "-m", "base"]).status().unwrap().success());
+    assert!(m5.pano(&["index"]).status.success());
+    let wt5 = m5.root().parent().unwrap().join("qa-v13-wt5");
+    let _ = fs::remove_dir_all(&wt5);
+    assert!(Command::new("git").current_dir(m5.root()).args(["worktree", "add", "-q", "--detach", wt5.to_str().unwrap()]).status().unwrap().success());
+    fs::write(
+        m5.root().join("api.py"),
+        "from fastapi import APIRouter\nr = APIRouter(prefix='/api')\n@r.delete('/i')\ndef h0():\n    return 7\n@r.get('/u/me')\ndef h1():\n    return 8\n",
+    )
+    .unwrap();
+    assert!(m5.pano(&["sync"]).status.success());
+    assert!(
+        Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt5)
+            .args(["--no-daemon", "sync"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt5_json: Value = serde_json::from_slice(
+        &Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(&wt5)
+            .args(["--no-daemon", "blast", "h1", "--no-sync", "--json"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let route_sig = wt5_json["data"]["blast"]["direct_callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"].as_str() == Some("GET /x/u/me"))
+        .and_then(|c| c["signature"].as_str());
+    assert_eq!(route_sig, Some("GET /x/u/me"), "P2-2 worktree route missing signature: {wt5_json}");
+    let _ = Command::new("git").current_dir(m5.root()).args(["worktree", "remove", "--force", wt5.to_str().unwrap()]).status();
+
+    // P2-3: `change_sig` with Python bare `*`, keyword args, `**kw`, and spread calls.
+    let m6 = repo_of(&[
+        ("k.py", "def kf(a=1, b='x'):\n    return a\ndef kg(*args, **kw):\n    return 1\n"),
+        ("uk.py", "from k import kf, kg\ndef callK():\n    return kf(b='hi')\ndef callG1(xs):\n    return kg(*xs)\ndef callG2(d):\n    return kg(**d)\n"),
+        ("kp.py", "def kpos(a=1, b='x'):\n    return a\ndef callPos():\n    return kpos(1, 'hi')\n"),
+        ("s.ts", "export function s(...args: number[]) { return args.length; }\nexport function useS(xs: number[]) { return s(...xs); }\n"),
+    ]);
+    for to in ["(a=1, *, b='x')", "(b='x')", "(**kw)"] {
+        let out = m6.ok(&["simulate", "kf", "--sim", "change_sig", "--to", to]);
+        assert!(out.contains("breaking=false"), "P2-3 kf(b='hi') should be compatible with {to}:\n{out}");
+    }
+    let pos_break = m6.ok(&["simulate", "kpos", "--sim", "change_sig", "--to", "(a=1, *, b='x')"]);
+    assert!(pos_break.contains("breaking=true"), "P2-3 positional kpos(1, 'hi') must break under bare *:\n{pos_break}");
+    let kg_out = m6.ok(&["simulate", "kg", "--sim", "change_sig", "--to", "(*a, **k)"]);
+    assert!(kg_out.contains("breaking=false"), "P2-3 kg(*xs)/(**d) should be compatible with (*a, **k):\n{kg_out}");
+    let s_ok = m6.ok(&["simulate", "s", "--sim", "change_sig", "--to", "(...n: number[])"]);
+    assert!(s_ok.contains("breaking=false"), "P2-3 s(...xs) should be compatible with (...n: number[]):\n{s_ok}");
+    let s_bad = m6.ok(&["simulate", "s", "--sim", "change_sig", "--to", "(...n: string[])"]);
+    assert!(s_bad.contains("breaking=true"), "P2-3 s(...xs) must break on (...n: string[]):\n{s_bad}");
+}

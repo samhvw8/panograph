@@ -847,6 +847,35 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
                         if edge.kind != EdgeKind::Imports {
                             continue;
                         }
+                        // If the importing file explicitly imported specific symbols from `F`
+                        // (e.g. `from main import app`), only bridge when at least one of those
+                        // imported symbols is `curr` or already impacted (`visited`), never when
+                        // the importer only named an unrelated symbol. Whole-module imports
+                        // (Go package, `import *`, dynamic `import('./+server')`) have 0 explicit
+                        // symbol imports into `F` and still traverse cleanly.
+                        let mut has_explicit_sym_import = false;
+                        let mut imports_impacted_sym = false;
+                        for fwd in engine.forward_neighbors(edge.peer) {
+                            if fwd.kind != EdgeKind::Imports {
+                                continue;
+                            }
+                            if let Some(sym_rec) = engine.get_node(fwd.peer)
+                                && sym_rec.file_id == curr_rec.file_id
+                                && !matches!(
+                                    sym_rec.kind,
+                                    NodeKind::File | NodeKind::Import | NodeKind::Export
+                                )
+                            {
+                                has_explicit_sym_import = true;
+                                if fwd.peer == curr || visited.contains(&fwd.peer) {
+                                    imports_impacted_sym = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if has_explicit_sym_import && !imports_impacted_sym {
+                            continue;
+                        }
                         if let Some(detail) = test_case_at(engine, edge.peer) {
                             record_test(
                                 &detail,

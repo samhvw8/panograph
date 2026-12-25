@@ -701,16 +701,19 @@ impl<'t> Doc<'t> {
         let mut at_start = true;
         for child in node.named_children(&mut walk) {
             match child.kind() {
-                "string_fragment" => {
+                "string_fragment" | "string_content" => {
                     let frag = self.text(child);
                     if !frag.is_empty() {
                         at_start = false;
                         for (out, _) in &mut states {
+                            if out == "/" && frag.starts_with('/') {
+                                out.clear();
+                            }
                             out.push_str(frag);
                         }
                     }
                 }
-                "template_substitution" => {
+                "template_substitution" | "interpolation" => {
                     let inner = child.named_child(0);
                     let mut handled = false;
                     if let Some(expr) = inner {
@@ -861,6 +864,7 @@ impl<'t> Doc<'t> {
                         at_start = false;
                     }
                 }
+                "string_start" | "string_end" => {}
                 _ => {
                     for (out, _) in &mut states {
                         out.push_str(self.text(child));
@@ -966,12 +970,46 @@ impl<'t> Doc<'t> {
         if kind == "template_string" {
             return self.template_string_urls_depth(node, depth);
         }
+        if kind == "string" {
+            let mut sw = node.walk();
+            if node.named_children(&mut sw).any(|c| c.kind() == "interpolation") {
+                return self.template_string_urls_depth(node, depth);
+            }
+        }
         if matches!(
             kind,
             "binary_expression" | "binary_operator" | "binary" | "additive_expression"
         ) {
             if let Some(val) = self.eval_url_expr(node, &self.url_defs) {
                 return vec![(Some(val), None)];
+            }
+            let bin_op = node
+                .child_by_field_name("operator")
+                .map(|o| self.text(o).trim())
+                .unwrap_or("");
+            if matches!(bin_op, "||" | "??" | "or") {
+                let mut out = Vec::new();
+                for branch in [
+                    node.child_by_field_name("left").or_else(|| node.named_child(0)),
+                    node.child_by_field_name("right").or_else(|| node.named_child(1)),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    for (u, sym) in self.client_urls_depth(branch, depth + 1) {
+                        let norm_u = u.map(|s| {
+                            if s.starts_with("http://") || s.starts_with("https://") {
+                                normalize_static_url_value(&s).unwrap_or(s)
+                            } else {
+                                s
+                            }
+                        });
+                        if !out.contains(&(norm_u.clone(), sym.clone())) {
+                            out.push((norm_u, sym));
+                        }
+                    }
+                }
+                return out;
             }
             let mut parts = Vec::new();
             let mut stack = vec![node];
@@ -1025,7 +1063,12 @@ impl<'t> Doc<'t> {
                 if let Some(mut joined) = first_val {
                     for &part in rest {
                         match self.literal(part) {
-                            Some(s) => joined.push_str(&s),
+                            Some(s) => {
+                                if joined == "/" && s.starts_with('/') {
+                                    joined.clear();
+                                }
+                                joined.push_str(&s);
+                            }
                             None => joined.push_str("${expr}"),
                         }
                     }
@@ -3676,8 +3719,8 @@ fn normalize_static_url_value(raw: &str) -> Option<String> {
             return None;
         }
         let after = &trimmed[scheme_idx + 3..];
-        let path = after.find('/').map_or("", |i| &after[i..]);
-        return (!path.is_empty()).then(|| path.to_owned());
+        let path = after.find('/').map_or("/", |i| &after[i..]);
+        return Some(path.to_owned());
     }
     trimmed.starts_with('/').then(|| trimmed.to_owned())
 }

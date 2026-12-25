@@ -533,6 +533,10 @@ pub struct FindResult {
     pub missing_symbols: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub omitted_flows: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_matches: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub omitted_neighbors: usize,
     pub warnings: Vec<String>,
     pub elapsed_us: u64,
 }
@@ -1688,6 +1692,9 @@ impl QueryEngine {
                 detail.signature = t.signature.clone();
                 detail.docstring = t.docstring.clone();
                 detail.decorators = t.decorators.clone();
+            }
+            if detail.kind == NodeKind::Route && detail.signature.is_none() {
+                detail.signature = Some(detail.name.clone());
             }
             return;
         }
@@ -3682,6 +3689,8 @@ impl QueryEngine {
                 dynamic_boundaries: Vec::new(),
                 missing_symbols: Vec::new(),
                 omitted_flows: 0,
+                omitted_matches: 0,
+                omitted_neighbors: 0,
                 warnings: vec![format!(
                     "{SYNTAX_WARNING_PREFIX}: no search ran, correct the selector and run it again\n{}",
                     err.format_rustc().trim_end()
@@ -4097,7 +4106,19 @@ impl QueryEngine {
             ranked = scored;
         }
 
-        ranked.truncate(opts.limit.max(1));
+        let mut omitted_matches = 0usize;
+        if opts.limit > 0 && ranked.len() > opts.limit {
+            let total_ranked = ranked.len();
+            let cut = total_ranked - opts.limit;
+            ranked.truncate(opts.limit);
+            if expr.as_bare_symbol_bag().is_none() {
+                omitted_matches = cut;
+                warnings.push(format!(
+                    "{cut} match(es) omitted by limit={}; pass --limit 0 (or limit: 0 in MCP) or run `pano blast` for all {total_ranked}",
+                    opts.limit
+                ));
+            }
+        }
         for m in &mut ranked {
             self.load_texts(&mut m.detail);
         }
@@ -4156,7 +4177,7 @@ impl QueryEngine {
         let wants_non_core_nb = query
             .split_whitespace()
             .any(is_non_core_query_token);
-        let (neighbors, affected_tests, contracts) = if opts.include_blast && !top_nids.is_empty() {
+        let (neighbors, affected_tests, contracts, omitted_neighbors) = if opts.include_blast && !top_nids.is_empty() {
             let blast = self.blast_without_signatures(&top_nids, 1);
             let seed_dirs: HashSet<String> = ranked
                 .iter()
@@ -4230,7 +4251,19 @@ impl QueryEngine {
                     .then_with(|| a.file_path.cmp(&b.file_path))
                     .then_with(|| a.start_line.cmp(&b.start_line))
             });
-            let mut nb: Vec<ImpactedSymbol> = nb.into_iter().take(40).map(|(_, x)| x).collect();
+            let mut omitted_neighbors_local = 0usize;
+            let mut nb: Vec<ImpactedSymbol> = if opts.limit == 0 {
+                nb.into_iter().map(|(_, x)| x).collect()
+            } else {
+                let total_nb = nb.len();
+                if total_nb > 40 {
+                    omitted_neighbors_local = total_nb - 40;
+                    warnings.push(format!(
+                        "{omitted_neighbors_local} neighbor(s) omitted (cap=40); pass --limit 0 or run `pano blast` for all {total_nb}"
+                    ));
+                }
+                nb.into_iter().take(40).map(|(_, x)| x).collect()
+            };
             self.load_signatures(&mut nb);
             let mut file_set = HashSet::new();
             for m in &ranked {
@@ -4265,9 +4298,9 @@ impl QueryEngine {
                     has_any
                 });
             }
-            (nb, blast.affected_tests, c_report)
+            (nb, blast.affected_tests, c_report, omitted_neighbors_local)
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), Vec::new(), 0)
         };
 
         let mut contracts = contracts;
@@ -4332,6 +4365,8 @@ impl QueryEngine {
             dynamic_boundaries,
             missing_symbols,
             omitted_flows,
+            omitted_matches,
+            omitted_neighbors,
             warnings,
             elapsed_us: start.elapsed().as_micros() as u64,
         })
@@ -4379,7 +4414,12 @@ impl QueryEngine {
         let mut names = Vec::new();
         expr.requested_symbols(&mut names);
         for name in names {
-            if !out.iter().any(|m| m == name) && self.lookup_symbol_nodes(name).is_empty() {
+            let has_real_def = self.lookup_symbol_nodes(name).into_iter().any(|nid| {
+                self.get_node(nid).is_some_and(|r| {
+                    !matches!(r.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
+                })
+            });
+            if !out.iter().any(|m| m == name) && !has_real_def {
                 out.push(name.to_string());
             }
         }

@@ -112,14 +112,19 @@ pub(crate) fn affected_files(
     for &(fid, ext) in added {
         symbols.extend(q.new_symbols(workspace, fid, ext));
         importers.extend(q.transitive_importers(workspace, fid)?);
+        wake_pytest_conftest_dependents(workspace, &changed_files, &ext.rel_path, &mut out);
     }
     for &fid in deleted {
         symbols.extend(q.stored_symbols(fid)?);
         let direct = q.files_into_file(fid)?;
         out.extend(q.expand_reverse_importers(direct)?);
         out.extend(q.transitive_importers(workspace, fid)?);
+        if let Ok(Some(rel_path)) = q.file_rel_path(fid) {
+            wake_pytest_conftest_dependents(workspace, &changed_files, &rel_path, &mut out);
+        }
     }
     for &(fid, ext) in modified {
+        wake_pytest_conftest_dependents(workspace, &changed_files, &ext.rel_path, &mut out);
         let new: HashSet<Changed> = q.new_symbols(workspace, fid, ext).into_iter().collect();
         let old: HashSet<Changed> = q.stored_symbols(fid)?.into_iter().collect();
         let differing: Vec<Changed> = new.symmetric_difference(&old).cloned().collect();
@@ -920,6 +925,47 @@ impl Queries<'_> {
                 .is_some_and(|anchor| new_files.contains(&anchor));
         }
         Ok((importers, new_anchor))
+    }
+
+    fn file_rel_path(&self, fid: FileId) -> Result<Option<String>> {
+        let mut stmt = self
+            .db
+            .conn()
+            .prepare_cached("SELECT path FROM files WHERE file_id = ?1")?;
+        let mut rows = stmt.query(params![fid.raw()])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// When a pytest `conftest.py` is added, modified, or deleted, wake Python test and
+/// descendant `conftest.py` files in its directory subtree so fixture injection edges stay
+/// synchronized across `pano sync` and linked worktrees.
+fn wake_pytest_conftest_dependents(
+    workspace: &WorkspaceFiles<'_>,
+    changed_files: &HashSet<FileId>,
+    rel_path: &str,
+    out: &mut BTreeSet<FileId>,
+) {
+    if rel_path != "conftest.py" && !rel_path.ends_with("/conftest.py") {
+        return;
+    }
+    let dir = parent_posix_dir(rel_path);
+    for (&fid, &(path, _, lang)) in &workspace.files {
+        if changed_files.contains(&fid) || language_name(lang) != "python" {
+            continue;
+        }
+        let in_scope = dir.is_empty() || path.starts_with(&format!("{dir}/"));
+        if !in_scope {
+            continue;
+        }
+        let is_conftest = path == "conftest.py" || path.ends_with("/conftest.py");
+        if is_conftest || is_test_rel_path(path) {
+            out.insert(fid);
+        }
     }
 }
 

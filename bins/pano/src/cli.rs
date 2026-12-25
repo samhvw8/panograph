@@ -217,6 +217,10 @@ pub struct FindArgs {
     #[arg(long = "max-chars", default_value_t = pano_query::DEFAULT_MAX_CHARS)]
     pub max_chars: usize,
 
+    /// Maximum ranked matches (default 25; 0 = all matches).
+    #[arg(long = "limit", default_value_t = 25)]
+    pub limit: usize,
+
     /// Optional client session snapshot epoch for `@seen` continuity.
     #[arg(long = "epoch")]
     pub epoch: Option<u64>,

@@ -397,6 +397,8 @@ impl ContextBasket {
                 dynamic_boundaries: Vec::new(),
                 missing_symbols: Vec::new(),
                 omitted_flows: 0,
+                omitted_matches: 0,
+                omitted_neighbors: 0,
                 warnings: Vec::new(),
                 elapsed_us: 0,
             };

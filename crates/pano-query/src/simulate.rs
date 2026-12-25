@@ -308,7 +308,17 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 .filter_map(|&n| engine.get_node_detail(n))
                 .collect();
             let seed_set: HashSet<NodeId> = seed_nids.iter().copied().collect();
-            let new_arity = estimate_arity_from_signature(new_sig);
+            let new_arity = ParsedSig::parse(new_sig).map_or_else(
+                || estimate_arity_from_signature(new_sig),
+                |p| {
+                    u8::try_from(
+                        p.regular_params.len()
+                            + usize::from(p.has_var_pos)
+                            + usize::from(p.has_var_kwargs),
+                    )
+                    .unwrap_or(255)
+                },
+            );
 
             for target in &resolved_targets {
                 let arity_changed = target.arity != 255 && new_arity != 255 && target.arity != new_arity;
@@ -510,7 +520,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                     if suffix.is_empty() || suffix == "/" || !suffix.starts_with('/') {
                         continue;
                     }
-                    let path_matches = prod_path == suffix || prod_path.ends_with(suffix);
+                    let path_matches = unresolved_suffix_matches_route(&prod_path, suffix);
                     let verb_matches = cons_verb == prod_verb
                         || cons_verb == "ANY"
                         || prod_verb == "ANY";
@@ -651,6 +661,124 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     })
 }
 
+/// True when an unresolved-prefix client path suffix (e.g. `/things/3`) matches a producer
+/// route template (`/things/{param}` or `/api/v1/things/{param}`).
+fn unresolved_suffix_matches_route(prod_path: &str, suffix: &str) -> bool {
+    if prod_path == suffix || prod_path.ends_with(suffix) {
+        return true;
+    }
+    if pano_contracts::http_template_specificity(prod_path, suffix).is_some() {
+        return true;
+    }
+    for (idx, ch) in prod_path.char_indices() {
+        if idx > 0
+            && ch == '/'
+            && pano_contracts::http_template_specificity(&prod_path[idx..], suffix).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+struct ParsedParam {
+    name: String,
+    type_norm: Option<String>,
+    core: String,
+    optional: bool,
+    positional_only: bool,
+    keyword_only: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedSig {
+    regular_params: Vec<ParsedParam>,
+    has_var_pos: bool,
+    var_pos_idx: usize,
+    var_pos_type: Option<String>,
+    has_var_kwargs: bool,
+    return_type: Option<String>,
+}
+
+impl ParsedSig {
+    fn parse(sig: &str) -> Option<Self> {
+        let raw_params = extract_param_list(sig)?;
+        let mut regular_params: Vec<ParsedParam> = Vec::new();
+        let mut has_var_pos = false;
+        let mut var_pos_idx = 0usize;
+        let mut var_pos_type = None;
+        let mut has_var_kwargs = false;
+        let mut seen_bare_star = false;
+
+        for raw in raw_params {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || is_receiver_param(trimmed) {
+                continue;
+            }
+            if trimmed == "*" {
+                seen_bare_star = true;
+                continue;
+            }
+            if trimmed == "/" {
+                for p in &mut regular_params {
+                    p.positional_only = true;
+                }
+                continue;
+            }
+            if trimmed.starts_with("**") {
+                has_var_kwargs = true;
+                continue;
+            }
+            if trimmed.starts_with("...") || trimmed.starts_with('*') {
+                if !has_var_pos {
+                    has_var_pos = true;
+                    var_pos_idx = regular_params.len();
+                    let no_default = trimmed.split('=').next().unwrap_or(trimmed).trim();
+                    var_pos_type = no_default
+                        .split_once(':')
+                        .map(|(_, rhs)| rhs.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .filter(|s| !s.is_empty());
+                }
+                continue;
+            }
+            let no_default = trimmed.split('=').next().unwrap_or(trimmed).trim();
+            let (lhs, type_norm) = match no_default.split_once(':') {
+                Some((l, r)) => {
+                    let tn = r.split_whitespace().collect::<Vec<_>>().join(" ");
+                    (l.trim(), (!tn.is_empty()).then_some(tn))
+                }
+                None => (no_default, None),
+            };
+            let optional = trimmed.contains('=') || lhs.ends_with('?');
+            let name = lhs
+                .trim_end_matches('?')
+                .trim()
+                .trim_start_matches("mut ")
+                .trim()
+                .to_owned();
+            let core = normalize_param_core(trimmed);
+            regular_params.push(ParsedParam {
+                name,
+                type_norm,
+                core,
+                optional,
+                positional_only: false,
+                keyword_only: seen_bare_star,
+            });
+        }
+
+        Some(Self {
+            regular_params,
+            has_var_pos,
+            var_pos_idx,
+            var_pos_type,
+            has_var_kwargs,
+            return_type: extract_return_type(sig),
+        })
+    }
+}
+
 /// True when `new_sig` keeps every existing parameter in order and only appends trailing
 /// optional or variadic parameters (e.g. `def f(a)` -> `def f(a, b=None)`, `f(a: number)` ->
 /// `f(a: number, b?: string)`).
@@ -658,28 +786,31 @@ fn is_backward_compatible_sig_addition(old_sig: Option<&str>, new_sig: &str) -> 
     let Some(old_sig) = old_sig else {
         return false;
     };
-    let (Some(old_params), Some(new_params)) =
-        (extract_param_list(old_sig), extract_param_list(new_sig))
-    else {
+    let (Some(old), Some(new)) = (ParsedSig::parse(old_sig), ParsedSig::parse(new_sig)) else {
         return false;
     };
-    if new_params.len() <= old_params.len() {
+    if let (Some(or), Some(nr)) = (&old.return_type, &new.return_type)
+        && or != nr
+    {
         return false;
     }
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-    for (o, n) in old_params.iter().zip(new_params.iter()) {
-        if norm(o) != norm(n) {
+    if new.regular_params.len() < old.regular_params.len() {
+        return false;
+    }
+    let added_regular = new.regular_params.len() > old.regular_params.len();
+    let added_var =
+        (!old.has_var_pos && new.has_var_pos) || (!old.has_var_kwargs && new.has_var_kwargs);
+    if !added_regular && !added_var {
+        return false;
+    }
+    for (o, n) in old.regular_params.iter().zip(new.regular_params.iter()) {
+        if o.core != n.core || (!o.keyword_only && n.keyword_only) || (!o.positional_only && n.positional_only) {
             return false;
         }
     }
-    new_params[old_params.len()..].iter().all(|p| {
-        let trimmed = p.trim();
-        let before_colon = trimmed.split(':').next().unwrap_or(trimmed).trim();
-        trimmed.contains('=')
-            || before_colon.ends_with('?')
-            || trimmed.starts_with('*')
-            || trimmed.starts_with("...")
-    })
+    new.regular_params[old.regular_params.len()..]
+        .iter()
+        .all(|p| p.optional)
 }
 
 fn is_receiver_param(param: &str) -> bool {
@@ -687,20 +818,6 @@ fn is_receiver_param(param: &str) -> bool {
     matches!(clean, "self" | "&self" | "&mut self" | "mut self" | "this" | "cls")
         || clean.starts_with("self:")
         || clean.starts_with("this:")
-}
-
-fn is_optional_or_variadic_param(param: &str) -> bool {
-    let trimmed = param.trim();
-    let before_colon = trimmed.split(':').next().unwrap_or(trimmed).trim();
-    trimmed.contains('=')
-        || before_colon.ends_with('?')
-        || trimmed.starts_with('*')
-        || trimmed.starts_with("...")
-}
-
-fn is_variadic_param(param: &str) -> bool {
-    let trimmed = param.trim();
-    trimmed.starts_with("...") || trimmed.starts_with('*')
 }
 
 /// Normalize a parameter declaration (`a?: number = 1` -> `a: number`) so comparing prefix
@@ -749,9 +866,9 @@ fn extract_return_type(sig: &str) -> Option<String> {
     Some(stripped.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-/// True when a call argument looks like a Python/Kotlin named keyword argument (`ident = expr`)
-/// at nesting depth 0 (excluding `==`, `!=`, `<=`, `>=`, `=>`, and `=` inside quotes).
-fn is_named_keyword_arg(arg: &str) -> bool {
+/// If a call argument is a named keyword argument (`ident = expr`) at nesting depth 0
+/// (excluding `==`, `!=`, `<=`, `>=`, `=>`, and `=` inside quotes), return `Some(ident)`.
+fn split_named_keyword_arg(arg: &str) -> Option<&str> {
     let bytes = arg.as_bytes();
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
@@ -783,24 +900,27 @@ fn is_named_keyword_arg(arg: &str) -> bool {
                     continue;
                 }
                 let lhs = arg[..i].trim();
-                return !lhs.is_empty()
+                if !lhs.is_empty()
                     && lhs
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    && !lhs.as_bytes()[0].is_ascii_digit();
+                    && !lhs.as_bytes()[0].is_ascii_digit()
+                {
+                    return Some(lhs);
+                }
+                return None;
             }
             _ => {}
         }
         i += 1;
     }
-    false
+    None
 }
 
 /// Inspect the actual callsite at `file_path:call_line` and return `true` when every call to
-/// `callee_name` on `call_line` passes an argument count within `new_sig`'s `[min_req, max_allowed]`
-/// bounds, uses no spread or named-keyword arguments, matches `old_sig` on every passed
-/// positional parameter (or is covered by a variadic rest parameter), and preserves any explicit
-/// return type.
+/// `callee_name` on `call_line` remains valid under `new_sig` (covering positional counts,
+/// Python `*`/`/` keyword-only & positional-only separators, named keyword args, `**kwargs`,
+/// variadic/spread calls, parameter types, and explicit return types).
 fn callsite_is_compatible_with_new_sig(
     engine: &QueryEngine,
     file_path: &str,
@@ -809,30 +929,15 @@ fn callsite_is_compatible_with_new_sig(
     old_sig: Option<&str>,
     new_sig: &str,
 ) -> bool {
-    if let (Some(old_ret), Some(new_ret)) =
-        (old_sig.and_then(extract_return_type), extract_return_type(new_sig))
+    let (Some(old), Some(new)) = (old_sig.and_then(ParsedSig::parse), ParsedSig::parse(new_sig))
+    else {
+        return false;
+    };
+    if let (Some(old_ret), Some(new_ret)) = (&old.return_type, &new.return_type)
         && old_ret != new_ret
     {
         return false;
     }
-
-    let Some(raw_new_params) = extract_param_list(new_sig) else {
-        return false;
-    };
-    let new_params: Vec<String> = raw_new_params
-        .into_iter()
-        .filter(|p| !is_receiver_param(p))
-        .collect();
-    let has_variadic = new_params.iter().any(|p| is_variadic_param(p));
-    let min_req = new_params
-        .iter()
-        .filter(|p| !is_optional_or_variadic_param(p))
-        .count();
-    let max_allowed = if has_variadic {
-        None
-    } else {
-        Some(new_params.len())
-    };
 
     let Some(lines) = engine.read_source_lines(file_path, call_line, call_line.saturating_add(4))
     else {
@@ -851,14 +956,6 @@ fn callsite_is_compatible_with_new_sig(
     if leaf.is_empty() {
         return false;
     }
-
-    let Some(raw_old_params) = old_sig.and_then(extract_param_list) else {
-        return false;
-    };
-    let old_params: Vec<String> = raw_old_params
-        .into_iter()
-        .filter(|p| !is_receiver_param(p))
-        .collect();
 
     // Locate every `<leaf>(...)` call starting on `call_line` (allowing optional TS generic
     // `<...>` and multiline argument lists across `snippet`).
@@ -925,24 +1022,76 @@ fn callsite_is_compatible_with_new_sig(
     }
 
     for args in matched_calls {
-        if args.iter().any(|a| {
-            let t = a.trim();
-            t.starts_with("...") || t.starts_with('*') || is_named_keyword_arg(t)
-        }) {
-            return false;
-        }
-        let argc = args.len();
-        if argc < min_req || max_allowed.is_some_and(|mx| argc > mx) {
-            return false;
-        }
-        for i in 0..argc {
-            if i < new_params.len() && is_variadic_param(&new_params[i]) {
-                break;
+        let mut supplied = vec![false; new.regular_params.len()];
+        let mut pos_idx = 0usize;
+        let mut saw_keyword = false;
+
+        for raw_arg in args {
+            let t = raw_arg.trim();
+            if t.starts_with("**") {
+                if !new.has_var_kwargs {
+                    return false;
+                }
+                saw_keyword = true;
+                continue;
             }
-            if i >= old_params.len()
-                || i >= new_params.len()
-                || normalize_param_core(&old_params[i]) != normalize_param_core(&new_params[i])
-            {
+            if t.starts_with("...") || t.starts_with('*') {
+                if !new.has_var_pos {
+                    return false;
+                }
+                if let (Some(ot), Some(nt)) = (&old.var_pos_type, &new.var_pos_type)
+                    && ot != nt
+                {
+                    return false;
+                }
+                continue;
+            }
+            if let Some(kw) = split_named_keyword_arg(t) {
+                saw_keyword = true;
+                if let Some(idx) = new.regular_params.iter().position(|p| p.name == kw) {
+                    let np = &new.regular_params[idx];
+                    if np.positional_only || supplied[idx] {
+                        return false;
+                    }
+                    if let Some(op) = old.regular_params.iter().find(|p| p.name == kw)
+                        && let (Some(ot), Some(nt)) = (&op.type_norm, &np.type_norm)
+                        && ot != nt
+                    {
+                        return false;
+                    }
+                    supplied[idx] = true;
+                } else if !new.has_var_kwargs {
+                    return false;
+                }
+                continue;
+            }
+            // Positional argument
+            if saw_keyword {
+                return false;
+            }
+            if new.has_var_pos && pos_idx >= new.var_pos_idx {
+                if !old.has_var_pos && pos_idx >= old.regular_params.len() {
+                    return false;
+                }
+                pos_idx += 1;
+                continue;
+            }
+            if pos_idx >= new.regular_params.len() {
+                return false;
+            }
+            let np = &new.regular_params[pos_idx];
+            if np.keyword_only || supplied[pos_idx] {
+                return false;
+            }
+            if pos_idx >= old.regular_params.len() || old.regular_params[pos_idx].core != np.core {
+                return false;
+            }
+            supplied[pos_idx] = true;
+            pos_idx += 1;
+        }
+
+        for (i, np) in new.regular_params.iter().enumerate() {
+            if !np.optional && !supplied[i] {
                 return false;
             }
         }

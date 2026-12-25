@@ -237,6 +237,7 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
     }
 
     let find_opts = FindOptions {
+        limit: args.limit,
         max_chars: args.max_chars,
         include_flows: args.mode != FindMode::Read,
         include_blast: args.mode == FindMode::Auto,
