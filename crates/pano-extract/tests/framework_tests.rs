@@ -1302,3 +1302,218 @@ fn routers_that_a_package_file_re_exports_keep_their_mount_prefix() {
         &["P GET /api/crawler/logs logs", "P GET /users/me me"],
     );
 }
+
+#[test]
+fn a_jsx_tag_with_string_props_names_its_component() {
+    for (tag, target) in [
+        ("<Header title=\"Orders\" />", "Header"),
+        ("<Header title=\"Orders\" subtitle=\"Today\" />", "Header"),
+        ("<Header title=\"Orders\">x</Header>", "Header"),
+        ("<Header\n    title=\"Orders\"\n  />", "Header"),
+        ("<Header title={title} />", "Header"),
+        ("<Header />", "Header"),
+        ("<Menu.Item label=\"Save\" />", "Item"),
+    ] {
+        let refs = edges(
+            "src/OrdersPage.tsx",
+            &format!("export function OrdersPage({{ title }}) {{\n  return {tag};\n}}\n"),
+        );
+        assert!(refs.contains(&format!("Calls {target}")), "{tag}: {refs:?}");
+        for text in ["Orders", "Today", "Save"] {
+            assert!(!refs.iter().any(|r| r.ends_with(&format!(" {text}"))), "{tag}: {refs:?}");
+        }
+    }
+}
+
+/// Method of the only client call in `source`.
+fn fetch_method(path: &str, source: &str) -> String {
+    let calls = extract_file(path, source.as_bytes()).expect("extracts").file_facts.client_calls;
+    assert_eq!(calls.len(), 1, "{source}");
+    calls[0].method.clone()
+}
+
+#[test]
+fn fetch_options_variables_state_the_method_only_when_it_is_certain() {
+    let in_function = |body: &str| format!("export function f(cond: boolean) {{\n{body}\n}}\n");
+    let call = "return fetch('/api/orders', opts);";
+    for (body, want) in [
+        ("const opts = { method: 'PUT' };", "PUT"),
+        ("const opts = { method: 'PUT' } as const;", "PUT"),
+        ("const opts = { method: 'PUT' } satisfies RequestInit;", "PUT"),
+        ("const opts: RequestInit = ({ method: 'PUT' });", "PUT"),
+        ("const base = { method: 'PUT' }; const opts = base;", "PUT"),
+        ("const opts = { headers: {} };", "GET"),
+        ("const opts = { method: 'PUT' }; opts.headers = {};", "PUT"),
+        ("if (cond) { const opts = { method: 'POST' }; use(opts); } const opts = { method: 'PUT' };", "PUT"),
+        // The value is not certain.
+        ("let opts = { method: 'PUT' }; if (cond) opts = { method: 'POST' };", "ANY"),
+        ("const opts = {}; if (cond) opts.method = 'POST';", "ANY"),
+        ("const opts = {}; opts[key] = 'POST';", "ANY"),
+        ("const opts = {}; Object.assign(opts, extra);", "ANY"),
+        ("const opts = cond ? { method: 'PUT' } : { method: 'POST' };", "ANY"),
+        ("const opts = { ...extra };", "ANY"),
+        ("const { opts } = extra;", "ANY"),
+        ("const opts = makeOptions();", "ANY"),
+        ("const opts = opts;", "ANY"),
+    ] {
+        let source = in_function(&format!("{body}\n{call}"));
+        assert_eq!(fetch_method("web/client.ts", &source), want, "{body}");
+    }
+
+    let module = "const opts = { method: 'PUT' };\n";
+    for (source, want) in [
+        (format!("{module}export const f = () => fetch('/api/orders', opts);\n"), "PUT"),
+        (format!("{module}export const f = (opts) => fetch('/api/orders', opts);\n"), "ANY"),
+        (format!("{module}export const f = opts => fetch('/api/orders', opts);\n"), "ANY"),
+        (format!("{module}for (const opts of all) fetch('/api/orders', opts);\n"), "ANY"),
+        (format!("{module}export function f() {{ var g = 1; {{ var opts = h(); }} return fetch('/api/orders', opts); }}\n"), "ANY"),
+        (format!("export {module}export async function f() {{ return await fetch<Order>('/api/orders', opts); }}\n"), "PUT"),
+        (format!("function g() {{ {module} }}\nexport const f = () => fetch('/api/orders', opts);\n"), "ANY"),
+    ] {
+        assert_eq!(fetch_method("web/client.ts", &source), want, "{source}");
+    }
+}
+
+#[test]
+fn a_put_through_an_options_variable_drifts_from_a_post_route() {
+    let files = [
+        (
+            "src/server.ts",
+            "import express from 'express';\nconst app = express();\napp.post('/api/orders', createOrder);\n",
+        ),
+        (
+            "web/client.ts",
+            "export function replace() {\n  const opts = { method: 'PUT' };\n  return fetch('/api/orders', opts);\n}\n",
+        ),
+    ];
+    check(&["express"], &files, &["P POST /api/orders createOrder", "C PUT /api/orders"]);
+    let report = report(&["express"], &files);
+    assert!(report.links.is_empty(), "{:?}", report.links);
+    let put = http_contract_key("PUT", "/api/orders");
+    assert!(
+        report
+            .drift_warnings
+            .iter()
+            .any(|w| w.kind == DriftKind::MethodDrift && w.key == put),
+        "{:?}",
+        report.drift_warnings
+    );
+}
+
+/// The line-based call facts carry the options text, for packs that read no syntax tree.
+#[test]
+fn call_facts_carry_the_options_object_of_a_variable() {
+    let options = |source: &str| {
+        let facts = extract_file("web/client.ts", source.as_bytes()).expect("extracts").file_facts;
+        let call = facts.calls.into_iter().find(|c| c.callee == "fetch").expect("fetch call");
+        call.args[1].clone()
+    };
+    let object = "{ method: 'PUT', body: '}' }";
+    assert_eq!(options(&format!("const opts = {object};\nfetch('/a', opts);\n")), object);
+    for source in [
+        "const opts = { method: 'PUT' };\nopts.method = 'POST';\nfetch('/a', opts);\n",
+        "const opts = { method: 'PUT' };\nfunction f(opts) {\n  return fetch('/a', opts);\n}\n",
+        "let opts = { method: 'PUT' };\nopts = other;\nfetch('/a', opts);\n",
+        "const opts = pick();\nfetch('/a', opts);\n",
+    ] {
+        assert_eq!(options(source), "opts", "{source}");
+    }
+}
+
+#[test]
+fn only_certain_path_constants_reach_the_facts() {
+    let constants = |path: &str, source: &str| {
+        extract_file(path, source.as_bytes())
+            .expect("extracts")
+            .file_facts
+            .string_constants
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        constants(
+            "api/config.py",
+            "import os\nAPI_PREFIX = \"/api\"\nTYPED: str = '/v1'\nSECRET = \"sk-live-123\"\nDB = \"postgres://u:p@h/db\"\nENV = os.getenv(\"P\", \"/x\")\nHOLE = f\"/{ENV}\"\nTWICE = \"/a\"\nTWICE = \"/b\"\nBRANCH = \"/a\"\nif DEBUG:\n    BRANCH = \"/debug\"\n    ONLY = \"/debug\"\n\ndef f():\n    LOCAL = \"/local\"\n",
+        ),
+        ["API_PREFIX=/api", "TYPED=/v1"]
+    );
+    assert_eq!(
+        constants(
+            "src/config.ts",
+            "export const API_PREFIX = '/api' as const;\nconst V1: string = `/v1`;\nconst HOLE = `/${V1}`;\nlet mutable = '/m';\nfunction f() { const local = '/l'; }\n",
+        ),
+        ["API_PREFIX=/api", "V1=/v1"]
+    );
+    assert_eq!(
+        constants(
+            "config/config.go",
+            "package config\n\nconst apiPrefix = \"/api\"\n\nconst (\n\tV1 string = \"/v1\"\n\tCount = 3\n)\n\nvar changed = \"/c\"\n",
+        ),
+        ["V1=/v1", "apiPrefix=/api"]
+    );
+}
+
+const FETCH_ORDERS: (&str, &str) = (
+    "web/client.ts",
+    "export const load = () => fetch('/api/orders');\n",
+);
+
+#[test]
+fn a_mount_prefix_can_be_a_constant() {
+    let router = "from fastapi import APIRouter\nrouter = APIRouter()\n\n@router.get(\"/orders\")\ndef orders():\n    return []\n";
+    let config = ("api/config.py", "API_PREFIX = \"/api\"\n");
+    let linked = ["P GET /api/orders orders", "C GET /api/orders"];
+    for (main, with_config) in [
+        ("from fastapi import FastAPI\nfrom api.orders import router\nAPI_PREFIX = \"/api\"\napp = FastAPI()\napp.include_router(router, prefix=API_PREFIX)\n", false),
+        ("from fastapi import FastAPI\nfrom api.orders import router\nfrom api.config import API_PREFIX\napp = FastAPI()\napp.include_router(router, prefix=API_PREFIX)\n", true),
+        ("from fastapi import FastAPI\nfrom api.orders import router\nfrom .config import API_PREFIX as BASE\napp = FastAPI()\napp.include_router(\n    router,\n    prefix=BASE,\n)\n", true),
+        ("from fastapi import FastAPI\nfrom api.orders import router\nfrom api import config\napp = FastAPI()\napp.include_router(router, prefix=config.API_PREFIX)\n", true),
+    ] {
+        let mut files = vec![("api/orders.py", router), ("api/main.py", main), FETCH_ORDERS];
+        files.extend(with_config.then_some(config));
+        check(&["fastapi"], &files, &linked);
+        assert_eq!(report(&["fastapi"], &files).links.len(), 1, "{main}");
+    }
+    // The prefix of the router itself.
+    check(
+        &["fastapi"],
+        &[
+            config,
+            ("api/orders.py", "from fastapi import APIRouter\nfrom api.config import API_PREFIX\nrouter = APIRouter(prefix=API_PREFIX)\n\n@router.get(\"/orders\")\ndef orders():\n    return []\n"),
+        ],
+        &["P GET /api/orders orders"],
+    );
+}
+
+#[test]
+fn flask_and_express_prefixes_can_be_imported_constants() {
+    check(
+        &["flask", "express"],
+        &[
+            ("shop/config.py", "PREFIX = \"/shop\"\n"),
+            ("shop/bills.py", "from flask import Blueprint\nbp = Blueprint(\"bills\", __name__)\n\n@bp.route(\"/bills\")\ndef bills():\n    return []\n"),
+            ("shop/app.py", "from flask import Flask\nfrom shop.bills import bp\nfrom shop.config import PREFIX\napp = Flask(__name__)\napp.register_blueprint(bp, url_prefix=PREFIX)\n"),
+            ("web/config.ts", "export const API_PREFIX = '/api';\n"),
+            ("web/users.ts", "import { Router } from 'express';\nconst router = Router();\nrouter.get('/me', me);\nexport default router;\n"),
+            ("web/app.ts", "import express from 'express';\nimport { API_PREFIX } from './config';\nimport { auth } from './auth';\nimport users from './users';\nconst app = express();\napp.use(API_PREFIX, auth, users);\n"),
+            ("web/auth.ts", "export function auth() {}\n"),
+        ],
+        &["P GET /shop/bills bills", "P GET /api/me me"],
+    );
+}
+
+#[test]
+fn an_unknown_mount_prefix_never_becomes_a_path() {
+    let router = "from fastapi import APIRouter\nrouter = APIRouter(prefix=\"/orders\")\n\n@router.get(\"/\")\ndef orders():\n    return []\n";
+    for prefix in ["get_prefix()", "UNKNOWN_VAR", "settings.API_PREFIX", "config[\"prefix\"]"] {
+        let main = format!("from fastapi import FastAPI\nfrom api.orders import router\napp = FastAPI()\napp.include_router(router, prefix={prefix})\n");
+        check(
+            &["fastapi"],
+            &[("api/orders.py", router), ("api/main.py", &main)],
+            &["P GET /orders orders"],
+        );
+        let own = format!("from fastapi import APIRouter\nrouter = APIRouter(prefix={prefix})\n\n@router.get(\"/orders\")\ndef orders():\n    return []\n");
+        check(&["fastapi"], &[("api/orders.py", &own)], &["P GET /orders orders"]);
+    }
+}

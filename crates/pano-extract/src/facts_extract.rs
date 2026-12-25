@@ -1093,6 +1093,14 @@ fn extract_line_calls(
             }
         }
 
+        // `fetch(url, opts)`: the matcher reads the method from the text of the options.
+        if callee == "fetch"
+            && literal_args & 2 == 0
+            && let Some(object) = args.get(1).and_then(|name| object_constant(source, name))
+        {
+            args[1] = object;
+        }
+
         // Emit topic / WebSocket high-signal literals on matching calls. A name that is not a
         // string (`ctx`, `topic`) says nothing about the channel.
         // Go passes a `context.Context` first; any other first argument is itself the channel.
@@ -1137,6 +1145,74 @@ fn extract_line_calls(
         facts.push_call(call, literal_args);
         first_call = false;
     }
+}
+
+/// Text of the object literal in `const name = { ... }`, when that is the only binding of `name` in
+/// the file and every other use passes it as the last argument of a call. Any other use may
+/// change the object or be another variable of that name.
+fn object_constant(source: &str, name: &str) -> Option<String> {
+    let is_ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$');
+    if name.is_empty() || !name.chars().all(is_ident) {
+        return None;
+    }
+    let mut object = None;
+    for (at, _) in source.match_indices(name) {
+        let (before, after) = (&source[..at], &source[at + name.len()..]);
+        if before.ends_with(is_ident) || after.starts_with(is_ident) {
+            continue;
+        }
+        let after = after.trim_start();
+        if let Some(rest) = after.strip_prefix(')') {
+            // `(opts) {`, `(opts) =>` and `(opts): T` declare a parameter.
+            if rest.trim_start().starts_with(['{', ':', '=']) {
+                return None;
+            }
+            continue;
+        }
+        let declared = ["const", "let", "var"].iter().any(|k| {
+            before
+                .trim_end()
+                .strip_suffix(k)
+                .is_some_and(|b| !b.ends_with(is_ident) && before.ends_with(char::is_whitespace))
+        });
+        let (ty, value) = after.split_once('=')?;
+        if !declared || object.is_some() || !(ty.is_empty() || ty.starts_with(':')) || ty.contains(['\n', ';']) {
+            return None;
+        }
+        object = Some(balanced_object(value.trim_start())?.to_owned());
+    }
+    object
+}
+
+/// The `{ ... }` that `text` starts with, when nothing but a type follows it in the statement.
+fn balanced_object(text: &str) -> Option<&str> {
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            _ if escaped => escaped = false,
+            (Some(_), '\\') => escaped = true,
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'' | '`') => quote = Some(c),
+            (None, '{') => depth += 1,
+            (None, '}') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let (object, rest) = text.split_at(i + 1);
+                    let rest = rest.trim_start_matches([' ', '\t']);
+                    let ends = rest.is_empty()
+                        || rest.starts_with([';', '\n', '\r'])
+                        || rest.starts_with("as ")
+                        || rest.starts_with("satisfies ");
+                    let has_comment = object.contains("//") || object.contains("/*");
+                    return (ends && !has_comment).then_some(object);
+                }
+            }
+            (None, _) if depth == 0 => return None,
+            (None, _) => {}
+        }
+    }
+    None
 }
 
 fn is_control_flow_keyword(ident: &str) -> bool {

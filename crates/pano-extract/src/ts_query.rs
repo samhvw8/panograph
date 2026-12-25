@@ -273,6 +273,8 @@ pub(crate) struct Collected {
     mounts: Vec<RouterMount>,
     topic_events: Vec<TopicEvent>,
     call_hints: Vec<SynthesizedCallHint>,
+    /// Top-level names of the file. `None` marks a name with no single string value.
+    constants: BTreeMap<String, Option<String>>,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -304,6 +306,11 @@ impl Collected {
             .call_hints
             .sort_by(|a, b| (a.line, &a.to, &a.label).cmp(&(b.line, &b.to, &b.label)));
         facts.call_hints.dedup();
+        facts.string_constants.extend(
+            self.constants
+                .into_iter()
+                .filter_map(|(name, value)| Some((name, value?))),
+        );
     }
 }
 
@@ -382,6 +389,7 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
             line_offset: u32::try_from(line_offset).unwrap_or(0),
         };
         run_rules(&set, &doc, &active.rel_path, language, &mut active.out);
+        doc.path_constants(language, &mut active.out.constants);
     });
 }
 
@@ -890,9 +898,13 @@ impl<'t> Doc<'t> {
             }
             TsQueryEmitKind::Edge => {
                 for to in m.all("edge.to") {
-                    let Some(name) = self.literal(to).or_else(|| self.name(to)) else {
-                        continue;
+                    // A JSX tag names a component, never a string constant.
+                    let name = if is_jsx_tag_name(to) {
+                        self.name(to)
+                    } else {
+                        self.literal(to).or_else(|| self.name(to))
                     };
+                    let Some(name) = name else { continue };
                     let (pack_id, rule_id) = ids();
                     out.call_hints.push(SynthesizedCallHint {
                         pack_id,
@@ -1107,19 +1119,23 @@ impl<'t> Doc<'t> {
         else {
             return;
         };
-        let prefix = match m.first("mount.prefix") {
+        let (prefix, prefix_symbol) = match m.first("mount.prefix") {
             // A prefix that is not a constant is unknown, not empty: mounting without it would
             // state a wrong path. A client base URL may be unknown; its paths still hold.
             Some(node) => match self.literal(node) {
-                Some(p) => p,
+                Some(p) => (p, None),
                 None if rule.spec.emit == TsQueryEmitKind::Mount
                     && rule.pack_id == "http-clients" =>
                 {
-                    String::new()
+                    (String::new(), None)
                 }
-                None => return,
+                // Another file may define the constant; `RouterMountPack` sees all files.
+                None => match self.constant_name(node) {
+                    Some(name) => (String::new(), Some(name)),
+                    None => return,
+                },
             },
-            None => String::new(),
+            None => (String::new(), None),
         };
         let prefix = clean_route_path(&rule.pack_id, &prefix);
         let prefix = self.scoped_path(&rule.pack_id, at, &prefix, scopes);
@@ -1164,9 +1180,110 @@ impl<'t> Doc<'t> {
                 target,
                 target_is_module,
                 prefix: prefix.clone(),
+                prefix_symbol: prefix_symbol.clone(),
                 line: self.call_line(at),
             });
         }
+    }
+
+    /// `API_PREFIX` or `config.API_PREFIX`: a name that may refer to a constant.
+    fn constant_name(&self, node: Node<'t>) -> Option<String> {
+        matches!(
+            node.kind(),
+            "identifier" | "attribute" | "member_expression" | "selector_expression"
+        )
+        .then(|| self.name(node))
+        .flatten()
+        .filter(|name| is_plain_name(name))
+    }
+
+    /// Record the top-level names of the file that hold one URL path (`API_PREFIX = "/api"`).
+    ///
+    /// Only paths are kept: they are what another file needs to compose a route, and a secret in
+    /// a constant must not reach the facts.
+    fn path_constants(&self, language: &str, out: &mut BTreeMap<String, Option<String>>) {
+        if !matches!(
+            language,
+            "python" | "typescript" | "tsx" | "javascript" | "jsx" | "go" | "rust"
+        ) {
+            return;
+        }
+        // A value set under a condition is not the only one, so the name counts as unknown.
+        let mut pending = vec![(self.root, true)];
+        while let Some((parent, always)) = pending.pop() {
+            let mut walk = parent.walk();
+            for node in parent.named_children(&mut walk) {
+                let (name, value, constant) = match node.kind() {
+                    "export_statement" | "expression_statement" | "lexical_declaration"
+                    | "const_declaration" => {
+                        pending.push((node, always));
+                        continue;
+                    }
+                    "if_statement" | "else_clause" | "elif_clause" | "try_statement"
+                    | "except_clause" | "catch_clause" | "finally_clause" | "with_statement"
+                    | "block" | "statement_block" => {
+                        pending.push((node, false));
+                        continue;
+                    }
+                    "assignment" => ("left", "right", true),
+                    "assignment_expression"
+                    | "augmented_assignment"
+                    | "augmented_assignment_expression" => ("left", "right", false),
+                    "variable_declarator" => (
+                        "name",
+                        "value",
+                        self.text(parent).starts_with("const"),
+                    ),
+                    "const_spec" | "const_item" => ("name", "value", true),
+                    _ => continue,
+                };
+                let Some(name) = node
+                    .child_by_field_name(name)
+                    .map(|n| self.text(n))
+                    .filter(|n| is_plain_name(n) && !n.contains('.'))
+                else {
+                    continue;
+                };
+                let value = node
+                    .child_by_field_name(value)
+                    .filter(|_| always && constant)
+                    .and_then(|v| self.plain_string(v))
+                    .filter(|v| v.starts_with('/') && v.len() <= MAX_NAME_LEN);
+                match out.get(name) {
+                    Some(known) if *known == value => {}
+                    Some(_) => {
+                        out.insert(name.to_owned(), None);
+                    }
+                    None => {
+                        out.insert(name.to_owned(), value);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Value of a string literal without holes or escapes.
+    fn plain_string(&self, node: Node<'t>) -> Option<String> {
+        let node = unwrap_expression(node);
+        if node.kind() == "expression_list" && node.named_child_count() == 1 {
+            return self.plain_string(node.named_child(0)?);
+        }
+        if !matches!(
+            node.kind(),
+            "string"
+                | "template_string"
+                | "string_literal"
+                | "interpreted_string_literal"
+                | "raw_string_literal"
+        ) {
+            return None;
+        }
+        let mut walk = node.walk();
+        let has_hole = node
+            .named_children(&mut walk)
+            .any(|c| matches!(c.kind(), "interpolation" | "template_substitution"));
+        let text = unquote(self.text(node).trim())?;
+        (!has_hole && !text.contains('\\')).then(|| text.to_owned())
     }
 
     /// Name of a route handler. `'users#show'`, `'UserController@show'` and
@@ -1256,9 +1373,20 @@ impl<'t> Doc<'t> {
         out
     }
 
-    /// Verb of a `fetch` options argument, by the same rule as the text-based matcher.
+    /// Verb of a `fetch` options argument, by the same rule as the text-based matcher. A variable
+    /// stands for the object literal that it is initialized with.
     fn options_method(&self, node: Node<'t>) -> String {
         const DYNAMIC: &str = "ANY";
+        let mut node = unwrap_expression(node);
+        for _ in 0..MAX_VARIABLE_HOPS {
+            if node.kind() != "identifier" {
+                break;
+            }
+            match self.sole_initializer(node) {
+                Some(value) => node = unwrap_expression(value),
+                None => break,
+            }
+        }
         if node.kind() != "object" {
             return DYNAMIC.to_owned();
         }
@@ -1285,6 +1413,171 @@ impl<'t> Doc<'t> {
         }
         method
     }
+
+    /// Initial value of the JS/TS variable that `usage` reads, when the scope that declares it
+    /// gives it one value and does not change its `method` later.
+    fn sole_initializer(&self, usage: Node<'t>) -> Option<Node<'t>> {
+        let name = self.text(usage);
+        let mut cur = usage;
+        while let Some(scope) = cur.parent() {
+            let kind = scope.kind();
+            // A parameter, a caught error or a loop variable: its value comes from elsewhere.
+            let bound = [
+                scope.child_by_field_name("parameters"),
+                scope.child_by_field_name("parameter"),
+                scope
+                    .child_by_field_name("left")
+                    .filter(|_| kind == "for_in_statement"),
+            ];
+            if bound.into_iter().flatten().any(|b| self.mentions(b, name)) {
+                return None;
+            }
+            if kind == "program" || is_js_block(kind) {
+                match self.declarations(scope, name)[..] {
+                    [] => {}
+                    [Some(value)] if !self.is_changed(scope, name) => return Some(value),
+                    _ => return None,
+                }
+            }
+            cur = scope;
+        }
+        None
+    }
+
+    /// Every declaration of `name` that belongs to `scope`: its initial value, or `None` for one
+    /// that has no plain value (a destructured name, a function). Nested functions have their own
+    /// scope, and so have nested blocks unless the declaration is a `var`.
+    fn declarations(&self, scope: Node<'t>, name: &str) -> Vec<Option<Node<'t>>> {
+        let mut found = Vec::new();
+        let mut pending = vec![(scope, true)];
+        while let Some((parent, direct)) = pending.pop() {
+            let mut walk = parent.walk();
+            for node in parent.named_children(&mut walk) {
+                let kind = node.kind();
+                if kind == "variable_declarator" && (direct || parent.kind() == "variable_declaration")
+                    && let Some(target) = node.child_by_field_name("name")
+                    && self.mentions(target, name)
+                {
+                    found.push(
+                        node.child_by_field_name("value")
+                            .filter(|_| target.kind() == "identifier"),
+                    );
+                }
+                if is_js_function(kind) {
+                    if direct
+                        && node
+                            .child_by_field_name("name")
+                            .is_some_and(|n| self.text(n) == name)
+                    {
+                        found.push(None);
+                    }
+                    continue;
+                }
+                pending.push((node, direct && !is_js_block(kind)));
+            }
+        }
+        found
+    }
+
+    /// True when code in `scope` assigns `name`, its `method`, or a computed field of it.
+    fn is_changed(&self, scope: Node<'t>, name: &str) -> bool {
+        let mut pending = vec![scope];
+        while let Some(node) = pending.pop() {
+            let is_name = |n: Option<Node<'t>>| n.is_some_and(|n| self.text(n) == name);
+            let changed = match node.kind() {
+                "assignment_expression" | "augmented_assignment_expression" => {
+                    node.child_by_field_name("left").is_some_and(|left| {
+                        let object = left.child_by_field_name("object");
+                        match left.kind() {
+                            "member_expression" => {
+                                is_name(object)
+                                    && left
+                                        .child_by_field_name("property")
+                                        .is_some_and(|p| self.text(p) == "method")
+                            }
+                            "subscript_expression" => is_name(object),
+                            _ => self.mentions(left, name),
+                        }
+                    })
+                }
+                "call_expression" => {
+                    node.child_by_field_name("function")
+                        .is_some_and(|f| self.text(f) == "Object.assign")
+                        && is_name(
+                            node.child_by_field_name("arguments")
+                                .and_then(|a| a.named_child(0)),
+                        )
+                }
+                _ => false,
+            };
+            if changed {
+                return true;
+            }
+            let mut walk = node.walk();
+            pending.extend(node.named_children(&mut walk));
+        }
+        false
+    }
+
+    /// True when a leaf under `node` is the identifier `name`.
+    fn mentions(&self, node: Node<'t>, name: &str) -> bool {
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if node.named_child_count() == 0 && self.text(node) == name {
+                return true;
+            }
+            let mut walk = node.walk();
+            pending.extend(node.named_children(&mut walk));
+        }
+        false
+    }
+}
+
+/// Longest chain of variables that is followed to an object literal (`const b = a`).
+const MAX_VARIABLE_HOPS: usize = 3;
+
+fn is_js_function(kind: &str) -> bool {
+    kind.contains("function") || kind == "method_definition"
+}
+
+/// Nodes that open a block scope for `let` and `const`.
+fn is_js_block(kind: &str) -> bool {
+    matches!(
+        kind,
+        "statement_block" | "switch_body" | "for_statement" | "for_in_statement" | "class_body"
+    )
+}
+
+/// The expression inside parentheses, `as const`, `satisfies T` and `!`.
+fn unwrap_expression(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "non_null_expression"
+    ) && let Some(inner) = node.named_child(0)
+    {
+        node = inner;
+    }
+    node
+}
+
+/// True for the `Header` of `<Header title="x" />` and for the `Menu.Item` of `<Menu.Item>`.
+fn is_jsx_tag_name(node: Node<'_>) -> bool {
+    let mut tag = node;
+    while let Some(parent) = tag.parent() {
+        if !matches!(parent.kind(), "member_expression" | "nested_identifier") {
+            return matches!(
+                parent.kind(),
+                "jsx_opening_element" | "jsx_self_closing_element"
+            ) && parent
+                .child_by_field_name("name")
+                .is_some_and(|n| n.id() == tag.id());
+        }
+        tag = parent;
+    }
+    false
 }
 
 /// Packs where a nested path that starts with `/` is the full path, not a child segment.
@@ -1458,7 +1751,8 @@ fn unquote(text: &str) -> Option<&str> {
 }
 
 /// Value of `name = "..."` (or `:=`, with or without a type) in `source`, when every such
-/// assignment gives the same string.
+/// assignment gives the same string. A use of the name that does not assign it says nothing: a JSX
+/// tag (`<Name title="x">`), or an argument that passes it on (`prefix=prefix`, `title={title}`).
 pub(crate) fn string_constant(source: &str, name: &str) -> Option<String> {
     if !is_plain_name(name) || name.contains('.') {
         return None;
@@ -1466,7 +1760,7 @@ pub(crate) fn string_constant(source: &str, name: &str) -> Option<String> {
     let mut value: Option<&str> = None;
     for (at, _) in source.match_indices(name) {
         let before = source[..at].chars().next_back();
-        if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.')) {
+        if before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '<')) {
             continue;
         }
         let rest = source[at + name.len()..].lines().next().unwrap_or("");
@@ -1476,20 +1770,26 @@ pub(crate) fn string_constant(source: &str, name: &str) -> Option<String> {
         let Some((ty, rhs)) = rest.split_once('=') else {
             continue;
         };
-        // Only a type annotation may stand between the name and `=`.
-        let ty = ty
-            .trim()
-            .trim_end_matches(':')
-            .trim_start_matches(':')
-            .trim();
-        if rhs.starts_with(['=', '>', '~'])
-            || !ty
-                .chars()
+        // Only a type annotation (or the `:` of `:=`) may stand between the name and `=`.
+        let ty = ty.trim();
+        let is_type = |t: &str| {
+            t.chars()
                 .all(|c| c.is_alphanumeric() || matches!(c, '_' | '&' | '\'' | ' ' | '.'))
-        {
+        };
+        let declares = ty.is_empty()
+            || ty.strip_prefix(':').is_some_and(is_type)
+            || (is_type(ty) && is_go_declaration(&source[..at]));
+        if rhs.starts_with(['=', '>', '~']) || !declares {
             continue;
         }
         let rhs = rhs.trim();
+        let passed_on = rhs.trim_start_matches(['{', ' ']).strip_prefix(name);
+        if passed_on.is_some_and(|after| {
+            let after = after.trim_start();
+            after.is_empty() || after.starts_with([',', ')', '}'])
+        }) {
+            continue;
+        }
         let quote = rhs
             .chars()
             .next()
@@ -1501,6 +1801,22 @@ pub(crate) fn string_constant(source: &str, name: &str) -> Option<String> {
         value = Some(literal);
     }
     value.filter(|v| !v.is_empty()).map(str::to_owned)
+}
+
+/// True when a name that follows `before` is declared by Go's `const` or `var`, on the same line or
+/// in a `const (` block. Only there does a type follow the name without a colon.
+fn is_go_declaration(before: &str) -> bool {
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let (above, line) = before.split_at(line_start);
+    match line.trim() {
+        "const" | "var" => true,
+        "" => above
+            .lines()
+            .rev()
+            .find(|l| l.starts_with([')', '}']) || l.ends_with('('))
+            .is_some_and(|l| matches!(l.trim_end_matches('(').trim(), "const" | "var")),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1552,5 +1868,37 @@ mod tests {
             Some("orders")
         );
         assert_eq!(string_constant("topic = make()", "topic"), None);
+    }
+
+    #[test]
+    fn a_name_followed_by_an_attribute_is_not_a_string_constant() {
+        for src in [
+            "<Header title=\"Orders\" />",
+            "<Header title=\"Orders\" subtitle=\"Today\" />",
+            "return Header title=\"Orders\"",
+            "if (Header) x = \"a\"",
+        ] {
+            assert_eq!(string_constant(src, "Header"), None, "{src}");
+        }
+        // A tag does not hide a real constant of the same name either.
+        let both = "const Tag = \"section\";\nreturn <Tag id=\"a\" />;\n";
+        assert_eq!(string_constant(both, "Tag").as_deref(), Some("section"));
+    }
+
+    #[test]
+    fn string_constants_with_a_type_or_passed_on() {
+        for (src, name, want) in [
+            ("TOPIC: str = \"a\"", "TOPIC", Some("a")),
+            ("const Topic Name = \"a\"", "Topic", Some("a")),
+            ("var Topic pkg.Name = \"a\"", "Topic", Some("a")),
+            ("const (\n\tFirst Name = \"a\"\n\tTopic Name = \"b\"\n)", "Topic", Some("b")),
+            ("const (\n\tA = 1\n)\n\tTopic Name = \"b\"", "Topic", None),
+            ("prefix = \"/a\"\nmount(r, prefix=prefix)", "prefix", Some("/a")),
+            ("const title = \"a\";\n<H title={title} />", "title", Some("a")),
+            ("x = \"a\"\nx = x + \"b\"", "x", None),
+            ("x = \"a\"\nx = load()", "x", None),
+        ] {
+            assert_eq!(string_constant(src, name).as_deref(), want, "{src}");
+        }
     }
 }

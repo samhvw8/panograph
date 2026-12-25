@@ -334,6 +334,29 @@ impl<'a> MountGraph<'a> {
             .collect()
     }
 
+    /// Path held by the constant that file `fi` calls `name`: its own, or one it imports by name
+    /// (`from config import API_PREFIX`) or through a module (`config.API_PREFIX`).
+    fn constant(&self, fi: usize, name: &str, hops: usize) -> Option<String> {
+        if let Some(value) = self.files[fi].string_constants.get(name) {
+            return Some(value.clone());
+        }
+        if hops >= MAX_MOUNT_DEPTH {
+            return None;
+        }
+        let head = head_of(name);
+        let binding = self.binding(fi, head)?;
+        if name.len() == head.len() {
+            let module = self.module_file(fi, &binding.module)?;
+            return self.constant(module, binding.exported.as_deref()?, hops + 1);
+        }
+        let module = match &binding.exported {
+            Some(module) => join_module(&binding.module, module),
+            None => binding.module,
+        };
+        let module = self.module_file(fi, &module)?;
+        self.constant(module, &name[head.len() + 1..], hops + 1)
+    }
+
     fn module_file(&self, fi: usize, module: &str) -> Option<usize> {
         let from = &self.paths[fi];
         if is_js_ts_language(&self.files[fi].language) {
@@ -465,6 +488,21 @@ fn join_prefix(a: &str, b: &str) -> String {
     }
 }
 
+/// Prefix argument of a mount call as (path, constant that holds it). `None` when the text is
+/// neither a path nor a name (`get_prefix()`): the prefix is unknown, and its text is not a path.
+fn stated_prefix(raw: &str) -> Option<(String, Option<String>)> {
+    let raw = raw.trim();
+    let text = strip_matching_quotes(raw);
+    if text.len() < raw.len() || raw.is_empty() || raw.starts_with('/') {
+        return Some((text.to_owned(), None));
+    }
+    let is_name = raw.split('.').all(|part| {
+        part.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
+            && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+    });
+    is_name.then(|| (String::new(), Some(raw.to_owned())))
+}
+
 /// Mounts stated by plain call facts, for files whose facts hold no `ts_query` output.
 fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
     let is_js = is_js_ts_language(&file.language);
@@ -475,6 +513,9 @@ fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
     let mut out = Vec::new();
     for call in &file.calls {
         let mut push = |owner: Option<&str>, target: &str, prefix: &str| {
+            let Some((prefix, prefix_symbol)) = stated_prefix(prefix) else {
+                return;
+            };
             out.push(RouterMount {
                 pack_id: if call.callee == "register_blueprint" {
                     FLASK_PACK_ID.to_owned()
@@ -486,16 +527,15 @@ fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
                 owner_scope: None,
                 target: target.trim().trim_end_matches("()").to_owned(),
                 target_is_module: false,
-                prefix: prefix.to_owned(),
+                prefix,
+                prefix_symbol,
                 line: call.line,
             });
         };
         let named = |names: &[&str]| {
             call.args.iter().find_map(|a| {
                 let (k, v) = a.split_once('=')?;
-                names
-                    .contains(&k.trim())
-                    .then(|| strip_matching_quotes(v.trim()).to_owned())
+                names.contains(&k.trim()).then(|| v.trim())
             })
         };
         let receiver = Some(call.receiver.as_deref().unwrap_or(""));
@@ -506,11 +546,10 @@ fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
                 }
             }
             "use" if is_js && call.args.len() >= 2 => {
-                let prefix = strip_matching_quotes(call.args[0].trim());
-                if prefix.starts_with('/') {
-                    for target in &call.args[1..] {
-                        push(receiver, target, prefix);
-                    }
+                // A first argument that is no path is middleware or a constant. Only a constant
+                // resolves to a path; the mount of a middleware is dropped with its symbol.
+                for target in &call.args[1..] {
+                    push(receiver, target, call.args[0].trim());
                 }
             }
             "Elysia" if is_js => {
@@ -525,13 +564,13 @@ fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
             "include_router" | "register_blueprint" => {
                 if let Some(router) = call.args.first() {
                     let prefix = named(&["prefix", "url_prefix"]).unwrap_or_default();
-                    push(receiver, router, &prefix);
+                    push(receiver, router, prefix);
                 }
             }
             "APIRouter" | "Blueprint" => {
                 let var = call.assigned_to.as_ref().or(call.enclosing_symbol.as_ref());
                 if let (Some(var), Some(prefix)) = (var, named(&["prefix", "url_prefix"])) {
-                    push(None, var, &prefix);
+                    push(None, var, prefix);
                 }
             }
             _ => {}
@@ -582,14 +621,27 @@ impl CustomFrameworkPack for RouterMountPack {
         existing_contracts: &[EmittedContract],
     ) -> EscapeHatchOutput {
         let mut out = EscapeHatchOutput::default();
+        let mut graph = MountGraph::new(files);
         let mounts: Vec<Vec<RouterMount>> = files
             .iter()
-            .map(|f| {
-                if f.mounts.is_empty() && f.routes.is_empty() && f.client_calls.is_empty() {
+            .enumerate()
+            .map(|(fi, f)| {
+                let mut list = if f.mounts.is_empty() && f.routes.is_empty() && f.client_calls.is_empty() {
                     mounts_from_calls(f)
                 } else {
                     f.mounts.clone()
-                }
+                };
+                list.retain_mut(|m| {
+                    let Some(symbol) = m.prefix_symbol.take() else {
+                        return true;
+                    };
+                    let Some(path) = graph.constant(fi, &symbol, 0) else {
+                        return false;
+                    };
+                    m.prefix = join_prefix(&m.prefix, &path);
+                    true
+                });
+                list
             })
             .collect();
         if mounts.iter().all(Vec::is_empty) && files.iter().all(|f| f.client_calls.is_empty()) {
@@ -598,7 +650,6 @@ impl CustomFrameworkPack for RouterMountPack {
 
         let index_of: BTreeMap<FileId, usize> =
             files.iter().enumerate().map(|(i, f)| (f.file_id, i)).collect();
-        let mut graph = MountGraph::new(files);
         let mut producers = Vec::new();
         for c in existing_contracts {
             if c.contract_type != ContractKind::Http || c.role != ContractRole::Producer {

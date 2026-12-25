@@ -11,6 +11,7 @@
 //! structurally with a private key field and sanitizing constructors that strip or reject any
 //! `=value` suffix before storage.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use pano_core::{ContractKind, FileId};
@@ -434,6 +435,10 @@ pub struct FileFacts {
     /// Edges the syntax implies but no call expression states (JSX render, template handlers).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub call_hints: Vec<SynthesizedCallHint>,
+    /// Top-level constants that hold one URL path (`API_PREFIX = "/api"`), so that a router mount
+    /// in another file can name its prefix. No other string is kept here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub string_constants: BTreeMap<String, String>,
 }
 
 /// One imported binding with its alias resolved.
@@ -495,6 +500,10 @@ pub struct RouterMount {
     /// True when `target` is a module path (`include('app.urls')`, `require('./users')`).
     pub target_is_module: bool,
     pub prefix: String,
+    /// Constant that continues `prefix` and that the file itself does not define (`API_PREFIX`,
+    /// `config.API_PREFIX`). When no imported file defines it either, the mount is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_symbol: Option<String>,
     pub line: u32,
 }
 
@@ -541,6 +550,7 @@ impl Default for FileFacts {
             mounts: Vec::new(),
             topic_events: Vec::new(),
             call_hints: Vec::new(),
+            string_constants: BTreeMap::new(),
         }
     }
 }

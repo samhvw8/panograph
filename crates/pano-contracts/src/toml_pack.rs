@@ -462,7 +462,8 @@ requires = ["express","Router"]
 query = '''
 (call_expression
   function: (member_expression object: (_) @mount.owner property: (property_identifier) @_u)
-  arguments: (arguments . [(string) (template_string)] @mount.prefix [(identifier) (member_expression)] @mount.target)
+  arguments: (arguments . [(string) (template_string) (identifier) (member_expression)] @mount.prefix
+    [(identifier) (member_expression)] @mount.target)
   (#eq? @_u "use"))
 (call_expression
   function: (member_expression object: (_) @mount.owner property: (property_identifier) @_u)
