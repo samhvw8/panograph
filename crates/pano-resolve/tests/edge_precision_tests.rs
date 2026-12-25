@@ -498,3 +498,67 @@ fn go_types_of_one_name_belong_to_their_own_directory() {
     assert_eq!(callers(2), BTreeSet::from(["remote".to_owned()]));
     assert!(callers(0).is_empty());
 }
+
+#[test]
+fn a_rust_local_has_the_type_whose_constructor_made_it() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(
+        dir.path(),
+        "Cargo.toml",
+        "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        dir.path(),
+        "src/lib.rs",
+        "pub mod kinds;\npub mod other;\npub mod uses;\n",
+    );
+    write_file(
+        dir.path(),
+        "src/kinds.rs",
+        "pub struct GraphBuilder;
+impl GraphBuilder {
+    pub fn new_overlay(n: u32) -> Self { Self }
+    pub fn open_at(n: u32) -> Option<Self> { None }
+    pub fn build(self) {}
+    pub fn seal_all(&self) {}
+}
+pub struct PathIndex;
+impl PathIndex {
+    pub fn build() -> Self { Self }
+    pub fn seal_all(&self) {}
+}
+",
+    );
+    write_file(
+        dir.path(),
+        "src/uses.rs",
+        "use crate::kinds::{GraphBuilder, PathIndex};
+
+pub fn by_path() { let index = PathIndex::build(); index.seal_all(); }
+pub fn by_new() { let mut builder = GraphBuilder::new_overlay(1); builder.build(); }
+pub fn by_chain() { let built = GraphBuilder::new_overlay(1).build(); }
+pub fn by_long_path() { let mut b = crate::kinds::GraphBuilder::new_overlay(1); b.seal_all(); }
+pub fn by_question() -> Option<()> { let b = GraphBuilder::open_at(1)?; b.seal_all(); None }
+pub fn by_unwrap() { let b = GraphBuilder::open_at(1).unwrap(); b.seal_all(); }
+pub fn of_a_container() { let b = Vec::with_capacity(1); b.build(); }
+pub fn of_initials(pi: u32) { pi.build(); }
+pub fn by_role() { let builder = pick(); builder.seal_all(); }
+",
+    );
+    write_file(
+        dir.path(),
+        "src/other.rs",
+        "pub fn of_a_name() { let builder = pick(); builder.build(); }
+pub fn of_a_long_name() { let builder = pick(); builder.seal_all(); }
+",
+    );
+    let graph = index(dir.path());
+    assert_eq!(caller_names(&graph, "PathIndex::build"), names(&["by_path"]));
+    assert_eq!(caller_names(&graph, "GraphBuilder::build"), names(&["by_chain", "by_new"]));
+    assert_eq!(caller_names(&graph, "PathIndex::seal_all"), names(&["by_path"]));
+    let sealed = caller_names(&graph, "GraphBuilder::seal_all");
+    assert_eq!(
+        sealed,
+        names(&["by_long_path", "by_question", "by_role", "by_unwrap", "of_a_long_name"])
+    );
+}

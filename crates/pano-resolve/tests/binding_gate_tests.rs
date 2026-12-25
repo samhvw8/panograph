@@ -23,6 +23,12 @@ fn indexed(files: &[(&str, &str)]) -> StackedGraph {
     index(repo(files).path())
 }
 
+fn callers(graph: &StackedGraph, qname: &str) -> BTreeSet<String> {
+    let callee = find_nodes(graph, qname)[0];
+    let edges = graph.reverse_neighbors(callee).into_iter().filter(|e| e.kind == EdgeKind::Calls);
+    edges.map(|e| graph.get_node(e.peer).expect("live node").qualified_name).collect()
+}
+
 fn names(list: &[&str]) -> BTreeSet<String> {
     list.iter().map(|s| (*s).to_owned()).collect()
 }
@@ -317,4 +323,175 @@ fn importing_a_python_module_also_imports_the_packages_above_it() {
     assert_eq!(importers("pkg/__init__.py"), names(&["main.py"]));
     assert_eq!(importers("pkg/sub/__init__.py"), names(&["main.py"]));
     assert_eq!(importers("pkg/lonely/__init__.py"), names(&[]));
+}
+
+/// The view sits in the file that creates the router, so the file itself is no evidence.
+#[test]
+fn a_router_from_another_package_has_no_methods_of_the_file_around_it() {
+    let graph = indexed(&[(
+        "app.py",
+        "from fastapi import APIRouter, FastAPI
+from flask import Blueprint
+from ledger import Ledger as Book
+
+app = FastAPI()
+router = APIRouter(prefix='/x')
+bp = Blueprint('b', __name__)
+
+class InvoiceView:
+    def post(self, request):
+        return 1
+    def include_router(self, r):
+        return 2
+    def route(self, r):
+        return 3
+
+view = InvoiceView()
+book = Book()
+
+def closing():
+    book.post(1)
+
+@router.post('/a')
+def create():
+    return 1
+
+@bp.route('/b')
+def listing():
+    view.route(1)
+
+def setup():
+    app.include_router(router)
+
+def by_parameter(router: InvoiceView):
+    router.post(1)
+
+app.include_router(router)
+",
+    ), ("ledger.py", "class Ledger:\n    def post(self, entry):\n        return 1\n")]);
+    assert_eq!(caller_names(&graph, "Ledger::post"), names(&["closing"]));
+    assert_eq!(caller_names(&graph, "InvoiceView::include_router"), names(&[]));
+    assert_eq!(caller_names(&graph, "InvoiceView::route"), names(&["listing"]));
+    let post = caller_names(&graph, "InvoiceView::post");
+    assert!(post.contains("by_parameter"), "{post:?}");
+    assert!(post.is_disjoint(&names(&["create", "app.py"])), "{post:?}");
+}
+
+#[test]
+fn a_standard_trait_is_not_a_variant_or_a_namesake_of_the_workspace() {
+    let graph = indexed(&[
+        ("Cargo.toml", "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", "pub mod kinds;\npub mod far;\npub mod near;\npub mod glob;\n"),
+        (
+            "src/kinds.rs",
+            "pub enum SchemaName { Default, Named }
+pub enum PartErrors { Drop, Keep }
+pub struct Hash;
+pub trait Display { fn show(&self); }
+pub trait Shape { fn area(&self); }
+pub struct Here;
+impl Default for Here { fn default() -> Self { Here } }
+impl Drop for Here { fn drop(&mut self) {} }
+impl Display for Here { fn show(&self) {} }
+",
+        ),
+        (
+            "src/far.rs",
+            "use std::fmt::Display;
+pub struct Far;
+impl Default for Far { fn default() -> Self { Far } }
+impl Drop for Far { fn drop(&mut self) {} }
+impl Hash for Far {}
+impl Display for Far {}
+impl Iterator for Far {}
+",
+        ),
+        (
+            "src/near.rs",
+            "use crate::kinds::{Display, Shape};
+pub struct Near;
+impl Display for Near { fn show(&self) {} }
+impl Shape for Near { fn area(&self) {} }
+",
+        ),
+        (
+            "src/glob.rs",
+            "use crate::kinds::*;
+use crate::kinds::SchemaName::*;
+pub struct Glob;
+impl Default for Glob { fn default() -> Self { Glob } }
+",
+        ),
+    ]);
+    let implementors = |qname: &str| -> BTreeSet<String> {
+        find_nodes(&graph, qname)
+            .into_iter()
+            .flat_map(|n| graph.reverse_neighbors(n))
+            .filter(|e| matches!(e.kind, EdgeKind::Implements | EdgeKind::Extends))
+            .map(|e| graph.get_node(e.peer).expect("live node").qualified_name)
+            .collect()
+    };
+    for variant in ["SchemaName::Default", "PartErrors::Drop", "Hash"] {
+        assert_eq!(find_nodes(&graph, variant).len(), 1, "{variant}");
+        assert_eq!(implementors(variant), names(&[]), "{variant}");
+    }
+    assert_eq!(implementors("Display"), names(&["Here", "Near"]));
+    assert_eq!(implementors("Shape"), names(&["Near"]));
+}
+
+#[test]
+fn a_variant_is_built_only_by_code_that_names_its_enum() {
+    let graph = indexed(&[
+        ("Cargo.toml", "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", "pub mod kinds;\npub mod uses;\npub mod other;\n"),
+        (
+            "src/kinds.rs",
+            "pub enum Edit { Rename { to: String }, Remove }
+pub fn here() -> Edit { Edit::Rename { to: String::new() } }
+",
+        ),
+        (
+            "src/uses.rs",
+            "use crate::kinds::{Edit, here};
+pub fn by_import() -> Edit { Edit::Rename { to: String::new() } }
+",
+        ),
+        (
+            "src/other.rs",
+            "pub fn by_path() { let _ = crate::kinds::Edit::Rename { to: String::new() }; }
+pub fn of_another_type() { let _ = serde::Rename { to: String::new() }; }
+",
+        ),
+    ]);
+    let variant = find_nodes(&graph, "Edit::Rename")[0];
+    let builders: BTreeSet<String> = graph
+        .reverse_neighbors(variant)
+        .into_iter()
+        .filter(|e| e.kind == EdgeKind::Instantiates)
+        .map(|e| graph.get_node(e.peer).expect("live node").qualified_name)
+        .collect();
+    assert!(builders.is_superset(&names(&["by_import", "here"])), "{builders:?}");
+}
+
+#[test]
+fn a_generic_noun_names_its_type_unless_the_method_is_a_common_one() {
+    let graph = indexed(&[
+        ("Cargo.toml", "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n"),
+        ("src/lib.rs", "pub mod tree;\npub mod uses;\n"),
+        (
+            "src/tree.rs",
+            "pub struct Tree;
+impl Tree { pub fn root_node(&self) {} pub fn len(&self) -> usize { 0 } }
+pub fn parse() -> Tree { Tree }
+",
+        ),
+        (
+            "src/uses.rs",
+            "pub fn walk() { let tree = crate::tree::parse(); tree.root_node(); }
+pub fn count() { let tree = words(); tree.len(); }
+",
+        ),
+    ]);
+    assert_eq!(callers(&graph, "Tree::root_node"), names(&["walk"]));
+    assert_eq!(callers(&graph, "Tree::len"), names(&[]));
 }

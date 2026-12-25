@@ -46,7 +46,8 @@ use serde::{Deserialize, Serialize};
 use crate::aliases::WorkspaceTsAliases;
 use crate::package_links::PackageLinks;
 use crate::receiver::{
-    CallShape, is_common_method_name, is_initials_of, is_js_builtin, is_own_type_receiver, names_type, receiver_tail,
+    CallShape, is_common_method_name, is_initials_of, is_js_builtin, is_own_type_receiver,
+    may_name_type, names_type, receiver_tail,
 };
 use crate::source_facts::SourceFacts;
 use crate::synthesizers::link::link_all;
@@ -636,6 +637,7 @@ pub(crate) fn resolve_workspace_with_allocator(
                 &eref.target_name,
                 eref.receiver.as_deref(),
             ) && target_nid != from_nid
+                && is_type_target(&idx, file, bindings, eref, target_nid)
             {
                 supertypes.entry(from_nid).or_default().push(target_nid);
                 subtypes.entry(target_nid).or_default().push(from_nid);
@@ -2660,6 +2662,7 @@ pub(crate) fn resolve_pass1(
                 idx.node_by_id.get(n).is_some_and(|s| {
                     owner_name_from_qname(&s.qualified_name, &s.name).is_none()
                         && !matches!(s.kind, NodeKind::File | NodeKind::Import)
+                        && is_type_target(idx, file, bindings, eref, s.nid)
                 })
             })
             .collect();
@@ -2690,7 +2693,8 @@ pub(crate) fn resolve_pass1(
                 // through a longer chain (`auth.items.get()`), still needs receiver evidence.
                 cands.retain(|&nid| {
                     idx.node_by_id.get(&nid).is_some_and(|s| {
-                        (exact.is_some() && s.kind != NodeKind::Method) || gate.admits(s)
+                        (exact.is_some() && s.kind != NodeKind::Method && gate.active)
+                            || gate.admits(s)
                     })
                 });
                 if let Some(best) = pick_best_candidate(idx, &cands, eref.edge_kind, file.lang_code, from_nid) {
@@ -2717,10 +2721,17 @@ pub(crate) fn resolve_pass1(
         if eref.receiver.is_none()
             && file.source.call_shapes.of(&eref.target_name, eref.line) != Some(CallShape::OnSelf)
             && let Some(bound_nids) = bindings.named_bindings.get(&eref.target_name)
-            && let Some(best) =
-                pick_best_candidate(idx, bound_nids, eref.edge_kind, file.lang_code, from_nid)
         {
-            return Some((best, EdgeFlags::NONE));
+            let bound: Vec<NodeId> = bound_nids
+                .iter()
+                .copied()
+                .filter(|&n| is_type_target(idx, file, Some(bindings), eref, n))
+                .collect();
+            if let Some(best) =
+                pick_best_candidate(idx, &bound, eref.edge_kind, file.lang_code, from_nid)
+            {
+                return Some((best, EdgeFlags::NONE));
+            }
         }
 
         // 1c. Unqualified reference matching a unique exported symbol in an explicitly imported file
@@ -2798,6 +2809,10 @@ pub(crate) struct FileTypeHints {
     /// `file_wide` names that are declared at file or class level. The other entries come from
     /// one function's locals and say nothing about a variable of the same name elsewhere.
     pub(crate) declared: HashSet<String>,
+    /// Python module variables of a known type, such as `router = APIRouter()`.
+    pub(crate) globals: HashSet<String>,
+    /// `(variable, type)` of `cg = CodeGraph.init()`.
+    pub(crate) factories: HashSet<(String, String)>,
     /// Every name and receiver that the file refers to.
     pub(crate) mentions: HashSet<String>,
     /// Names in the import statements of the file.
@@ -2903,6 +2918,11 @@ pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> File
         let Some(var_name) = call.assigned_to.as_deref() else {
             continue;
         };
+        if let Some(recv) = call.receiver.as_deref().filter(|r| is_pascal_type_name(r)) {
+            hints
+                .factories
+                .insert((var_name.to_owned(), recv.to_owned()));
+        }
         let inferred_type = if let Some(recv) = call.receiver.as_deref()
             && is_pascal_type_name(recv)
             && is_constructor_name(&call.callee)
@@ -2929,6 +2949,12 @@ pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> File
             }
             hints.file_wide.insert(var_name.to_owned(), ty);
         }
+    }
+    for (var, ty) in &file.source.declared.globals {
+        let ty = exported_name(&file.file_facts.import_bindings, ty);
+        hints.declared.insert(var.clone());
+        hints.globals.insert(var.clone());
+        hints.file_wide.insert(var.clone(), ty.to_owned());
     }
 
     hints
@@ -3022,6 +3048,7 @@ struct ReceiverGate<'a> {
     caller_is_test: bool,
     /// `false` for type edges, whose target is a type name and not a member.
     active: bool,
+    eref: &'a ExtractedRef,
     /// The name alone says nothing: every standard library has one.
     is_common: bool,
     receiver: Option<&'a str>,
@@ -3065,6 +3092,7 @@ impl<'a> ReceiverGate<'a> {
             from_nid,
             caller_is_test: file.is_test_file || caller.is_some_and(|c| c.is_test),
             active,
+            eref,
             is_common: is_common_method_name(&eref.target_name),
             receiver,
             is_external: known_type.is_none()
@@ -3083,6 +3111,10 @@ impl<'a> ReceiverGate<'a> {
             is_type_certain: receiver.is_some_and(|r| {
                 r.contains('.')
                     || has_implicit_receiver(file)
+                    || (type_hints.globals.contains(r)
+                        && !caller
+                            .and_then(|c| c.signature.as_deref())
+                            .is_some_and(|sig| declares_param(sig, r)))
                     || caller.is_some_and(|c| {
                         type_hints.scoped.contains_key(&(c.name.clone(), r.to_owned()))
                     })
@@ -3117,7 +3149,7 @@ impl<'a> ReceiverGate<'a> {
             return false;
         }
         if !self.active {
-            return true;
+            return is_type_target(self.idx, self.file, self.bindings, self.eref, cand.nid);
         }
         let owner = owner_name_from_qname(&cand.qualified_name, &cand.name);
         match self.receiver {
@@ -3133,7 +3165,8 @@ impl<'a> ReceiverGate<'a> {
             return false;
         }
         if self.shape == Some(CallShape::OnExpression) {
-            return cand.kind == NodeKind::Method && self.has_weak_evidence(cand, owner);
+            return cand.kind == NodeKind::Method
+                && (self.is_on_new(owner) || self.has_weak_evidence(cand, owner));
         }
         if cand.kind != NodeKind::Method {
             // A Rust variant needs its enum in front, or an import of it.
@@ -3150,6 +3183,12 @@ impl<'a> ReceiverGate<'a> {
         // The scan found no call of that form, for example `[self countWith:3]`.
         let is_unread = self.shape.is_none() && (is_own_type || self.has_weak_evidence(cand, owner));
         (on_self && is_own_type) || can_inherit || is_unread || self.is_nested_in_caller(cand)
+    }
+
+    /// The call is `Owner::new(..).name()`.
+    fn is_on_new(&self, owner: Option<&str>) -> bool {
+        let shapes = &self.file.source.call_shapes;
+        owner.is_some_and(|o| shapes.is_on_new(&self.eref.target_name, self.eref.line, o))
     }
 
     /// A function inside the body of a method is stored as a member of the same type.
@@ -3181,11 +3220,23 @@ impl<'a> ReceiverGate<'a> {
                     && owner.is_some_and(|o| self.is_abstract(cand, o))
                     && self.has_weak_evidence(cand, owner));
         }
+        if is_method && self.is_on_new(owner) {
+            return true;
+        }
         let Some(tail) = receiver_tail(recv) else {
             return is_method && self.has_weak_evidence(cand, owner);
         };
         let names_owner = owner.is_some_and(|o| {
-            names_type(tail, o) || (is_initials_of(tail, o) && self.type_hints.mentions.contains(o))
+            names_type(tail, o)
+                || (may_name_type(tail, o) && (!self.is_common || self.uses_type(o)))
+                || (is_initials_of(tail, o)
+                    && if self.is_common {
+                        self.type_hints
+                            .factories
+                            .contains(&(tail.to_owned(), o.to_owned()))
+                    } else {
+                        self.type_hints.mentions.contains(o)
+                    })
         });
         if names_owner {
             return true;
@@ -3201,16 +3252,18 @@ impl<'a> ReceiverGate<'a> {
         if self.is_common {
             return false;
         }
-        cand.file_id == self.file.file_id
-            || owner.is_some_and(|o| {
-                let is_external = self.bindings.is_some_and(|b| b.external.contains(o));
-                let is_mentioned = self.type_hints.mentions.contains(o)
-                    && (self.file.language != "rust" || self.is_used_in_rust(o));
-                !is_external
-                    && (is_mentioned
-                        || self.bindings.is_some_and(|b| b.named_bindings.contains_key(o))
-                        || self.defines_type(o))
-            })
+        cand.file_id == self.file.file_id || owner.is_some_and(|o| self.uses_type(o))
+    }
+
+    /// The caller's file defines the type `name`, or names it as a type of the repository.
+    fn uses_type(&self, name: &str) -> bool {
+        let is_external = self.bindings.is_some_and(|b| b.external.contains(name));
+        let is_mentioned = self.type_hints.mentions.contains(name)
+            && (self.file.language != "rust" || self.is_used_in_rust(name));
+        !is_external
+            && (is_mentioned
+                || self.bindings.is_some_and(|b| b.named_bindings.contains_key(name))
+                || self.defines_type(name))
     }
 
     fn defines_type(&self, name: &str) -> bool {
@@ -3508,6 +3561,7 @@ pub(crate) fn resolve_pass2(
         &eref.target_name,
         eref.receiver.as_deref(),
     ) && target_nid != from_nid
+        && is_type_target(idx, file, bindings, eref, target_nid)
     {
         let conf = if matches!(eref.edge_kind, EdgeKind::Extends | EdgeKind::Implements) {
             95
@@ -4585,6 +4639,87 @@ fn pick_best_candidate(
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.first().map(|(_, nid)| *nid)
+}
+
+/// `true` when a type edge can end at `nid`. A variant is not a type, and only code that names its
+/// enum can build one (`Edit::Rename { .. }`). A Rust `impl` names a trait, and `Default` or `Drop`
+/// is the one of the standard library unless the file defines or imports another trait of that name.
+fn is_type_target(
+    idx: &WorkspaceIndex<'_>,
+    file: &ResolvedFileInput,
+    bindings: Option<&FileImportBindings>,
+    eref: &ExtractedRef,
+    nid: NodeId,
+) -> bool {
+    let is_supertype = matches!(eref.edge_kind, EdgeKind::Extends | EdgeKind::Implements);
+    if !is_supertype
+        && !matches!(
+            eref.edge_kind,
+            EdgeKind::TypeOf | EdgeKind::Instantiates | EdgeKind::Returns
+        )
+    {
+        return true;
+    }
+    let Some(sym) = idx.node_by_id.get(&nid) else {
+        return false;
+    };
+    let is_imported = || {
+        bindings
+            .and_then(|b| b.named_bindings.get(&sym.name))
+            .is_some_and(|bound| bound.contains(&nid))
+    };
+    if sym.kind == NodeKind::EnumMember {
+        let names_enum = |owner: &str| {
+            file.file_facts.import_bindings.iter().any(|b| b.local == owner)
+                || file.refs.iter().any(|r| {
+                    r.target_name == owner
+                        || r.receiver.as_deref().and_then(receiver_tail) == Some(owner)
+                })
+        };
+        return eref.edge_kind == EdgeKind::Instantiates
+            && (sym.file_id == file.file_id
+                || is_imported()
+                || owner_name_from_qname(&sym.qualified_name, &sym.name).is_some_and(names_enum));
+    }
+    if !is_supertype || file.language != "rust" {
+        return true;
+    }
+    matches!(sym.kind, NodeKind::Trait | NodeKind::Interface)
+        && (!is_rust_std_trait(&sym.name) || sym.file_id == file.file_id || is_imported())
+}
+
+fn is_rust_std_trait(name: &str) -> bool {
+    matches!(
+        name,
+        "AsMut"
+            | "AsRef"
+            | "Clone"
+            | "Copy"
+            | "Debug"
+            | "Default"
+            | "Deref"
+            | "DerefMut"
+            | "Deserialize"
+            | "Display"
+            | "Drop"
+            | "Eq"
+            | "Error"
+            | "From"
+            | "FromIterator"
+            | "FromStr"
+            | "Hash"
+            | "Into"
+            | "IntoIterator"
+            | "Iterator"
+            | "Ord"
+            | "PartialEq"
+            | "PartialOrd"
+            | "Send"
+            | "Serialize"
+            | "Sync"
+            | "TryFrom"
+            | "TryInto"
+    )
 }
 
 fn pick_type_candidate(

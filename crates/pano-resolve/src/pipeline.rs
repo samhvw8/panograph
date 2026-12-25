@@ -58,7 +58,7 @@ use crate::passes::{
     StoredContractNodes, exported_name, owner_name_from_qname, path_container_names, resolve_workspace_with_allocator,
     split_last_path_symbol,
 };
-use crate::receiver::{names_type, receiver_tail};
+use crate::receiver::{may_name_type, names_type, receiver_tail};
 use crate::source_facts::SourceFacts;
 use crate::synthesizers::keys::{self, ChangedSource};
 use crate::synthesizers::route_keys::{self, RoutePlan};
@@ -3021,7 +3021,7 @@ fn load_snapshot_slice_for_dirty_files(
                 let is_named_receiver = owner.is_some_and(|o| {
                     type_query_names.contains(o)
                         || plain_query_names.contains(o)
-                        || receiver_names.iter().any(|r| names_type(r, o))
+                        || receiver_names.iter().any(|r| names_type(r, o) || may_name_type(r, o))
                 }) || path.is_some_and(|p| {
                         path_container_names(p).any(|c| receiver_names.contains(c))
                     });

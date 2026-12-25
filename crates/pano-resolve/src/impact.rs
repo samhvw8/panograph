@@ -23,7 +23,8 @@ use crate::passes::{
 };
 use crate::package_links::PackageLinks;
 use crate::receiver::{
-    is_common_method_name, is_initials_of, is_own_type_receiver, names_type, receiver_tail, share_last_word,
+    is_common_method_name, is_initials_of, is_own_type_receiver, may_name_type, names_type,
+    receiver_tail, share_last_word,
 };
 use crate::{Result, language_name, language_to_u8};
 
@@ -292,7 +293,9 @@ impl Rules<'_> {
         }
         let tail = receiver.and_then(receiver_tail);
         let names_owner = match (s.owner(), tail) {
-            (Some(owner), Some(tail)) => names_type(tail, owner) || is_initials_of(tail, owner),
+            (Some(owner), Some(tail)) => {
+                names_type(tail, owner) || may_name_type(tail, owner) || is_initials_of(tail, owner)
+            }
             _ => false,
         };
         if names_owner || self.uses_owner(s, m) {

@@ -5,20 +5,20 @@
 //! every standard library also has, it is not: `Option::map` would become a caller of
 //! `QueryEngine::map`. This module holds the name list and the evidence rules.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::lexer::{Dialect, Tokens};
-use crate::synthesizers::scan::{functions, local_types};
+use crate::synthesizers::scan::{constructed_class, functions, local_types, rust_constructor};
 
 /// Method names that standard libraries share with user types (sorted for binary search).
 const COMMON_METHOD_NAMES: &[&str] = &[
     "add", "and_then", "append", "as_bytes", "as_deref", "as_mut", "as_ref", "as_slice", "as_str",
-    "chars", "clear", "clone", "close", "cmp", "collect", "concat", "contains", "contains_key",
-    "default", "delete", "drop", "endsWith", "ends_with", "entries", "eq", "err", "expect",
-    "extend", "filter", "find", "flush", "fmt", "forEach", "format", "from", "from_str", "get",
-    "get_mut", "has", "hash", "includes", "indexOf", "insert", "into", "into_iter", "is_empty",
-    "is_none", "is_some", "iter", "join", "keys", "len", "lines", "map", "new", "next", "ok",
-    "or_else", "parse", "pop", "push", "push_str", "read", "reduce", "remove", "set", "slice",
+    "build", "chars", "clear", "clone", "close", "cmp", "collect", "concat", "contains",
+    "contains_key", "default", "delete", "drop", "endsWith", "ends_with", "entries", "eq", "err",
+    "expect", "extend", "filter", "find", "flush", "fmt", "forEach", "format", "from", "from_str",
+    "get", "get_mut", "has", "hash", "includes", "indexOf", "insert", "into", "into_iter",
+    "is_empty", "is_none", "is_some", "iter", "join", "keys", "len", "lines", "map", "new", "next",
+    "ok", "or_else", "parse", "pop", "push", "push_str", "read", "reduce", "remove", "set", "slice",
     "splice", "split", "startsWith", "starts_with", "toString", "to_le_bytes", "to_owned",
     "to_string", "trim", "trim_end", "trim_start", "unwrap", "update", "values", "write",
 ];
@@ -58,10 +58,12 @@ pub(crate) fn same_name(a: &str, b: &str) -> bool {
 /// Trailing words that name a data structure rather than one particular user type. A variable
 /// called `map` is far more often a `HashMap` than somebody's `SkipMap`.
 const GENERIC_NOUNS: &[&str] = &[
-    "array", "buf", "buffer", "bytes", "cell", "data", "dict", "entry", "index", "item", "items",
-    "iter", "iterator", "key", "keys", "line", "lines", "list", "map", "name", "node", "nodes",
-    "option", "path", "queue", "ref", "result", "seq", "set", "slice", "stack", "str", "string",
-    "table", "text", "token", "tokens", "tree", "type", "value", "values", "vec",
+    "acc", "array", "buf", "buffer", "builder", "bytes", "cell", "cfg", "col", "config", "ctx",
+    "data", "dict", "edge", "entry", "err", "flags", "index", "item", "items", "iter", "iterator",
+    "key", "keys", "line", "lines", "list", "map", "mode", "name", "node", "nodes", "option", "out",
+    "path", "queue", "ref", "req", "res", "resp", "result", "row", "seq", "set", "slice", "stack",
+    "state", "str", "string", "table", "tag", "text", "token", "tokens", "tree", "type", "val",
+    "value", "values", "vec",
 ];
 
 /// Lowercase words of a `snake_case` or `CamelCase` name.
@@ -86,19 +88,32 @@ fn words(name: &str) -> Vec<String> {
     out
 }
 
+/// The words of [`GENERIC_NOUNS`] that say what a value is for: `flags` can well be an `EdgeFlags`.
+const ROLE_NOUNS: &[&str] = &[
+    "acc", "builder", "cfg", "col", "config", "ctx", "edge", "err", "flags", "mode", "req", "res",
+    "resp", "row", "state", "tag",
+];
+
 /// `true` when a variable called `var` most likely holds a `type_name`: the names are equal, or
 /// one repeats the trailing words of the other (`engine` for `QueryEngine`).
 pub(crate) fn names_type(var: &str, type_name: &str) -> bool {
-    if same_name(var, type_name) {
-        return true;
-    }
     let (v, t) = (words(var), words(type_name));
+    let is_generic = |w: &String| GENERIC_NOUNS.binary_search(&w.as_str()).is_ok();
+    if same_name(var, type_name) {
+        return !(v.len() == 1 && is_generic(&v[0]));
+    }
     let (Some(last), false) = (v.last(), t.is_empty()) else {
         return false;
     };
-    last.len() > 2
-        && GENERIC_NOUNS.binary_search(&last.as_str()).is_err()
-        && (v.ends_with(&t) || t.ends_with(&v))
+    last.len() > 2 && !is_generic(last) && (v.ends_with(&t) || t.ends_with(&v))
+}
+
+/// `true` when `var` can hold a `type_name`, although its name is as good for other types. For a
+/// method that standard types also have, the file must give another sign of the type.
+pub(crate) fn may_name_type(var: &str, type_name: &str) -> bool {
+    let (v, t) = (words(var), words(type_name));
+    let is_role = v.last().is_some_and(|w| ROLE_NOUNS.binary_search(&w.as_str()).is_ok());
+    same_name(var, type_name) || (is_role && !t.is_empty() && (v.ends_with(&t) || t.ends_with(&v)))
 }
 
 /// `true` when one receiver name can fit both types, as `store` does for `GraphStore` and
@@ -138,6 +153,8 @@ pub enum CallShape {
 #[derive(Debug, Clone, Default)]
 pub struct CallShapes {
     by_name: HashMap<String, Vec<(u32, CallShape)>>,
+    /// `(method, line, type)` of `Type::new(..).method()`.
+    on_new: HashSet<(String, u32, String)>,
 }
 
 impl CallShapes {
@@ -162,12 +179,23 @@ impl CallShapes {
             } else {
                 CallShape::OnExpression
             };
-            out.by_name
-                .entry(name.to_owned())
-                .or_default()
-                .push((t.toks[i].line, shape));
+            let line = t.toks[i].line;
+            if shape == CallShape::OnExpression
+                && dialect == Dialect::Rust
+                && let Some(ty) = rust_chain_type(t, i)
+            {
+                out.on_new.insert((name.to_owned(), line, ty.to_owned()));
+            }
+            out.by_name.entry(name.to_owned()).or_default().push((line, shape));
         }
         out
+    }
+
+    /// The call to `name` in the expression that starts at `line` is made on a new `type_name`.
+    pub(crate) fn is_on_new(&self, name: &str, line: u32, type_name: &str) -> bool {
+        self.by_name.get(name).and_then(|c| c.iter().find(|(l, _)| *l >= line)).is_some_and(
+            |&(at, _)| self.on_new.contains(&(name.to_owned(), at, type_name.to_owned())),
+        )
     }
 
     /// Shape of the call to `name` in the expression that starts at `line`.
@@ -185,6 +213,33 @@ impl CallShapes {
     }
 }
 
+/// Type at the start of the chain that ends in the method call at token `call`, when the chain
+/// still holds that type: `Type::new(..).call()`. A builder hands itself on until `build`.
+fn rust_chain_type<'a>(t: &Tokens<'a>, call: usize) -> Option<&'a str> {
+    let is_build = t.text(call) == "build";
+    let mut dot = call.checked_sub(1)?;
+    loop {
+        let mut close = dot.checked_sub(1)?;
+        if t.is(close, "?") {
+            close = close.checked_sub(1)?;
+        }
+        let name = t.open_of(close).filter(|_| t.is(close, ")"))?.checked_sub(1)?;
+        let before = name.checked_sub(1)?;
+        if t.is(before, ".") {
+            if !is_build && !matches!(t.text(name), "unwrap" | "expect") {
+                return None;
+            }
+            dot = before;
+            continue;
+        }
+        let mut start = name;
+        while start > 1 && t.is(start - 1, "::") && t.ident(start - 2).is_some() {
+            start -= 2;
+        }
+        return rust_constructor(t, start).map(|(ty, _)| ty);
+    }
+}
+
 /// Declared types that signatures alone do not carry.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclaredTypes {
@@ -193,6 +248,8 @@ pub struct DeclaredTypes {
     /// `(function, variable, type)` for Go method receivers and for locals that hold a freshly
     /// constructed object.
     pub scoped: Vec<(String, String, String)>,
+    /// `(variable, type)` for Python module variables, such as `router = APIRouter()`.
+    pub globals: Vec<(String, String)>,
 }
 
 impl DeclaredTypes {
@@ -204,6 +261,9 @@ impl DeclaredTypes {
             _ => {}
         }
         collect_locals(dialect, toks, &mut out.scoped);
+        if dialect == Dialect::Python {
+            collect_python_globals(toks, &mut out.globals);
+        }
         out
     }
 }
@@ -223,9 +283,15 @@ pub(crate) fn is_js_builtin(name: &str) -> bool {
 /// variable that they type differently is left out.
 fn collect_locals(dialect: Dialect, t: &Tokens<'_>, out: &mut Vec<(String, String, String)>) {
     let mut found: BTreeMap<(&str, &str), Option<&str>> = BTreeMap::new();
-    for f in functions(t, dialect) {
-        for (var, ty) in local_types(t, dialect, f.body) {            found
-                .entry((f.name, var))
+    let bodies: Vec<(&str, (usize, usize))> = if dialect == Dialect::Rust {
+        rust_bodies(t)
+    } else {
+        functions(t, dialect).iter().map(|f| (f.name, f.body)).collect()
+    };
+    for (name, body) in bodies {
+        for (var, ty) in local_types(t, dialect, body) {
+            found
+                .entry((name, var))
                 .and_modify(|old| {
                     if *old != ty {
                         *old = None;
@@ -237,6 +303,39 @@ fn collect_locals(dialect: Dialect, t: &Tokens<'_>, out: &mut Vec<(String, Strin
     out.extend(found.into_iter().filter_map(|((f, var), ty)| {
         Some((f.to_owned(), var.to_owned(), ty?.to_owned()))
     }));
+}
+
+/// Name and body of every Rust function.
+fn rust_bodies<'a>(t: &Tokens<'a>) -> Vec<(&'a str, (usize, usize))> {
+    let mut out = Vec::new();
+    for i in 0..t.len() {
+        let Some(name) = t.ident(i + 1).filter(|_| t.text(i) == "fn") else { continue };
+        let mut j = i + 2;
+        while j < t.len() && !matches!(t.text(j), "{" | ";") {
+            j = t.close_of(j).unwrap_or(j) + 1;
+        }
+        if t.is(j, "{")
+            && let Some(end) = t.close_of(j)
+        {
+            out.push((name, (j + 1, end)));
+        }
+    }
+    out
+}
+
+/// Module variables that hold a constructed object. One that gets two types is left out.
+fn collect_python_globals(t: &Tokens<'_>, out: &mut Vec<(String, String)>) {
+    let mut found: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for i in 0..t.len() {
+        if t.toks[i].col == 0
+            && t.is(i + 1, "=")
+            && let Some(var) = t.ident(i)
+        {
+            let ty = constructed_class(t, Dialect::Python, i + 2);
+            found.entry(var).and_modify(|old| *old = old.filter(|o| Some(*o) == ty)).or_insert(ty);
+        }
+    }
+    out.extend(found.into_iter().filter_map(|(var, ty)| Some((var.to_owned(), ty?.to_owned()))));
 }
 
 /// Head type of a Rust type, seen through smart pointers that auto-deref to their target.
@@ -328,6 +427,14 @@ mod tests {
         assert!(names_type("_engine", "Engine"));
         assert!(names_type("skip_map", "SkipMap"));
         assert!(!names_type("map", "SkipMap"));
+        assert!(!names_type("tokens", "Tokens"));
+        assert!(names_type("edge_flags", "EdgeFlags"));
+        assert!(!names_type("flags", "EdgeFlags"));
+        assert!(ROLE_NOUNS.is_sorted());
+        assert!(ROLE_NOUNS.iter().all(|w| GENERIC_NOUNS.binary_search(w).is_ok()));
+        assert!(may_name_type("flags", "EdgeFlags"));
+        assert!(!may_name_type("map", "SkipMap"));
+        assert!(!may_name_type("flags", "FlagsReader"));
         assert!(!names_type("engine", "EnginePool"));
         assert!(!names_type("machine_engine", "QueryEngine"));
         assert!(!names_type("e", "E2e"));

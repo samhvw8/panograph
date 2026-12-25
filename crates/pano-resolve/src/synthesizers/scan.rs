@@ -319,6 +319,9 @@ pub(crate) fn constructed_class<'a>(
     dialect: Dialect,
     start: usize,
 ) -> Option<&'a str> {
+    if dialect == Dialect::Rust {
+        return rust_constructed_type(t, start);
+    }
     let mut i = start;
     if dialect == Dialect::Go && t.is(i, "&") {
         i += 1;
@@ -350,6 +353,56 @@ pub(crate) fn constructed_class<'a>(
         Dialect::Cpp if has_new || matches!(open, "(" | "{") => is_class_name(name).then_some(name),
         _ => None,
     }
+}
+
+/// Type that `path::Type::new(..)` makes, when the whole expression has that type.
+fn rust_constructed_type<'a>(t: &Tokens<'a>, start: usize) -> Option<&'a str> {
+    let (owner, mut end) = rust_constructor(t, start)?;
+    if t.is(end, "?") {
+        end += 1;
+    } else if t.is(end, ".") && matches!(t.text(end + 1), "unwrap" | "expect") {
+        end = t.close_of(end + 2)? + 1;
+    }
+    // The next call of a chain can return anything.
+    (!t.is(end, ".")).then_some(owner)
+}
+
+/// Type in `path::Type::new(..)` and the token after the call. Only the names that by convention
+/// return `Self` count, and the ones that return a `Result` of it only when the value is taken out
+/// on the spot.
+pub(crate) fn rust_constructor<'a>(t: &Tokens<'a>, start: usize) -> Option<(&'a str, usize)> {
+    let (mut i, mut owner) = (start, None);
+    let mut name = t.ident(i)?;
+    while t.is(i + 1, "::") {
+        i += 2;
+        if t.is(i, "<") {
+            // `Type::<T>::new()`
+            i = t.angle_end(i)?;
+            if !t.is(i, "::") {
+                return None;
+            }
+            i += 1;
+        }
+        owner = Some(name);
+        name = t.ident(i)?;
+    }
+    let owner = owner.filter(|o| is_class_name(o) && !is_rust_container(o))?;
+    let end = t.close_of(i + 1).filter(|_| t.is(i + 1, "("))? + 1;
+    let is_unwrapped =
+        t.is(end, "?") || (t.is(end, ".") && matches!(t.text(end + 1), "unwrap" | "expect"));
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
+    let makes_self = matches!(name, "new" | "default" | "zeroed") || starts(&["new_", "with_"]);
+    let makes_result = name == "open" || starts(&["open_", "from_", "read_", "try_"]);
+    (makes_self || (makes_result && is_unwrapped)).then_some((owner, end))
+}
+
+/// Standard types whose methods are the ones of the content, or that every crate uses.
+fn is_rust_container(name: &str) -> bool {
+    matches!(
+        name,
+        "Arc" | "BTreeMap" | "BTreeSet" | "Box" | "Err" | "HashMap" | "HashSet" | "Ok" | "Option"
+            | "Rc" | "Result" | "Some" | "String" | "Vec"
+    )
 }
 
 /// Types of the local variables in a token range. A variable that gets two different types is
@@ -392,6 +445,10 @@ pub(crate) fn local_types<'a>(
             }
             _ if t.is(i + 1, "=") || t.is(i + 1, ":=") => {
                 set(name, constructed_class(t, dialect, i + 2));
+            }
+            // `let v: Type = ..` is a variable of its own, whatever else is called `v`.
+            Dialect::Rust if t.is(i + 1, ":") && i > 0 && matches!(t.text(i - 1), "let" | "mut") => {
+                set(name, None);
             }
             // `with GraphStore(db) as store:`
             Dialect::Python if name == "as" && i > 0 && t.is(i - 1, ")") => {
