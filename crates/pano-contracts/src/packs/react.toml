@@ -13,14 +13,3 @@ query = '''
 (jsx_opening_element name: [(identifier) (member_expression)] @edge.to (#match? @edge.to "(^[A-Z]|\\.[A-Z])"))
 (jsx_self_closing_element name: [(identifier) (member_expression)] @edge.to (#match? @edge.to "(^[A-Z]|\\.[A-Z])"))
 '''
-
-[[rules]]
-id = "jsx-render-tsx-member"
-primitive = "ts_query"
-emit = "edge"
-label = "render"
-languages = ["tsx"]
-query = '''
-(jsx_opening_element name: (nested_identifier) @edge.to (#match? @edge.to "\\.[A-Z]"))
-(jsx_self_closing_element name: (nested_identifier) @edge.to (#match? @edge.to "\\.[A-Z]"))
-'''
