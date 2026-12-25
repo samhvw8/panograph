@@ -12,6 +12,7 @@
 //!    reconciliation, Unix socket MCP multiplexing, and `idle_ttl_secs` auto-exit in `auto` mode.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -186,6 +187,7 @@ async fn raw_http_request(
     body: &[u8],
 ) -> HttpResponse {
     let mut stream = TcpStream::connect(addr).await.expect("connect tcp");
+    let (mut rx, mut tx) = stream.split();
     let has_host = extra_headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("host"));
@@ -203,19 +205,26 @@ async fn raw_http_request(
     }
     req.push_str("\r\n");
 
-    stream.write_all(req.as_bytes()).await.unwrap();
-    if !body.is_empty() {
-        stream.write_all(body).await.unwrap();
-    }
-    stream.flush().await.unwrap();
-
+    // A server that refuses a request from its headers answers and closes before it reads the
+    // body, so the client reads while it writes and accepts a close that follows an answer.
+    let send = async {
+        tx.write_all(req.as_bytes()).await?;
+        tx.write_all(body).await?;
+        tx.flush().await
+    };
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
+    let (sent, received) = tokio::join!(send, rx.read_to_end(&mut raw));
 
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .expect("HTTP response must have header terminator");
+        .unwrap_or_else(|| panic!("no HTTP response header: sent {sent:?}, received {received:?}"));
+    for err in [sent.err(), received.err()].into_iter().flatten() {
+        assert!(
+            matches!(err.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset),
+            "HTTP exchange failed: {err}"
+        );
+    }
     let header_str = String::from_utf8_lossy(&raw[..header_end]);
     let mut lines = header_str.split("\r\n");
     let status_line = lines.next().expect("status line");
