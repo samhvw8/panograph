@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::time::Instant;
 
-use pano_core::{ContractKind, EdgeKind, NodeId, NodeKind};
+use pano_core::{ContractKind, EdgeFlags, EdgeKind, NodeId, NodeKind};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
@@ -145,6 +145,8 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     let mut drifted_contracts = Vec::new();
     let mut name_collisions = Vec::new();
     let seed_nids: Vec<NodeId>;
+    // Edges (target, source) that the edit leaves intact.
+    let mut unaffected: HashSet<(NodeId, NodeId)> = HashSet::new();
 
     match &edit {
         VirtualEdit::Rename { symbol, new_name } => {
@@ -176,9 +178,33 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 }
             }
 
+            let old_names: HashSet<&str> =
+                resolved_targets.iter().map(|d| d.name.as_str()).collect();
+            let report = engine.contracts(&ContractQuery::default())?;
+            let mut name_consumers: HashSet<NodeId> = HashSet::new();
+            for group in &report.groups {
+                if defines_contract(group, &seed_set) && is_keyed_by_name(group, &old_names) {
+                    name_consumers.extend(group.consumers.iter().filter_map(|c| c.nid));
+                }
+            }
+            for target in &resolved_targets {
+                for edge in engine.reverse_neighbors(target.nid) {
+                    let spells_name = if edge.flags.contains(EdgeFlags::CROSS_TIER) {
+                        name_consumers.contains(&edge.peer)
+                    } else {
+                        !is_decorator_of(engine, edge.peer, target)
+                    };
+                    if !spells_name {
+                        unaffected.insert((target.nid, edge.peer));
+                    }
+                }
+            }
             for &tid in &seed_nids {
                 for edge in engine.reverse_neighbors(tid) {
-                    if edge.kind == EdgeKind::Contains || seed_set.contains(&edge.peer) {
+                    if edge.kind == EdgeKind::Contains
+                        || seed_set.contains(&edge.peer)
+                        || unaffected.contains(&(tid, edge.peer))
+                    {
                         continue;
                     }
                     if let Some(caller) = engine.get_node_detail(edge.peer) {
@@ -211,10 +237,10 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 &seed_set,
                 &format!("symbol `{symbol}` renamed to `{new_name}`"),
                 BreakSeverity::Warning,
+                |group| is_keyed_by_name(group, &old_names),
                 |_| true,
                 &mut drifted_contracts,
-            )?;
-        }
+            )?;        }
 
         VirtualEdit::Remove { symbol } => {
             seed_nids = match resolve_symbol_targets(engine, symbol) {
@@ -242,7 +268,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                             continue;
                         }
                         let (severity, note) = consumer_severity(
-                            edge.flags.contains(pano_core::EdgeFlags::CROSS_TIER)
+                            edge.flags.contains(EdgeFlags::CROSS_TIER)
                                 && dynamic.contains(&caller.nid),
                             BreakSeverity::Breaking,
                         );
@@ -272,6 +298,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 &seed_set,
                 &format!("producer symbol `{symbol}` removed"),
                 BreakSeverity::Breaking,
+                |_| true,
                 |group| is_served(group, &served),
                 &mut drifted_contracts,
             )?;
@@ -348,6 +375,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 &seed_set,
                 &format!("signature of `{symbol}` changed to `{new_sig}`"),
                 BreakSeverity::Warning,
+                |_| true,
                 |_| true,
                 &mut drifted_contracts,
             )?;
@@ -452,7 +480,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             prop_seeds.push(bc.nid);
         }
     }
-    let transitive_impact = collect_transitive_impact(engine, &prop_seeds, 2);
+    let transitive_impact = collect_transitive_impact(engine, &prop_seeds, &unaffected, 2);
     let tia = tia_for_symbols(engine, &prop_seeds, 3);
 
     broken_callers.sort_by(|a, b| {
@@ -556,11 +584,41 @@ fn defines_contract(group: &ContractGroup, seeds: &HashSet<NodeId>) -> bool {
             .any(|ep| ep.nid.is_some_and(|n| seeds.contains(&n)))
 }
 
+/// True when both sides of the contract spell the name of the symbol, as in `invoke("save_file")`
+/// for a Tauri command, an RPC method or a type bound in a DI container. A URL, a table, a topic or
+/// an environment variable has a name of its own, which a rename of the code does not touch.
+fn is_keyed_by_name(group: &ContractGroup, names: &HashSet<&str>) -> bool {
+    let spells_symbol = group.key.starts_with("di::")
+        || matches!(
+            group.contract_type,
+            ContractKind::Grpc | ContractKind::GraphQl | ContractKind::Temporal
+        );
+    let last = group.key.rsplit(['.', ':']).next().unwrap_or(&group.key);
+    spells_symbol && names.contains(last)
+}
+
+/// True when `route` is written as a decorator or attribute on `handler` (`@app.post("/x")`,
+/// `#[get("/x")]`). It belongs to the function below it, whatever the function is called.
+fn is_decorator_of(engine: &QueryEngine, route: NodeId, handler: &NodeDetail) -> bool {
+    let Some(route) = engine.node_facts(route).filter(|r| r.kind == NodeKind::Route) else {
+        return false;
+    };
+    let line = route.start_line;
+    route.file_id == handler.file_id
+        && line <= handler.end_line
+        && engine
+            .read_source_lines(&handler.file_path, line, line)
+            .is_some_and(|lines| {
+                lines.iter().any(|(_, text)| text.trim_start().starts_with(['@', '#', '[']))
+            })
+}
+
 fn collect_bound_contract_drift(
     engine: &QueryEngine,
     seed_set: &HashSet<NodeId>,
     reason_prefix: &str,
     severity: BreakSeverity,
+    is_affected: impl Fn(&ContractGroup) -> bool,
     keeps_handler: impl Fn(&ContractGroup) -> bool,
     out: &mut Vec<DriftedContract>,
 ) -> Result<()> {
@@ -569,7 +627,7 @@ fn collect_bound_contract_drift(
     }
     let report = engine.contracts(&ContractQuery::default())?;
     for group in report.groups {
-        if !defines_contract(&group, seed_set) {
+        if !defines_contract(&group, seed_set) || !is_affected(&group) {
             continue;
         }
         let served = keeps_handler(&group);
@@ -593,6 +651,7 @@ fn collect_bound_contract_drift(
 fn collect_transitive_impact(
     engine: &QueryEngine,
     seeds: &[NodeId],
+    unaffected: &HashSet<(NodeId, NodeId)>,
     depth: u8,
 ) -> Vec<ImpactedSymbol> {
     let mut visited: HashSet<NodeId> = seeds.iter().copied().collect();
@@ -604,7 +663,7 @@ fn collect_transitive_impact(
             continue;
         }
         for edge in engine.reverse_neighbors(curr) {
-            if edge.kind == EdgeKind::Contains {
+            if edge.kind == EdgeKind::Contains || unaffected.contains(&(curr, edge.peer)) {
                 continue;
             }
             if !visited.insert(edge.peer) {
@@ -622,8 +681,8 @@ fn collect_transitive_impact(
                         end_line: detail.end_line,
                         distance: dist + 1,
                         via_edge_kind: edge.kind,
-                        observed: edge.flags.contains(pano_core::EdgeFlags::OBSERVED),
-                        cross_tier: edge.flags.contains(pano_core::EdgeFlags::CROSS_TIER),
+                        observed: edge.flags.contains(EdgeFlags::OBSERVED),
+                        cross_tier: edge.flags.contains(EdgeFlags::CROSS_TIER),
                         signature: detail.signature,
                     });
                 }

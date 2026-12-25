@@ -474,13 +474,25 @@ fn drop_column_skips_queries_that_do_not_use_the_column() {
     assert!(!shown.contains("server/db.js:3)"), "{shown}");
 }
 
-/// Python handlers and TypeScript clients whose names differ only in case style, with a client of
-/// unknown method, clients of a method that nobody serves, and a table without a handler.
-fn polyglot() -> Repo {
+/// An indexed repository with `files`.
+fn repo_of(files: &[(&str, &str)]) -> Repo {
     let repo = Repo {
         dir: TempDir::new().unwrap(),
     };
-    for (path, text) in [
+    for (path, text) in files {
+        let full = repo.root().join(path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, text).unwrap();
+    }
+    fs::create_dir_all(repo.home()).unwrap();
+    assert!(repo.pano(&["index"]).status.success());
+    repo
+}
+
+/// Python handlers and TypeScript clients whose names differ only in case style, with a client of
+/// unknown method, clients of a method that nobody serves, and a table without a handler.
+fn polyglot() -> Repo {
+    repo_of(&[
         (
             "svc/shipments.py",
             "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.get(\"/api/shipments\")\ndef list_shipments():\n    return []\n\n\n@app.post(\"/api/shipments\")\ndef create_shipment():\n    return {}\n",
@@ -509,14 +521,7 @@ fn polyglot() -> Repo {
             "web/page.ts",
             "import { createShipment, listOrders } from './api';\nexport function shipmentPage() {\n  return createShipment();\n}\nexport function orderPage() {\n  return listOrders();\n}\n",
         ),
-    ] {
-        let full = repo.root().join(path);
-        fs::create_dir_all(full.parent().unwrap()).unwrap();
-        fs::write(full, text).unwrap();
-    }
-    fs::create_dir_all(repo.home()).unwrap();
-    assert!(repo.pano(&["index"]).status.success());
-    repo
+    ])
 }
 
 /// Sorted `field` values of a JSON list.
@@ -551,6 +556,53 @@ fn blast_keeps_the_consumer_that_differs_from_its_handler_only_in_case() {
     let sim = repo.json(&["simulate", "create_shipment", "--sim", "remove"])["data"]["simulation"]
         .clone();
     assert!(field(&sim["broken_callers"], "name").contains(&"createShipment".to_string()), "{sim}");
+}
+
+/// A rename changes the name of a function and nothing else, so it breaks the code that spells the
+/// name and leaves the clients of a URL, a table or a topic alone.
+#[test]
+fn a_rename_breaks_only_the_code_that_spells_the_name() {
+    let repo = repo_of(&[
+        (
+            "svc/orders.py",
+            "from fastapi import FastAPI\n\napp = FastAPI()\n\n\n@app.post(\"/api/orders\")\ndef create_order(payload: dict):\n    return payload\n\n\n@app.get(\"/api/orders\")\ndef list_orders():\n    return []\n\n\ndef first_order():\n    return list_orders()\n",
+        ),
+        (
+            "web/server.js",
+            "const express = require('express');\nconst app = express();\nfunction showCart(req, res) {}\napp.get('/cart', showCart);\n",
+        ),
+        (
+            "web/api.ts",
+            "import { invoke } from '@tauri-apps/api/core';\nexport function createOrder() {\n  return fetch('/api/orders', { method: 'POST' });\n}\nexport function readOrders() {\n  return fetch('/api/orders');\n}\nexport function saveFile() {\n  return invoke('save_file');\n}\nexport function readCart() {\n  return fetch('/cart');\n}\n",
+        ),
+        ("web/page.ts", "import { createOrder } from './api';\nexport function page() {\n  return createOrder();\n}\n"),
+        (
+            "src-tauri/src/main.rs",
+            "#[tauri::command]\nfn save_file() -> bool {\n    true\n}\n",
+        ),
+    ]);
+    let rename = |symbol: &str| {
+        repo.json(&["simulate", symbol, "--sim", "rename", "--to", "x1"])["data"]["simulation"].clone()
+    };
+    for (symbol, broken, drifted) in [
+        ("create_order", vec![], vec![]),
+        ("list_orders", vec!["first_order"], vec![]),
+        // The registration `app.get('/cart', showCart)` spells the name; the client does not.
+        ("showCart", vec!["GET /cart", "server.js"], vec![]),
+        ("save_file", vec!["saveFile"], vec!["saveFile"]),
+    ] {
+        let sim = rename(symbol);
+        assert_eq!(field(&sim["broken_callers"], "name"), broken, "{symbol}: {sim}");
+        assert_eq!(field(&sim["drifted_contracts"], "consumer_symbol"), drifted, "{symbol}: {sim}");
+        assert_eq!(sim["is_breaking"], !broken.is_empty(), "{symbol}: {sim}");
+    }
+    // The page behind the client is not reached either.
+    assert_eq!(rename("create_order")["transitive_impact"], json!([]));
+
+    // Removing the handler still breaks the client.
+    let removed = repo.json(&["simulate", "create_order", "--sim", "remove"])["data"]["simulation"].clone();
+    assert_eq!(field(&removed["broken_callers"], "name"), ["POST /api/orders", "createOrder"], "{removed}");
+    assert_eq!(removed["is_breaking"], true);
 }
 
 #[test]
