@@ -306,10 +306,27 @@ impl<'a> MountGraph<'a> {
             } else {
                 Some(tail)
             };
-            return self
-                .module_file(fi, &b.module)
-                .map(|m| self.exported(m, name, known, hops))
-                .unwrap_or_default();
+            if let Some(m) = self.module_file(fi, &b.module) {
+                return self.exported(m, name, known, hops);
+            }
+            // External package binding (e.g. `import axios from 'axios'`): match a same-file
+            // or cross-file singleton client mount (`axios.defaults.baseURL = ...`) bound to
+            // the same external module.
+            if known[fi].contains(target) {
+                return vec![(fi, target.to_owned())];
+            }
+            let mut external = Vec::new();
+            for (other_fi, other_known) in known.iter().enumerate() {
+                if other_known.contains(target)
+                    && self
+                        .binding(other_fi, head)
+                        .is_some_and(|ob| ob.module == b.module)
+                {
+                    self.reached.borrow_mut().insert(other_fi);
+                    external.push((other_fi, target.to_owned()));
+                }
+            }
+            return external;
         }
         if let Some((module, name)) = target.rsplit_once("::") {
             return self
@@ -404,10 +421,9 @@ impl<'a> MountGraph<'a> {
                 }
             }
         }
-        // Chase wildcard re-exports (`export * from './sub'`).
-        for b in &self.files[fi].import_bindings {
-            if b.local == "*"
-                && let Some(module) = self.module_file(fi, &b.module)
+        // Chase wildcard re-exports (`export * from './sub'` and Python `from mod import *`).
+        for b in wildcard_reexports(&self.files[fi]) {
+            if let Some(module) = self.module_file(fi, &b.module)
                 && let Some(val) = self.constant(module, name, hops + 1)
             {
                 return Some(val);
@@ -678,6 +694,27 @@ fn is_own_prefix(m: &RouterMount) -> bool {
     m.owner.is_none() && m.owner_scope.is_none() && !m.target_is_module
 }
 
+fn wildcard_reexports(file: &FileFacts) -> Vec<ImportBinding> {
+    let mut out: Vec<ImportBinding> = file
+        .import_bindings
+        .iter()
+        .filter(|b| b.local == "*")
+        .cloned()
+        .collect();
+    if out.is_empty() {
+        for imp in &file.imports {
+            if imp.imported_names.iter().any(|n| n == "*") {
+                out.push(ImportBinding {
+                    local: "*".to_owned(),
+                    module: imp.module_path.clone(),
+                    exported: None,
+                });
+            }
+        }
+    }
+    out
+}
+
 fn binding_of(file: &FileFacts, local: &str) -> Option<ImportBinding> {
     if let Some(b) = file.import_bindings.iter().find(|b| b.local == local) {
         return Some(b.clone());
@@ -722,7 +759,13 @@ impl RoutingProfile {
         for m in &mut stated {
             m.line = 0;
         }
-        out.is_global = stated.iter().any(|m| m.target == GLOBAL_MOUNT_TARGET);
+        let external_client_default = stated.iter().any(|m| {
+            m.pack_id == HTTP_CLIENT_PACK_ID
+                && is_own_prefix(m)
+                && binding_of(file, head_of(&m.target)).is_some()
+        });
+        out.is_global = stated.iter().any(|m| m.target == GLOBAL_MOUNT_TARGET)
+            || external_client_default;
         let mounts_others = out.is_global || stated.iter().any(|m| !is_own_prefix(m));
         for m in &stated {
             let target = (!is_own_prefix(m)).then_some(m.target.as_str());
@@ -746,10 +789,8 @@ impl RoutingProfile {
                 out.add_name(file, sym);
             }
         }
-        for b in &file.import_bindings {
-            if b.local == "*" {
-                out.add_module(file, &b.module);
-            }
+        for b in wildcard_reexports(file) {
+            out.add_module(file, &b.module);
         }
         out.clients = stated.iter().filter(|m| m.pack_id == HTTP_CLIENT_PACK_ID).cloned().collect();
         if mounts_others {
@@ -761,7 +802,16 @@ impl RoutingProfile {
     /// Imports of `file` that other files can look up here because they ask for one of `names`.
     /// The profile then also covers what those imports lead to.
     pub fn pass_on(&mut self, file: &FileFacts, names: &BTreeSet<String>) -> Vec<ImportBinding> {
-        names.iter().filter_map(|name| self.add_name(file, name)).collect()
+        let mut out: Vec<ImportBinding> =
+            names.iter().filter_map(|name| self.add_name(file, name)).collect();
+        if !names.is_empty() {
+            for b in wildcard_reexports(file) {
+                self.add_module(file, &b.module);
+                self.names.extend(names.iter().cloned());
+                out.push(b);
+            }
+        }
+        out
     }
 
     /// Record that `name`, as written in `file`, can lead to another module.
@@ -1015,6 +1065,7 @@ impl CustomFrameworkPack for RouterMountPack {
                     }
                     // A client that is built elsewhere: its base URL is unknown, its paths are not.
                     None if !call.confirmed
+                        && call.rule_id != "wrapper-call"
                         && is_client_name(receiver)
                         && !producer_lines.contains(&(fi, call.line)) =>
                     {

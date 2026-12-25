@@ -399,6 +399,7 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
         doc.collect_express_routers(language);
         active.out.url_defs.extend(doc.url_defs.clone());
         run_rules(&set, &doc, &active.rel_path, language, &mut active.out);
+        doc.expand_http_wrappers(language, &mut active.out);
         doc.path_constants(language, &mut active.out.constants);
         let source = crate::value_reads::Source {
             root: doc.root,
@@ -495,6 +496,14 @@ struct Doc<'t> {
     url_defs: BTreeMap<String, String>,
     express_routers: HashSet<String>,
     http_client_vars: HashSet<String>,
+}
+
+struct WrapperBodyInfo {
+    fixed_prefix: String,
+    prefix_symbol: Option<String>,
+    default_method: String,
+    opts_param_idx: Option<usize>,
+    inner_line: u32,
 }
 
 impl<'t> Doc<'t> {
@@ -658,6 +667,14 @@ impl<'t> Doc<'t> {
     /// the leading hole is a locally shadowed parameter/variable or an unresolvable expression, emits
     /// `UNRESOLVED_PREFIX` so it never strips the prefix to match bare `/items/:id`.
     fn template_string_parts(&self, node: Node<'t>) -> (Option<String>, Option<String>) {
+        self.template_string_parts_depth(node, 0)
+    }
+
+    fn template_string_parts_depth(
+        &self,
+        node: Node<'t>,
+        depth: usize,
+    ) -> (Option<String>, Option<String>) {
         let mut out = String::new();
         let mut prefix_symbol: Option<String> = None;
         let mut walk = node.walk();
@@ -676,6 +693,25 @@ impl<'t> Doc<'t> {
                     if let Some(expr) = inner {
                         if let Some(sym) = self.constant_name(expr) {
                             let head = sym.split('.').next().unwrap_or(&sym);
+                            if !sym.contains('.')
+                                && depth < 4
+                                && let Some(init) = self.local_const_init(node, &sym)
+                            {
+                                let (sub_u, sub_sym) = self.client_url_depth(init, depth + 1);
+                                if let Some(u) = sub_u {
+                                    if sub_sym.is_none() {
+                                        out.push_str(&u);
+                                        at_start = false;
+                                        continue;
+                                    }
+                                    if at_start && prefix_symbol.is_none() {
+                                        prefix_symbol = sub_sym;
+                                        out.push_str(&u);
+                                        at_start = false;
+                                        continue;
+                                    }
+                                }
+                            }
                             if self.is_locally_shadowed(node, head) {
                                 if at_start && prefix_symbol.is_none() {
                                     out.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
@@ -727,9 +763,50 @@ impl<'t> Doc<'t> {
 
     /// Resolve a client URL expression into `(url, optional_cross_file_prefix_symbol)`.
     fn client_url(&self, node: Node<'t>) -> (Option<String>, Option<String>) {
+        self.client_url_depth(node, 0)
+    }
+
+    fn client_url_depth(&self, node: Node<'t>, depth: usize) -> (Option<String>, Option<String>) {
+        if depth > 4 {
+            return (None, None);
+        }
+        let node = unwrap_expression(node);
         let kind = node.kind();
+        if kind == "new_expression"
+            && let Some(ctor) = node
+                .child_by_field_name("constructor")
+                .or_else(|| node.named_child(0))
+        {
+            let ctor_name = self.text(ctor).trim();
+            if matches!(
+                ctor_name,
+                "URL"
+                    | "Request"
+                    | "window.URL"
+                    | "globalThis.URL"
+                    | "window.Request"
+                    | "globalThis.Request"
+            ) && let Some(args) = node.child_by_field_name("arguments")
+                && let Some(arg0) = args.named_child(0)
+            {
+                let (mut u0, sym0) = self.client_url_depth(arg0, depth + 1);
+                if let Some(ref u) = u0 {
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        u0 = Some(strip_url_origin(u));
+                    } else if ctor_name.ends_with("URL")
+                        && sym0.is_none()
+                        && !u.starts_with('/')
+                        && let Some(arg1) = args.named_child(1)
+                        && let Some(base_path) = self.eval_url_expr(arg1, &self.url_defs)
+                    {
+                        u0 = Some(join_route_path(&base_path, u));
+                    }
+                }
+                return (u0, sym0);
+            }
+        }
         if kind == "template_string" {
-            return self.template_string_parts(node);
+            return self.template_string_parts_depth(node, depth);
         }
         if matches!(
             kind,
@@ -756,6 +833,21 @@ impl<'t> Doc<'t> {
             }
             if let Some((&first, rest)) = parts.split_first() {
                 let first_sym = self.constant_name(first);
+                let local_first = first_sym
+                    .as_deref()
+                    .filter(|s| !s.contains('.') && depth < 4)
+                    .and_then(|s| self.local_const_init(node, s))
+                    .map(|init| self.client_url_depth(init, depth + 1));
+                if let Some((Some(fu), fsym)) = local_first {
+                    let mut joined = fu;
+                    for &part in rest {
+                        match self.literal(part) {
+                            Some(s) => joined.push_str(&s),
+                            None => joined.push_str("${expr}"),
+                        }
+                    }
+                    return (Some(joined), fsym);
+                }
                 let first_shadowed = first_sym
                     .as_deref()
                     .is_some_and(|s| self.is_locally_shadowed(node, s.split('.').next().unwrap_or(s)));
@@ -798,6 +890,12 @@ impl<'t> Doc<'t> {
             return (self.literal(node), None);
         }
         if let Some(sym) = self.constant_name(node) {
+            if !sym.contains('.')
+                && depth < 4
+                && let Some(init) = self.local_const_init(node, &sym)
+            {
+                return self.client_url_depth(init, depth + 1);
+            }
             let head = sym.split('.').next().unwrap_or(&sym);
             if self.is_locally_shadowed(node, head) {
                 return (None, None);
@@ -814,6 +912,688 @@ impl<'t> Doc<'t> {
             return (Some(lit), None);
         }
         (None, None)
+    }
+
+    /// Return the initializer expression of a local immutable `const <name> = <val>` declared
+    /// in an enclosing block before `node`, provided `<name>` is not a parameter/catch binding
+    /// and is never mutated inside the enclosing function.
+    fn local_const_init(&self, node: Node<'t>, name: &str) -> Option<Node<'t>> {
+        let mut cur = node.parent();
+        let mut fn_node = None;
+        let mut blocks = Vec::new();
+        while let Some(p) = cur {
+            let k = p.kind();
+            if matches!(
+                k,
+                "function_declaration"
+                    | "function_expression"
+                    | "function"
+                    | "arrow_function"
+                    | "generator_function"
+                    | "generator_function_declaration"
+                    | "method_definition"
+            ) {
+                if let Some(params) = p
+                    .child_by_field_name("parameters")
+                    .or_else(|| p.child_by_field_name("parameter"))
+                    && self.pattern_binds_name(params, name)
+                {
+                    return None;
+                }
+                fn_node = Some(p);
+                break;
+            } else if k == "catch_clause" {
+                if let Some(param) = p.child_by_field_name("parameter")
+                    && self.pattern_binds_name(param, name)
+                {
+                    return None;
+                }
+            } else if k == "statement_block" {
+                blocks.push(p);
+            }
+            cur = p.parent();
+        }
+        let fn_node = fn_node?;
+        if self.is_changed(fn_node, name) {
+            return None;
+        }
+        let usage_start = node.start_byte();
+        for block in blocks {
+            let mut walk = block.walk();
+            for stmt in block.named_children(&mut walk) {
+                if stmt.start_byte() >= usage_start {
+                    break;
+                }
+                if matches!(stmt.kind(), "lexical_declaration" | "variable_declaration") {
+                    let is_const = self.text(stmt).trim_start().starts_with("const");
+                    let mut sw = stmt.walk();
+                    for decl in stmt.named_children(&mut sw) {
+                        if decl.kind() == "variable_declarator"
+                            && let Some(lhs) = decl.child_by_field_name("name")
+                            && self.pattern_binds_name(lhs, name)
+                        {
+                            if !is_const || lhs.kind() != "identifier" {
+                                return None;
+                            }
+                            return decl.child_by_field_name("value");
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Extract the inline base URL / prefix symbol from `axios.create({ baseURL })` /
+    /// `ky.create({ prefixUrl })` / `got.extend({ prefixUrl })` when used directly as a chained
+    /// receiver (`axios.create({ baseURL: '/api' }).get(...)`). Returns `None` for any other
+    /// call expression so non-HTTP `foo().get(k)` calls are ignored.
+    fn inline_client_create_base(
+        &self,
+        recv_node: Node<'t>,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let call = unwrap_expression(recv_node);
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let func = unwrap_expression(call.child_by_field_name("function")?);
+        if func.kind() != "member_expression" {
+            return None;
+        }
+        let lib = self.text(func.child_by_field_name("object")?).trim();
+        let method = self.text(func.child_by_field_name("property")?).trim();
+        if !matches!(lib, "axios" | "ky" | "got" | "ofetch" | "$fetch")
+            || !matches!(method, "create" | "extend")
+        {
+            return None;
+        }
+        let Some(args) = call.child_by_field_name("arguments") else {
+            return Some((Some(String::new()), None));
+        };
+        let mut aw = args.walk();
+        for arg in args.named_children(&mut aw) {
+            let obj = unwrap_expression(arg);
+            if obj.kind() != "object" {
+                continue;
+            }
+            let mut ow = obj.walk();
+            for field in obj.named_children(&mut ow) {
+                if field.kind() != "pair" {
+                    continue;
+                }
+                let key = field
+                    .child_by_field_name("key")
+                    .map(|k| self.text(k).trim());
+                let key = key.map(|k| unquote(k).unwrap_or(k));
+                if matches!(key, Some("baseURL" | "prefixUrl" | "baseUrl"))
+                    && let Some(val) = field.child_by_field_name("value")
+                {
+                    if let Some(p) = self
+                        .eval_url_expr(val, &self.url_defs)
+                        .or_else(|| self.literal(val))
+                    {
+                        return Some((Some(p), None));
+                    }
+                    if let Some(sym) = self.constant_name(val) {
+                        let head = sym.split('.').next().unwrap_or(&sym);
+                        if !self.is_locally_shadowed(val, head) {
+                            return Some((None, Some(sym)));
+                        }
+                    }
+                    return Some((
+                        Some(pano_contracts::escape::UNRESOLVED_PREFIX.to_owned()),
+                        None,
+                    ));
+                }
+            }
+        }
+        Some((Some(String::new()), None))
+    }
+
+    /// Expand same-file thin HTTP wrapper functions (`const request = (p) => fetch('/api' + p)`)
+    /// and record cross-file wrapper mounts/calls so calls like `request(\`/things/${id}\`)` link
+    /// to the server route without leaving an uninstantiated `/api{p1}` orphan on the wrapper.
+    fn expand_http_wrappers(&self, language: &str, out: &mut Collected) {
+        if !matches!(language, "typescript" | "tsx" | "javascript" | "jsx") {
+            return;
+        }
+        struct HttpWrapper {
+            fixed_prefix: String,
+            prefix_symbol: Option<String>,
+            default_method: String,
+            opts_param_idx: Option<usize>,
+        }
+
+        // 1. Collect imported plain identifiers for cross-file wrapper calls.
+        let mut imported_fns: HashSet<String> = HashSet::new();
+        {
+            let mut rw = self.root.walk();
+            for child in self.root.named_children(&mut rw) {
+                if child.kind() != "import_statement" {
+                    continue;
+                }
+                let mut st = vec![child];
+                while let Some(n) = st.pop() {
+                    match n.kind() {
+                        "import_specifier" => {
+                            let local = n
+                                .child_by_field_name("alias")
+                                .or_else(|| n.child_by_field_name("name"));
+                            if let Some(id) = local {
+                                let t = self.text(id).trim();
+                                if is_plain_name(t) && !is_client_library(t) {
+                                    imported_fns.insert(t.to_owned());
+                                }
+                            }
+                        }
+                        "import_clause" => {
+                            let mut iw = n.walk();
+                            for c in n.named_children(&mut iw) {
+                                if c.kind() == "identifier" {
+                                    let t = self.text(c).trim();
+                                    if is_plain_name(t) && !is_client_library(t) {
+                                        imported_fns.insert(t.to_owned());
+                                    }
+                                } else {
+                                    st.push(c);
+                                }
+                            }
+                        }
+                        _ => {
+                            let mut iw = n.walk();
+                            st.extend(n.named_children(&mut iw));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Discover thin HTTP wrapper definitions in this file.
+        let mut wrappers: HashMap<String, HttpWrapper> = HashMap::new();
+        let mut suppressed_lines: HashSet<u32> = HashSet::new();
+        let mut pending = vec![(self.root, true)];
+        while let Some((node, top_level)) = pending.pop() {
+            let mut candidate: Option<(String, Node<'t>, Node<'t>, bool, u32)> = None;
+            match node.kind() {
+                "function_declaration" => {
+                    if let (Some(name_n), Some(body)) = (
+                        node.child_by_field_name("name"),
+                        node.child_by_field_name("body"),
+                    ) {
+                        let name = self.text(name_n).trim();
+                        if is_plain_name(name) {
+                            candidate = Some((
+                                name.to_owned(),
+                                node,
+                                body,
+                                top_level,
+                                self.line_of(node),
+                            ));
+                        }
+                    }
+                }
+                "variable_declarator" => {
+                    let is_const = node
+                        .parent()
+                        .is_some_and(|p| self.text(p).trim_start().starts_with("const"));
+                    if is_const
+                        && let (Some(name_n), Some(val)) = (
+                            node.child_by_field_name("name"),
+                            node.child_by_field_name("value"),
+                        )
+                    {
+                        let val = unwrap_expression(val);
+                        let name = self.text(name_n).trim();
+                        if is_plain_name(name)
+                            && matches!(val.kind(), "arrow_function" | "function_expression")
+                            && let Some(body) = val.child_by_field_name("body")
+                        {
+                            candidate = Some((
+                                name.to_owned(),
+                                val,
+                                body,
+                                top_level,
+                                self.line_of(node),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            if let Some((wname, fn_node, body, is_top, wline)) = candidate {
+                let params = self.extract_simple_param_names(fn_node);
+                if (1..=3).contains(&params.len())
+                    && let Some(WrapperBodyInfo {
+                        fixed_prefix,
+                        prefix_symbol,
+                        default_method,
+                        opts_param_idx,
+                        inner_line,
+                    }) = self.inspect_wrapper_body(body, &params)
+                {
+                    suppressed_lines.insert(inner_line);
+                    if is_top {
+                        out.mounts.push(RouterMount {
+                            pack_id: "http-clients".to_owned(),
+                            rule_id: "http-wrapper".to_owned(),
+                            owner: None,
+                            owner_scope: None,
+                            target: wname.clone(),
+                            target_is_module: false,
+                            prefix: fixed_prefix.clone(),
+                            prefix_symbol: prefix_symbol.clone(),
+                            line: wline,
+                        });
+                    }
+                    wrappers.insert(
+                        wname,
+                        HttpWrapper {
+                            fixed_prefix,
+                            prefix_symbol,
+                            default_method,
+                            opts_param_idx,
+                        },
+                    );
+                }
+            }
+
+            let next_top = top_level
+                && matches!(
+                    node.kind(),
+                    "program" | "export_statement" | "lexical_declaration"
+                );
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                pending.push((c, next_top));
+            }
+        }
+
+        if !suppressed_lines.is_empty() {
+            out.client_calls
+                .retain(|c| !suppressed_lines.contains(&c.line));
+        }
+
+        if wrappers.is_empty() && imported_fns.is_empty() {
+            return;
+        }
+
+        // 3. Emit client calls for invocations of local wrappers and imported wrapper candidates.
+        let mut stack = vec![self.root];
+        while let Some(node) = stack.pop() {
+            if node.kind() == "call_expression"
+                && let (Some(func_raw), Some(args)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                )
+            {
+                let mut callee = unwrap_expression(func_raw);
+                if callee.kind() == "await_expression"
+                    && let Some(inner) = callee.named_child(0)
+                {
+                    callee = unwrap_expression(inner);
+                }
+                if callee.kind() == "identifier" {
+                    let fn_name = self.text(callee).trim();
+                    if let Some(w) = wrappers.get(fn_name)
+                        && let Some(arg0) = args.named_child(0)
+                    {
+                        let (sub_url, sub_sym) = self.client_url(arg0);
+                        if let Some(su) = sub_url {
+                            let (url, prefix_symbol) = match (&w.prefix_symbol, sub_sym) {
+                                (Some(wsym), None) => {
+                                    let joined = if w.fixed_prefix.is_empty() {
+                                        su
+                                    } else {
+                                        join_route_path(&w.fixed_prefix, &su)
+                                    };
+                                    (joined, Some(wsym.clone()))
+                                }
+                                (None, None) => {
+                                    let joined = if w.fixed_prefix.is_empty() {
+                                        su
+                                    } else {
+                                        join_route_path(&w.fixed_prefix, &su)
+                                    };
+                                    (joined, None)
+                                }
+                                (None, Some(ssym)) if w.fixed_prefix.is_empty() => (su, Some(ssym)),
+                                _ => (
+                                    join_route_path(
+                                        pano_contracts::escape::UNRESOLVED_PREFIX,
+                                        &su,
+                                    ),
+                                    None,
+                                ),
+                            };
+                            let valid = if prefix_symbol.is_some() {
+                                url.is_empty() || url.starts_with('/') || is_http_target(&url)
+                            } else {
+                                is_http_target(&url)
+                            };
+                            if valid {
+                                let method = w
+                                    .opts_param_idx
+                                    .and_then(|idx| args.named_child(idx))
+                                    .map(|oa| self.options_method(oa))
+                                    .unwrap_or_else(|| w.default_method.clone());
+                                out.client_calls.push(HttpClientCall {
+                                    pack_id: "http-clients".to_owned(),
+                                    rule_id: "http-wrapper".to_owned(),
+                                    method,
+                                    url,
+                                    prefix_symbol,
+                                    receiver: None,
+                                    confirmed: true,
+                                    enclosing_symbol: self.enclosing_function(node),
+                                    line: self.line_of(node),
+                                });
+                            }
+                        }
+                    } else if imported_fns.contains(fn_name)
+                        && !wrappers.contains_key(fn_name)
+                        && let Some(arg0) = args.named_child(0)
+                    {
+                        let (sub_url, sub_sym) = self.client_url(arg0);
+                        if let Some(u) = sub_url
+                            && u.starts_with('/')
+                            && is_http_target(&u)
+                        {
+                            let method = args
+                                .named_child(1)
+                                .map(|oa| self.options_method(oa))
+                                .unwrap_or_else(|| "GET".to_owned());
+                            out.client_calls.push(HttpClientCall {
+                                pack_id: "http-clients".to_owned(),
+                                rule_id: "wrapper-call".to_owned(),
+                                method,
+                                url: u,
+                                prefix_symbol: sub_sym,
+                                receiver: Some(fn_name.to_owned()),
+                                confirmed: false,
+                                enclosing_symbol: self.enclosing_function(node),
+                                line: self.line_of(node),
+                            });
+                        }
+                    }
+                }
+            }
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                stack.push(c);
+            }
+        }
+    }
+
+    fn extract_simple_param_names(&self, fn_node: Node<'t>) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(single) = fn_node.child_by_field_name("parameter") {
+            let t = self.text(single).trim();
+            if is_plain_name(t) {
+                out.push(t.to_owned());
+            }
+            return out;
+        }
+        let Some(params) = fn_node.child_by_field_name("parameters") else {
+            return out;
+        };
+        let mut walk = params.walk();
+        for p in params.named_children(&mut walk) {
+            let id = match p.kind() {
+                "identifier" => Some(p),
+                "required_parameter" | "optional_parameter" => p
+                    .child_by_field_name("pattern")
+                    .or_else(|| p.named_child(0)),
+                "assignment_pattern" => p.child_by_field_name("left"),
+                _ => None,
+            };
+            if let Some(id) = id
+                && id.kind() == "identifier"
+            {
+                let t = self.text(id).trim();
+                if is_plain_name(t) {
+                    out.push(t.to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    /// Inspect a wrapper function body for a thin HTTP call whose URL suffix is `params[0]`.
+    fn inspect_wrapper_body(
+        &self,
+        body: Node<'t>,
+        params: &[String],
+    ) -> Option<WrapperBodyInfo> {
+        let param0 = &params[0];
+        let mut stack = vec![body];
+        while let Some(node) = stack.pop() {
+            if node.id() != body.id() && is_js_function(node.kind()) {
+                continue;
+            }
+            if node.kind() == "call_expression"
+                && let (Some(func_raw), Some(args)) = (
+                    node.child_by_field_name("function"),
+                    node.child_by_field_name("arguments"),
+                )
+            {
+                let mut func = unwrap_expression(func_raw);
+                if func.kind() == "await_expression"
+                    && let Some(inner) = func.named_child(0)
+                {
+                    func = unwrap_expression(inner);
+                }
+                let mut inner_method: Option<String> = None;
+                let mut inline_base: Option<(Option<String>, Option<String>)> = None;
+                let is_http_call = match func.kind() {
+                    "identifier" => matches!(
+                        self.text(func).trim(),
+                        "fetch" | "$fetch" | "ofetch" | "useFetch" | "axios" | "ky" | "got"
+                    ),
+                    "member_expression" => {
+                        let obj = func.child_by_field_name("object");
+                        let prop = func
+                            .child_by_field_name("property")
+                            .map(|p| self.text(p).trim());
+                        match (obj, prop) {
+                            (Some(o), Some("fetch"))
+                                if matches!(
+                                    self.text(o).trim(),
+                                    "window" | "globalThis" | "self"
+                                ) =>
+                            {
+                                true
+                            }
+                            (Some(o), Some(verb)) if http_verb(verb).is_some() => {
+                                let o_unwrapped = unwrap_expression(o);
+                                if o_unwrapped.kind() == "call_expression" {
+                                    if let Some(base) = self.inline_client_create_base(o_unwrapped)
+                                    {
+                                        inline_base = Some(base);
+                                        inner_method = http_verb(verb);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    let oname = self.text(o_unwrapped).trim();
+                                    if is_client_library(oname)
+                                        || self.http_client_vars.contains(oname)
+                                    {
+                                        inner_method = http_verb(verb);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                };
+
+                if is_http_call
+                    && let Some(url_arg) = args.named_child(0)
+                    && let Some((mut prefix, mut prefix_sym)) =
+                        self.wrapper_url_prefix(url_arg, param0)
+                {
+                    if let Some((ibase, isym)) = inline_base {
+                        if let Some(b) = ibase {
+                            if !b.is_empty() && prefix_sym.is_none() {
+                                prefix = if prefix.is_empty() {
+                                    b
+                                } else {
+                                    join_route_path(&b, &prefix)
+                                };
+                            }
+                        } else if prefix_sym.is_none() {
+                            prefix_sym = isym;
+                        }
+                    }
+                    let opts_arg = args.named_child(1);
+                    let mut opts_param_idx = None;
+                    let mut default_method = inner_method.unwrap_or_else(|| "GET".to_owned());
+                    if let Some(oa) = opts_arg {
+                        let oa_u = unwrap_expression(oa);
+                        if oa_u.kind() == "identifier"
+                            && let Some(idx) = params
+                                .iter()
+                                .enumerate()
+                                .skip(1)
+                                .find_map(|(i, p)| (p == self.text(oa_u).trim()).then_some(i))
+                        {
+                            opts_param_idx = Some(idx);
+                        } else {
+                            default_method = self.options_method(oa);
+                        }
+                    }
+                    return Some(WrapperBodyInfo {
+                        fixed_prefix: prefix,
+                        prefix_symbol: prefix_sym,
+                        default_method,
+                        opts_param_idx,
+                        inner_line: self.call_line(url_arg),
+                    });
+                }
+            }
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                stack.push(c);
+            }
+        }
+        None
+    }
+
+    /// Match a URL expression inside a wrapper function whose trailing suffix is `param`:
+    /// `param`, `'/api' + param`, `API_BASE + param`, `` `/api${param}` ``, `` `${API_BASE}${param}` ``,
+    /// or `new URL(<inner>, ...)`.
+    fn wrapper_url_prefix(&self, expr: Node<'t>, param: &str) -> Option<(String, Option<String>)> {
+        let expr = unwrap_expression(expr);
+        if expr.kind() == "identifier" && self.text(expr).trim() == param {
+            return Some((String::new(), None));
+        }
+        if expr.kind() == "new_expression"
+            && let Some(ctor) = expr
+                .child_by_field_name("constructor")
+                .or_else(|| expr.named_child(0))
+            && matches!(
+                self.text(ctor).trim(),
+                "URL" | "Request" | "window.URL" | "globalThis.URL"
+            )
+            && let Some(arg0) = expr
+                .child_by_field_name("arguments")
+                .and_then(|a| a.named_child(0))
+        {
+            return self.wrapper_url_prefix(arg0, param);
+        }
+        if matches!(
+            expr.kind(),
+            "binary_expression" | "binary_operator" | "binary" | "additive_expression"
+        ) {
+            let op = expr
+                .child_by_field_name("operator")
+                .map(|o| self.text(o).trim())
+                .unwrap_or("");
+            if op == "+" || op.is_empty() {
+                let left = expr
+                    .child_by_field_name("left")
+                    .or_else(|| expr.named_child(0))?;
+                let right = unwrap_expression(
+                    expr.child_by_field_name("right")
+                        .or_else(|| expr.named_child(1))?,
+                );
+                if right.kind() == "identifier" && self.text(right).trim() == param {
+                    if let Some(p) = self
+                        .eval_url_expr(left, &self.url_defs)
+                        .or_else(|| self.literal(left))
+                    {
+                        if !p.ends_with('/') {
+                            return Some((p, None));
+                        }
+                        return None;
+                    }
+                    if let Some(sym) = self.constant_name(left) {
+                        let head = sym.split('.').next().unwrap_or(&sym);
+                        if !self.is_locally_shadowed(left, head) {
+                            return Some((String::new(), Some(sym)));
+                        }
+                    }
+                }
+            }
+        }
+        if expr.kind() == "template_string" {
+            let mut walk = expr.walk();
+            let children: Vec<Node<'t>> = expr.named_children(&mut walk).collect();
+            let last = *children.last()?;
+            if last.kind() == "template_substitution"
+                && let Some(inner) = last.named_child(0).map(unwrap_expression)
+                && inner.kind() == "identifier"
+                && self.text(inner).trim() == param
+            {
+                let mut prefix = String::new();
+                let mut prefix_sym: Option<String> = None;
+                let mut at_start = true;
+                for &child in &children[..children.len() - 1] {
+                    match child.kind() {
+                        "string_fragment" => {
+                            let frag = self.text(child);
+                            if !frag.is_empty() {
+                                prefix.push_str(frag);
+                                at_start = false;
+                            }
+                        }
+                        "template_substitution" => {
+                            let sub = child.named_child(0)?;
+                            if let Some(val) = self
+                                .eval_url_expr(sub, &self.url_defs)
+                                .or_else(|| self.literal(sub))
+                            {
+                                prefix.push_str(&val);
+                                at_start = false;
+                            } else if at_start
+                                && prefix_sym.is_none()
+                                && let Some(sym) = self.constant_name(sub)
+                                && !self.is_locally_shadowed(
+                                    sub,
+                                    sym.split('.').next().unwrap_or(&sym),
+                                )
+                            {
+                                prefix_sym = Some(sym);
+                                at_start = false;
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                if !prefix.ends_with('/') {
+                    return Some((prefix, prefix_sym));
+                }
+            }
+        }
+        None
     }
 
     /// True if `name` is bound by an enclosing function parameter, catch/for binding, or local
@@ -1403,7 +2183,26 @@ impl<'t> Doc<'t> {
                 let Some(at) = m.first("client.url") else {
                     return;
                 };
-                let (raw_url, prefix_symbol) = self.client_url(at);
+                let (mut raw_url, mut prefix_symbol) = self.client_url(at);
+                let mut receiver = m.first("client.receiver").and_then(|n| self.name(n));
+                let mut confirmed = receiver.as_deref().is_none_or(is_client_library);
+                if let Some(recv_node) = m.first("client.receiver")
+                    && unwrap_expression(recv_node).kind() == "call_expression"
+                {
+                    let Some((inline_base, inline_sym)) = self.inline_client_create_base(recv_node)
+                    else {
+                        return;
+                    };
+                    if let Some(base) = inline_base {
+                        if !base.is_empty() && prefix_symbol.is_none() {
+                            raw_url = raw_url.map(|u| join_route_path(&base, &u));
+                        }
+                    } else if prefix_symbol.is_none() {
+                        prefix_symbol = inline_sym;
+                    }
+                    receiver = None;
+                    confirmed = true;
+                }
                 let Some(url) = raw_url
                     .map(|u| {
                         if rule.pack_id == "expo" {
@@ -1425,14 +2224,30 @@ impl<'t> Doc<'t> {
                 let bound = m.first("client.method").and_then(|n| {
                     http_verb(&self.literal(n).unwrap_or_else(|| self.text(n).to_owned()))
                 });
-                let from_options = || m.first("client.options").map(|o| self.options_method(o));
+                let from_options = || {
+                    m.first("client.options")
+                        .map(|o| self.options_method(o))
+                        .or_else(|| {
+                            let u = unwrap_expression(at);
+                            if u.kind() == "new_expression"
+                                && u.child_by_field_name("constructor")
+                                    .or_else(|| u.named_child(0))
+                                    .is_some_and(|c| self.text(c).trim().ends_with("Request"))
+                                && let Some(req_opts) = u
+                                    .child_by_field_name("arguments")
+                                    .and_then(|a| a.named_child(1))
+                            {
+                                Some(self.options_method(req_opts))
+                            } else {
+                                None
+                            }
+                        })
+                };
                 let default = || {
                     spec.default_method
                         .clone()
                         .unwrap_or_else(|| "GET".to_owned())
                 };
-                let receiver = m.first("client.receiver").and_then(|n| self.name(n));
-                let confirmed = receiver.as_deref().is_none_or(is_client_library);
                 let (pack_id, rule_id) = ids();
                 out.client_calls.push(HttpClientCall {
                     pack_id,
@@ -2175,6 +2990,23 @@ fn is_js_block(kind: &str) -> bool {
         kind,
         "statement_block" | "switch_body" | "for_statement" | "for_in_statement" | "class_body"
     )
+}
+
+/// Strip `http(s)://host[:port]` from a full URL while preserving `${...}` template holes.
+fn strip_url_origin(raw: &str) -> String {
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return raw.to_owned();
+    };
+    let Some(slash) = rest.find('/') else {
+        return "/".to_owned();
+    };
+    if rest[..slash].contains('@') {
+        return raw.to_owned();
+    }
+    rest[slash..].to_owned()
 }
 
 /// The expression inside parentheses, `as const`, `satisfies T` and `!`.

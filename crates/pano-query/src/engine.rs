@@ -730,9 +730,20 @@ impl QueryEngine {
                         }
                         _ => None,
                     });
-                let (base_path, overlay, overlay_meta) = if wt_manifest_path.exists() {
+                let (base_path, main_delta, overlay, overlay_meta) = if wt_manifest_path.exists() {
                     let wt_manifest = WorktreeManifest::read_from(&wt_manifest_path)?;
                     let base_path = pano_dir.join(&wt_manifest.pinned_base_rel);
+                    let main_delta = match &wt_manifest.pinned_delta_rel {
+                        Some(rel) => {
+                            let p = pano_dir.join(rel);
+                            if p.exists() {
+                                Some(DeltaGraph::open(&p)?)
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
                     let overlay_path = pano_dir.join("overlay.cg");
                     let overlay = if overlay_path.exists() {
                         Some(DeltaGraph::open(&overlay_path)?)
@@ -740,7 +751,7 @@ impl QueryEngine {
                         None
                     };
                     let meta = OverlayMeta::read_from(&pano_dir.join(OVERLAY_META_FILE)).ok();
-                    (base_path, overlay, meta)
+                    (base_path, main_delta, overlay, meta)
                 } else {
                     let main_root = main_root_opt.clone().ok_or_else(|| QueryError::NotIndexed {
                         repo_root: root.display().to_string(),
@@ -751,12 +762,30 @@ impl QueryEngine {
                     let base_path = main_pano
                         .join("snapshots")
                         .join(main_manifest.base_graph_filename());
-                    (base_path, None, None)
+                    let main_delta = match main_manifest.delta_graph_filename() {
+                        Some(name) => {
+                            let p = main_pano.join("snapshots").join(name);
+                            if p.exists() {
+                                Some(DeltaGraph::open(&p)?)
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    };
+                    (base_path, main_delta, None, None)
                 };
                 let base = CgSnapshot::open_for_queries(&base_path)?;
                 let epoch = base.header().snapshot_epoch;
-                let base_fids = base.all_file_ids();
-                let stacked = StackedGraph::new(base, None, overlay)?;
+                let mut base_fids = base.all_file_ids();
+                if let Some(d) = &main_delta {
+                    for rec in d.added_nodes.values() {
+                        if !d.tombstone_nids.contains(rec.nid.raw()) {
+                            base_fids.insert(rec.file_id);
+                        }
+                    }
+                }
+                let stacked = StackedGraph::new(base, main_delta, overlay)?;
                 let overlay_db = pano_dir.join("overlay.db");
                 let main_worktree_db = main_root_opt.and_then(|main_root| {
                     let candidate = main_root.join(".panograph").join("panograph.db");
@@ -5810,18 +5839,32 @@ impl QueryEngine {
                             }
                         }
                     }
-                    // Worktree overlay / delta nodes are not in main's SQLite FTS5:
-                    // scan `delta_nodes` for substring/cross-case matches too.
-                    if lower.len() >= 3 {
+                    // Worktree overlay nodes (Bit-31) are not in main's read-only SQLite
+                    // `nodes_fts`: apply the same `!names_one_symbol` gate and check `name`,
+                    // `qualified_name`, and overlay `signature` so overlay `Import` and symbol
+                    // rows match a fresh index.
+                    if !names_one_symbol && lower.len() >= 3 {
                         for rec in &d1.delta_nodes {
-                            if !d1.stacked.contains_node(rec.nid) {
+                            if !rec.nid.is_overlay() || !d1.stacked.contains_node(rec.nid) {
                                 continue;
                             }
                             let n_low = rec.name.to_ascii_lowercase();
-                            if n_low.contains(&lower)
-                                || (!snake.is_empty() && n_low.contains(&snake))
-                                || (!compact.is_empty() && n_low.contains(&compact))
+                            let q_low = rec.qualified_name.to_ascii_lowercase();
+                            let mut hit = n_low.contains(&lower)
+                                || q_low.contains(&lower)
+                                || (!snake.is_empty()
+                                    && (n_low.contains(&snake) || q_low.contains(&snake)))
+                                || (!compact.is_empty()
+                                    && (n_low.contains(&compact) || q_low.contains(&compact)));
+                            if !hit
+                                && let Some(sig) =
+                                    self.get_node_detail(rec.nid).and_then(|m| m.signature)
                             {
+                                let s_low = sig.to_ascii_lowercase();
+                                hit = s_low.contains(&lower)
+                                    || (!snake.is_empty() && s_low.contains(&snake));
+                            }
+                            if hit {
                                 record_tok(&mut tok_best, rec.nid, 35, "overlay-substr");
                             }
                         }

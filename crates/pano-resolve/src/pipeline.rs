@@ -36,7 +36,7 @@ use pano_storage::{
     EdgeRow, FileRecord, NodeRecord, NodeRow, OverlayMeta, PackageRecord, PanoDb,
     PortablePackOptions, RoOpenOptions, StackedGraph, WorktreeManifest, WriteLock,
     ensure_index_dir, gc_old_snapshots, guard_write_access, open_db_ro, open_db_rw,
-    pack_portable_snapshot, pin_worktree_base,
+    pack_portable_snapshot, pin_worktree_base, pin_worktree_delta,
 };
 use pano_workspace::{
     DiscoveredPackage, IgnoreStack, IgnoreStackOptions, PackageEcosystem, discover_packages,
@@ -1585,6 +1585,13 @@ pub fn sync_worktree_overlay(
 
     let main_manifest = CurrentManifest::read_from(&main_pano.join(CURRENT_MANIFEST_FILE))?;
     let pinned_base_path = pin_worktree_base(&main_pano, &wt_pano, main_manifest.epoch)?;
+    let (pinned_delta_path, expected_delta_rel) = match main_manifest.delta_graph_filename() {
+        Some(delta_name) => {
+            let p = pin_worktree_delta(&main_pano, &wt_pano, &delta_name)?;
+            (Some(p), Some(format!("base/{delta_name}")))
+        }
+        None => (None, None),
+    };
 
     // Open main's `panograph.db` strictly read-only.
     let main_db = open_db_ro(&main_pano.join("panograph.db"), &RoOpenOptions::default())?;
@@ -1700,6 +1707,7 @@ pub fn sync_worktree_overlay(
         && let Ok(wt_manifest) = WorktreeManifest::read_from(&wt_manifest_path)
         && (wt_manifest.base_epoch, wt_manifest.base_nonce)
             == (main_manifest.epoch, main_manifest.nonce)
+        && wt_manifest.pinned_delta_rel == expected_delta_rel
         && let Some(state) = fs::read(&state_path)
             .ok()
             .and_then(|raw| serde_json::from_slice::<OverlayState>(&raw).ok())
@@ -1723,6 +1731,10 @@ pub fn sync_worktree_overlay(
         });
     }
     let base_snap = CgSnapshot::open_fast(&pinned_base_path)?;
+    let main_delta = match &pinned_delta_path {
+        Some(p) => Some(DeltaGraph::open(p)?),
+        None => None,
+    };
 
     // Read and hash only the files whose stat differs from main's record.
     enum WtScanOutcome {
@@ -1899,7 +1911,7 @@ pub fn sync_worktree_overlay(
         &canonical_wt,
         &main_db,
         &base_snap,
-        None,
+        main_delta.as_ref(),
         &packages,
         &tracked_meta,
         &linked_files,
@@ -1973,28 +1985,48 @@ pub fn sync_worktree_overlay(
         record_overlay_sym(sym);
     }
 
-    // Zero-alloc scan of base `file_id` column: materialize ONLY tombstoned base nodes!
+    let main_stacked = StackedGraph::new(base_snap.clone(), main_delta.clone(), None)?;
+    // Zero-alloc scan of base `file_id` column + live `main_delta` additions:
+    // materialize ONLY tombstoned main nodes!
     let mut tombstoned_nids: HashSet<NodeId> = HashSet::new();
     let mut base_to_overlay_rewire: Vec<(NodeId, NodeId)> = Vec::new();
-    for base_node in base_snap.node_records_matching_files(|fid| tombstoned_file_ids.contains(&fid)) {
-        builder.tombstone(base_node.nid);
-        tombstoned_nids.insert(base_node.nid);
+    let mut rewire_seen: HashSet<NodeId> = HashSet::new();
+    let mut record_tombstone = |main_node: NodeRecord| {
+        if !rewire_seen.insert(main_node.nid) {
+            return;
+        }
+        builder.tombstone(main_node.nid);
+        tombstoned_nids.insert(main_node.nid);
         let new_overlay = overlay_sym_lookup
             .get(&(
-                base_node.file_id,
-                base_node.kind,
-                base_node.qualified_name.clone(),
-                base_node.arity,
+                main_node.file_id,
+                main_node.kind,
+                main_node.qualified_name.clone(),
+                main_node.arity,
             ))
             .copied()
             .or_else(|| {
                 overlay_sym_by_qname
-                    .get(&(base_node.file_id, base_node.kind, base_node.qualified_name.clone()))
+                    .get(&(main_node.file_id, main_node.kind, main_node.qualified_name.clone()))
                     .copied()
                     .flatten()
             });
         if let Some(new_overlay_nid) = new_overlay {
-            base_to_overlay_rewire.push((base_node.nid, new_overlay_nid));
+            base_to_overlay_rewire.push((main_node.nid, new_overlay_nid));
+        }
+    };
+    for base_node in base_snap.node_records_matching_files(|fid| tombstoned_file_ids.contains(&fid)) {
+        if main_stacked.contains_node(base_node.nid) {
+            record_tombstone(base_node);
+        }
+    }
+    if let Some(delta) = &main_delta {
+        for dnode in delta.added_nodes.values() {
+            if !delta.tombstone_nids.contains(dnode.nid.raw())
+                && tombstoned_file_ids.contains(&dnode.file_id)
+            {
+                record_tombstone(dnode.clone());
+            }
         }
     }
 
@@ -2013,9 +2045,14 @@ pub fn sync_worktree_overlay(
         overlay_edge_count += 1;
     }
 
-    // Re-wire surviving base callers (`a -> old_base_nid` becomes `a -> new_overlay_nid`).
+    // Re-wire surviving main callers (`a -> old_main_nid` becomes `a -> new_overlay_nid`).
+    // Skip `EdgeFlags::CROSS_TIER`: contract-derived edges are emitted fresh by Pass 4
+    // (with full `OverlayEdgeMeta` route labels) so stale base routes never revive.
     for (old_base_nid, new_overlay_nid) in base_to_overlay_rewire {
-        for rev in base_snap.reverse_neighbors(old_base_nid) {
+        for rev in main_stacked.reverse_neighbors(old_base_nid) {
+            if rev.flags.contains(EdgeFlags::CROSS_TIER) {
+                continue;
+            }
             let caller = rev.peer;
             if !tombstoned_nids.contains(&caller) {
                 builder.add_edge(CsrEdgeInput {
@@ -2081,6 +2118,7 @@ pub fn sync_worktree_overlay(
             .head_oid
             .unwrap_or_else(|| main_manifest.base_commit_oid.clone()),
         pinned_base_rel: format!("base/graph.{}.cg", main_manifest.epoch),
+        pinned_delta_rel: expected_delta_rel,
     };
     wt_manifest.write_atomic(&wt_manifest_path)?;
     let state = OverlayState {
@@ -2236,10 +2274,14 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
             hasher.update(&serde_json::to_vec(&(&deleted, &wt_stats))?);
             hasher.finalize().to_hex().to_string()
         };
+        let expected_delta_rel = main_manifest
+            .delta_graph_filename()
+            .map(|n| format!("base/{n}"));
         let fresh = if meta_path.is_file()
             && let Ok(wt_manifest) = WorktreeManifest::read_from(&wt_manifest_path)
             && (wt_manifest.base_epoch, wt_manifest.base_nonce)
                 == (main_manifest.epoch, main_manifest.nonce)
+            && wt_manifest.pinned_delta_rel == expected_delta_rel
             && let Some(state) = fs::read(&state_path)
                 .ok()
                 .and_then(|raw| serde_json::from_slice::<OverlayState>(&raw).ok())
@@ -2360,13 +2402,24 @@ pub fn open_stacked_graph(repo_or_wt_root: &Path) -> Result<StackedGraph> {
         let wt_manifest = WorktreeManifest::read_from(&wt_manifest_path)?;
         let base_path = pano_dir.join(&wt_manifest.pinned_base_rel);
         let base = CgSnapshot::open(&base_path)?;
+        let delta = match &wt_manifest.pinned_delta_rel {
+            Some(rel) => {
+                let p = pano_dir.join(rel);
+                if p.exists() {
+                    Some(DeltaGraph::open(&p)?)
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let overlay_path = pano_dir.join("overlay.cg");
         let overlay = if overlay_path.exists() {
             Some(DeltaGraph::open(&overlay_path)?)
         } else {
             None
         };
-        return Ok(StackedGraph::new(base, None, overlay)?);
+        return Ok(StackedGraph::new(base, delta, overlay)?);
     }
 
     let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);

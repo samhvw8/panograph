@@ -2013,3 +2013,295 @@ fn status_json_reports_not_synced_when_stale_and_worktree_flow_keeps_route_label
         "worktree FLOW lost route label:\n{wt_find}"
     );
 }
+
+#[test]
+fn qa_v7_p0_1_wildcard_reexport_barrels_sync_matches_fresh_index() {
+    // 1. Single-level TS `export *` retarget and removal.
+    let repo = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function getThing(req: any, res: any) { res.json({}); }\napp.get('/api/things/:id', getThing);\n",
+        ),
+        ("web/one.ts", "export const V1 = '/api';\n"),
+        ("web/two.ts", "export const V1 = '/other';\n"),
+        ("web/barrel.ts", "export * from './two';\n"),
+        (
+            "web/c.ts",
+            "import { V1 } from './barrel';\nexport function cl(id: string) {\n  return fetch(`${V1}/things/${id}`);\n}\n",
+        ),
+    ]);
+    let before = repo.ok(&["simulate", "getThing", "--sim", "change_route", "--to", "/n/:id"]);
+    assert!(before.contains("breaking=false"), "expected initially unlinked:\n{before}");
+
+    fs::write(repo.root().join("web/barrel.ts"), "export * from './one';\n").unwrap();
+    assert!(repo.pano(&["sync"]).status.success());
+    let after_retarget =
+        repo.ok(&["simulate", "getThing", "--sim", "change_route", "--to", "/n/:id"]);
+    assert!(
+        after_retarget.contains("breaking=true") && after_retarget.contains("cl (web/c.ts:"),
+        "sync missed 1-level `export *` retarget:\n{after_retarget}"
+    );
+
+    fs::write(repo.root().join("web/barrel.ts"), "// empty\n").unwrap();
+    assert!(repo.pano(&["sync"]).status.success());
+    let after_remove =
+        repo.ok(&["simulate", "getThing", "--sim", "change_route", "--to", "/n/:id"]);
+    assert!(
+        after_remove.contains("Unresolved base URL") || after_remove.contains("breaking=true"),
+        "removing `export *` should not silently keep stale `/api` match or drop unresolved prefix:\n{after_remove}"
+    );
+
+    // 2. Two-level TS `export *` chain retargeted in the middle barrel.
+    let chain = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function getThing(req: any, res: any) { res.json({}); }\napp.get('/api/things/:id', getThing);\n",
+        ),
+        ("web/one.ts", "export const V1 = '/api';\n"),
+        ("web/two.ts", "export const V1 = '/other';\n"),
+        ("web/b2.ts", "export * from './two';\n"),
+        ("web/b1.ts", "export * from './b2';\n"),
+        (
+            "web/c.ts",
+            "import { V1 } from './b1';\nexport function cl(id: string) { return fetch(`${V1}/things/${id}`); }\n",
+        ),
+    ]);
+    fs::write(chain.root().join("web/b2.ts"), "export * from './one';\n").unwrap();
+    assert!(chain.pano(&["sync"]).status.success());
+    let chain_sim =
+        chain.ok(&["simulate", "getThing", "--sim", "change_route", "--to", "/n/:id"]);
+    assert!(
+        chain_sim.contains("breaking=true") && chain_sim.contains("cl (web/c.ts:"),
+        "sync missed 2-level `export *` retarget:\n{chain_sim}"
+    );
+
+    // 3. Python `from api.two import *` retargeted to `from api.one import *` (FastAPI prefix=P).
+    let py = repo_of(&[
+        ("api/__init__.py", ""),
+        ("api/one.py", "P = '/api/v1'\n"),
+        ("api/two.py", "P = '/api/v9'\n"),
+        ("api/barrel.py", "from api.two import *\n"),
+        (
+            "api/items.py",
+            "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get('/items/{item_id}')\ndef get_item(item_id: str):\n    return item_id\n",
+        ),
+        (
+            "api/main.py",
+            "from fastapi import FastAPI\nfrom api.barrel import P\nfrom api.items import router\napp = FastAPI()\napp.include_router(router, prefix=P)\n",
+        ),
+        (
+            "web/c.ts",
+            "export function fetchItem(id: string) { return fetch(`/api/v1/items/${id}`); }\n",
+        ),
+    ]);
+    fs::write(py.root().join("api/barrel.py"), "from api.one import *\n").unwrap();
+    assert!(py.pano(&["sync"]).status.success());
+    let py_contracts = py.ok(&["check", "--contracts"]);
+    assert!(
+        py_contracts.contains("[Matched] http http::GET::/api/v1/items/{param}"),
+        "sync missed Python `import *` retarget:\n{py_contracts}"
+    );
+}
+
+#[test]
+fn qa_v7_p0_2_worktree_overlay_after_main_sync_never_revives_cross_tier() {
+    let repo = repo_of(&[
+        ("backend/config.py", "API_PREFIX = \"/api/v1\"\n"),
+        (
+            "backend/main.py",
+            "from fastapi import FastAPI\nfrom backend.config import API_PREFIX\nfrom backend.items import router\napp = FastAPI()\napp.include_router(router, prefix=API_PREFIX)\n",
+        ),
+        (
+            "backend/items.py",
+            "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get(\"/items/{item_id}\")\ndef get_item(item_id: str):\n    return item_id\n",
+        ),
+        (
+            "web/aaa.ts",
+            "export async function fetchItemA(id: string) {\n  return fetch(`/api/v1/items/${id}`);\n}\n",
+        ),
+    ]);
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", text(&out));
+    };
+    git(&repo.root(), &["init", "-q", "-b", "main"]);
+    fs::write(repo.root().join(".gitignore"), ".panograph/\n").unwrap();
+    git(&repo.root(), &["add", "-A"]);
+    git(&repo.root(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+    assert!(repo.pano(&["index"]).status.success());
+
+    let linked = repo.dir.path().join("wt-p02");
+    git(&repo.root(), &["worktree", "add", "-q", "-b", "feat-p02", linked.to_str().unwrap()]);
+    let linked_str = linked.to_str().unwrap();
+
+    // First verify editing handler body without changing prefix keeps route label on base caller.
+    fs::write(
+        linked.join("backend/items.py"),
+        "from fastapi import APIRouter\nrouter = APIRouter()\n@router.get(\"/items/{item_id}\")\ndef get_item(item_id: str):\n    return item_id.strip()\n",
+    )
+    .unwrap();
+    let wt_same_prefix = repo.ok(&["-C", linked_str, "find", "get_item"]);
+    assert!(
+        wt_same_prefix.contains("fetchItemA")
+            && wt_same_prefix.contains("cross-tier HTTP GET /api/v1/items/{p1}"),
+        "untouched base caller lost route label when worktree edited handler:\n{wt_same_prefix}"
+    );
+
+    // Now reproduce QA v7 P0-2: worktree changes prefix to /api/v2, then main changes to /api/v7 & syncs.
+    fs::write(linked.join("backend/config.py"), "API_PREFIX = \"/api/v2\"\n").unwrap();
+    assert!(repo.pano(&["-C", linked_str, "sync"]).status.success());
+    fs::write(repo.root().join("backend/config.py"), "API_PREFIX = \"/api/v7\"\n").unwrap();
+    assert!(repo.pano(&["sync"]).status.success());
+
+    let wt_blast = repo.ok(&["-C", linked_str, "blast", "get_item"]);
+    assert!(
+        !wt_blast.contains("fetchItemA"),
+        "worktree overlay revived stale cross-tier caller after main sync:\n{wt_blast}"
+    );
+    let wt_find = repo.ok(&["-C", linked_str, "find", "get_item"]);
+    assert!(
+        !wt_find.contains("fetchItemA"),
+        "worktree find revived stale cross-tier caller after main sync:\n{wt_find}"
+    );
+    let wt_sim = repo.ok(&["-C", linked_str, "simulate", "get_item", "--sim", "remove"]);
+    assert!(
+        !wt_sim.contains("fetchItemA"),
+        "worktree simulate --sim remove revived stale caller:\n{wt_sim}"
+    );
+}
+
+#[test]
+fn qa_v7_p0_3_incremental_sync_find_has_no_extra_file_match() {
+    let repo = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function v1Item(req: any, res: any) { res.json({}); }\napp.get('/api/v1/items/:id', v1Item);\n",
+        ),
+        (
+            "web/consts.ts",
+            "export const ROOT = '/api';\nexport const V1 = ROOT + '/v1';\n",
+        ),
+        (
+            "web/c_tpl.ts",
+            "import { V1 } from './consts';\nexport function cTpl(id: string) {\n  return fetch(V1 + \"/items/\" + id);\n}\n",
+        ),
+    ]);
+    fs::write(
+        repo.root().join("web/consts.ts"),
+        "export const ROOT = '/apx';\nexport const V1 = ROOT + '/v1';\n",
+    )
+    .unwrap();
+    assert!(repo.pano(&["sync"]).status.success());
+    let after_sync = repo.ok(&["find", "cTpl"]);
+    assert!(
+        after_sync.contains("1 match(es)") && !after_sync.contains("file web/c_tpl.ts"),
+        "incremental sync find returned extra file row:\n{after_sync}"
+    );
+    assert!(repo.pano(&["index"]).status.success());
+    let after_index = repo.ok(&["find", "cTpl"]);
+    assert!(
+        after_index.contains("1 match(es)") && !after_index.contains("file web/c_tpl.ts"),
+        "fresh index find mismatch:\n{after_index}"
+    );
+}
+
+#[test]
+fn qa_v7_p1_1_axios_chained_create_and_defaults_base_url() {
+    let repo = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function getThing(req: any, res: any) { res.json({}); }\nexport function bare(req: any, res: any) { res.json({}); }\napp.get('/api/things/:id', getThing);\napp.get('/things/:id', bare);\n",
+        ),
+        (
+            "web/chain.ts",
+            "import axios from 'axios';\nexport function chain(id: string) {\n  return axios.create({ baseURL: '/api' }).get(`/things/${id}`);\n}\nexport function notHttp(m: Map<string, string>) {\n  return getMap(m).get('/things/1');\n}\nfunction getMap(m: Map<string, string>) { return m; }\n",
+        ),
+        (
+            "web/defaults.ts",
+            "import axios from 'axios';\naxios.defaults.baseURL = '/api';\nexport function viaDefaults(id: string) {\n  return axios.get(`/things/${id}`);\n}\n",
+        ),
+    ]);
+
+    let contracts = repo.ok(&["check", "--contracts"]);
+    assert!(
+        contracts.contains("[Matched] http http::GET::/api/things/{param}"),
+        "axios forms did not match /api/things/{{param}}:\n{contracts}"
+    );
+    let blast_bare = repo.ok(&["blast", "bare"]);
+    assert!(
+        !blast_bare.contains("chain")
+            && !blast_bare.contains("viaDefaults")
+            && !blast_bare.contains("notHttp"),
+        "axios client or non-HTTP call falsely linked to bare /things/:id:\n{blast_bare}"
+    );
+    let sim = repo.ok(&["simulate", "getThing", "--sim", "change_route", "--to", "/n/:id"]);
+    assert!(
+        sim.contains("breaking=true") && sim.contains("chain") && sim.contains("viaDefaults"),
+        "simulate change_route missed chained axios.create or axios.defaults.baseURL:\n{sim}"
+    );
+}
+
+#[test]
+fn qa_v7_p1_2_local_const_url_new_url_and_http_wrapper() {
+    let repo = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function getThing(req: any, res: any) { res.json({}); }\napp.get('/api/things/:id', getThing);\n",
+        ),
+        (
+            "web/c.ts",
+            "export function viaVar(id: string) {\n  const u = `/api/things/${id}`;\n  return fetch(u);\n}\nexport function viaNewUrl(id: string) {\n  return fetch(new URL(`/api/things/${id}`, location.origin));\n}\nconst request = (p: string) => fetch('/api' + p);\nexport function viaHelper(id: string) {\n  return request(`/things/${id}`);\n}\n",
+        ),
+    ]);
+
+    let contracts = repo.ok(&["check", "--contracts"]);
+    assert!(
+        contracts.contains("[Matched] http http::GET::/api/things/{param}")
+            && !contracts.contains("/api{param}")
+            && !contracts.contains("/api{p1}"),
+        "unexpected contracts for local const / new URL / thin wrapper:\n{contracts}"
+    );
+    let sim = repo.ok(&["simulate", "getThing", "--sim", "change_route", "--to", "/n/:id"]);
+    assert!(
+        sim.contains("breaking=true")
+            && sim.contains("viaVar")
+            && sim.contains("viaNewUrl")
+            && sim.contains("viaHelper"),
+        "simulate change_route missed one of viaVar/viaNewUrl/viaHelper:\n{sim}"
+    );
+}
+
+#[test]
+fn qa_v7_p2_2_and_p2_3_dedup_broken_callers_and_human_status_freshness() {
+    let repo = repo_of(&[(
+        "src/lib.rs",
+        "pub enum Mode { Fast, Slow }\npub fn use_mode(x: Mode) -> bool {\n    match x { Mode::Fast => true, Mode::Slow => false }\n}\n",
+    )]);
+    let sim = repo.ok(&["simulate", "Mode", "--sim", "remove"]);
+    assert!(
+        sim.contains("breaking=true") && sim.contains("1 broken caller(s)"),
+        "enum referenced twice in one function should report 1 broken caller:\n{sim}"
+    );
+
+    let fresh_status = repo.ok(&["status"]);
+    assert!(
+        fresh_status.contains("freshness: fresh"),
+        "plain status missing freshness: fresh:\n{fresh_status}"
+    );
+    fs::write(
+        repo.root().join("src/lib.rs"),
+        "pub enum Mode { Fast, Slow }\npub fn use_mode(x: Mode) -> bool {\n    matches!(x, Mode::Fast)\n}\n",
+    )
+    .unwrap();
+    let stale_status = repo.ok(&["status"]);
+    assert!(
+        stale_status.contains("freshness: not_synced"),
+        "plain status hid staleness:\n{stale_status}"
+    );
+    assert!(repo.pano(&["sync"]).status.success());
+    let resynced = repo.ok(&["status"]);
+    assert!(
+        resynced.contains("freshness: fresh"),
+        "plain status not fresh after sync:\n{resynced}"
+    );
+}

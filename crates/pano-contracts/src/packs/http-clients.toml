@@ -42,10 +42,10 @@ query = '''
 (call_expression
   function: [
     (member_expression
-      object: [(identifier) (member_expression)] @client.receiver
+      object: [(identifier) (member_expression) (call_expression)] @client.receiver
       property: (property_identifier) @client.method)
     (await_expression (member_expression
-      object: [(identifier) (member_expression)] @client.receiver
+      object: [(identifier) (member_expression) (call_expression)] @client.receiver
       property: (property_identifier) @client.method))]
   arguments: (arguments . (_) @client.url)
   (#any-of? @client.method "get" "post" "put" "patch" "delete" "head" "options"))
@@ -56,7 +56,7 @@ id = "client-instances"
 primitive = "ts_query"
 emit = "mount"
 languages = ["typescript", "tsx", "javascript", "jsx"]
-requires = ["axios","ky","got","ofetch","$fetch"]
+requires = ["axios","ky","got","ofetch","$fetch","defaults"]
 query = '''
 (variable_declarator
   name: (identifier) @mount.target
@@ -70,4 +70,13 @@ query = '''
   value: (call_expression
     function: (member_expression object: (identifier) @_l property: (property_identifier) @_c))
   (#any-of? @_l "axios" "ky" "got" "ofetch" "$fetch") (#any-of? @_c "create" "extend"))
+(assignment_expression
+  left: (member_expression
+    object: (member_expression
+      object: [(identifier) (member_expression)] @mount.target
+      property: (property_identifier) @_d)
+    property: (property_identifier) @_k)
+  right: (_) @mount.prefix
+  (#eq? @_d "defaults")
+  (#any-of? @_k "baseURL" "prefixUrl" "baseUrl"))
 '''

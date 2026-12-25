@@ -575,12 +575,21 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     let tia = tia_for_symbols(engine, &prop_seeds, 3);
 
     broken_callers.sort_by(|a, b| {
+        a.nid
+            .cmp(&b.nid)
+            .then_with(|| {
+                (a.severity != BreakSeverity::Breaking)
+                    .cmp(&(b.severity != BreakSeverity::Breaking))
+            })
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    broken_callers.dedup_by(|a, b| a.nid == b.nid);
+    broken_callers.sort_by(|a, b| {
         a.file_path
             .cmp(&b.file_path)
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.qualified_name.cmp(&b.qualified_name))
     });
-    broken_callers.dedup_by(|a, b| a.nid == b.nid && a.line == b.line && a.edge_kind == b.edge_kind);
 
     let is_breaking = !name_collisions.is_empty()
         || broken_callers

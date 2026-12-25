@@ -79,6 +79,8 @@ pub struct WorktreeManifest {
     pub repo_fingerprint: String,
     pub base_commit_oid: String,
     pub pinned_base_rel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_delta_rel: Option<String>,
 }
 
 impl WorktreeManifest {
@@ -263,6 +265,39 @@ pub fn pin_worktree_base(
     let base_dir = worktree_panograph_dir.join("base");
     fs::create_dir_all(&base_dir)?;
     let dst = base_dir.join(&filename);
+    if dst.exists() {
+        return Ok(dst);
+    }
+
+    match fs::hard_link(&src, &dst) {
+        Ok(()) => Ok(dst),
+        Err(err) if is_cross_device_error(&err) => {
+            let bytes = fs::read(&src)?;
+            atomic_write_bytes(&dst, &bytes)?;
+            Ok(dst)
+        }
+        Err(err) => Err(StorageError::Io(err)),
+    }
+}
+
+/// Hardlink main worktree's immutable `delta.<epoch>.<delta_seq>.cg` into
+/// `<worktree_panograph_dir>/base/<delta_filename>` so a linked worktree sees the exact
+/// `(base + main_delta)` graph matching `main_db` without racing main compaction.
+pub fn pin_worktree_delta(
+    main_panograph_dir: &Path,
+    worktree_panograph_dir: &Path,
+    delta_filename: &str,
+) -> Result<PathBuf> {
+    let src = main_panograph_dir.join("snapshots").join(delta_filename);
+    if !src.exists() {
+        return Err(StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("main delta snapshot not found: {}", src.display()),
+        )));
+    }
+    let base_dir = worktree_panograph_dir.join("base");
+    fs::create_dir_all(&base_dir)?;
+    let dst = base_dir.join(delta_filename);
     if dst.exists() {
         return Ok(dst);
     }

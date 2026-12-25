@@ -1896,6 +1896,7 @@ fn p2_1_worktree_overlay_new_symbol_found_and_tombstone_excluded() {
         repo_fingerprint: "fp_wt".into(),
         base_commit_oid: "head".into(),
         pinned_base_rel: "base/graph.1.cg".into(),
+        pinned_delta_rel: None,
     }
     .write_atomic(&pano.join(WORKTREE_MANIFEST_FILE))
     .unwrap();

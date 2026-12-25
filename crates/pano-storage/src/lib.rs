@@ -37,7 +37,7 @@ pub use legacy_v18::{
 pub use manifest::{
     CurrentManifest, OVERLAY_META_FILE, OverlayEdgeMeta, OverlayMeta, ShadowRebuildSession,
     WorktreeManifest, WriteLock, ensure_index_dir, gc_old_snapshots, guard_write_access,
-    pin_worktree_base,
+    pin_worktree_base, pin_worktree_delta,
 };
 pub use migrate::{
     MigrateOptions, MigrateOutcome, MigrationRunner, SqliteMigrationStep, backup_file_timestamped,

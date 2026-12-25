@@ -1255,7 +1255,14 @@ pub(crate) fn resolve_workspace_with_allocator(
             ),
         };
 
-        if !should_resolve_file(src_file_id, target_files) {
+        let dst_file_id = idx
+            .node_by_id
+            .get(&dst)
+            .map(|n| n.file_id)
+            .unwrap_or(link.from.file_id);
+        if !should_resolve_file(src_file_id, target_files)
+            && !should_resolve_file(dst_file_id, target_files)
+        {
             continue;
         }
 

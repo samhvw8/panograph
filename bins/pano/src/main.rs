@@ -481,16 +481,16 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
     }
 
     let report = status_report(&cwd, &loaded.effective).map_err(|e| e.to_string())?;
+    let mode = if report.read_only || report.legacy_compat {
+        FreshnessMode::ReadOnly
+    } else if matches!(report.index, IndexState::NotIndexed)
+        || pano_resolve::has_unsynced_changes(&cwd, &loaded.effective).unwrap_or(true)
+    {
+        FreshnessMode::NotSynced
+    } else {
+        FreshnessMode::Fresh
+    };
     if cli.json {
-        let mode = if report.read_only || report.legacy_compat {
-            FreshnessMode::ReadOnly
-        } else if matches!(report.index, IndexState::NotIndexed)
-            || pano_resolve::has_unsynced_changes(&cwd, &loaded.effective).unwrap_or(true)
-        {
-            FreshnessMode::NotSynced
-        } else {
-            FreshnessMode::Fresh
-        };
         let freshness = Freshness {
             mode,
             sync_ms: report.timing_us as f64 / 1000.0,
@@ -514,7 +514,7 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
         return Ok(emit_json(&envelope));
     }
 
-    print_status_report(&report);
+    print_status_report(&report, mode);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1224,10 +1224,25 @@ fn print_why_ignored_report(report: &WhyIgnoredReport) {
     }
 }
 
-fn print_status_report(report: &StatusReport) {
+fn print_status_report(report: &StatusReport, mode: FreshnessMode) {
     outln!("repo_root: {}", report.repo_root);
     outln!("checkout: {}", format_checkout_kind(&report.checkout));
     outln!("repo_fingerprint: {}", report.repo_fingerprint);
+    let freshness_label = match mode {
+        FreshnessMode::Fresh => "fresh",
+        FreshnessMode::Synced => "synced",
+        FreshnessMode::ReadOnly => "read_only",
+        FreshnessMode::Stale => "stale",
+        FreshnessMode::Remote => "remote",
+        FreshnessMode::NotSynced => {
+            if matches!(report.index, IndexState::NotIndexed) {
+                "not_indexed"
+            } else {
+                "not_synced (unsynced workspace changes; run 'pano sync')"
+            }
+        }
+    };
+    outln!("freshness: {freshness_label}");
     outln!(
         "head_oid: {}",
         report.head_oid.as_deref().unwrap_or("<none>")
