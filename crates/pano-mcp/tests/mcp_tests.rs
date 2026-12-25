@@ -2216,3 +2216,129 @@ async fn qa_v16_mcp_strict_max_chars_and_http_session_404() {
 
     handle.shutdown().await;
 }
+
+#[test]
+fn qa_v17_mcp_flow_selector_strict_validation_and_config_sync() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"mcp-v17","dependencies":{"next":"15.0.0"}}"#,
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("app/api/ping")).unwrap();
+    fs::write(
+        root.join("app/api/ping/route.ts"),
+        "export async function GET() { return new Response('ok'); }\n",
+    )
+    .unwrap();
+    fs::write(root.join("hot.ts"), "export function hot(a: number) { return a; }\n").unwrap();
+    fs::write(
+        root.join("u.ts"),
+        "import { hot } from './hot';\nexport function c1() { return hot(1); }\n",
+    )
+    .unwrap();
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+
+    let state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: default_effective_config(),
+    });
+
+    // 1. P2-2: mode="flow" accepts single-target traversal selector `hot <-1` in both json and tree
+    // (never returning a plain-text E107 error).
+    for fmt in ["json", "tree"] {
+        let res = state.dispatch_tool(
+            "pano_query",
+            json!({
+                "query": "hot <-1",
+                "mode": "flow",
+                "format": fmt,
+                "max_chars": 2000,
+            }),
+            "s-v17",
+        );
+        let raw = &res.content[0].text;
+        assert!(
+            !raw.contains("E107"),
+            "P2-2 mode=flow/{fmt} returned E107: {raw}"
+        );
+        if fmt == "json" {
+            let v: Value = serde_json::from_str(raw)
+                .unwrap_or_else(|e| panic!("P2-2 mode=flow/json invalid JSON ({e}): {raw}"));
+            assert_eq!(v["schema_version"], json!("pano.v1"), "{v}");
+        } else {
+            assert!(raw.contains("c1") || raw.contains("hot"), "P2-2 tree output: {raw}");
+        }
+    }
+
+    // 2. P2-3: Strict schema & bounds validation rejects format="xml", unknown arguments,
+    // offset=0, and pano_audit limit=0 or limit=501 with explicit error guidance.
+    let bad_fmt = state.dispatch_tool(
+        "pano_query",
+        json!({"query": "hot", "format": "xml"}),
+        "s-v17",
+    );
+    assert!(
+        bad_fmt.content[0].text.contains("Invalid format"),
+        "P2-3 format=xml was silently accepted: {}",
+        bad_fmt.content[0].text
+    );
+
+    let unknown_arg = state.dispatch_tool(
+        "pano_query",
+        json!({"query": "hot", "bogus_field": 123}),
+        "s-v17",
+    );
+    assert!(
+        unknown_arg.content[0].text.contains("Invalid pano_query arguments")
+            && unknown_arg.content[0].text.contains("unknown field"),
+        "P2-3 unknown argument was silently accepted: {}",
+        unknown_arg.content[0].text
+    );
+
+    let bad_offset = state.dispatch_tool(
+        "pano_query",
+        json!({"query": "hot.ts", "mode": "read", "offset": 0}),
+        "s-v17",
+    );
+    assert!(
+        bad_offset.content[0].text.contains("Invalid offset=0"),
+        "P2-3 offset=0 was silently accepted: {}",
+        bad_offset.content[0].text
+    );
+
+    for bad_lim in [0usize, 501usize] {
+        let res = state.dispatch_tool(
+            "pano_audit",
+            json!({"action": "contracts", "limit": bad_lim}),
+            "s-v17",
+        );
+        assert!(
+            res.content[0].text.contains("Invalid limit="),
+            "P2-3 pano_audit limit={bad_lim} was silently accepted: {}",
+            res.content[0].text
+        );
+    }
+
+    // 3. P0-2: Config-only package.json edit triggers FullIndexFallback auto-sync & reloads engine.
+    let before = state.dispatch_tool("pano_audit", json!({"action": "contracts"}), "s-v17");
+    assert!(
+        before.content[0].text.contains("/api/ping"),
+        "expected /api/ping before config edit: {}",
+        before.content[0].text
+    );
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"mcp-v17","dependencies":{}}"#,
+    )
+    .unwrap();
+    let after = state.dispatch_tool("pano_audit", json!({"action": "contracts"}), "s-v17");
+    assert!(
+        !after.content[0].text.contains("/api/ping"),
+        "P0-2 MCP config-only package.json edit did not reload engine: {}",
+        after.content[0].text
+    );
+}

@@ -365,7 +365,9 @@ impl RepoPool {
                     Ok(report) => {
                         if matches!(
                             report.mode,
-                            SyncMode::IncrementalDelta | SyncMode::Compacted
+                            SyncMode::IncrementalDelta
+                                | SyncMode::Compacted
+                                | SyncMode::FullIndexFallback
                         ) {
                             sync_freshness = Some(Freshness {
                                 mode: FreshnessMode::Synced,
@@ -999,25 +1001,110 @@ impl McpServerState {
                 ToolCallResult::success(out)
             }
             "flow" => {
-                let (from, to) = split_flow_query(&input.query);
-                let flow_res = match engine.flow(&from, &to, &FlowOptions::default()) {
-                    Ok(r) => r,
-                    Err(err) => return map_error_to_tool_result(McpError::Query(err)),
-                };
-                let mut missing = Vec::new();
-                for end in [&from, &to] {
-                    if let Ok(expr) = parse_selector(end) {
-                        engine.collect_missing_symbols(&expr, &mut missing);
+                let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
+                if let Some((from, to)) = try_split_flow_endpoints(&effective_query) {
+                    let flow_res = match engine.flow(&from, &to, &FlowOptions::default()) {
+                        Ok(r) => r,
+                        Err(err) => return map_error_to_tool_result(McpError::Query(err)),
+                    };
+                    let mut missing = Vec::new();
+                    for end in [&from, &to] {
+                        if let Ok(expr) = parse_selector(end) {
+                            engine.collect_missing_symbols(&expr, &mut missing);
+                        }
                     }
+                    ToolCallResult::success(format_flow_text(
+                        &flow_res,
+                        &from,
+                        &to,
+                        current_epoch,
+                        &missing,
+                        max_chars,
+                    ))
+                } else {
+                    let find_opts = FindOptions {
+                        limit: match input.limit {
+                            Some(0) => 0,
+                            Some(n) => n.clamp(1, MAX_QUERY_LIMIT),
+                            None => 25,
+                        },
+                        max_chars,
+                        include_flows: true,
+                        include_blast: false,
+                        ..FindOptions::default()
+                    };
+                    let find_res = match engine.find(&effective_query, &find_opts) {
+                        Ok(r) => r,
+                        Err(err) => return map_error_to_tool_result(McpError::Query(err)),
+                    };
+                    if find_res.matches.is_empty()
+                        && find_res.literal_hits.is_empty()
+                        && find_res.flows.is_empty()
+                    {
+                        let banner = find_res
+                            .warnings
+                            .iter()
+                            .find(|w| w.starts_with(SYNTAX_WARNING_PREFIX));
+                        if let Some(banner) = banner {
+                            return ToolCallResult::recoverable(format!(
+                                "{banner}\nThe plain words matched nothing (snapshot={current_epoch}). Fix the selector and call pano_query again."
+                            ));
+                        }
+                        return ToolCallResult::recoverable(format!(
+                            "No symbols matched '{}'. Try a shorter symbol name, `A ~> B`, or `pano_query(mode=\"map\")` (snapshot={current_epoch}).",
+                            input.query
+                        ));
+                    }
+                    let wire_format = if format == "raw" {
+                        WireFormat::Raw
+                    } else {
+                        WireFormat::Tree
+                    };
+                    let warnings_bytes: usize = warnings.iter().map(|w| w.len() + 8).sum();
+                    let pack_max_chars = if input.max_chars.is_some() {
+                        max_chars.saturating_sub(128 + warnings_bytes).max(256)
+                    } else {
+                        max_chars
+                    };
+                    let base_opts = KnapsackOptions {
+                        max_chars: pack_max_chars,
+                        format: wire_format,
+                        read_hint: ReadHint::Mcp,
+                        ..KnapsackOptions::default()
+                    };
+                    let base = format!("{session_id}::{}", repo_root.display());
+                    let turn = self.pool.with_conversation(
+                        &base,
+                        &epoch_arg,
+                        current_epoch,
+                        |seen, compress_seen| {
+                            let opts = KnapsackOptions {
+                                compress_seen,
+                                ..base_opts
+                            };
+                            pack_find_result(&engine, &find_res, &opts, Some(seen))
+                        },
+                    );
+                    let packed = turn.result;
+                    let mut out = format!(
+                        "PANO: epoch={} bodies={} deduped={} overflow={}\n",
+                        turn.token,
+                        packed.bodies_included,
+                        packed.bodies_seen_deduped,
+                        packed.overflow_count
+                    );
+                    if let Some(unknown) = turn.unknown_epoch {
+                        out.push_str(&format!(
+                            "WARN: unknown epoch {unknown}; returned full bodies under epoch={}\n",
+                            turn.token
+                        ));
+                    }
+                    for w in &warnings {
+                        out.push_str(&format!("WARN: {w}\n"));
+                    }
+                    out.push_str(&label_snapshot_in_header(&packed.text, current_epoch));
+                    ToolCallResult::success(out)
                 }
-                ToolCallResult::success(format_flow_text(
-                    &flow_res,
-                    &from,
-                    &to,
-                    current_epoch,
-                    &missing,
-                    max_chars,
-                ))
             }
             "read" => {
                 let rel_or_sym = input.query.trim();
@@ -1144,9 +1231,49 @@ impl McpServerState {
 
         let (cmd, data, is_truncated, extra_warnings) = match mode.as_str() {
             "flow" => {
-                let (from, to) = split_flow_query(&input.query);
-                let res: FlowResult = engine.flow(&from, &to, &FlowOptions::default())?;
-                ("flow", serde_json::to_value(res)?, false, Vec::new())
+                let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
+                if let Some((from, to)) = try_split_flow_endpoints(&effective_query) {
+                    let res: FlowResult = engine.flow(&from, &to, &FlowOptions::default())?;
+                    ("flow", serde_json::to_value(res)?, false, Vec::new())
+                } else {
+                    let max_chars = input
+                        .max_chars
+                        .unwrap_or(DEFAULT_MAX_CHARS)
+                        .clamp(MIN_QUERY_CHARS, MAX_QUERY_CHARS);
+                    let limit = match input.limit {
+                        Some(0) => 0,
+                        Some(n) => n.clamp(1, MAX_QUERY_LIMIT),
+                        None => 25,
+                    };
+                    let opts = FindOptions {
+                        limit,
+                        max_chars,
+                        include_flows: true,
+                        include_blast: false,
+                        ..FindOptions::default()
+                    };
+                    let mut res: FindResult = engine.find(&effective_query, &opts)?;
+                    let trim_warn = input.max_chars.and_then(|budget| {
+                        trim_find_result_to_json_budget(
+                            &mut res,
+                            budget,
+                            &input.query,
+                            &repo_root_str,
+                            epoch,
+                            &freshness,
+                            &warnings,
+                        )
+                    });
+                    let is_truncated = res.omitted_matches > 0
+                        || res.omitted_neighbors > 0
+                        || res.omitted_flows > 0
+                        || trim_warn.is_some();
+                    let mut extra_warnings = res.warnings.clone();
+                    if let Some(w) = trim_warn {
+                        extra_warnings.push(w);
+                    }
+                    ("flow", serde_json::to_value(res)?, is_truncated, extra_warnings)
+                }
             }
             "map" => {
                 let filter = if input.query.trim().is_empty() || input.query.trim() == "*" {
@@ -1240,7 +1367,7 @@ impl McpServerState {
     // -------------------------------------------------------------------------
 
     fn exec_pano_impact(&self, args: Value) -> ToolCallResult {
-        let input: PanoImpactInput = match serde_json::from_value(args) {
+        let input: PanoImpactInput = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(err) => {
                 return ToolCallResult::recoverable(format!(
@@ -1248,6 +1375,25 @@ impl McpServerState {
                 ));
             }
         };
+
+        if let Err(err) = validate_pano_impact_bounds(&input) {
+            return map_error_to_tool_result(err);
+        }
+
+        let format = input
+            .format
+            .as_deref()
+            .unwrap_or("tree")
+            .trim()
+            .to_ascii_lowercase();
+        if format == "json" {
+            return match self.exec_pano_impact_envelope(args, false) {
+                Ok(env) => ToolCallResult::success(
+                    serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string()),
+                ),
+                Err(err) => map_error_to_tool_result(err),
+            };
+        }
 
         let repo_root = match self.resolve_project_root(input.project_path.as_deref()) {
             Ok(r) => r,
@@ -1260,20 +1406,6 @@ impl McpServerState {
         };
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
-        if let Some(lim) = input.limit
-            && lim > MAX_QUERY_LIMIT
-        {
-            return ToolCallResult::recoverable(format!(
-                "Invalid limit={lim}: exceeds maximum {MAX_QUERY_LIMIT} (pass limit: 0 for all rows)."
-            ));
-        }
-        if let Some(d) = input.depth
-            && !(1..=10).contains(&d)
-        {
-            return ToolCallResult::recoverable(format!(
-                "Invalid depth={d}: must be between 1 and 10."
-            ));
-        }
         let depth = input.depth.unwrap_or(DEFAULT_IMPACT_DEPTH).clamp(1, 10);
         let row_limit = input.limit.unwrap_or(0).min(MAX_QUERY_LIMIT);
         let action = input.action.trim().to_ascii_lowercase();
@@ -1376,6 +1508,7 @@ impl McpServerState {
         remote: bool,
     ) -> McpResult<PanoEnvelope<Value>> {
         let input: PanoImpactInput = serde_json::from_value(args)?;
+        validate_pano_impact_bounds(&input)?;
         let repo_root = self.resolve_project_root(input.project_path.as_deref())?;
         let (engine_arc, mut freshness, mut warnings) = self.pool.acquire(&repo_root)?;
         if remote {
@@ -1397,8 +1530,9 @@ impl McpServerState {
                 ("blast", serde_json::to_value(res)?)
             }
             "simulate" => {
-                let edit = input.into_virtual_edit().map_err(McpError::Http)?;
+                let edit = input.into_virtual_edit().map_err(McpError::InvalidParams)?;
                 let res: SimulationReport = simulate_edit(&engine, edit)?;
+                warnings.extend(res.warnings.iter().cloned());
                 ("simulate", serde_json::to_value(res)?)
             }
             "tests" => {
@@ -1435,7 +1569,7 @@ impl McpServerState {
     // -------------------------------------------------------------------------
 
     fn exec_pano_audit(&self, args: Value) -> ToolCallResult {
-        let input: PanoAuditInput = match serde_json::from_value(args) {
+        let input: PanoAuditInput = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(err) => {
                 return ToolCallResult::recoverable(format!(
@@ -1443,6 +1577,25 @@ impl McpServerState {
                 ));
             }
         };
+
+        if let Err(err) = validate_pano_audit_bounds(&input) {
+            return map_error_to_tool_result(err);
+        }
+
+        let format = input
+            .format
+            .as_deref()
+            .unwrap_or("tree")
+            .trim()
+            .to_ascii_lowercase();
+        if format == "json" {
+            return match self.exec_pano_audit_envelope(args, false) {
+                Ok(env) => ToolCallResult::success(
+                    serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string()),
+                ),
+                Err(err) => map_error_to_tool_result(err),
+            };
+        }
 
         let repo_root = match self.resolve_project_root(input.project_path.as_deref()) {
             Ok(r) => r,
@@ -1550,6 +1703,7 @@ impl McpServerState {
         remote: bool,
     ) -> McpResult<PanoEnvelope<Value>> {
         let input: PanoAuditInput = serde_json::from_value(args)?;
+        validate_pano_audit_bounds(&input)?;
         let repo_root = self.resolve_project_root(input.project_path.as_deref())?;
         let action = input.action.trim().to_ascii_lowercase();
 
@@ -1727,6 +1881,7 @@ pub enum V1QueryResponse {
 // =============================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PanoQueryInput {
     query: String,
     #[serde(default)]
@@ -1771,6 +1926,7 @@ impl PanoQueryInput {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PanoImpactInput {
     action: String,
     target: String,
@@ -1778,6 +1934,8 @@ struct PanoImpactInput {
     depth: Option<u8>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    format: Option<String>,
     #[serde(default)]
     edit: Option<Value>,
     #[serde(default, alias = "projectPath")]
@@ -1800,14 +1958,44 @@ impl PanoImpactInput {
                     .to_string(),
             );
         };
+        let obj = edit_val
+            .as_object()
+            .ok_or_else(|| "Expected `edit` to be a JSON object.".to_string())?;
+        const ALLOWED_EDIT_KEYS: &[&str] = &[
+            "kind",
+            "symbol",
+            "name",
+            "old_name",
+            "target",
+            "new_name",
+            "newName",
+            "new_sig",
+            "newSig",
+            "newSignature",
+            "new_signature",
+            "signature",
+            "table",
+            "column",
+            "col",
+            "old_route",
+            "oldRoute",
+            "new_route",
+            "newRoute",
+            "to",
+            "value",
+        ];
+        for k in obj.keys() {
+            if !ALLOWED_EDIT_KEYS.contains(&k.as_str()) {
+                return Err(format!(
+                    "Unknown field `{k}` in `edit` object. Allowed fields: kind, new_name, new_sig, new_route, column, to."
+                ));
+            }
+        }
         // Fast path: matches VirtualEdit directly.
         if let Ok(ve) = serde_json::from_value::<VirtualEdit>(edit_val.clone()) {
             return Ok(ve);
         }
         // Ergonomic path: allow camelCase aliases and default target symbol/table/route from `self.target`.
-        let obj = edit_val
-            .as_object()
-            .ok_or_else(|| "Expected `edit` to be a JSON object.".to_string())?;
         let kind = obj
             .get("kind")
             .and_then(Value::as_str)
@@ -1874,10 +2062,13 @@ impl PanoImpactInput {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PanoAuditInput {
     action: String,
     #[serde(default)]
     filter: Option<String>,
+    #[serde(default)]
+    format: Option<String>,
     #[serde(default, alias = "projectPath")]
     project_path: Option<String>,
     #[serde(default)]
@@ -2019,6 +2210,11 @@ pub fn tools_list_payload() -> Value {
                         "project_path": {
                             "type": "string"
                         },
+                        "format": {
+                            "type": "string",
+                            "enum": ["tree", "raw", "json"],
+                            "default": "tree"
+                        },
                         "coverage_path": {
                             "type": "string",
                             "description": "Optional coverage artifact (V8, coverage.py, Go coverprofile, LCOV) for passive [observed] TIA."
@@ -2044,6 +2240,11 @@ pub fn tools_list_payload() -> Value {
                             "type": "string",
                             "description": "Optional scope, contract type/key filter, or `all`."
                         },
+                        "format": {
+                            "type": "string",
+                            "enum": ["tree", "raw", "json"],
+                            "default": "tree"
+                        },
                         "project_path": {
                             "type": "string"
                         },
@@ -2057,6 +2258,18 @@ pub fn tools_list_payload() -> Value {
                             "minimum": 1,
                             "maximum": 500,
                             "default": 50
+                        },
+                        "include_exported": {
+                            "type": "boolean"
+                        },
+                        "include_tests": {
+                            "type": "boolean"
+                        },
+                        "include_generated": {
+                            "type": "boolean"
+                        },
+                        "orphans_only": {
+                            "type": "boolean"
                         }
                     },
                     "required": ["action"]
@@ -2199,7 +2412,32 @@ const MAX_QUERY_CHARS: usize = 200_000;
 const MAX_QUERY_LIMIT: usize = 10_000;
 const MAX_READ_LIMIT: usize = 500;
 
+fn validate_format_arg(format: Option<&str>) -> McpResult<()> {
+    if let Some(raw) = format {
+        let f = raw.trim().to_ascii_lowercase();
+        if !matches!(f.as_str(), "tree" | "raw" | "json") {
+            return Err(McpError::InvalidParams(format!(
+                "Invalid format='{raw}': expected one of tree, raw, json."
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_pano_query_bounds(mode: &str, input: &PanoQueryInput) -> McpResult<()> {
+    if !matches!(mode, "auto" | "flow" | "read" | "map") {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid mode='{mode}': expected one of auto, flow, read, map."
+        )));
+    }
+    validate_format_arg(input.format.as_deref())?;
+    if let Some(off) = input.offset
+        && off < 1
+    {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid offset={off}: must be >= 1."
+        )));
+    }
     if let Some(mc) = input.max_chars
         && !(MIN_QUERY_CHARS..=MAX_QUERY_CHARS).contains(&mc)
     {
@@ -2219,6 +2457,37 @@ fn validate_pano_query_bounds(mode: &str, input: &PanoQueryInput) -> McpResult<(
                 "Invalid limit={lim}: exceeds maximum {MAX_QUERY_LIMIT} (pass limit: 0 for all matches)."
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_pano_impact_bounds(input: &PanoImpactInput) -> McpResult<()> {
+    validate_format_arg(input.format.as_deref())?;
+    if let Some(lim) = input.limit
+        && lim > MAX_QUERY_LIMIT
+    {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid limit={lim}: exceeds maximum {MAX_QUERY_LIMIT} (pass limit: 0 for all rows)."
+        )));
+    }
+    if let Some(d) = input.depth
+        && !(1..=10).contains(&d)
+    {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid depth={d}: must be between 1 and 10."
+        )));
+    }
+    Ok(())
+}
+
+fn validate_pano_audit_bounds(input: &PanoAuditInput) -> McpResult<()> {
+    validate_format_arg(input.format.as_deref())?;
+    if let Some(lim) = input.limit
+        && !(1..=500).contains(&lim)
+    {
+        return Err(McpError::InvalidParams(format!(
+            "Invalid limit={lim} for pano_audit: must be between 1 and 500."
+        )));
     }
     Ok(())
 }
@@ -2598,18 +2867,38 @@ fn combine_scope_and_query(scope: Option<&str>, query: &str) -> String {
     }
 }
 
-fn split_flow_query(query: &str) -> (String, String) {
+fn try_split_flow_endpoints(query: &str) -> Option<(String, String)> {
     for sep in ["~>", "->", "=>"] {
         if let Some((a, b)) = query.split_once(sep) {
-            return (a.trim().to_string(), b.trim().to_string());
+            let lhs = a.trim();
+            let rhs = b.trim();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                return Some((lhs.to_string(), rhs.to_string()));
+            }
+            return None;
         }
     }
     let parts: Vec<&str> = query.split_whitespace().collect();
-    if parts.len() >= 2 {
-        (parts[0].to_string(), parts[parts.len() - 1].to_string())
-    } else {
-        (query.trim().to_string(), query.trim().to_string())
+    if parts.len() == 2 {
+        let is_op = |tok: &str| {
+            tok.starts_with("<-")
+                || tok.starts_with("->")
+                || tok.starts_with("~>")
+                || tok.starts_with('~')
+                || tok.starts_with('&')
+                || tok.starts_with('|')
+                || tok.starts_with('(')
+                || tok.ends_with(')')
+        };
+        if !is_op(parts[0])
+            && !is_op(parts[1])
+            && parse_selector(parts[0]).is_ok()
+            && parse_selector(parts[1]).is_ok()
+        {
+            return Some((parts[0].to_string(), parts[1].to_string()));
+        }
     }
+    None
 }
 
 fn compute_tia(engine: &QueryEngine, target: &str, depth: u8) -> McpResult<(TiaReport, bool)> {
@@ -2887,6 +3176,9 @@ fn format_simulation_text(report: &SimulationReport, epoch: u64, limit: usize) -
         "SIMULATE (epoch={epoch}, {}us, breaking={}): {}\n",
         report.elapsed_us, report.breaking_label(), report.summary
     );
+    for w in &report.warnings {
+        out.push_str(&format!("  WARNING: {w}\n"));
+    }
     let cap = |len: usize| if limit == 0 { len } else { len.min(limit) };
     let bc_show = cap(report.broken_callers.len());
     for bc in &report.broken_callers[..bc_show] {
