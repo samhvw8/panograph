@@ -304,17 +304,17 @@ fn render_card(out: &mut String, card: &ComponentCard, pal: Palette, opacity: f3
     let border = if card.diff_status.is_changed() {
         pal.diff_color(card.diff_status)
     } else {
-        pal.ui_rule
+        pal.card_stroke
     };
     let fill = if card.diff_status == DiffStatus::Broken {
         pal.bg_hot
     } else {
-        pal.bg_base
+        pal.card_fill
     };
     let stroke_w = if card.diff_status.is_changed() {
         "1.8"
     } else {
-        "1"
+        "1.2"
     };
 
     let _ = writeln!(
@@ -396,7 +396,7 @@ fn render_card(out: &mut String, card: &ComponentCard, pal: Palette, opacity: f3
         "<text x=\"{}\" y=\"{}\" fill=\"{}\" font-size=\"10\">{}</text>",
         fmt_px(r.x + 10.0),
         fmt_px(r.y + 33.0),
-        pal.fg_muted,
+        pal.fg_secondary,
         xml_escape(&truncate_chars(&sub, 34))
     );
 
@@ -416,7 +416,7 @@ fn render_card(out: &mut String, card: &ComponentCard, pal: Palette, opacity: f3
             fmt_px(anchor.x),
             fmt_px(anchor.y),
             pcolor,
-            pal.bg_base
+            pal.card_fill
         );
         match port.side {
             PortSide::In => {
@@ -454,7 +454,7 @@ fn render_card(out: &mut String, card: &ComponentCard, pal: Palette, opacity: f3
         "<text x=\"{}\" y=\"{}\" fill=\"{}\" font-size=\"9.5\">{}</text>",
         fmt_px(r.x + 10.0),
         fmt_px(r.bottom() - 8.0),
-        pal.fg_line_num,
+        pal.fg_secondary,
         xml_escape(&truncate_chars(&loc, 24))
     );
 

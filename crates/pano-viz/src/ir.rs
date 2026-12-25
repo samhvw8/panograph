@@ -613,6 +613,10 @@ pub struct Palette {
     pub fg_muted: &'static str,
     pub fg_line_num: &'static str,
     pub ui_rule: &'static str,
+    /// Fill of a component card. It differs from the canvas and package fills.
+    pub card_fill: &'static str,
+    /// Border of a component card: `>= 3:1` against canvas, package and card fill, also when dimmed.
+    pub card_stroke: &'static str,
     pub accent_primary: &'static str,
     pub diff_added: &'static str,
     pub diff_removed: &'static str,
@@ -640,6 +644,8 @@ impl Palette {
         fg_muted: "#615E54",
         fg_line_num: "#656258",
         ui_rule: "#7D796D",
+        card_fill: "#FFFFFF",
+        card_stroke: "#615E54",
         accent_primary: "#8A1F31",
         diff_added: "#156B3D",
         diff_removed: "#A61C24",
@@ -666,6 +672,8 @@ impl Palette {
         fg_muted: "#9A9689",
         fg_line_num: "#938F82",
         ui_rule: "#757166",
+        card_fill: "#2B2820",
+        card_stroke: "#9A9689",
         accent_primary: "#E899A5",
         diff_added: "#6EE7A8",
         diff_removed: "#FF8F8F",

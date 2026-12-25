@@ -7,11 +7,12 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use pano_core::NodeKind;
+use pano_viz::layout::UNRELATED_CARD_OPACITY;
 use pano_viz::{
     BoundaryCandidate, BrowserIntent, BrowserSyncServer, BundledCallPill, CallEdgeDetail,
     ComponentCard, CompoundPackage, DiffStatus, DynamicBoundaryCap, EffectCategory, IntentOp,
-    PortKind, PortSide, SyncEvent, TerminalProtocol, TerminalRenderOptions, TestStatus, ThemeMode,
-    TypedPort, VizGraph, VizMode, compute_focus_cone, detect_terminal_protocol_with,
+    LayoutRect, PortKind, PortSide, SyncEvent, TerminalProtocol, TerminalRenderOptions, TestStatus,
+    ThemeMode, TypedPort, VizGraph, VizMode, compute_focus_cone, detect_terminal_protocol_with,
     enforce_anti_hairball, layout_graph, render_graph_png, render_html, render_svg,
     render_terminal_preview, svg_sha256, toggle_package,
 };
@@ -874,7 +875,7 @@ fn anti_hairball_rules_budget_bundling_transitive_focus_toggle_and_diff() {
     let cone = compute_focus_cone(&focus_g);
     assert!((cone.card("card:charge-invoice") - 1.0).abs() < 1e-4);
     assert!((cone.card("card:handle-checkout") - 1.0).abs() < 1e-4);
-    assert!((cone.card("card:checkout-btn") - 0.18).abs() < 1e-4);
+    assert!((cone.card("card:checkout-btn") - UNRELATED_CARD_OPACITY).abs() < 1e-4);
     assert!((cone.pill("pill:4") - 1.0).abs() < 1e-4);
     assert!((cone.pill("pill:1") - 0.08).abs() < 1e-4);
 
@@ -1219,4 +1220,204 @@ fn cycle_removal_marks_back_edges_without_distorting_ranks() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Edge labels and card contrast, read back from the rendered SVG
+// ---------------------------------------------------------------------------------------------
+
+/// Value of `name="..."` in one SVG tag.
+fn attr<'a>(tag: &'a str, name: &str) -> &'a str {
+    tag.split_once(&format!(" {name}=\""))
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .unwrap_or_else(|| panic!("no {name} in {tag}"))
+        .0
+}
+
+fn num(tag: &str, name: &str) -> f32 {
+    attr(tag, name).parse().unwrap()
+}
+
+/// The text of each `<g class="{class}" ...>` group up to its `</g>`.
+fn groups<'a>(svg: &'a str, class: &str) -> Vec<&'a str> {
+    svg.split(&format!("<g class=\"{class}\""))
+        .skip(1)
+        .map(|rest| rest.split_once("</g>").unwrap().0)
+        .collect()
+}
+
+fn tag<'a>(group: &'a str, name: &str) -> &'a str {
+    let rest = group.split_once(&format!("<{name} ")).unwrap().1;
+    // Keep one leading space, so that `attr` finds the first attribute too.
+    let start = group.len() - rest.len() - 1;
+    group[start..].split_once('>').unwrap().0
+}
+
+/// Midpoint of a path: `B(0.5)` of a cubic, or the middle of the middle segment of a polyline
+/// with rounded corners.
+fn path_midpoint(d: &str) -> (f32, f32) {
+    let mut corners: Vec<(f32, f32)> = Vec::new();
+    let mut tokens = d.split(' ');
+    let point = |tokens: &mut std::str::Split<'_, char>| {
+        let (x, y) = tokens.next().unwrap().split_once(',').unwrap();
+        (x.parse::<f32>().unwrap(), y.parse::<f32>().unwrap())
+    };
+    while let Some(command) = tokens.next() {
+        match command {
+            "M" | "L" => corners.push(point(&mut tokens)),
+            "Q" => {
+                // The control point is the corner. The `L` before it stops short of the corner.
+                *corners.last_mut().unwrap() = point(&mut tokens);
+                point(&mut tokens);
+            }
+            "C" => {
+                let (p0, p1) = (corners[0], point(&mut tokens));
+                let (p2, p3) = (point(&mut tokens), point(&mut tokens));
+                return (
+                    (p0.0 + 3.0 * p1.0 + 3.0 * p2.0 + p3.0) / 8.0,
+                    (p0.1 + 3.0 * p1.1 + 3.0 * p2.1 + p3.1) / 8.0,
+                );
+            }
+            other => panic!("unexpected path command {other} in {d}"),
+        }
+    }
+    assert_eq!(corners.len() % 2, 0, "no middle segment: {d}");
+    let (a, b) = (corners[corners.len() / 2 - 1], corners[corners.len() / 2]);
+    ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0)
+}
+
+/// Checks every edge label in the rendered SVG. Returns how many labels there are.
+fn assert_labels_sit_on_their_edges(g: &VizGraph, context: &str) -> usize {
+    let svg = render_svg(g, ThemeMode::Light);
+    let (edges, pills) = (groups(&svg, "viz-edge"), groups(&svg, "viz-pill"));
+    assert_eq!(edges.len(), pills.len(), "{context}");
+    let cards: Vec<_> = g.cards.iter().filter_map(|c| c.rect).collect();
+    let mut placed: Vec<LayoutRect> = Vec::new();
+    for (edge, pill) in edges.iter().zip(&pills) {
+        let id = attr(edge, "data-pill-id");
+        assert_eq!(id, attr(pill, "data-pill-id"));
+        let (mid_x, mid_y) = path_midpoint(attr(tag(edge, "path"), "d"));
+        let rect = tag(pill, "rect");
+        let r = LayoutRect {
+            x: num(rect, "x"),
+            y: num(rect, "y"),
+            w: num(rect, "width"),
+            h: num(rect, "height"),
+        };
+        let off = (r.x + r.w / 2.0 - mid_x).hypot(r.y + r.h / 2.0 - mid_y);
+        assert!(off <= 2.0, "{context}: label of {id} is {off}px off its edge: {pill}");
+        assert!((num(tag(pill, "text"), "x") - mid_x).abs() <= 2.0, "{context}: {pill}");
+        assert!(attr(rect, "fill").starts_with('#') && !pill.contains("fill-opacity"), "{pill}");
+        for other in cards.iter().chain(&placed) {
+            assert!(!r.intersects(*other), "{context}: label of {id} covers {other:?}");
+        }
+        placed.push(r);
+    }
+    placed.len()
+}
+
+#[test]
+fn edge_labels_sit_on_the_midpoint_of_their_edge() {
+    const MODES: [VizMode; 4] = [VizMode::Flow, VizMode::Explore, VizMode::Diff, VizMode::Contracts];
+    for mode in MODES {
+        let mut g = build_monorepo_fixture(mode);
+        layout_graph(&mut g);
+        assert!(assert_labels_sit_on_their_edges(&g, &format!("fixture {mode:?}")) > 0);
+    }
+
+    // Random graphs: 1 to 4 packages, 2 to 18 cards, up to 60 edges, long and short labels.
+    let base = build_monorepo_fixture(VizMode::Flow);
+    let mut labels = 0;
+    for seed in 0..240u64 {
+        let mut rng = seed;
+        let mut pick = |n: usize| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((rng >> 33) as usize) % n
+        };
+        let mode = MODES[seed as usize % MODES.len()];
+        let mut g = VizGraph::new("random", mode, None, "HEAD");
+        g.show_transitive_shortcuts = pick(2) == 0;
+        for p in 0..1 + pick(4) {
+            let mut pkg = base.packages[0].clone();
+            (pkg.id, pkg.name) = (format!("pkg{p}"), format!("pkg{p}"));
+            pkg.card_ids.clear();
+            pkg.collapsed = pick(8) == 0;
+            g.packages.push(pkg);
+        }
+        for c in 0..2 + pick(17) {
+            let mut card = base.cards[pick(base.cards.len())].clone();
+            card.id = format!("c{c}");
+            let pkg = pick(g.packages.len());
+            card.package_id = g.packages[pkg].id.clone();
+            g.packages[pkg].card_ids.push(card.id.clone());
+            g.cards.push(card);
+        }
+        for e in 0..1 + pick(60) {
+            let mut pill = base.pills[pick(base.pills.len())].clone();
+            pill.id = format!("e{e}");
+            pill.src_card = format!("c{}", pick(g.cards.len()));
+            pill.dst_card = format!("c{}", pick(g.cards.len()));
+            pill.edge_count = [1, 2, 1234][pick(3)];
+            g.pills.push(pill);
+        }
+        layout_graph(&mut g);
+        labels += assert_labels_sit_on_their_edges(&g, &format!("seed {seed} {mode:?}"));
+    }
+    assert!(labels > 1000, "only {labels} labels checked");
+}
+
+fn relative_luminance(rgb: [f32; 3]) -> f32 {
+    let linear = rgb.map(|v| {
+        let v = v / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    });
+    0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+}
+
+fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[test]
+fn overview_cards_are_readable_in_both_themes() {
+    let mut g = build_monorepo_fixture(VizMode::Explore);
+    // An overview without a query focuses the card with the most edges.
+    g.focus_card_id = Some("card:charge-invoice".into());
+    layout_graph(&mut g);
+    for theme in [ThemeMode::Light, ThemeMode::Dark] {
+        let rgb = |hex: &str| {
+            assert!(hex.len() == 7 && hex.starts_with('#'), "not an opaque color: {hex}");
+            pano_viz::ir::parse_hex_rgb(hex).map(f32::from)
+        };
+        let pal = pano_viz::Palette::for_theme(theme);
+        let (canvas, package) = (rgb(pal.bg_base), rgb(pal.bg_elev));
+        let svg = render_svg(&g, theme);
+        let cards = groups(&svg, "viz-card");
+        assert_eq!(cards.len(), 9);
+        let dimmed = cards.iter().filter(|c| num(c, "opacity") < 1.0).count();
+        assert!(dimmed > 0, "the fixture must have cards outside the focus cone");
+        for card in cards {
+            let opacity = num(card, "opacity");
+            // What the reader sees: the card color over the package behind it.
+            let seen = |hex: &str| {
+                let color = rgb(hex);
+                [0, 1, 2].map(|i| color[i] * opacity + package[i] * (1.0 - opacity))
+            };
+            let rect = tag(card, "rect");
+            let (fill, stroke) = (seen(attr(rect, "fill")), seen(attr(rect, "stroke")));
+            assert!(fill != canvas && fill != package, "{theme:?}: {rect}");
+            for (what, behind) in [("canvas", canvas), ("package", package), ("fill", fill)] {
+                let ratio = contrast(stroke, behind);
+                assert!(ratio >= 3.0, "{theme:?}: border against {what} is {ratio}: {rect}");
+            }
+            for text in card.split("<text").skip(1) {
+                let ratio = contrast(seen(attr(text, "fill")), fill);
+                assert!(ratio >= 4.5, "{theme:?}: text contrast is {ratio}: {text}");
+            }
+        }
+    }
+    // The page script dims cards with the same value.
+    let script = format!("nbr.has(cid)?'1.00':'{UNRELATED_CARD_OPACITY:.2}'");
+    assert!(render_html(&g, ThemeMode::Dark).contains(&script));
 }

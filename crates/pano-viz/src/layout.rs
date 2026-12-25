@@ -43,6 +43,16 @@ const BOUNDARY_GAP_Y: f32 = 14.0;
 
 const PILL_H: f32 = 20.0;
 const PILL_PAD_CLEARANCE: f32 = 4.0;
+/// Distance between parallel lanes that carry a pill each.
+const PILL_LANE: f32 = PILL_H + PILL_PAD_CLEARANCE * 2.0;
+/// Distances from a card at which an orthogonal route may turn.
+const TURN_OFFSETS: [f32; 5] = [16.0, 24.0, 32.0, 40.0, 48.0];
+
+/// Opacity of a card outside the focus cone. It is a weak dimming, because an overview also has a
+/// focus card and all its cards must stay readable (WCAG AA). The edges carry the focus.
+pub const UNRELATED_CARD_OPACITY: f32 = 0.85;
+/// Opacity of an edge or pill outside the focus cone.
+pub const UNRELATED_EDGE_OPACITY: f32 = 0.08;
 
 /// Opacity map produced by Anti-Hairball Rule 4 (Focus-Cone Dimming).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -52,13 +62,13 @@ pub struct FocusCone {
 }
 
 impl FocusCone {
-    /// Opacity for a given card (`1.0` in focus cone, `0.18` outside).
+    /// Opacity for a given card (`1.0` in focus cone, [`UNRELATED_CARD_OPACITY`] outside).
     #[must_use]
     pub fn card(&self, id: &str) -> f32 {
         self.card_opacity.get(id).copied().unwrap_or(1.0)
     }
 
-    /// Opacity for a given pill (`1.0` incident to focus, `0.08` outside).
+    /// Opacity for a given pill (`1.0` incident to focus, [`UNRELATED_EDGE_OPACITY`] outside).
     #[must_use]
     pub fn pill(&self, id: &str) -> f32 {
         self.pill_opacity.get(id).copied().unwrap_or(1.0)
@@ -67,7 +77,8 @@ impl FocusCone {
 
 /// Compute Focus-Cone Dimming opacities (Rule 4).
 ///
-/// When `focus_card_id` is set, unrelated cards dim to `0.18` and unrelated edges/pills to `0.08`.
+/// When `focus_card_id` is set, unrelated cards dim to [`UNRELATED_CARD_OPACITY`] and unrelated
+/// edges/pills to [`UNRELATED_EDGE_OPACITY`].
 /// Cards in `stats.flow_card_ids`, and the edges between them, stay at `1.0`.
 #[must_use]
 pub fn compute_focus_cone(graph: &VizGraph) -> FocusCone {
@@ -106,7 +117,7 @@ pub fn compute_focus_cone(graph: &VizGraph) -> FocusCone {
         {
             cone.pill_opacity.insert(pill.id.clone(), 1.0);
         } else {
-            cone.pill_opacity.insert(pill.id.clone(), 0.08);
+            cone.pill_opacity.insert(pill.id.clone(), UNRELATED_EDGE_OPACITY);
         }
     }
 
@@ -114,7 +125,7 @@ pub fn compute_focus_cone(graph: &VizGraph) -> FocusCone {
         let opacity = if neighborhood.contains(card.id.as_str()) {
             1.0
         } else {
-            0.18
+            UNRELATED_CARD_OPACITY
         };
         cone.card_opacity.insert(card.id.clone(), opacity);
     }
@@ -225,7 +236,7 @@ pub fn layout_graph(graph: &mut VizGraph) {
 
     // Reserve top headroom for back-edge arcs so all coordinates stay strictly positive.
     let active_back_edges = count_visible_back_edges(graph, &card_index, &pkg_index);
-    let top_headroom = HEADER_BAR_HEIGHT + 28.0 + (active_back_edges as f32) * 20.0;
+    let top_headroom = HEADER_BAR_HEIGHT + 28.0 + (active_back_edges as f32) * PILL_LANE;
 
     // Stage 4: Pure arithmetic card sizing, Brandes-Kopf median alignment, skyline package packing (0.5px).
     stage4_size_and_pack(
@@ -1370,6 +1381,15 @@ fn stage4_size_and_pack(
             .push(bi);
     }
 
+    // A pill sits on its edge, so the space between columns must hold the widest one.
+    let widest_pill = graph
+        .pills
+        .iter()
+        .filter(|p| !p.hidden_transitive)
+        .map(pill_width)
+        .fold(0.0, f32::max);
+    let card_gap_x = CARD_GAP_X.max(widest_pill + PILL_PAD_CLEARANCE * 4.0);
+
     // Step 4A: Compute local layout inside each package relative to (0, 0).
     let mut pkg_local_sizes: Vec<(f32, f32)> = vec![(PKG_PROXY_W, PKG_PROXY_H); graph.packages.len()];
     let mut card_local_rects: BTreeMap<usize, LayoutRect> = BTreeMap::new();
@@ -1459,7 +1479,7 @@ fn stage4_size_and_pack(
                 cursor_y = round_half(item_bottom + CARD_GAP_Y);
             }
 
-            cursor_x = round_half(cursor_x + col_w + CARD_GAP_X);
+            cursor_x = round_half(cursor_x + col_w + card_gap_x);
         }
 
         let pkg_w = round_half((max_right + PKG_PAD_X + PKG_INNER_GUTTER).max(PKG_PROXY_W));
@@ -1487,7 +1507,7 @@ fn stage4_size_and_pack(
             }
             // Scale inter-layer gutter slightly by cross-layer traffic for clean pill lanes.
             let cross_traffic = count_edges_leaving_layer(graph, card_index, pkg_index, layer);
-            let gap = round_half(MACRO_GAP_X.max((cross_traffic as f32) * 14.0 + 56.0).min(180.0));
+            let gap = round_half(MACRO_GAP_X.max((cross_traffic as f32) * 14.0 + 56.0).min(180.0).max(card_gap_x));
             let _ = li;
             layer_x = round_half(layer_x + max_layer_w + gap);
         }
@@ -1604,7 +1624,10 @@ fn count_edges_leaving_layer(
 }
 
 /// Stage 5: Track-separated inter-layer smoothstep routing, orthogonal package-gutter routing,
-/// upper dashed back-edge arcs, and AABB collision-free `BundledCallPill` placement.
+/// upper dashed back-edge arcs, and `BundledCallPill` placement at the midpoint of each route.
+///
+/// A pill never leaves its edge. When the midpoint of a route has no free space, the edge takes
+/// another route.
 fn stage5_route_and_place_pills(
     graph: &mut VizGraph,
     card_index: &BTreeMap<String, usize>,
@@ -1631,8 +1654,6 @@ fn stage5_route_and_place_pills(
             }
         }
     }
-
-    let mut placed_pills: Vec<LayoutRect> = Vec::new();
 
     // Group active pills by gutter key so we fan tracks deterministically across each gutter.
     let mut gutter_groups: BTreeMap<(u16, u16), Vec<usize>> = BTreeMap::new();
@@ -1691,156 +1712,289 @@ fn stage5_route_and_place_pills(
         }
     }
 
-    let mut back_edge_track = 0usize;
-    let mut intra_gutter_track: BTreeMap<usize, usize> = BTreeMap::new();
     let max_canvas_y = graph
         .packages
         .iter()
         .filter_map(|p| p.rect.map(LayoutRect::bottom))
         .fold(top_headroom + 200.0, f32::max);
+    let bus_rows = free_bus_rows(graph, &card_obstacles);
+    let mut space = RouteSpace {
+        obstacles: card_obstacles.iter().map(|(_, r)| *r).collect(),
+        pills: Vec::new(),
+        segments: Vec::new(),
+    };
 
-    for idx in 0..graph.pills.len() {
+    // Back-edge arcs have fixed lanes above all packages, so they go first.
+    let mut order: Vec<usize> = (0..graph.pills.len()).collect();
+    order.sort_by_key(|&idx| !graph.pills[idx].is_back_edge);
+    let mut back_edge_track = 0usize;
+
+    for idx in order {
         let Some((p0, p1, pu, pv)) = resolved_endpoints[idx] else {
             graph.pills[idx].route = None;
             continue;
         };
-
-        let is_back = graph.pills[idx].is_back_edge;
         let (slot, total) = track_slot.get(&idx).copied().unwrap_or((0, 1));
-        let frac = (slot as f32 + 1.0) / (total as f32 + 1.0);
+        let pill_w = pill_width(&graph.pills[idx]);
 
-        let (path_d, waypoints, anchor_candidates, arrow_from) = if is_back {
+        let shape = if graph.pills[idx].is_back_edge {
             // Back-edge: upper dashed arc clearing all packages by >= 18px.
-            let y_arc = round_half((top_headroom - 22.0 - (back_edge_track as f32) * 18.0).max(HEADER_BAR_HEIGHT + 12.0));
+            let y_arc = (top_headroom - 22.0 - (back_edge_track as f32) * PILL_LANE)
+                .max(HEADER_BAR_HEIGHT + 14.0);
             back_edge_track += 1;
-            let x_out = round_half(p0.x + 18.0 + (slot as f32) * 8.0);
-            let x_in = round_half(p1.x - 18.0 - (slot as f32) * 8.0);
-            let pts = vec![
-                p0,
-                Point2D::snapped(x_out, p0.y),
-                Point2D::snapped(x_out, y_arc),
-                Point2D::snapped(x_in, y_arc),
-                Point2D::snapped(x_in, p1.y),
-                p1,
-            ];
-            let d = rounded_orthogonal_path(&pts, 8.0);
-            let mid = Point2D::snapped((x_out + x_in) * 0.5, y_arc);
-            (d, pts, vec![mid], Point2D::snapped(x_in, p1.y))
-        } else if pu == pv && (p1.x - p0.x) < 28.0 {
-            // Same-layer / intra-package edge: orthogonal outer package-gutter bus (0 card-interior crossings!).
-            let trk = *intra_gutter_track.entry(pu).or_default();
-            *intra_gutter_track.entry(pu).or_default() += 1;
-            let pkg_r = graph.packages[pu].rect.unwrap_or_default();
-            let x_bus = round_half(pkg_r.right() - 10.0 - (trk as f32) * 8.0);
-            let y_mid = round_half((p0.y + p1.y) * 0.5);
-            let x_in = round_half(p1.x - 14.0);
-            let pts = vec![
-                p0,
-                Point2D::snapped(x_bus, p0.y),
-                Point2D::snapped(x_bus, y_mid),
-                Point2D::snapped(x_in, y_mid),
-                Point2D::snapped(x_in, p1.y),
-                p1,
-            ];
-            let d = rounded_orthogonal_path(&pts, 6.0);
-            let cands = vec![
-                Point2D::snapped(x_bus, y_mid),
-                Point2D::snapped((x_bus + x_in) * 0.5, y_mid),
-            ];
-            (d, pts, cands, Point2D::snapped(x_in, p1.y))
-        } else if p1.x > p0.x + 24.0
-            && corridor_is_clear(
-                p0,
-                p1,
-                &graph.pills[idx].src_card,
-                &graph.pills[idx].dst_card,
-                &graph.packages[pu].id,
-                &graph.packages[pv].id,
-                &card_obstacles,
-            )
-        {
-            // Clean forward inter-layer smoothstep cubic with track separation.
-            let span_x = p1.x - p0.x;
-            let margin = (span_x * 0.18).min(24.0);
-            let mx = round_half(p0.x + margin + frac * (span_x - margin * 2.0));
-            let d = format!(
-                "M {},{} C {},{} {},{} {},{}",
-                fmt_px(p0.x),
-                fmt_px(p0.y),
-                fmt_px(mx),
-                fmt_px(p0.y),
-                fmt_px(mx),
-                fmt_px(p1.y),
-                fmt_px(p1.x),
-                fmt_px(p1.y)
-            );
-            let mid = Point2D::snapped(mx, (p0.y + p1.y) * 0.5);
-            let pts = vec![
-                p0,
-                Point2D::snapped(mx, p0.y),
-                mid,
-                Point2D::snapped(mx, p1.y),
-                p1,
-            ];
-            let cands = vec![
-                mid,
-                Point2D::snapped(mx, p0.y + (p1.y - p0.y) * 0.3),
-                Point2D::snapped(mx, p0.y + (p1.y - p0.y) * 0.7),
-            ];
-            (d, pts, cands, Point2D::snapped(mx, p1.y))
+            RouteShape::orthogonal(p0, p1, TURN_OFFSETS[slot % TURN_OFFSETS.len()], y_arc)
         } else {
-            // Cross-layer TB or skip-layer edge: orthogonal horizontal gutter channel (zero card crossings!).
-            let pkg_u = graph.packages[pu].rect.unwrap_or_default();
-            let pkg_v = graph.packages[pv].rect.unwrap_or_default();
-            let y_bus = if pkg_v.y >= pkg_u.bottom() + 18.0 {
-                let gap = pkg_v.y - pkg_u.bottom();
-                round_half(pkg_u.bottom() + frac * gap)
-            } else if pkg_u.y >= pkg_v.bottom() + 18.0 {
-                let gap = pkg_u.y - pkg_v.bottom();
-                round_half(pkg_v.bottom() + frac * gap)
+            let has_corridor = p1.x > p0.x + 24.0
+                && corridor_is_clear(
+                    p0,
+                    p1,
+                    &graph.pills[idx].src_card,
+                    &graph.pills[idx].dst_card,
+                    &graph.packages[pu].id,
+                    &graph.packages[pv].id,
+                    &card_obstacles,
+                );
+            let smooth = if has_corridor {
+                // Forward inter-layer smoothstep cubics: the own track first, then the others.
+                let span_x = p1.x - p0.x;
+                let margin = (span_x * 0.18).min(24.0);
+                let own_track = (slot as f32 + 1.0) / (total as f32 + 1.0);
+                let options = [own_track, 0.5, 0.35, 0.65, 0.2, 0.8]
+                    .map(|f| RouteShape::smooth(p0, p1, p0.x + margin + f * (span_x - margin * 2.0)));
+                space.cheapest(options, pill_w, 0.0)
             } else {
-                round_half(max_canvas_y + 18.0 + (slot as f32) * 20.0)
+                None
             };
-            let x_out = round_half(p0.x + 16.0 + (slot as f32) * 8.0);
-            let x_in = round_half(p1.x - 16.0 - (slot as f32) * 8.0);
-            let pts = vec![
-                p0,
-                Point2D::snapped(x_out, p0.y),
-                Point2D::snapped(x_out, y_bus),
-                Point2D::snapped(x_in, y_bus),
-                Point2D::snapped(x_in, p1.y),
-                p1,
-            ];
-            let d = rounded_orthogonal_path(&pts, 8.0);
-            let cands = vec![
-                Point2D::snapped((x_out + x_in) * 0.5, y_bus),
-                Point2D::snapped(x_out + (x_in - x_out) * 0.25, y_bus),
-                Point2D::snapped(x_out + (x_in - x_out) * 0.75, y_bus),
-            ];
-            (d, pts, cands, Point2D::snapped(x_in, p1.y))
+            smooth
+                .or_else(|| {
+                    // Orthogonal route through a free row between cards or packages.
+                    let options = bus_rows.iter().flat_map(|&y| {
+                        (0..TURN_OFFSETS.len()).map(move |i| {
+                            let offset = TURN_OFFSETS[(slot + i) % TURN_OFFSETS.len()];
+                            RouteShape::orthogonal(p0, p1, offset, y)
+                        })
+                    });
+                    space.cheapest(options, pill_w, 1.0)
+                })
+                .unwrap_or_else(|| {
+                    // No free row: a lane of its own below all packages. Each placed pill blocks
+                    // two lanes at most, so one of these lanes is free.
+                    let offset = TURN_OFFSETS[slot % TURN_OFFSETS.len()];
+                    let lane = |k: usize| {
+                        let y = max_canvas_y + PILL_LANE * (k as f32 + 1.0);
+                        RouteShape::orthogonal(p0, p1, offset, y)
+                    };
+                    let last = space.pills.len() * 2;
+                    (0..last)
+                        .map(lane)
+                        .find(|shape| space.pill_fits(shape.pill_rect(pill_w)))
+                        .unwrap_or_else(|| lane(last))
+                })
         };
 
-        // Compute collision-free BundledCallPill AABB via deterministic sweep.
-        let label = graph.pills[idx].pill_label();
-        let pill_w = round_half((label.chars().count() as f32 * 6.5 + 22.0).max(54.0));
-        let pill_rect = place_collision_free_pill(
-            &anchor_candidates,
-            pill_w,
-            PILL_H,
-            &card_obstacles,
-            &placed_pills,
-            top_headroom,
-        );
-        placed_pills.push(pill_rect);
-
+        let pill_rect = shape.pill_rect(pill_w);
+        space.pills.push(pill_rect);
+        space
+            .segments
+            .extend(shape.waypoints.windows(2).map(|w| segment_rect(w[0], w[1])));
         graph.pills[idx].route = Some(EdgeRoute {
-            path_d,
-            waypoints,
+            path_d: shape.path_d(),
+            waypoints: shape.waypoints,
             pill_rect,
             arrow_tip: p1,
-            arrow_from,
+            arrow_from: shape.arrow_from,
         });
     }
+}
+
+/// Pill width for its label text.
+fn pill_width(pill: &BundledCallPill) -> f32 {
+    round_half((pill.pill_label().chars().count() as f32 * 6.5 + 22.0).max(54.0))
+}
+
+/// Geometry of one candidate route from `p0` to `p1`.
+struct RouteShape {
+    /// Corners of an orthogonal route, or points on a smooth curve.
+    waypoints: Vec<Point2D>,
+    /// X of both control points of a smooth cubic. `None` for an orthogonal route.
+    control_x: Option<f32>,
+    /// Curve midpoint `B(0.5)`, or the midpoint of the middle segment of an orthogonal route.
+    /// Always on the drawn path.
+    mid: Point2D,
+    arrow_from: Point2D,
+}
+
+impl RouteShape {
+    /// Cubic with horizontal ends and both control points at `control_x`.
+    fn smooth(p0: Point2D, p1: Point2D, control_x: f32) -> Self {
+        let cx = round_half(control_x);
+        let at = |t: f32| {
+            let s = 1.0 - t;
+            let (b0, b1, b2, b3) = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t);
+            Point2D::snapped(
+                b0 * p0.x + (b1 + b2) * cx + b3 * p1.x,
+                (b0 + b1) * p0.y + (b2 + b3) * p1.y,
+            )
+        };
+        Self {
+            waypoints: (0..=8u8).map(|i| at(f32::from(i) / 8.0)).collect(),
+            control_x: Some(cx),
+            mid: at(0.5),
+            arrow_from: Point2D::snapped(cx, p1.y),
+        }
+    }
+
+    /// Five segments: out of `p0`, along the horizontal bus at `y_bus`, into `p1`.
+    fn orthogonal(p0: Point2D, p1: Point2D, offset: f32, y_bus: f32) -> Self {
+        let bus_start = Point2D::snapped(p0.x + offset, y_bus);
+        let bus_end = Point2D::snapped(p1.x - offset, y_bus);
+        let turn_in = Point2D::snapped(bus_end.x, p1.y);
+        Self {
+            waypoints: vec![
+                p0,
+                Point2D::snapped(bus_start.x, p0.y),
+                bus_start,
+                bus_end,
+                turn_in,
+                p1,
+            ],
+            control_x: None,
+            mid: Point2D::snapped((bus_start.x + bus_end.x) * 0.5, y_bus),
+            arrow_from: turn_in,
+        }
+    }
+
+    fn pill_rect(&self, pill_w: f32) -> LayoutRect {
+        LayoutRect::snapped(
+            self.mid.x - pill_w * 0.5,
+            self.mid.y - PILL_H * 0.5,
+            pill_w,
+            PILL_H,
+        )
+    }
+
+    fn path_d(&self) -> String {
+        let (Some(cx), Some(p0), Some(p1)) =
+            (self.control_x, self.waypoints.first(), self.waypoints.last())
+        else {
+            return rounded_orthogonal_path(&self.waypoints, 8.0);
+        };
+        format!(
+            "M {},{} C {},{} {},{} {},{}",
+            fmt_px(p0.x),
+            fmt_px(p0.y),
+            fmt_px(cx),
+            fmt_px(p0.y),
+            fmt_px(cx),
+            fmt_px(p1.y),
+            fmt_px(p1.x),
+            fmt_px(p1.y)
+        )
+    }
+
+    /// Vertical distance that the route covers.
+    fn detour(&self) -> f32 {
+        self.waypoints
+            .windows(2)
+            .map(|w| (w[1].y - w[0].y).abs())
+            .sum()
+    }
+}
+
+/// Bounding box of a segment. Its area is zero when the segment is horizontal or vertical.
+fn segment_rect(a: Point2D, b: Point2D) -> LayoutRect {
+    LayoutRect::snapped(a.x.min(b.x), a.y.min(b.y), (a.x - b.x).abs(), (a.y - b.y).abs())
+}
+
+/// What the routes placed so far leave free.
+struct RouteSpace {
+    /// Cards, boundary caps and collapsed packages.
+    obstacles: Vec<LayoutRect>,
+    pills: Vec<LayoutRect>,
+    /// Segments of all placed routes.
+    segments: Vec<LayoutRect>,
+}
+
+impl RouteSpace {
+    fn pill_fits(&self, pill: LayoutRect) -> bool {
+        let padded = pill.inflated(PILL_PAD_CLEARANCE);
+        pill.x >= 8.0
+            && pill.y >= HEADER_BAR_HEIGHT + 4.0
+            && !self
+                .obstacles
+                .iter()
+                .chain(&self.pills)
+                .any(|r| padded.intersects(*r))
+    }
+
+    /// The route with the lowest cost whose pill fits at the midpoint and that crosses no card.
+    /// The first one wins a tie. `detour_weight` is the cost of one vertical pixel.
+    fn cheapest(
+        &self,
+        options: impl IntoIterator<Item = RouteShape>,
+        pill_w: f32,
+        detour_weight: f32,
+    ) -> Option<RouteShape> {
+        let mut best: Option<(f32, RouteShape)> = None;
+        for shape in options {
+            let detour = shape.detour() * detour_weight;
+            if best.as_ref().is_some_and(|(cost, _)| detour >= *cost) {
+                continue;
+            }
+            let pill = shape.pill_rect(pill_w);
+            let crosses_card = shape.waypoints.windows(2).any(|w| {
+                let segment = segment_rect(w[0], w[1]);
+                self.obstacles.iter().any(|r| segment.intersects(*r))
+            });
+            if crosses_card || !self.pill_fits(pill) {
+                continue;
+            }
+            // A pill on the line of another edge, or two lines on top of each other, are hard to
+            // read but correct.
+            let covered = self.segments.iter().filter(|s| pill.intersects(**s)).count();
+            let shared = shape
+                .waypoints
+                .windows(2)
+                .skip(1)
+                .map(|w| segment_rect(w[0], w[1]).inflated(3.0))
+                .map(|s| self.segments.iter().filter(|o| runs_along(s, **o)).count())
+                .sum::<usize>();
+            let cost = detour + covered as f32 * 60.0 + shared as f32 * 40.0;
+            if best.as_ref().is_none_or(|(lowest, _)| cost < *lowest) {
+                best = Some((cost, shape));
+            }
+        }
+        best.map(|(_, shape)| shape)
+    }
+}
+
+/// True when `other` lies inside the widened segment `lane` for more than a crossing.
+fn runs_along(lane: LayoutRect, other: LayoutRect) -> bool {
+    let overlap_x = lane.right().min(other.right()) - lane.x.max(other.x);
+    let overlap_y = lane.bottom().min(other.bottom()) - lane.y.max(other.y);
+    overlap_x >= 0.0 && overlap_y >= 0.0 && overlap_x.max(overlap_y) > 8.0
+}
+
+/// Rows just above and below each card, boundary cap and package, where a bus can run.
+fn free_bus_rows(graph: &VizGraph, card_obstacles: &[(String, LayoutRect)]) -> Vec<f32> {
+    let half_lane = PILL_LANE * 0.5;
+    let mut rows: Vec<f32> = card_obstacles
+        .iter()
+        .map(|(_, r)| *r)
+        .chain(graph.packages.iter().filter_map(|p| p.rect))
+        .flat_map(|r| {
+            [
+                r.y - half_lane,
+                r.bottom() + half_lane,
+                r.y - half_lane - PILL_LANE,
+                r.bottom() + half_lane + PILL_LANE,
+            ]
+        })
+        .map(round_half)
+        .collect();
+    rows.sort_by(f32::total_cmp);
+    rows.dedup();
+    rows
 }
 
 fn resolve_port_anchor(
@@ -1936,110 +2090,6 @@ fn rounded_orthogonal_path(points: &[Point2D], radius: f32) -> String {
     let last = points[points.len() - 1];
     out.push_str(&format!(" L {},{}", fmt_px(last.x), fmt_px(last.y)));
     out
-}
-
-/// Deterministic AABB sweep placing a pill with zero overlap against all cards and prior pills.
-fn place_collision_free_pill(
-    anchors: &[Point2D],
-    pill_w: f32,
-    pill_h: f32,
-    card_obstacles: &[(String, LayoutRect)],
-    placed_pills: &[LayoutRect],
-    min_y: f32,
-) -> LayoutRect {
-    let fits = |candidate: LayoutRect| -> bool {
-        if candidate.x < 8.0 || candidate.y < HEADER_BAR_HEIGHT + 4.0 {
-            return false;
-        }
-        let padded = candidate.inflated(PILL_PAD_CLEARANCE);
-        for (_, r) in card_obstacles {
-            if padded.intersects(*r) {
-                return false;
-            }
-        }
-        for r in placed_pills {
-            if padded.intersects(*r) {
-                return false;
-            }
-        }
-        true
-    };
-
-    // 1. Try direct anchors and +/- 22px nudges along Y and X.
-    let offsets: &[(f32, f32)] = &[
-        (0.0, 0.0),
-        (0.0, -22.0),
-        (0.0, 22.0),
-        (0.0, -44.0),
-        (0.0, 44.0),
-        (22.0, 0.0),
-        (-22.0, 0.0),
-        (22.0, -22.0),
-        (-22.0, 22.0),
-        (22.0, 22.0),
-        (-22.0, -22.0),
-        (0.0, -66.0),
-        (0.0, 66.0),
-        (44.0, -22.0),
-        (-44.0, 22.0),
-        (44.0, 22.0),
-        (-44.0, -22.0),
-        (0.0, -88.0),
-        (0.0, 88.0),
-        (66.0, 0.0),
-        (-66.0, 0.0),
-    ];
-
-    for anchor in anchors {
-        for &(dx, dy) in offsets {
-            let cand = LayoutRect::snapped(
-                anchor.x - pill_w * 0.5 + dx,
-                anchor.y - pill_h * 0.5 + dy,
-                pill_w,
-                pill_h,
-            );
-            if fits(cand) {
-                return cand;
-            }
-        }
-    }
-
-    // 2. Guaranteed overlap-free spiral fallback in open canvas gutter.
-    let base = anchors.first().copied().unwrap_or(Point2D::snapped(80.0, min_y));
-    for ring in 1..=24 {
-        let step = (ring as f32) * 26.0;
-        for &(dx, dy) in &[
-            (0.0, step),
-            (0.0, -step),
-            (step, 0.0),
-            (-step, 0.0),
-            (step, step),
-            (-step, step),
-        ] {
-            let cand = LayoutRect::snapped(
-                (base.x - pill_w * 0.5 + dx).max(12.0),
-                (base.y - pill_h * 0.5 + dy).max(HEADER_BAR_HEIGHT + 6.0),
-                pill_w,
-                pill_h,
-            );
-            if fits(cand) {
-                return cand;
-            }
-        }
-    }
-
-    // 3. Final absolute-bottom safe lane (mathematically impossible to overlap any card).
-    let lowest = card_obstacles
-        .iter()
-        .map(|(_, r)| r.bottom())
-        .chain(placed_pills.iter().map(|r| r.bottom()))
-        .fold(min_y, f32::max);
-    LayoutRect::snapped(
-        base.x.max(12.0),
-        round_half(lowest + 12.0),
-        pill_w,
-        pill_h,
-    )
 }
 
 fn finalize_canvas_bounds(graph: &mut VizGraph) {

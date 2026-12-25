@@ -280,6 +280,8 @@ pub fn rasterize_graph(graph: &VizGraph, theme: ThemeMode, width: u32, height: u
     let hot = parse_hex_rgb(pal.bg_hot);
     let fg = parse_hex_rgb(pal.fg_primary);
     let rule = parse_hex_rgb(pal.ui_rule);
+    let card_fill = parse_hex_rgb(pal.card_fill);
+    let card_stroke = parse_hex_rgb(pal.card_stroke);
     let acc = parse_hex_rgb(pal.accent_primary);
 
     let mut buf = RasterBuffer::new(width, height, bg);
@@ -355,7 +357,7 @@ pub fn rasterize_graph(graph: &VizGraph, theme: ThemeMode, width: u32, height: u
             let border = if card.diff_status.is_changed() {
                 parse_hex_rgb(pal.diff_color(card.diff_status))
             } else {
-                rule
+                card_stroke
             };
             buf.fill_rect(
                 x,
@@ -365,7 +367,7 @@ pub fn rasterize_graph(graph: &VizGraph, theme: ThemeMode, width: u32, height: u
                 if card.diff_status == DiffStatus::Broken {
                     hot
                 } else {
-                    bg
+                    card_fill
                 },
             );
             buf.stroke_rect(x, y, w, h, border, false);
@@ -510,7 +512,7 @@ pub fn encode_iterm2_png(png: &[u8]) -> String {
 #[must_use]
 pub fn encode_sixel(buf: &RasterBuffer, theme: ThemeMode) -> String {
     let pal = Palette::for_theme(theme);
-    let regs: [[u8; 3]; 10] = [
+    let regs: [[u8; 3]; 12] = [
         parse_hex_rgb(pal.bg_base),
         parse_hex_rgb(pal.bg_elev),
         parse_hex_rgb(pal.fg_primary),
@@ -521,6 +523,8 @@ pub fn encode_sixel(buf: &RasterBuffer, theme: ThemeMode) -> String {
         parse_hex_rgb(pal.port_sql),
         parse_hex_rgb(pal.port_event),
         parse_hex_rgb(pal.diff_broken),
+        parse_hex_rgb(pal.card_fill),
+        parse_hex_rgb(pal.card_stroke),
     ];
 
     let mut out = String::with_capacity((buf.width as usize) * (buf.height as usize) / 2);

@@ -48,7 +48,7 @@ function applyFocus(id){
   svg.querySelectorAll('.viz-card').forEach(el=>{
     const cid=el.dataset.cardId,hideDiff=diffOnly&&el.dataset.diff==='Unchanged'&&!nbr.has(cid);
     el.style.display=hideDiff?'none':'';
-    el.setAttribute('opacity',!id||nbr.has(cid)?'1.00':'0.18');
+    el.setAttribute('opacity',!id||nbr.has(cid)?'1.00':'0.85');
   });
   svg.querySelectorAll('.viz-edge,.viz-pill').forEach(el=>{
     const s=el.dataset.srcCard,d=el.dataset.dstCard;
