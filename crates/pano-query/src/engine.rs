@@ -860,7 +860,27 @@ impl QueryEngine {
         }
         let delta_nodes: Vec<NodeRecord> = delta_by_nid.into_values().collect();
 
-        let packages = load_d1_packages(&db)?;
+        let packages = if let Some(wt_pkgs) = overlay_meta.as_ref().and_then(|m| m.packages.as_ref())
+        {
+            wt_pkgs
+                .iter()
+                .map(|p| {
+                    (
+                        p.pkg_id,
+                        PackageEntry {
+                            pkg_id: p.pkg_id,
+                            name: p.name.clone(),
+                            root_path: p.root_path.clone(),
+                            ecosystem: p.ecosystem.clone(),
+                            manifest_rel: p.manifest_rel.clone(),
+                            flags: p.flags,
+                        },
+                    )
+                })
+                .collect()
+        } else {
+            load_d1_packages(&db)?
+        };
         let (mut files, mut file_path_to_id) = load_d1_files(&db)?;
 
         let mut overlay_tombstoned_files: HashSet<FileId> = HashSet::new();
@@ -929,6 +949,8 @@ impl QueryEngine {
                         fe.language = rec.lang;
                         fe.language_name = lang_name;
                         fe.flags = rec.flags;
+                    } else if overlay_added_files.contains(&rec.file_id) {
+                        fe.pkg_id = rec.pkg_id;
                     }
                     if fe.node_count == 0 || overlay_added_files.contains(&rec.file_id) {
                         fe.node_count = count;
@@ -2768,6 +2790,7 @@ impl QueryEngine {
         let mut hits = Vec::new();
         let mut seen_files: HashSet<FileId> = HashSet::new();
 
+        let mut base_indexed_hit = false;
         match &self.backend {
             EngineBackend::D1(d1) => {
             let fts_q = sanitize_fts_query(needle);
@@ -2795,6 +2818,7 @@ impl QueryEngine {
                             if !d1.is_live_main_file(fid) || !seen_files.insert(fid) {
                                 continue;
                             }
+                            base_indexed_hit = true;
                             if let Some((ln, snippet, enclosing)) =
                                 self.resolve_literal_in_file(fid, needle)
                             {
@@ -2872,6 +2896,7 @@ impl QueryEngine {
                     break;
                 }
                 if c.key.to_ascii_lowercase().contains(&lower) {
+                    base_indexed_hit = true;
                     let sym_name = c.nid.and_then(|n| self.get_node(n)).map(|r| r.qualified_name);
                     hits.push(LiteralHit {
                         file_id: c.file_id,
@@ -2898,6 +2923,7 @@ impl QueryEngine {
                             }
                             let nid = NodeId(raw_nid as u32);
                             if let Some(rec) = self.get_node(nid) {
+                                base_indexed_hit = true;
                                 let file_path = self
                                     .files
                                     .get(&rec.file_id)
@@ -2932,6 +2958,7 @@ impl QueryEngine {
                         if !seen_files.insert(fid) {
                             continue;
                         }
+                        base_indexed_hit = true;
                         if let Some((ln, snippet, enclosing)) =
                             self.resolve_literal_in_file(fid, needle)
                         {
@@ -2968,7 +2995,11 @@ impl QueryEngine {
             &self.backend,
             EngineBackend::Legacy(leg) if leg.store.has_file_content_fts() && self.files.len() > 256
         );
-        if hits.is_empty() && !skip_disk_scan {
+        if !base_indexed_hit && !skip_disk_scan {
+            // Infix / non-FTS fallback: scan all live files in canonical sorted path order so
+            // linked worktrees return the exact same files and order as a fresh index rather than
+            // stopping after only overlay-modified files.
+            hits.clear();
             let lower = needle.to_ascii_lowercase();
             let root = &self.repo_root;
             // The first line of each file that holds the text. Chunks keep the early stop.
@@ -4157,6 +4188,7 @@ impl QueryEngine {
                     .cmp(&a.score)
                     .then_with(|| a.detail.file_path.cmp(&b.detail.file_path))
                     .then_with(|| a.detail.start_line.cmp(&b.detail.start_line))
+                    .then_with(|| a.detail.qualified_name.cmp(&b.detail.qualified_name))
             });
             ranked = scored;
         }
@@ -7352,7 +7384,14 @@ impl QueryEngine {
 
         // P3-2 graph centrality: inbound references (`log2(1 + in_degree)`) for the strongest
         // definitions, so a canonical definition outranks a same-name helper or stub.
-        pre_scored.sort_by(|a, b| b.score.cmp(&a.score).then(a.nid.cmp(&b.nid)));
+        pre_scored.sort_by(|a, b| {
+            b.score
+                .cmp(&a.score)
+                .then_with(|| a.file_path.cmp(&b.file_path))
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.name_low.cmp(&b.name_low))
+                .then(a.nid.cmp(&b.nid))
+        });
         for item in pre_scored.iter_mut().take(200) {
             if !item.is_def || item.is_low_signal_kind {
                 continue;
@@ -7852,6 +7891,7 @@ impl QueryEngine {
                     .then_with(|| b.is_def.cmp(&a.is_def))
                     .then_with(|| a.file_path.cmp(&b.file_path))
                     .then_with(|| a.start_line.cmp(&b.start_line))
+                    .then_with(|| a.name_low.cmp(&b.name_low))
             });
             pre_scored.extend(expanded_items.into_iter().take(24));
         }
@@ -7870,6 +7910,7 @@ impl QueryEngine {
                 .then_with(|| is_container_kind(b.kind).cmp(&is_container_kind(a.kind)))
                 .then_with(|| a.file_path.cmp(&b.file_path))
                 .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.name_low.cmp(&b.name_low))
         });
 
         // Multi-token & High-IDF rare-token slot reservation: when 2+ query tokens exist,
@@ -9498,7 +9539,9 @@ impl QueryEngine {
             })
             .collect();
         let unresolved_marker = pano_contracts::escape::UNRESOLVED_PREFIX;
-        for g in &mut raw_groups {
+        let mut matched_prod_keys: HashSet<String> = HashSet::new();
+        let mut consumer_matches: Vec<(usize, String)> = Vec::new();
+        for (idx, g) in raw_groups.iter().enumerate() {
             if g.contract_type == ContractKind::Http
                 && g.status == ContractStatus::Orphan
                 && g.producers.is_empty()
@@ -9508,15 +9551,40 @@ impl QueryEngine {
                 && !suffix.is_empty()
                 && suffix != "/"
                 && suffix.starts_with('/')
-                && let Some((_, _, prod_key)) = prod_http_routes.iter().find(|(p_verb, p_path, _)| {
-                    (c_verb == *p_verb || c_verb == "ANY" || p_verb == "ANY")
-                        && crate::simulate::unresolved_suffix_matches_route(p_path, suffix)
-                })
+            {
+                let max_segs =
+                    crate::simulate::unresolved_prefix_max_segments(&raw_groups, &c_verb, suffix);
+                let matched: Vec<&String> = prod_http_routes
+                    .iter()
+                    .filter(|(p_verb, p_path, _)| {
+                        (c_verb == *p_verb || c_verb == "ANY" || p_verb == "ANY")
+                            && crate::simulate::unresolved_suffix_matches_route(p_path, suffix)
+                            && crate::simulate::http_path_segment_count(p_path) >= max_segs
+                    })
+                    .map(|(_, _, pk)| pk)
+                    .collect();
+                if let Some(&first_pk) = matched.first() {
+                    consumer_matches.push((idx, first_pk.clone()));
+                    for pk in matched {
+                        matched_prod_keys.insert(pk.clone());
+                    }
+                }
+            }
+        }
+        for (idx, prod_key) in consumer_matches {
+            raw_groups[idx].status = ContractStatus::Matched;
+            raw_groups[idx].drift_reason = Some(format!(
+                "matched `{prod_key}` via unresolved base URL suffix"
+            ));
+        }
+        for g in &mut raw_groups {
+            if g.contract_type == ContractKind::Http
+                && g.status == ContractStatus::Orphan
+                && !g.producers.is_empty()
+                && matched_prod_keys.contains(&g.key)
             {
                 g.status = ContractStatus::Matched;
-                g.drift_reason = Some(format!(
-                    "matched `{prod_key}` via unresolved base URL suffix"
-                ));
+                g.drift_reason = Some("matched consumer via unresolved base URL suffix".to_owned());
             }
         }
 

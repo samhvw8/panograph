@@ -96,6 +96,8 @@ pub struct SimulationReport {
     pub drifted_contracts: Vec<DriftedContract>,
     pub name_collisions: Vec<NameCollision>,
     pub affected_tests: Vec<AffectedTest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Verdict: `None` (JSON `null`) means unknown, because the target did not resolve.
     #[serde(rename = "is_breaking")]
     pub breaking: Option<bool>,
@@ -130,6 +132,7 @@ impl SimulationReport {
             drifted_contracts: Vec::new(),
             name_collisions: Vec::new(),
             affected_tests: Vec::new(),
+            warnings: Vec::new(),
             breaking: None,
             is_breaking: false,
             elapsed_us: start.elapsed().as_micros() as u64,
@@ -144,8 +147,10 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     let mut broken_callers = Vec::new();
     let mut drifted_contracts = Vec::new();
     let mut name_collisions = Vec::new();
+    let mut warnings = Vec::new();
     let seed_nids: Vec<NodeId>;
     let mut custom_prop_seeds: Option<Vec<NodeId>> = None;
+    let mut extra_prop_seeds: Vec<NodeId> = Vec::new();
     // Edges (target, source) that the edit leaves intact.
     let mut unaffected: HashSet<(NodeId, NodeId)> = HashSet::new();
 
@@ -161,6 +166,9 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 .collect();
 
             let trimmed_new = new_name.trim();
+            if !is_valid_rename_identifier(trimmed_new) {
+                warnings.push(format!("`{trimmed_new}` is not a valid identifier"));
+            }
             for target in &resolved_targets {
                 if target.name == trimmed_new {
                     for edge in engine.reverse_neighbors(target.nid) {
@@ -245,6 +253,41 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                                     edge.kind.as_str()
                                 ),
                             });
+                        }
+                    }
+                    for iface_m in interface_override_targets(engine, tid) {
+                        if !extra_prop_seeds.contains(&iface_m) {
+                            extra_prop_seeds.push(iface_m);
+                        }
+                        let iface_label = engine
+                            .get_node_detail(iface_m)
+                            .map(|d| d.qualified_name)
+                            .unwrap_or_else(|| symbol.clone());
+                        for edge in engine.reverse_neighbors(iface_m) {
+                            if matches!(edge.kind, EdgeKind::Contains | EdgeKind::Overrides)
+                                || seed_set.contains(&edge.peer)
+                            {
+                                continue;
+                            }
+                            if let Some(caller) = engine.get_node_detail(edge.peer) {
+                                broken_callers.push(BrokenCaller {
+                                    nid: caller.nid,
+                                    name: caller.name,
+                                    qualified_name: caller.qualified_name,
+                                    file_path: caller.file_path,
+                                    line: if edge.callsite_line > 0 {
+                                        edge.callsite_line
+                                    } else {
+                                        caller.start_line
+                                    },
+                                    edge_kind: edge.kind,
+                                    severity: BreakSeverity::Breaking,
+                                    reason: format!(
+                                        "{} dispatches through interface `{iface_label}` implemented by `{symbol}` (renamed to `{new_name}`)",
+                                        edge.kind.as_str()
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
@@ -333,6 +376,43 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                                 edge.kind.as_str()
                             ),
                         });
+                    }
+                }
+                if !target_is_contract {
+                    for iface_m in interface_override_targets(engine, tid) {
+                        if !extra_prop_seeds.contains(&iface_m) {
+                            extra_prop_seeds.push(iface_m);
+                        }
+                        let iface_label = engine
+                            .get_node_detail(iface_m)
+                            .map(|d| d.qualified_name)
+                            .unwrap_or_else(|| symbol.clone());
+                        for edge in engine.reverse_neighbors(iface_m) {
+                            if matches!(edge.kind, EdgeKind::Contains | EdgeKind::Overrides)
+                                || seed_set.contains(&edge.peer)
+                            {
+                                continue;
+                            }
+                            if let Some(caller) = engine.get_node_detail(edge.peer) {
+                                broken_callers.push(BrokenCaller {
+                                    nid: caller.nid,
+                                    name: caller.name,
+                                    qualified_name: caller.qualified_name,
+                                    file_path: caller.file_path,
+                                    line: if edge.callsite_line > 0 {
+                                        edge.callsite_line
+                                    } else {
+                                        caller.start_line
+                                    },
+                                    edge_kind: edge.kind,
+                                    severity: BreakSeverity::Breaking,
+                                    reason: format!(
+                                        "dangling {} through interface `{iface_label}` implemented by removed symbol `{symbol}`",
+                                        edge.kind.as_str()
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -546,6 +626,46 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                         });
                     }
                 }
+                for iface_m in interface_override_targets(engine, target.nid) {
+                    if !extra_prop_seeds.contains(&iface_m) {
+                        extra_prop_seeds.push(iface_m);
+                    }
+                    let iface_label = engine
+                        .get_node_detail(iface_m)
+                        .map(|d| d.qualified_name)
+                        .unwrap_or_else(|| target.qualified_name.clone());
+                    for edge in engine.reverse_neighbors(iface_m) {
+                        if !matches!(
+                            edge.kind,
+                            EdgeKind::Calls | EdgeKind::Instantiates | EdgeKind::References
+                        ) || edge.flags.contains(EdgeFlags::CROSS_TIER)
+                            || seed_set.contains(&edge.peer)
+                        {
+                            continue;
+                        }
+                        if let Some(caller) = engine.get_node_detail(edge.peer) {
+                            let call_line = if edge.callsite_line > 0 {
+                                edge.callsite_line
+                            } else {
+                                caller.start_line
+                            };
+                            broken_callers.push(BrokenCaller {
+                                nid: caller.nid,
+                                name: caller.name,
+                                qualified_name: caller.qualified_name,
+                                file_path: caller.file_path,
+                                line: call_line,
+                                edge_kind: edge.kind,
+                                severity,
+                                reason: format!(
+                                    "signature change on `{}` -> `{new_sig}` affects {} site via interface `{iface_label}`",
+                                    target.qualified_name,
+                                    edge.kind.as_str()
+                                ),
+                            });
+                        }
+                    }
+                }
             }
 
             collect_bound_contract_drift(
@@ -742,6 +862,11 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
 
     // Propagate transitive impact (2 hops beyond broken callers / seeds)
     let mut prop_seeds: Vec<NodeId> = custom_prop_seeds.unwrap_or_else(|| seed_nids.clone());
+    for extra in extra_prop_seeds {
+        if !prop_seeds.contains(&extra) {
+            prop_seeds.push(extra);
+        }
+    }
     for bc in &broken_callers {
         if !prop_seeds.contains(&bc.nid) {
             prop_seeds.push(bc.nid);
@@ -749,6 +874,19 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
     }
     let transitive_impact = collect_transitive_impact(engine, &prop_seeds, &unaffected, 2);
     let tia = tia_for_symbols(engine, &prop_seeds, 3);
+
+    name_collisions.sort_by(|a, b| {
+        a.file_path
+            .cmp(&b.file_path)
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.existing_qualified_name.cmp(&b.existing_qualified_name))
+            .then_with(|| a.existing_nid.cmp(&b.existing_nid))
+    });
+    name_collisions.dedup_by(|a, b| {
+        a.file_path == b.file_path
+            && a.line == b.line
+            && a.existing_qualified_name == b.existing_qualified_name
+    });
 
     broken_callers.sort_by(|a, b| {
         a.nid
@@ -814,11 +952,45 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
         drifted_contracts,
         name_collisions,
         affected_tests: tia.affected_tests,
+        warnings,
         breaking: Some(is_breaking),
         is_breaking,
         elapsed_us,
         summary,
     })
+}
+
+fn is_valid_rename_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_alphabetic() || first == '_' || first == '$') {
+        return false;
+    }
+    chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '?' | '!'))
+}
+
+fn interface_override_targets(engine: &QueryEngine, tid: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for edge in engine.forward_neighbors(tid) {
+        if edge.kind != EdgeKind::Overrides {
+            continue;
+        }
+        let is_iface_member = engine.reverse_neighbors(edge.peer).into_iter().any(|rev| {
+            rev.kind == EdgeKind::Contains
+                && engine.get_node(rev.peer).is_some_and(|p| {
+                    matches!(
+                        p.kind,
+                        NodeKind::Interface | NodeKind::Trait | NodeKind::Protocol
+                    )
+                })
+        });
+        if is_iface_member && !out.contains(&edge.peer) {
+            out.push(edge.peer);
+        }
+    }
+    out
 }
 
 /// True when an unresolved-prefix client path suffix (e.g. `/things/3`) matches a producer
@@ -1532,6 +1704,9 @@ fn resolve_symbol_targets(
         let groups = engine.contract_target_groups(trimmed);
         let mut route_nids: Vec<NodeId> = Vec::new();
         for group in &groups {
+            if is_method_drift(group) {
+                continue;
+            }
             for ep in group.producers.iter().chain(&group.schemas) {
                 if let Some(rec) = engine.resolve_contract_endpoint_node(ep)
                     && !route_nids.contains(&rec.nid)
@@ -1628,6 +1803,9 @@ fn resolve_symbol_targets(
     if !groups.is_empty() {
         let mut route_nids: Vec<NodeId> = Vec::new();
         for group in &groups {
+            if is_method_drift(group) {
+                continue;
+            }
             for ep in group.producers.iter().chain(&group.schemas) {
                 if let Some(rec) = engine.resolve_contract_endpoint_node(ep)
                     && !route_nids.contains(&rec.nid)
@@ -1665,7 +1843,11 @@ fn resolve_route_groups<'a>(
 ) -> std::result::Result<Vec<&'a ContractGroup>, String> {
     let direct: Vec<&ContractGroup> = groups
         .iter()
-        .filter(|g| route_matches(g, old_route))
+        .filter(|g| {
+            route_matches(g, old_route)
+                && (!g.producers.is_empty() || !g.schemas.is_empty())
+                && !is_method_drift(g)
+        })
         .collect();
     if !direct.is_empty() {
         return Ok(direct);

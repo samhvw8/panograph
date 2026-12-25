@@ -95,7 +95,7 @@ fn open_repo_engine(
                     dirty_synced =
                         u32::try_from(rep.added_files + rep.modified_files + rep.deleted_files)
                             .unwrap_or(u32::MAX);
-                    did_auto_sync = dirty_synced > 0;
+                    did_auto_sync = !matches!(rep.mode, pano_resolve::SyncMode::NoOp);
                 }
             }
             _ => {}
@@ -861,6 +861,9 @@ fn print_blast_report(
             sim.breaking_label(),
             sim.summary
         );
+        for w in &sim.warnings {
+            let _ = writeln!(body, "  WARNING: {w}");
+        }
         let bc_shown = if limit == 0 {
             sim.broken_callers.len()
         } else {

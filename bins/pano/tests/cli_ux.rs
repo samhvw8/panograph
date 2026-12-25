@@ -4983,3 +4983,406 @@ fn qa_v16_p0_p1_and_p2_regressions() {
     let miss_file_go = r5.pano(&["blast", "file:no.go"]);
     assert!(!miss_file_go.status.success(), "explicit file:no.go must still fail");
 }
+
+#[test]
+fn qa_v17_p0_p1_and_p2_regressions() {
+    let run_git = |dir: std::path::PathBuf, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let run_pano_in = |dir: &Path, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(dir)
+            .env("NO_COLOR", "1")
+            .arg("--no-daemon")
+            .args(args)
+            .output()
+            .expect("spawn pano")
+    };
+
+    // 1. P0-1 & P2-1: Linked worktree multi-file HTTP wrapper (`wrap.js` + `c.js` + `server.js`):
+    // touching `server.js` must NOT drop `c.js`'s route consumer on `pano sync`, and `pano status`
+    // in the synced worktree must report `freshness: fresh`.
+    let r1 = repo_of(&[
+        ("package.json", r#"{"name":"wt-http","dependencies":{"express":"4.19.0"}}"#),
+        (
+            "server.js",
+            "const express = require('express');\nconst app = express();\napp.get('/api/items', function listItems(req, res) { res.json([]); });\n",
+        ),
+        (
+            "wrap.js",
+            "export function apiFetch(p) { return fetch(p); }\n",
+        ),
+        (
+            "c.js",
+            "import { apiFetch } from './wrap';\nexport function loadItems() { return apiFetch('/api/items'); }\n",
+        ),
+    ]);
+    run_git(r1.root(), &["init", "-q"]);
+    run_git(r1.root(), &["config", "user.email", "t@example.com"]);
+    run_git(r1.root(), &["config", "user.name", "Test"]);
+    run_git(r1.root(), &["add", "."]);
+    run_git(r1.root(), &["commit", "-q", "-m", "init"]);
+    r1.ok(&["index"]);
+
+    let wt1_tmp = tempfile::tempdir().unwrap();
+    let wt1 = wt1_tmp.path().join("wt-p01");
+    run_git(r1.root(), &["worktree", "add", "-q", "-b", "wt-p01", wt1.to_str().unwrap()]);
+    fs::write(
+        wt1.join("server.js"),
+        "const express = require('express');\nconst app = express();\n// touched in worktree\napp.get('/api/items', function listItems(req, res) { res.json([1]); });\n",
+    )
+    .unwrap();
+    let wt1_sync = run_pano_in(&wt1, &["sync"]);
+    assert!(wt1_sync.status.success(), "wt1 sync failed:\n{}", String::from_utf8_lossy(&wt1_sync.stderr));
+    let wt1_sim = String::from_utf8_lossy(
+        &run_pano_in(&wt1, &["simulate", "GET /api/items", "--sim", "remove"]).stdout,
+    )
+    .into_owned();
+    assert!(
+        wt1_sim.contains("breaking=true") && wt1_sim.contains("loadItems"),
+        "P0-1 worktree sync lost HTTP wrapper consumer:\n{wt1_sim}"
+    );
+    let wt1_contracts = String::from_utf8_lossy(
+        &run_pano_in(&wt1, &["check", "--contracts", "http"]).stdout,
+    )
+    .into_owned();
+    assert!(
+        wt1_contracts.contains("consumers=1"),
+        "P0-1 worktree check --contracts lost consumer:\n{wt1_contracts}"
+    );
+    let wt1_status = String::from_utf8_lossy(&run_pano_in(&wt1, &["status"]).stdout).into_owned();
+    assert!(
+        wt1_status.contains("freshness: fresh"),
+        "P2-1 worktree status stayed not_synced after pano sync:\n{wt1_status}"
+    );
+
+    // 2. P0-2: Config-only edits (`package.json` removing/adding `"next"`, `tsconfig.json` paths,
+    // and `.panograph/frameworks/custom.toml`) must be picked up by `pano sync` in both main and worktree.
+    let r2 = repo_of(&[
+        ("package.json", r#"{"name":"cfg-app","dependencies":{"next":"15.0.0"}}"#),
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["src/v1/*"]}}}"#,
+        ),
+        ("app/api/items/route.ts", "export async function GET() { return new Response('ok'); }\n"),
+        ("src/v1/util.ts", "export function helperV1() { return 1; }\n"),
+        ("src/v2/util.ts", "export function helperV2() { return 2; }\n"),
+        ("src/use.ts", "import { helperV1 } from '@lib/util';\nexport function run() { return helperV1(); }\n"),
+    ]);
+    run_git(r2.root(), &["init", "-q"]);
+    run_git(r2.root(), &["config", "user.email", "t@example.com"]);
+    run_git(r2.root(), &["config", "user.name", "Test"]);
+    run_git(r2.root(), &["add", "."]);
+    run_git(r2.root(), &["commit", "-q", "-m", "init"]);
+    r2.ok(&["index"]);
+
+    let next_before = r2.ok(&["check", "--contracts", "http"]);
+    assert!(next_before.contains("/api/items"), "expected Next route before:\n{next_before}");
+    // Remove "next" from package.json only -> sync must drop Next route.
+    fs::write(r2.root().join("package.json"), r#"{"name":"cfg-app","dependencies":{}}"#).unwrap();
+    r2.ok(&["sync"]);
+    let next_after = r2.ok(&["check", "--contracts", "http"]);
+    assert!(
+        !next_after.contains("/api/items"),
+        "P0-2 config-only package.json edit was ignored by sync:\n{next_after}"
+    );
+    // Retarget tsconfig.json `@lib/*` to `src/v2/*` and re-add next in a linked worktree.
+    let wt2_tmp = tempfile::tempdir().unwrap();
+    let wt2 = wt2_tmp.path().join("wt-p02-cfg");
+    run_git(r2.root(), &["worktree", "add", "-q", "-b", "wt-p02-cfg", wt2.to_str().unwrap()]);
+    fs::write(
+        wt2.join("package.json"),
+        r#"{"name":"cfg-app","dependencies":{"next":"15.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        wt2.join("tsconfig.json"),
+        r#"{"compilerOptions":{"baseUrl":".","paths":{"@lib/*":["src/v2/*"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        wt2.join("src/v2/util.ts"),
+        "export function helperV1() { return 22; }\n",
+    )
+    .unwrap();
+    assert!(run_pano_in(&wt2, &["sync"]).status.success());
+    let wt2_c = String::from_utf8_lossy(&run_pano_in(&wt2, &["check", "--contracts", "http"]).stdout).into_owned();
+    assert!(
+        wt2_c.contains("/api/items"),
+        "P0-2 worktree package.json re-enabling next was ignored:\n{wt2_c}"
+    );
+    let wt2_bl = String::from_utf8_lossy(&run_pano_in(&wt2, &["blast", "helperV1 file:src/v2/util.ts"]).stdout).into_owned();
+    assert!(
+        wt2_bl.contains("run"),
+        "P0-2 worktree tsconfig.json paths change was ignored:\n{wt2_bl}"
+    );
+    let wt2_st = String::from_utf8_lossy(&run_pano_in(&wt2, &["status"]).stdout).into_owned();
+    assert!(wt2_st.contains("freshness: fresh"), "wt2 status not fresh:\n{wt2_st}");
+
+    // 3. P0-3: Linked worktree infix `find ification` must return untouched base hits + edited
+    // worktree hits in identical deterministic order to fresh index, and `name_collisions` deterministic.
+    let r3 = repo_of(&[
+        ("src/a_base.ts", "export function verificationAlpha() { return 1; }\nexport function dup() { return 1; }\nexport function clash() { return 1; }\n"),
+        ("src/b_edit.ts", "export function notificationBeta() { return 2; }\nexport function dup() { return 2; }\nexport function clash() { return 2; }\n"),
+        ("src/c_base.ts", "export function classificationGamma() { return 3; }\n"),
+    ]);
+    run_git(r3.root(), &["init", "-q"]);
+    run_git(r3.root(), &["config", "user.email", "t@example.com"]);
+    run_git(r3.root(), &["config", "user.name", "Test"]);
+    run_git(r3.root(), &["add", "."]);
+    run_git(r3.root(), &["commit", "-q", "-m", "init"]);
+    r3.ok(&["index"]);
+
+    let wt3_tmp = tempfile::tempdir().unwrap();
+    let wt3 = wt3_tmp.path().join("wt-p03");
+    run_git(r3.root(), &["worktree", "add", "-q", "-b", "wt-p03", wt3.to_str().unwrap()]);
+    fs::write(
+        wt3.join("src/b_edit.ts"),
+        "export function notificationBeta() { return 222; }\nexport function dup() { return 222; }\nexport function clash() { return 222; }\n",
+    )
+    .unwrap();
+    assert!(run_pano_in(&wt3, &["sync"]).status.success());
+    let wt3_find = String::from_utf8_lossy(&run_pano_in(&wt3, &["find", "ification"]).stdout).into_owned();
+    assert!(
+        wt3_find.contains("verificationAlpha")
+            && wt3_find.contains("notificationBeta")
+            && wt3_find.contains("classificationGamma"),
+        "P0-3 worktree infix find missed untouched base files:\n{wt3_find}"
+    );
+    let wt3_col = String::from_utf8_lossy(
+        &run_pano_in(&wt3, &["simulate", "dup", "--sim", "rename", "--to", "clash", "--json"]).stdout,
+    )
+    .into_owned();
+    let wt3_col_json: serde_json::Value = serde_json::from_str(&wt3_col).expect("valid json");
+    let col_files: Vec<&str> = wt3_col_json["data"]["simulation"]["name_collisions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("missing data.simulation.name_collisions:\n{wt3_col}"))
+        .iter()
+        .filter_map(|c| c["file_path"].as_str())
+        .collect();
+    assert_eq!(
+        col_files,
+        vec!["src/a_base.ts", "src/b_edit.ts"],
+        "P0-3 name_collisions not sorted deterministically: {col_files:?}"
+    );
+
+    // 4. P1-1 & P2-7: Block-scoped dynamic `import()` and `require()` do not leak to sibling/outer blocks;
+    // missing explicit named import does NOT guess unrelated symbol `c` in `m3.ts`.
+    let r4 = repo_of(&[
+        ("src/m0.ts", "export function present() { return 0; }\n"),
+        ("src/m1.ts", "export function f() { return 1; }\n"),
+        ("src/m2.ts", "export function f() { return 2; }\n"),
+        ("src/m3.ts", "export function ghost() { return 3; }\n"),
+        (
+            "src/use.ts",
+            concat!(
+                "import { ghost } from './m0';\n",
+                "export async function run(flag: boolean) {\n",
+                "  const m = await import('./m1');\n",
+                "  if (flag) {\n",
+                "    const m = await import('./m2');\n",
+                "    m.f();\n",
+                "  }\n",
+                "  return m.f() + ghost();\n",
+                "}\n",
+            ),
+        ),
+    ]);
+    let sim_m1 = r4.ok(&["simulate", "f file:src/m1.ts", "--sim", "remove"]);
+    assert!(
+        sim_m1.contains("breaking=true") && sim_m1.contains("run"),
+        "P1-1 outer block m.f() lost after inner if-block const m = await import('./m2'):\n{sim_m1}"
+    );
+    let sim_m2 = r4.ok(&["simulate", "f file:src/m2.ts", "--sim", "remove"]);
+    assert!(
+        sim_m2.contains("breaking=true") && sim_m2.contains("run"),
+        "P1-1 inner block m.f() missed:\n{sim_m2}"
+    );
+    let sim_ghost = r4.ok(&["simulate", "ghost file:src/m3.ts", "--sim", "remove"]);
+    assert!(
+        sim_ghost.contains("breaking=false") && !sim_ghost.contains("run"),
+        "P2-7 missing named import `import {{ ghost }} from './m0'` falsely bound to m3.ts:\n{sim_ghost}"
+    );
+
+    // 5. P1-2: Adjacent `@pytest.fixture(name='renamed')` on 2nd fixture must not steal 1st fixture's attr.
+    let r5 = repo_of(&[
+        (
+            "conftest.py",
+            concat!(
+                "import pytest\n",
+                "@pytest.fixture\n",
+                "def base():\n",
+                "    return 1\n",
+                "@pytest.fixture(name='renamed')\n",
+                "def _impl(base):\n",
+                "    return base + 1\n",
+            ),
+        ),
+        (
+            "test_fx.py",
+            "def test_ok(renamed):\n    assert renamed == 2\n",
+        ),
+    ]);
+    let bl_base = r5.ok(&["blast", "base", "--tests"]);
+    assert!(
+        bl_base.contains("test_ok"),
+        "P1-2 adjacent @pytest.fixture(name='renamed') failed to reach test_ok:\n{bl_base}"
+    );
+
+    // 6. P1-3 & P1-4: Cross-file subclass `class Api extends Base`, exported singleton `api.req('/api/items')`,
+    // injected `constructor(private http: Client)` + `this.http.req(...)`, and Python `def req(p): return requests.get(p)`.
+    let r6 = repo_of(&[
+        ("package.json", r#"{"name":"wrap-test","dependencies":{"express":"4.19.0"}}"#),
+        (
+            "server.js",
+            "const express = require('express');\nconst app = express();\napp.get('/api/items', function listItems(req, res) { res.json([]); });\napp.get('/api/injected', function listInj(req, res) { res.json([]); });\napp.get('/api/py', function listPy(req, res) { res.json([]); });\n",
+        ),
+        ("src/base.ts", "export class Base {\n  req(p: string) { return fetch(p); }\n}\n"),
+        ("src/api.ts", "import { Base } from './base';\nexport class Api extends Base {}\nexport const api = new Api();\n"),
+        ("src/client.ts", "export class Client {\n  req(p: string) { return fetch(p); }\n}\n"),
+        (
+            "src/use.ts",
+            concat!(
+                "import { api } from './api';\n",
+                "import { Client } from './client';\n",
+                "export function items() { return api.req('/api/items'); }\n",
+                "export class Consumer {\n",
+                "  constructor(private http: Client) {}\n",
+                "  load() { return this.http.req('/api/injected'); }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "py_wrap.py",
+            "import requests\ndef py_req(p):\n    return requests.get(p)\n",
+        ),
+        (
+            "py_call.py",
+            "from py_wrap import py_req\ndef fetch_py():\n    return py_req('/api/py')\n",
+        ),
+    ]);
+    let rm_items = r6.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    assert!(
+        rm_items.contains("breaking=true") && rm_items.contains("items"),
+        "P1-3 subclass singleton api.req('/api/items') missed:\n{rm_items}"
+    );
+    let rm_inj = r6.ok(&["simulate", "GET /api/injected", "--sim", "remove"]);
+    assert!(
+        rm_inj.contains("breaking=true") && rm_inj.contains("load"),
+        "P1-3 injected this.http.req('/api/injected') missed:\n{rm_inj}"
+    );
+    let rm_py = r6.ok(&["simulate", "GET /api/py", "--sim", "remove"]);
+    assert!(
+        rm_py.contains("breaking=true") && rm_py.contains("fetch_py"),
+        "P1-3 Python wrapper py_req('/api/py') missed:\n{rm_py}"
+    );
+    let rm_req = r6.ok(&["simulate", "Base::req", "--sim", "remove"]);
+    assert!(
+        rm_req.contains("breaking=true") && rm_req.contains("items"),
+        "P1-4 inherited method on exported singleton api.req missed:\n{rm_req}"
+    );
+    let dead6 = r6.ok(&["check", "--dead"]);
+    assert!(
+        !dead6.contains("Base::req"),
+        "P1-4 live Base::req flagged as dead:\n{dead6}"
+    );
+
+    // 7. P1-5: Three TS typed member value read shapes (`this.s.im`, `const { other } = a`, `a: I`).
+    let r7 = repo_of(&[
+        (
+            "src/impl.ts",
+            concat!(
+                "export interface I {\n",
+                "  im(x: number): number;\n",
+                "}\n",
+                "export class Impl implements I {\n",
+                "  im(x: number) { return x + 1; }\n",
+                "  other() { return 42; }\n",
+                "}\n",
+            ),
+        ),
+        (
+            "src/use.ts",
+            concat!(
+                "import { I, Impl } from './impl';\n",
+                "export class Holder {\n",
+                "  constructor(private s: Impl) {}\n",
+                "  run1(xs: number[]) { return xs.map(this.s.im); }\n",
+                "}\n",
+                "export function run2(a: Impl) {\n",
+                "  const { other } = a;\n",
+                "  return other();\n",
+                "}\n",
+                "export function run3(a: I, xs: number[]) {\n",
+                "  return xs.map(a.im);\n",
+                "}\n",
+            ),
+        ),
+    ]);
+    let rm_im = r7.ok(&["simulate", "Impl::im", "--sim", "remove"]);
+    assert!(
+        rm_im.contains("breaking=true") && rm_im.contains("run1") && rm_im.contains("run3"),
+        "P1-5 Impl::im missed this.s.im (run1) or a: I (run3):\n{rm_im}"
+    );
+    let rm_other = r7.ok(&["simulate", "Impl::other", "--sim", "remove"]);
+    assert!(
+        rm_other.contains("breaking=true") && rm_other.contains("run2"),
+        "P1-5 Impl::other missed destructured const {{ other }} = a (run2):\n{rm_other}"
+    );
+    let dead7 = r7.ok(&["check", "--dead"]);
+    assert!(
+        !dead7.contains("Impl::im") && !dead7.contains("Impl::other"),
+        "P1-5 live Impl methods flagged as dead:\n{dead7}"
+    );
+
+    // 8. P2-4, P2-5, P2-6, P2-8: env-prefixed producer `[Matched]`, unserved route/method exits 1
+    // for both `remove` and `change_route`, and `--sim rename --to 1bad` emits a warning.
+    let r8 = repo_of(&[
+        ("package.json", r#"{"name":"p2-http","dependencies":{"express":"4.19.0"}}"#),
+        (
+            "server.js",
+            "const express = require('express');\nconst app = express();\napp.get('/api/items', function listItems(req, res) { res.json([]); });\n",
+        ),
+        (
+            "client.js",
+            concat!(
+                "const API = process.env.API_URL;\n",
+                "export function getItems() { return fetch(`${API}/api/items`); }\n",
+                "export function delItems() { return fetch('/api/items', { method: 'DELETE' }); }\n",
+                "export function callUnserved() { return fetch('/api/missing'); }\n",
+            ),
+        ),
+    ]);
+    let c8 = r8.ok(&["check", "--contracts", "http"]);
+    assert!(
+        c8.contains("[Matched] http http::GET::/api/items"),
+        "P2-4 env-prefixed producer GET /api/items stayed [Orphan]:\n{c8}"
+    );
+    let del_rm = r8.pano(&["simulate", "DELETE /api/items", "--sim", "remove"]);
+    assert!(
+        !del_rm.status.success(),
+        "P2-5 unserved DELETE /api/items with caller must exit 1:\n{}",
+        String::from_utf8_lossy(&del_rm.stdout)
+    );
+    let miss_rm = r8.pano(&["simulate", "GET /api/missing", "--sim", "remove"]);
+    let miss_cr = r8.pano(&["simulate", "GET /api/missing", "--sim", "change_route:/api/v2/missing"]);
+    assert!(
+        !miss_rm.status.success() && !miss_cr.status.success(),
+        "P2-6 remove and change_route must both exit 1 on unserved route with caller"
+    );
+    let bad_rn = r8.ok(&["simulate", "getItems", "--sim", "rename", "--to", "1bad"]);
+    assert!(
+        bad_rn.contains("WARNING:") && bad_rn.contains("not a valid identifier"),
+        "P2-8 rename --to 1bad emitted no warning:\n{bad_rn}"
+    );
+}
