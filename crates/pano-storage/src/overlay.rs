@@ -521,6 +521,41 @@ impl StackedGraph {
         self.base.get_node(nid)
     }
 
+    /// True if any live symbol across `overlay -> delta -> base` has a separator-folded name
+    /// containing `wanted_folded` (lowercase ASCII alphanumerics only), without scanning or
+    /// materializing every `NodeRecord` in the snapshot.
+    #[must_use]
+    pub fn has_live_name_containing_folded(&self, wanted_folded: &str) -> bool {
+        if wanted_folded.is_empty() {
+            return false;
+        }
+        let matches = |name: &str| {
+            let mut folded = String::with_capacity(name.len());
+            for b in name.bytes() {
+                if b.is_ascii_alphanumeric() {
+                    folded.push(char::from(b.to_ascii_lowercase()));
+                }
+            }
+            folded.contains(wanted_folded)
+        };
+        if let Some(o) = &self.overlay
+            && o.added_nodes
+                .values()
+                .any(|n| !self.in_t2(n.nid) && matches(&n.name))
+        {
+            return true;
+        }
+        if let Some(d) = &self.delta
+            && d.added_nodes
+                .values()
+                .any(|n| !self.in_t1(n.nid) && !self.in_t2(n.nid) && matches(&n.name))
+        {
+            return true;
+        }
+        self.base
+            .any_exact_name_folded_contains(wanted_folded, |nid| self.contains_node(nid))
+    }
+
     /// All live `NodeId`s in `V_eff`, sorted ascending.
     #[must_use]
     pub fn all_live_node_ids(&self) -> Vec<NodeId> {

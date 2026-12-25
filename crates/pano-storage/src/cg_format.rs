@@ -1237,6 +1237,41 @@ impl CgSnapshot {
         decode_postings(view.postings, packed)
     }
 
+    /// True if any live symbol in `FST_EXACT` contains `wanted_folded` (lowercase ASCII
+    /// alphanumerics only) after folding out separators, streaming zero-alloc over the mmap FST.
+    #[must_use]
+    pub fn any_exact_name_folded_contains<F: Fn(NodeId) -> bool>(
+        &self,
+        wanted_folded: &str,
+        is_live: F,
+    ) -> bool {
+        if wanted_folded.is_empty() {
+            return false;
+        }
+        let view = self.yoke.get();
+        let Ok(map) = Map::new(view.fst_exact_bytes) else {
+            return false;
+        };
+        let mut folded = String::with_capacity(64);
+        let mut stream = map.stream();
+        while let Some((k, packed)) = stream.next() {
+            folded.clear();
+            for &b in k {
+                if b.is_ascii_alphanumeric() {
+                    folded.push(char::from(b.to_ascii_lowercase()));
+                }
+            }
+            if folded.contains(wanted_folded)
+                && decode_postings(view.postings, packed)
+                    .into_iter()
+                    .any(&is_live)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Lookup identifier segment token (case-insensitive) via `FST_SEGMENTS` + `POSTINGS_U32`.
     #[must_use]
     pub fn lookup_segment(&self, segment: &str) -> Vec<NodeId> {

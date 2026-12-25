@@ -1513,7 +1513,8 @@ impl QueryEngine {
             return Arc::clone(known);
         }
         let source = self.source_file(&self.repo_root.join(&detail.file_path));
-        let texts = source.map(|s| symbol_texts(&detail.file_path, s.text.as_bytes()));
+        let texts =
+            source.map(|s| symbol_texts(&self.repo_root, &detail.file_path, s.text.as_bytes()));
         let texts = Arc::new(texts.unwrap_or_default());
         self.overlay_texts.borrow_mut().insert(detail.file_id, Arc::clone(&texts));
         texts
@@ -1968,11 +1969,7 @@ impl QueryEngine {
                 let lower = name.to_ascii_lowercase();
                 !self.legacy_substring(leg, &[&lower, &wanted], &[&lower], 1).is_empty()
             }
-            EngineBackend::D1(_) => self
-                .all_live_node_ids()
-                .into_iter()
-                .filter_map(|nid| self.get_node(nid))
-                .any(|rec| fold(&rec.name).contains(&wanted)),
+            EngineBackend::D1(d1) => d1.stacked.has_live_name_containing_folded(&wanted),
         }
     }
 

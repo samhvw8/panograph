@@ -2318,10 +2318,12 @@ pub struct SymbolTexts {
 }
 
 /// The texts of every symbol in one source file. The overlay of a worktree has no database, so its
-/// symbols get their texts from the source again.
+/// symbols get their texts from the source again using the repository's active `ts_query` rules.
 #[must_use]
-pub fn symbol_texts(rel_path: &str, source: &[u8]) -> Vec<SymbolTexts> {
-    let Ok(file) = pano_extract::extract_file(rel_path, source) else {
+pub fn symbol_texts(repo_root: &Path, rel_path: &str, source: &[u8]) -> Vec<SymbolTexts> {
+    let queries =
+        project_queries(repo_root).unwrap_or_else(|_| Arc::clone(TsQuerySet::builtin()));
+    let Ok(file) = extract_file_with_queries(rel_path, source, &queries) else {
         return Vec::new();
     };
     file.nodes
