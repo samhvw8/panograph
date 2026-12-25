@@ -38,6 +38,12 @@ const TOP_RANK_COUNT: usize = 2;
 const TOP_RANK_MAX_LINES: usize = 220;
 /// Character limit for a whole top-ranked body.
 const TOP_RANK_MAX_CHARS: usize = 7_500;
+/// Line limit for the function that a one-symbol query names. Little else competes for Tier 1.
+const FOCUSED_MAX_LINES: usize = 400;
+/// Character limit for the same function.
+const FOCUSED_MAX_CHARS: usize = 14_000;
+/// Last lines of that function that stay when it does not fit.
+const HEAD_FILL_TAIL_LINES: usize = 4;
 /// Share of Tier 1 the top-ranked bodies may fill before rank 2 is sliced, so that bodies
 /// from other files still fit.
 const TOP_RANK_SHARE_PERCENT: usize = 65;
@@ -152,6 +158,10 @@ fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
 pub struct SeenSession {
     pub epoch: u64,
     pub seen_entries: HashMap<NodeId, SeenEntry>,
+    /// Epoch that `@seen` lines print, for a caller that counts epochs of its own. `None` prints
+    /// [`Self::epoch`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_epoch: Option<u64>,
 }
 
 impl SeenSession {
@@ -160,6 +170,7 @@ impl SeenSession {
         Self {
             epoch,
             seen_entries: HashMap::new(),
+            display_epoch: None,
         }
     }
 
@@ -632,6 +643,11 @@ pub fn pack_find_result(
         tier1_buf.push_str(src_header);
 
         let total_spine = spine_order.len();
+        // The query names one symbol and one match is that symbol. Its flows and partial matches
+        // add nodes to the spine, but no bodies that the caller asked for.
+        let names_one_symbol = gate.focused
+            && (total_spine <= TOP_RANK_COUNT
+                || spine_order.iter().filter(|(_, _, requested)| *requested).count() == 1);
         let single_body_cap = if total_spine >= 3 {
             (effective_t1_budget * 40 / 100).max(1600)
         } else {
@@ -658,6 +674,16 @@ pub fn pack_find_result(
             let selected = body.select(&callsites, &quoted, opts.slice_threshold_lines, opts);
             // A body past the slice threshold or the per-body cap prints whole only while the
             // top-rank exemption lasts. Smaller bodies never use it up.
+            let is_only_function = idx == 0
+                && names_one_symbol
+                && (requested || total_spine <= TOP_RANK_COUNT)
+                && !is_type(detail.kind)
+                && detail.kind != pano_core::NodeKind::File;
+            let (max_lines, max_chars) = if is_only_function {
+                (FOCUSED_MAX_LINES, FOCUSED_MAX_CHARS)
+            } else {
+                (TOP_RANK_MAX_LINES, TOP_RANK_MAX_CHARS)
+            };
             let whole_large_body = if whole_large_bodies_used < TOP_RANK_COUNT
                 && (selected.sliced || selected.text.len() > single_body_cap)
             {
@@ -669,12 +695,12 @@ pub fn pack_find_result(
                 Some(body.select(
                     &callsites,
                     &quoted,
-                    opts.slice_threshold_lines.max(TOP_RANK_MAX_LINES),
+                    opts.slice_threshold_lines.max(max_lines),
                     opts,
                 ))
                 .filter(|whole| {
                     !whole.sliced
-                        && whole.text.len() <= TOP_RANK_MAX_CHARS
+                        && whole.text.len() <= max_chars
                         && tier1_buf.len() + whole.text.len() <= allowed
                 })
             } else {
@@ -693,6 +719,10 @@ pub fn pack_find_result(
             };
             let rendered = match whole_large_body {
                 Some(whole) => whole,
+                None if is_only_function && selected.sliced => {
+                    let cap = body_cap.min(max_chars);
+                    body.clamp(body.extend_head(selected, max_lines, cap, opts), cap, opts)
+                }
                 None => body.clamp(selected, body_cap, opts),
             };
 
@@ -704,7 +734,10 @@ pub fn pack_find_result(
                         && sess.has_seen(detail.nid, body.hash, &shown_ranges(&rendered.rows))
                 })
             {
-                let line = render_seen_pointer(engine.repo_root(), &detail, epoch, &legend, opts);
+                let shown_epoch =
+                    seen.as_deref().and_then(|sess| sess.display_epoch).unwrap_or(epoch);
+                let line =
+                    render_seen_pointer(engine.repo_root(), &detail, shown_epoch, &legend, opts);
                 if tier1_buf.len() + line.len() <= effective_t1_budget || idx == 0 {
                     tier1_buf.push_str(&line);
                     bodies_seen_deduped += 1;
@@ -1574,7 +1607,7 @@ fn render_seen_pointer(
         opts,
     );
     format!(
-        "  {loc} {} {} [epoch {epoch} @seen]\n",
+        "  {loc} {} {} [epoch {epoch} @seen — omit epoch for full body]\n",
         detail.kind.as_str(),
         detail.qualified_name
     )
@@ -2027,6 +2060,44 @@ impl SymbolBody {
         }
     }
 
+    /// Add the end of the body and then lines from its top to a sliced rendering, up to
+    /// `max_lines` source lines and `max_bytes` in total. The lines that it already shows stay.
+    fn extend_head(
+        &self,
+        rendered: RenderedBody,
+        max_lines: usize,
+        max_bytes: usize,
+        opts: &KnapsackOptions,
+    ) -> RenderedBody {
+        let mut keep = vec![false; self.lines.len()];
+        for (lo, hi) in shown_ranges(&rendered.rows) {
+            keep[(lo - self.first_line) as usize..=(hi - self.first_line) as usize].fill(true);
+        }
+        let mut lines = keep.iter().filter(|k| **k).count();
+        let mut bytes = rendered.text.len();
+        let mut grown = false;
+        // The end holds what the function returns.
+        let tail = self.lines.len().saturating_sub(HEAD_FILL_TAIL_LINES);
+        for i in (tail..self.lines.len()).chain(0..tail) {
+            if keep[i] {
+                continue;
+            }
+            let (number, text) = &self.lines[i];
+            bytes += format!("  {number}\t{text}\n").len();
+            lines += 1;
+            if lines > max_lines || bytes > max_bytes {
+                break;
+            }
+            keep[i] = true;
+            grown = true;
+        }
+        if grown {
+            self.render(&kept_hunks(&keep), true, None, opts)
+        } else {
+            rendered
+        }
+    }
+
     /// Shorten `rendered` to `max_bytes` at a line boundary. The last line then names the exact
     /// command that reads the rest.
     fn clamp(&self, rendered: RenderedBody, max_bytes: usize, opts: &KnapsackOptions) -> RenderedBody {
@@ -2184,11 +2255,16 @@ fn slice_huge_body(
         }
     }
 
+    kept_hunks(&keep)
+}
+
+/// Index ranges of the runs of `true`.
+fn kept_hunks(keep: &[bool]) -> Vec<Range<usize>> {
     let mut hunks = Vec::new();
     let mut i = 0usize;
-    while i < total {
+    while i < keep.len() {
         let start = i;
-        while i < total && keep[i] == keep[start] {
+        while i < keep.len() && keep[i] == keep[start] {
             i += 1;
         }
         if keep[start] {

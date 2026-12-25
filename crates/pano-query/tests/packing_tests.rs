@@ -88,6 +88,21 @@ fn edited_body_is_printed_again_at_the_same_epoch() {
 }
 
 #[test]
+fn seen_line_tells_how_to_get_the_body_and_prints_the_epoch_of_the_caller() {
+    let (_tmp, root) = index_repo(&[("src/fee.ts", FEE_FILE.to_string())]);
+    let epoch = QueryEngine::open(&root).unwrap().snapshot_epoch();
+    let mut sess = SeenSession::new(epoch);
+    ask(&root, "computeFee", &budget(22_000), Some(&mut sess));
+
+    let own = ask(&root, "computeFee", &budget(22_000), Some(&mut sess)).text;
+    let hint = |n: u64| format!("[epoch {n} @seen — omit epoch for full body]");
+    assert!(own.contains(&hint(epoch)), "{own}");
+    sess.display_epoch = Some(epoch + 41);
+    let shown = ask(&root, "computeFee", &budget(22_000), Some(&mut sess)).text;
+    assert!(shown.contains(&hint(epoch + 41)), "{shown}");
+}
+
+#[test]
 fn shortened_body_is_not_seen_until_every_line_was_printed() {
     let (_tmp, root) = index_repo(&[("src/settle.ts", long_function("settleInvoice", 100))]);
     let mut sess = SeenSession::new(QueryEngine::open(&root).unwrap().snapshot_epoch());
@@ -272,7 +287,7 @@ fn random_sessions_never_lose_lines_or_claim_unsent_text() {
                 let name = body.header.split(['(', ',']).nth(1).unwrap().to_string();
                 received.entry(name).or_default().extend(body.shown);
             }
-            for line in out.text.lines().filter(|l| l.ends_with("@seen]")) {
+            for line in out.text.lines().filter(|l| l.contains(" @seen ")) {
                 deduped += 1;
                 let name = line.split_whitespace().nth(2).unwrap();
                 let Some(i) = names.iter().position(|n| n == name) else {

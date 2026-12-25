@@ -816,6 +816,11 @@ fn top_ranked_body_stays_whole_up_to_200_lines() {
     let bell = repo.ok(&["find", "notificationBell"]);
     assert!(bell.contains("(notificationBell, full):"), "{bell}");
     assert!(!bell.contains("omitted"), "{bell}");
+    // One named function gets the budget that nothing else needs, up to 400 lines.
+    let huge = repo.ok(&["find", "hugeReducer"]);
+    let lines = huge.lines().filter(|l| l.contains("acc += input[")).count();
+    assert!(lines > 300 && huge.len() <= 22_000, "{lines} lines, {} chars", huge.len());
+    assert!(huge.contains("return acc;") && huge.contains("omitted"), "the end stays: {huge}");
     // Two whole bodies must not push the other files out of the output.
     let bag = repo.ok(&["find", "notificationBell hugeReducer submitOrder stepOne"]);
     assert!(bag.len() <= 22_000);
