@@ -3061,10 +3061,11 @@ impl QueryEngine {
         if let Some(name) = self.repo_root.file_name().and_then(|s| s.to_str()) {
             add_words(name, true);
         }
-        // Only register the full compact package name (not sub-words like `connect` in
-        // `talotrace-connect` or `extra` in `axum-extra`) so subcommand/component nouns
+        // Only register the full compact root package name (not sub-words like `connect` in
+        // `talotrace-connect` or `extra` in `axum-extra`, and never nested subpackage/wrapper
+        // names like `@talotrace/connect` under `npm/launcher`) so subcommand/component nouns
         // are never blacklisted as project-wide noise tokens.
-        for pkg in self.packages.values() {
+        for pkg in self.packages.values().filter(|p| p.root_path.is_empty()) {
             add_words(&pkg.name, false);
         }
         out
@@ -7092,7 +7093,7 @@ impl QueryEngine {
                     .matched_tokens
                     .iter()
                     .filter(|(_, p)| *p >= 20)
-                    .all(|&(ti, _)| is_proj_tok(tokens[ti]));
+                    .all(|&(ti, _)| is_pure_proj_tok(tokens[ti]));
                 if all_proj_only {
                     scale_score!(0.40);
                     reasons.push("project-name-only".to_string());
