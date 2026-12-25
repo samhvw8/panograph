@@ -1123,33 +1123,37 @@ fn affected_tests_lists_test_cases_and_not_helpers() {
 }
 
 #[test]
-fn blast_tests_json_counts_callers_and_lists_tests() {
+fn blast_tests_json_preserves_full_blast_and_tia_schema() {
     let repo = Repo::new();
     let raw = repo.ok(&["blast", "save_order", "--tests", "--json"]);
     assert_eq!(raw.trim_end().lines().count(), 1, "JSON is compact: {raw}");
     let tests = repo.json(&["blast", "save_order", "--tests"]);
     let full = repo.json(&["blast", "save_order"]);
     let (picked, all) = (&tests["data"]["blast"], &full["data"]["blast"]);
-    for (count, list) in [
-        ("seed_count", "seeds"),
-        ("direct_caller_count", "direct_callers"),
-        ("transitive_caller_count", "transitive_callers"),
-        ("callee_count", "callees"),
-        ("contract_consumer_count", "contract_consumers"),
+    for list in [
+        "seeds",
+        "direct_callers",
+        "transitive_callers",
+        "callees",
+        "contract_consumers",
+        "affected_tests",
     ] {
-        assert_eq!(picked[count], all[list].as_array().unwrap().len(), "{count}");
+        assert!(picked[list].is_array(), "{list} missing or non-array: {picked}");
+        assert_eq!(picked[list], all[list], "{list}");
     }
-    assert!(picked["direct_callers"].is_null() && all["direct_callers"].is_array());
     let names = |rows: &Value| -> Vec<String> {
         rows.as_array().unwrap().iter().map(|t| t["test_name"].as_str().unwrap().into()).collect()
     };
     assert_eq!(names(&picked["affected_tests"]), names(&tests["data"]["tia"]["affected_tests"]));
-    // A row repeats nothing: no zero hit count, and no path when the file names the test.
+    // Every TIA row preserves canonical AffectedTest fields without omitting zero hit_count or file_path.
     for row in tests["data"]["tia"]["affected_tests"].as_array().unwrap() {
-        assert!(row["hit_count"].is_null() && row["evidence"] == "static", "{row}");
-        assert_ne!(row["file_path"], row["test_name"], "{row}");
+        assert!(row["test_name"].is_string(), "{row}");
+        assert!(row["file_path"].is_string(), "{row}");
+        assert_eq!(row["evidence"], "static", "{row}");
+        assert!(row["hit_count"].is_u64(), "{row}");
+        assert!(row["distance"].is_u64(), "{row}");
+        assert!(row["covered_targets"].is_array(), "{row}");
     }
-    // A simulation needs the callers that it breaks.
     let sim = repo.json(&["blast", "save_order", "--tests", "--sim", "remove"]);
     assert!(sim["data"]["blast"]["direct_callers"].is_array());
 }

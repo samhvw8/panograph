@@ -258,7 +258,6 @@ pub struct BlastArgs {
     pub sim_arg: Option<String>,
 
     /// Compute Test-Impact Analysis (minimal affected test set combining `[OBS]` and static edges).
-    /// With `--json` the payload holds the tests and only counts callers and callees.
     #[arg(long = "tests")]
     pub tests: bool,
 

@@ -27,7 +27,6 @@ use pano_query::{
 };
 use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
 use pano_query::knapsack::MCP_READ_MAX_LINES;
-use pano_core::NodeKind;
 use pano_resolve::{SyncOptions, sync_project, sync_worktree_overlay};
 use pano_storage::manifest::CURRENT_MANIFEST_FILE;
 use pano_storage::open_db_rw;
@@ -437,142 +436,17 @@ fn resolve_indexed_file(
 // 2. `pano blast <expr>`
 // =============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 struct BlastCliReport {
     target: String,
     depth: u8,
     blast: BlastResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
     coverage_import: Option<ImportCoverageReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     simulation: Option<SimulationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tia: Option<TiaReport>,
-}
-
-/// JSON view of [`BlastCliReport`].
-#[derive(Debug, Serialize)]
-struct BlastJsonReport<'a> {
-    target: &'a str,
-    depth: u8,
-    blast: BlastJson<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    coverage_import: Option<&'a ImportCoverageReport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    simulation: Option<&'a SimulationReport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tia: Option<TiaJson<'a>>,
-}
-
-/// JSON view of [`TiaReport`]. A repository has hundreds of affected tests, so a row leaves out
-/// what it would only repeat: the path of a test named by its file, and a hit count of zero.
-#[derive(Debug, Serialize)]
-struct TiaJson<'a> {
-    changed_symbols: &'a [NodeId],
-    affected_tests: Vec<TiaRow<'a>>,
-    observed_test_count: usize,
-    static_test_count: usize,
-}
-
-#[derive(Debug, Serialize)]
-struct TiaRow<'a> {
-    test_name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_path: Option<&'a str>,
-    evidence: TestEvidence,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    hit_count: Option<u32>,
-    distance: u8,
-    covered_targets: &'a [String],
-}
-
-impl<'a> TiaJson<'a> {
-    fn new(tia: &'a TiaReport) -> Self {
-        Self {
-            changed_symbols: &tia.changed_symbols,
-            affected_tests: tia
-                .affected_tests
-                .iter()
-                .map(|t| TiaRow {
-                    test_name: &t.test_name,
-                    file_path: (t.file_path != t.test_name).then_some(t.file_path.as_str()),
-                    evidence: t.evidence,
-                    hit_count: (t.hit_count > 0).then_some(t.hit_count),
-                    distance: t.distance,
-                    covered_targets: &t.covered_targets,
-                })
-                .collect(),
-            observed_test_count: tia.observed_test_count,
-            static_test_count: tia.static_test_count,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum BlastJson<'a> {
-    Full(&'a BlastResult),
-    Tests(TestSelectionBlast<'a>),
-}
-
-/// Seeds listed by a `blast --tests` payload. `seed_count` holds the full number, and
-/// `tia.changed_symbols` holds every seed ID.
-const TEST_SELECTION_SEEDS: usize = 10;
-
-/// Payload of `blast --tests`: the caller asked which tests to run, so callers, callees and
-/// consumers are counted and not listed. `blast` without `--tests` lists them.
-#[derive(Debug, Serialize)]
-struct TestSelectionBlast<'a> {
-    seed_count: usize,
-    seeds: Vec<SeedRef<'a>>,
-    direct_caller_count: usize,
-    transitive_caller_count: usize,
-    callee_count: usize,
-    contract_consumer_count: usize,
-    affected_tests: Vec<TestRef<'a>>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    warnings: &'a [String],
-}
-
-#[derive(Debug, Serialize)]
-struct SeedRef<'a> {
-    qualified_name: &'a str,
-    kind: NodeKind,
-    file_path: &'a str,
-    start_line: u32,
-}
-
-/// One test to run. The row in `tia.affected_tests` adds its evidence and covered targets.
-#[derive(Debug, Serialize)]
-struct TestRef<'a> {
-    test_name: &'a str,
-    file_path: &'a str,
-}
-
-impl<'a> TestSelectionBlast<'a> {
-    fn new(blast: &'a BlastResult) -> Self {
-        Self {
-            seed_count: blast.seeds.len(),
-            seeds: blast
-                .seeds
-                .iter()
-                .take(TEST_SELECTION_SEEDS)
-                .map(|s| SeedRef {
-                    qualified_name: &s.qualified_name,
-                    kind: s.kind,
-                    file_path: &s.file_path,
-                    start_line: s.start_line,
-                })
-                .collect(),
-            direct_caller_count: blast.direct_callers.len(),
-            transitive_caller_count: blast.transitive_callers.len(),
-            callee_count: blast.callees.len(),
-            contract_consumer_count: blast.contract_consumers.len(),
-            affected_tests: blast
-                .affected_tests
-                .iter()
-                .map(|t| TestRef { test_name: &t.test_name, file_path: &t.file_path })
-                .collect(),
-            warnings: &blast.warnings,
-        }
-    }
 }
 
 pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
@@ -657,18 +531,7 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
             opened.repo_root.display().to_string(),
             engine.snapshot_epoch(),
             opened.freshness,
-            BlastJsonReport {
-                target: &report.target,
-                depth: report.depth,
-                blast: if args.tests && report.simulation.is_none() {
-                    BlastJson::Tests(TestSelectionBlast::new(&report.blast))
-                } else {
-                    BlastJson::Full(&report.blast)
-                },
-                coverage_import: report.coverage_import.as_ref(),
-                simulation: report.simulation.as_ref(),
-                tia: report.tia.as_ref().map(TiaJson::new),
-            },
+            &report,
         );
         let failed = unresolved.is_some() || missing.is_some();
         if let Some(missing) = missing {
