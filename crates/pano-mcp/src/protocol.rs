@@ -1643,42 +1643,47 @@ impl PanoImpactInput {
             .trim()
             .to_ascii_lowercase();
 
-        let str_field = |a: &str, b: &str| -> Option<String> {
-            obj.get(a)
-                .or_else(|| obj.get(b))
+        let str_field = |names: &[&str]| -> Option<String> {
+            names
+                .iter()
+                .find_map(|name| obj.get(*name))
                 .and_then(Value::as_str)
-                .map(|s| s.to_string())
+                .map(str::to_string)
         };
 
         match kind.as_str() {
             "rename" => {
-                let symbol = str_field("symbol", "old_name").unwrap_or(self.target);
-                let new_name = str_field("new_name", "newName")
+                let symbol = str_field(&["symbol", "old_name"]).unwrap_or(self.target);
+                let new_name = str_field(&["new_name", "newName", "to", "value"])
                     .ok_or_else(|| "Missing `edit.new_name` for rename simulation.".to_string())?;
                 Ok(VirtualEdit::Rename { symbol, new_name })
             }
             "remove" => {
-                let symbol = str_field("symbol", "name").unwrap_or(self.target);
+                let symbol = str_field(&["symbol", "name"]).unwrap_or(self.target);
                 Ok(VirtualEdit::Remove { symbol })
             }
             "change_sig" => {
-                let symbol = str_field("symbol", "name").unwrap_or(self.target);
-                let new_sig = str_field("new_sig", "newSignature")
-                    .or_else(|| str_field("new_signature", "signature"))
-                    .ok_or_else(|| {
-                        "Missing `edit.new_sig` for change_sig simulation.".to_string()
-                    })?;
+                let symbol = str_field(&["symbol", "name"]).unwrap_or(self.target);
+                let new_sig = str_field(&[
+                    "new_sig",
+                    "newSignature",
+                    "new_signature",
+                    "signature",
+                    "to",
+                    "value",
+                ])
+                .ok_or_else(|| "Missing `edit.new_sig` for change_sig simulation.".to_string())?;
                 Ok(VirtualEdit::ChangeSig { symbol, new_sig })
             }
             "drop_column" => {
-                let table = str_field("table", "target").unwrap_or(self.target);
-                let column = str_field("column", "col")
+                let table = str_field(&["table", "target"]).unwrap_or(self.target);
+                let column = str_field(&["column", "col", "to", "value"])
                     .ok_or_else(|| "Missing `edit.column` for drop_column simulation.".to_string())?;
                 Ok(VirtualEdit::DropColumn { table, column })
             }
             "change_route" => {
-                let old_route = str_field("old_route", "oldRoute").unwrap_or(self.target);
-                let new_route = str_field("new_route", "newRoute").ok_or_else(|| {
+                let old_route = str_field(&["old_route", "oldRoute"]).unwrap_or(self.target);
+                let new_route = str_field(&["new_route", "newRoute", "to", "value"]).ok_or_else(|| {
                     "Missing `edit.new_route` for change_route simulation.".to_string()
                 })?;
                 Ok(VirtualEdit::ChangeRoute {
@@ -1798,7 +1803,35 @@ pub fn tools_list_payload() -> Value {
                         },
                         "edit": {
                             "type": "object",
-                            "description": "Virtual edit specification for action=\"simulate\" (`kind`: rename|remove|change_sig|drop_column|change_route)."
+                            "description": "Virtual edit of `target`, required for action=\"simulate\". Example: {\"kind\": \"rename\", \"new_name\": \"foo_v2\"}.",
+                            "properties": {
+                                "kind": {
+                                    "type": "string",
+                                    "enum": ["rename", "remove", "change_sig", "drop_column", "change_route"],
+                                    "description": "`remove` needs no other field."
+                                },
+                                "new_name": {
+                                    "type": "string",
+                                    "description": "For rename, e.g. \"foo_v2\"."
+                                },
+                                "new_sig": {
+                                    "type": "string",
+                                    "description": "For change_sig, the full new signature, e.g. \"(id: string, force: boolean)\"."
+                                },
+                                "new_route": {
+                                    "type": "string",
+                                    "description": "For change_route, e.g. \"POST /v2/orders\"; `target` is the old route."
+                                },
+                                "column": {
+                                    "type": "string",
+                                    "description": "For drop_column, e.g. \"status\"; `target` is the table."
+                                },
+                                "to": {
+                                    "type": "string",
+                                    "description": "Short form of new_name, new_sig, new_route or column, e.g. {\"kind\": \"drop_column\", \"to\": \"status\"}."
+                                }
+                            },
+                            "required": ["kind"]
                         },
                         "project_path": {
                             "type": "string"

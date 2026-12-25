@@ -26,7 +26,7 @@ use pano_mcp::{
     SERVER_INSTRUCTIONS, bind_http_server, parse_and_validate_bind_addr, read_daemon_status,
     run_stdio_with_io, start_daemon, stop_daemon,
 };
-use pano_mcp::protocol::V1QueryResponse;
+use pano_mcp::protocol::{V1QueryResponse, tools_list_payload};
 use pano_query::{IndexState, status_report};
 use pano_resolve::{IndexOptions, index_project};
 use pano_storage::manifest::CurrentManifest;
@@ -1716,6 +1716,71 @@ fn v1_query_clients_do_not_share_seen_bodies() {
     let text = ask(json!({ "query": "probeFn0", "epoch": b }));
     assert!(text.contains("marker-0.") && !text.contains("@seen"), "{text}");
     assert!(ask(json!({ "query": "probeFn0", "epoch": a })).contains("@seen"));
+}
+
+// =============================================================================
+// `pano_impact`: `edit` fields and missing targets
+// =============================================================================
+
+#[test]
+fn impact_edit_accepts_short_field_names_and_documents_all_fields() {
+    let (_tmp, root) = create_indexed_fixture_repo();
+    fs::write(
+        root.join("src/orders.ts"),
+        "export function setStatus(db: any) {\n  return db.query(\"UPDATE orders SET status = 'paid' WHERE id = 1\");\n}\n",
+    )
+    .unwrap();
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+    let state = probe_state(&root);
+    let simulate = |target: &str, edit: Value| {
+        let args = json!({ "action": "simulate", "target": target, "edit": edit });
+        let result = state.dispatch_tool("pano_impact", args, "s");
+        let text = result.content[0].text.clone();
+        assert!(!result.is_error && text.starts_with("SIMULATE ("), "{edit}: {text}");
+        // The first line holds the timing, so only its verdict and counts are compared.
+        let (header, findings) = text.split_once('\n').unwrap();
+        let verdict = header.split_once("breaking=").unwrap().1.rsplit_once(" (").unwrap().0;
+        format!("{verdict}\n{findings}")
+    };
+    for (target, kind, field, value, expected) in [
+        ("authenticateUser", "rename", "new_name", "foo_v2", "handleLogin"),
+        ("authenticateUser", "change_sig", "new_sig", "(id: string, force: boolean)", "handleLogin"),
+        ("orders", "drop_column", "column", "status", "src/orders.ts"),
+        ("/v1/login", "change_route", "new_route", "POST /v2/login", "src/client.ts"),
+    ] {
+        let canonical = simulate(target, json!({ "kind": kind, field: value }));
+        assert!(canonical.contains(expected), "{kind}: {canonical}");
+        for alias in ["to", "value"] {
+            let edit = json!({ "kind": kind, alias: value });
+            assert_eq!(simulate(target, edit), canonical, "{kind} with {alias}");
+        }
+    }
+    // The full field name wins over the short one.
+    let both = simulate("authenticateUser", json!({ "kind": "rename", "new_name": "a1", "to": "b2" }));
+    assert!(both.contains("`a1`") && !both.contains("`b2`"), "{both}");
+
+    let tools = tools_list_payload();
+    let impact = tools["tools"].as_array().unwrap().iter().find(|t| t["name"] == "pano_impact");
+    let edit = &impact.unwrap()["inputSchema"]["properties"]["edit"];
+    assert_eq!(edit["required"], json!(["kind"]));
+    for field in ["kind", "new_name", "new_sig", "new_route", "column", "to"] {
+        let property = &edit["properties"][field];
+        assert_eq!(property["type"], "string", "{field}");
+        assert!(property["description"].is_string(), "{field}");
+    }
+}
+
+#[test]
+fn impact_blast_names_a_missing_target() {
+    let (_tmp, root) = create_indexed_fixture_repo();
+    let state = probe_state(&root);
+    let blast = |target: &str| {
+        let result = state.dispatch_tool("pano_impact", json!({ "action": "blast", "target": target }), "s");
+        assert!(!result.is_error);
+        result.content[0].text.clone()
+    };
+    assert!(blast("noSuchSymbolXyz").contains("\nMISSING: noSuchSymbolXyz\n"));
+    assert!(!blast("authenticateUser").contains("MISSING:"));
 }
 
 #[tokio::test(flavor = "current_thread")]
