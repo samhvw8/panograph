@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-26
+* 05:49 **Update**: Closed all 16 Blind QA v17 findings (P0=3, P1=5, P2=8): worktree route-closure ordering & status hash parity, workspace config fingerprinting for manifests/tsconfig/packs, worktree infix literal scan & deterministic collision/rank order, block-scoped dynamic import()/require(), adjacent pytest fixture(name=...) binding, cross-file subclass/singleton/injected/Python HTTP wrappers & inherited singleton resolution, TS typed member value reads (this.s.im, destructuring, single-letter interface Overrides), env-prefixed producer Matched status, unserved route remove/change_route exit-1 parity, missing named-import guard, invalid rename identifier warning, and strict MCP schema/bounds/flow-selector handling.
 * 04:15 **Update**: Close all 14 QA v16 findings across shadowed stem twins, worktree overlay FTS, namespace/typed value reads, Express route removal, method HTTP wrappers, and strict MCP max_chars/session 404
 * 03:02 **Update**: Close QA v15 findings across pytest sync, barrel shadowing, stem precedence, blast/simulate, and MCP JSON max_chars
 * 01:52 **Update**: Close QA v14 P1-1..5 and P2-1..5 across contracts, simulate, dynamic imports, pytest fixtures, dead-code, and MCP
