@@ -1313,8 +1313,8 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
             let fan = engine.reverse_neighbors(nid).len() + engine.forward_neighbors(nid).len();
             (std::cmp::Reverse(fan), nid.raw())
         });
-        let focus = nids.first().copied();
-        (nids, Vec::new(), focus)
+        // An overview answers no question about one symbol, so nothing is dimmed.
+        (nids, Vec::new(), None)
     };
 
     let mut cards = Vec::new();
