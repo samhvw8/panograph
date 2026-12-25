@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
-use pano_core::{FileId, NodeId};
+use pano_core::{EdgeKind, FileId, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{
@@ -50,6 +50,9 @@ const NEW_FILE_RANKS: usize = 6;
 const SMALL_BODY_RANKS: usize = 16;
 /// Output lines of a small body, with its header.
 const SMALL_BODY_LINES: usize = 16;
+
+/// Methods printed because they call through a function field of the top-ranked type.
+const FIELD_CALL_SITES: usize = 2;
 
 /// Outline lines with a full signature for demoted matches, and again for query-related
 /// siblings. Every other symbol becomes a `name:line` entry.
@@ -586,6 +589,20 @@ pub fn pack_find_result(
         }
     }
 
+    // A broad question about a type also needs the methods that work through its function fields.
+    if !gate.focused {
+        if let Some(lead) = result.matches.first() {
+            let seams = field_call_sites(engine, &lead.detail, &result.query);
+            for (at, (detail, lines)) in seams.into_iter().enumerate() {
+                queued_nids.insert(detail.nid);
+                overflow_nodes.retain(|d| d.nid != detail.nid);
+                spine_order.retain(|(d, _, _)| d.nid != detail.nid);
+                let at = (CORE_BODIES + at).min(spine_order.len());
+                spine_order.insert(at, (detail, lines, true));
+            }
+        }
+    }
+
     // Effective Tier 1 ceiling respecting total `max_chars` (55% base, expanding up to 70%
     // when Tier 2/3 are small, while keeping room for Tier 2 & Tier 4).
     let t1_expanded = (t1_budget + t3_spill + t2_spill).min(t1_max_budget);
@@ -784,15 +801,7 @@ pub fn pack_find_result(
             .matches
             .iter()
             .take(12)
-            .filter(|m| {
-                matches!(
-                    m.detail.kind,
-                    pano_core::NodeKind::Class
-                        | pano_core::NodeKind::Struct
-                        | pano_core::NodeKind::Interface
-                        | pano_core::NodeKind::Trait
-                )
-            })
+            .filter(|m| is_type(m.detail.kind))
             .map(|m| m.detail.name.to_ascii_lowercase())
             .collect();
         let nb_nids: HashSet<NodeId> = result.neighbors.iter().map(|n| n.nid).collect();
@@ -938,7 +947,7 @@ pub fn pack_find_result(
                         continue;
                     }
                 }
-                push_nid(*nid, *q <= 1, &mut list);
+                push_nid(*nid, *q <= 2, &mut list);
             }
             for (unmatched, _, _, nid) in fields.iter().take(6) {
                 push_nid(*nid, *unmatched == 0, &mut list);
@@ -1658,6 +1667,64 @@ fn file_stem(path: &str) -> Option<String> {
     Some(name.split('.').next()?.to_ascii_lowercase())
 }
 
+/// Methods that call through a function-typed field of `container`, best query overlap first.
+///
+/// Such a field is where a type meets the outside (`rpc func(req []byte)`, `send: (m) => void`).
+/// The function stored in it carries no protocol, and the type only declares the field, so the
+/// caller holds the request that the type sends.
+fn field_call_sites(
+    engine: &QueryEngine,
+    container: &NodeDetail,
+    query: &str,
+) -> Vec<(NodeDetail, Vec<u32>)> {
+    if !is_type(container.kind) {
+        return Vec::new();
+    }
+    let words = query_content_words(query);
+    let mut found: Vec<(usize, NodeDetail, Vec<u32>)> = Vec::new();
+    for field in engine.nodes_in_file_fast(container.file_id, 400) {
+        let is_own_field = engine.get_node(field).is_some_and(|rec| {
+            matches!(rec.kind, pano_core::NodeKind::Field | pano_core::NodeKind::Property)
+                && (container.start_line..=container.end_line).contains(&rec.start_line)
+        });
+        if !is_own_field {
+            continue;
+        }
+        for call in engine.reverse_neighbors(field) {
+            if call.kind != EdgeKind::Calls {
+                continue;
+            }
+            if let Some((_, _, lines)) = found.iter_mut().find(|(_, d, _)| d.nid == call.peer) {
+                lines.push(call.callsite_line);
+                continue;
+            }
+            let Some(caller) = engine.get_node_detail(call.peer).filter(|d| !d.is_test) else {
+                continue;
+            };
+            let body = engine
+                .read_source_lines(&caller.file_path, caller.start_line, caller.end_line)
+                .unwrap_or_default();
+            let text: String = body.into_iter().map(|(_, l)| l + "\n").collect();
+            let overlap = words.intersection(&body_stems(&caller, &text)).count();
+            if overlap > 0 {
+                found.push((overlap, caller, vec![call.callsite_line]));
+            }
+        }
+    }
+    found.sort_by_key(|(overlap, d, _)| (usize::MAX - overlap, d.start_line));
+    found.into_iter().take(FIELD_CALL_SITES).map(|(_, d, lines)| (d, lines)).collect()
+}
+
+fn is_type(kind: pano_core::NodeKind) -> bool {
+    matches!(
+        kind,
+        pano_core::NodeKind::Class
+            | pano_core::NodeKind::Struct
+            | pano_core::NodeKind::Interface
+            | pano_core::NodeKind::Trait
+    )
+}
+
 /// Decides which ranked symbols print their source. The others print one outline line, so the
 /// reader still sees the name, the signature and the place.
 ///
@@ -1911,13 +1978,7 @@ impl SymbolBody {
         hash.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
 
         Self {
-            container: matches!(
-                detail.kind,
-                pano_core::NodeKind::Class
-                    | pano_core::NodeKind::Struct
-                    | pano_core::NodeKind::Interface
-                    | pano_core::NodeKind::Trait
-            ),
+            container: is_type(detail.kind),
             loc,
             qualified_name: detail.qualified_name.clone(),
             file_path: detail.file_path.clone(),

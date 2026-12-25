@@ -567,3 +567,46 @@ fn a_file_that_the_query_names_prints_a_body() {
     let out = ask(&root, "retry budget src/limits.ts", &budget(22_000), None).text;
     assert!(body_names(&out).contains(&"retryBudgetLimit"), "{out}");
 }
+
+/// A Go client whose transport sits behind a function field. The method that uses it matches the
+/// question with its body only, below many functions that match by name.
+fn client_repo() -> (TempDir, PathBuf) {
+    let mut src = String::from(
+        "package feed\n\n// FeedClient delivers prompts to the remote feed.\ntype FeedClient struct {\n\tsend func(req []byte) ([]byte, error)\n\tname string\n}\n",
+    );
+    src.push_str("\nfunc (c *FeedClient) Push(text string) error {\n");
+    for i in 0..20 {
+        writeln!(src, "\tstep{i} := len(text) + {i}\n\t_ = step{i}").unwrap();
+    }
+    src.push_str("\t// remote prompts\n\t_, err := c.send([]byte(`{\"envelope\":\"2.0\"}`))\n\treturn err\n}\n");
+    src.push_str("\nfunc (c *FeedClient) Ping() error {\n\t_, err := c.send(nil)\n\treturn err\n}\n");
+    src.push_str("\nfunc (c *FeedClient) Close(force bool) error {\n\treturn nil\n}\n");
+    let mut files = vec![("feed/client.go".to_string(), src)];
+    for i in 0..30 {
+        files.push((
+            format!("jobs/job{i}.go"),
+            format!("package jobs\n\n// DeliverPrompts{i} delivers prompts to the remote feed.\nfunc DeliverPrompts{i}(remote string) string {{\n\treturn remote + \"{i}\"\n}}\n"),
+        ));
+    }
+    let files: Vec<(&str, String)> = files.iter().map(|(p, s)| (p.as_str(), s.clone())).collect();
+    index_repo(&files)
+}
+
+const CLIENT_QUESTION: &str = "how does the FeedClient struct deliver prompts to the remote feed";
+
+#[test]
+fn a_type_brings_the_method_that_calls_through_its_function_field() {
+    let (_tmp, root) = client_repo();
+    let out = ask(&root, CLIENT_QUESTION, &budget(22_000), None).text;
+    assert!(out.contains("{\"envelope\":\"2.0\"}"), "{out}");
+    // One named symbol asks for that symbol only.
+    let out = ask(&root, "FeedClient", &budget(22_000), None).text;
+    assert!(!out.contains("envelope"), "{out}");
+}
+
+#[test]
+fn methods_of_a_matched_type_keep_their_signatures() {
+    let (_tmp, root) = client_repo();
+    let out = ask(&root, CLIENT_QUESTION, &budget(22_000), None).text;
+    assert!(out.contains("Close(force bool)"), "{out}");
+}
