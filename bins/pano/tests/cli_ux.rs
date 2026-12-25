@@ -4678,3 +4678,308 @@ fn qa_v15_p0_p1_and_p2_regressions() {
         "P2-5 closest hint must match between sync and index --force"
     );
 }
+
+#[test]
+fn qa_v16_p0_p1_and_p2_regressions() {
+    use std::process::Command;
+
+    let run_git = |dir: std::path::PathBuf, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let run_pano_in = |dir: &std::path::Path, args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(dir)
+            .arg("--no-daemon")
+            .args(args)
+            .output()
+            .expect("run pano")
+    };
+
+    // 1. P0-1: Adding a higher-priority stem twin (`setup.ts` beside `setup.js`, `m1.ts` beside
+    // `m1.tsx`) rebinds existing importers across sync, --force-compact, and linked worktree.
+    let r1 = repo_of(&[
+        ("src/setup.js", "globalThis.a = 1;\n"),
+        ("src/index.ts", "import './setup';\n"),
+        ("src/m1.tsx", "export function gamma() { return 1; }\n"),
+        ("src/m0.test.ts", "import { beta as b } from './m1';\nexport const x = b;\n"),
+    ]);
+    run_git(r1.root(), &["init", "-q"]);
+    run_git(r1.root(), &["config", "user.email", "t@example.com"]);
+    run_git(r1.root(), &["config", "user.name", "T"]);
+    run_git(r1.root(), &["add", "."]);
+    run_git(r1.root(), &["commit", "-q", "-m", "init"]);
+    r1.ok(&["index", "--force"]);
+
+    // Test worktree first before mutating main.
+    let wt1_tmp = tempfile::tempdir().unwrap();
+    let wt1 = wt1_tmp.path().join("wt-p01");
+    run_git(r1.root(), &["worktree", "add", "-q", "-b", "wt-p01", wt1.to_str().unwrap()]);
+    fs::write(wt1.join("src/setup.ts"), "globalThis.a = 2;\n").unwrap();
+    let wt1_orph = String::from_utf8_lossy(&run_pano_in(&wt1, &["check", "--orphans"]).stdout).into_owned();
+    let wt1_blast = String::from_utf8_lossy(&run_pano_in(&wt1, &["blast", "src/setup.ts"]).stdout).into_owned();
+    assert!(
+        wt1_orph.contains("src/setup.js") && !wt1_orph.contains("src/setup.ts"),
+        "P0-1 worktree check --orphans wrong:\n{wt1_orph}"
+    );
+    assert!(
+        wt1_blast.contains("index.ts (imports)"),
+        "P0-1 worktree blast src/setup.ts missed index.ts:\n{wt1_blast}"
+    );
+
+    // Now main sync + --force-compact.
+    fs::write(r1.root().join("src/setup.ts"), "globalThis.a = 2;\n").unwrap();
+    fs::write(r1.root().join("src/m1.ts"), "export function delta() { return 2; }\n").unwrap();
+    r1.ok(&["sync"]);
+    let orph_sync = r1.ok(&["check", "--orphans", "--no-sync"]);
+    let blast_sync = r1.ok(&["blast", "src/setup.ts", "--no-sync"]);
+    let gamma_tests_sync = r1.ok(&["blast", "gamma", "--tests", "--no-sync"]);
+    assert!(
+        orph_sync.contains("src/setup.js") && !orph_sync.contains("src/setup.ts"),
+        "P0-1 sync orphans wrong:\n{orph_sync}"
+    );
+    assert!(
+        blast_sync.contains("index.ts (imports)"),
+        "P0-1 sync blast src/setup.ts missed index.ts:\n{blast_sync}"
+    );
+    assert!(
+        !gamma_tests_sync.contains("m0.test.ts"),
+        "P0-1 sync kept stale affected test m0.test.ts:\n{gamma_tests_sync}"
+    );
+    r1.ok(&["sync", "--force-compact"]);
+    let orph_cmp = r1.ok(&["check", "--orphans", "--no-sync"]);
+    assert!(
+        orph_cmp.contains("src/setup.js") && !orph_cmp.contains("src/setup.ts"),
+        "P0-1 compact orphans wrong:\n{orph_cmp}"
+    );
+
+    // 2. P0-2 & P2-2: Linked worktree retains reference-only lookups (`find 'alpha <-1'`) and
+    // `(closest: ...)` hints after deleting/renaming symbols, and keeps deterministic `seed:` order.
+    let r2 = repo_of(&[
+        ("src/a.ts", "export function alpha() { return 1; }\nexport function dup() { return 1; }\n"),
+        ("src/b.ts", "import { alpha } from './a';\nexport const x = alpha();\nexport function dup() { return 2; }\n"),
+        ("tests/conftest.py", "import pytest\n@pytest.fixture\ndef svc():\n    return 1\n"),
+        ("tests/test_b.py", "def test_b(svc):\n    assert svc == 1\n"),
+    ]);
+    run_git(r2.root(), &["init", "-q"]);
+    run_git(r2.root(), &["config", "user.email", "t@example.com"]);
+    run_git(r2.root(), &["config", "user.name", "T"]);
+    run_git(r2.root(), &["add", "."]);
+    run_git(r2.root(), &["commit", "-q", "-m", "init"]);
+    r2.ok(&["index", "--force"]);
+
+    let wt2_tmp = tempfile::tempdir().unwrap();
+    let wt2 = wt2_tmp.path().join("wt-p02");
+    run_git(r2.root(), &["worktree", "add", "-q", "-b", "wt-p02", wt2.to_str().unwrap()]);
+    fs::write(wt2.join("src/a.ts"), "export function omega() { return 1; }\nexport function dup() { return 10; }\n").unwrap();
+    fs::remove_file(wt2.join("tests/conftest.py")).unwrap();
+
+    let wt2_find = String::from_utf8_lossy(&run_pano_in(&wt2, &["find", "alpha <-1"]).stdout).into_owned();
+    assert!(
+        (wt2_find.contains("src/b.ts")
+            || (wt2_find.contains("@1=src") && wt2_find.contains("@1/b.ts")))
+            && wt2_find.contains("import { alpha }"),
+        "P0-2 worktree find 'alpha <-1' lost reference-only match:\n{wt2_find}"
+    );
+    let wt2_sim_svc = run_pano_in(&wt2, &["simulate", "svc", "--sim", "remove"]);
+    assert!(!wt2_sim_svc.status.success());
+    let wt2_svc_err = String::from_utf8_lossy(&wt2_sim_svc.stderr);
+    assert!(
+        wt2_svc_err.contains("closest: `test_b`"),
+        "P0-2 worktree simulate svc missed closest test_b hint:\n{wt2_svc_err}"
+    );
+    let wt2_blast_dup = String::from_utf8_lossy(&run_pano_in(&wt2, &["blast", "dup"]).stdout).into_owned();
+    let wt2_seed_lines: Vec<&str> = wt2_blast_dup
+        .lines()
+        .filter(|l| l.trim_start().starts_with("seed:"))
+        .collect();
+    assert_eq!(wt2_seed_lines.len(), 2, "expected 2 seeds:\n{wt2_blast_dup}");
+    assert!(
+        wt2_seed_lines[0].contains("src/a.ts") && wt2_seed_lines[1].contains("src/b.ts"),
+        "P2-2 worktree seed order diverged from path order: {wt2_seed_lines:?}"
+    );
+
+    // 3. P1-1 & P2-5: Namespace / typed-instance member value reads, JSX `<h.Foo />`,
+    // backtick ``import(`./v`)``, and `m['foo']()`.
+    let r3 = repo_of(&[
+        ("package.json", r#"{"name":"web","dependencies":{"react":"19.0.0","next":"15.0.0"}}"#),
+        ("src/Chart.tsx", "export function Chart() { return null; }\nexport function Chart2() { return null; }\nexport function Chart3() { return null; }\n"),
+        ("src/helpers.tsx", "export function save() { return 1; }\nexport function fn(x: number) { return x; }\nexport function Foo() { return null; }\n"),
+        ("src/svc.ts", "export class Svc {\n  method(x: number) { return x + 1; }\n}\n"),
+        ("src/v.ts", "export function tplFn() { return 1; }\nexport function bracketFn() { return 2; }\n"),
+        (
+            "src/page.tsx",
+            concat!(
+                "import dynamic from 'next/dynamic';\n",
+                "import * as h from './helpers';\n",
+                "import { Svc } from './svc';\n",
+                "const C1 = dynamic(() => import('./Chart').then((m) => m.Chart), { ssr: false });\n",
+                "export async function loadC2() { return (await import('./Chart')).Chart2; }\n",
+                "export async function loadC3() { const m = await import('./Chart'); return m.Chart3; }\n",
+                "export function Page(xs: number[], obj: Svc) {\n",
+                "  const a = xs.map(h.fn);\n",
+                "  const b = xs.map(obj.method);\n",
+                "  return <div onClick={h.save}><C1 /><h.Foo />{a}{b}</div>;\n",
+                "}\n",
+                "export async function useTpl() { const m = await import(`./v`); return m.tplFn(); }\n",
+                "export async function useBracket() { const m = await import('./v'); return m['bracketFn'](); }\n",
+            ),
+        ),
+    ]);
+    for sym in ["Chart", "Chart2", "Chart3", "save", "fn", "Foo", "Svc::method", "tplFn", "bracketFn"] {
+        let sim = r3.ok(&["simulate", sym, "--sim", "remove"]);
+        assert!(
+            sim.contains("breaking=true"),
+            "P1-1/P2-5 simulate {sym} --sim remove falsely returned breaking=false:\n{sim}"
+        );
+    }
+    let dead3 = r3.ok(&["check", "--dead"]);
+    assert!(
+        !dead3.contains("Svc::method"),
+        "P1-1 live Svc::method passed as xs.map(obj.method) flagged dead:\n{dead3}"
+    );
+
+    // 4. P1-2, P1-3, P2-6, P2-7: Express named-handler route removal, method wrappers,
+    // route file without Next.js dep, and env-prefixed check --contracts status.
+    let r4 = repo_of(&[
+        ("package.json", r#"{"name":"api","dependencies":{"express":"4.19.0"}}"#),
+        ("src/h.ts", "export function purge(req: any, res: any) { res.json({}); }\nexport function health(req: any, res: any) { res.json({}); }\nexport function items(req: any, res: any) { res.json([]); }\n"),
+        (
+            "src/app.ts",
+            concat!(
+                "import express from 'express';\n",
+                "import { purge, health, items } from './h';\n",
+                "const app = express();\n",
+                "app.delete('/api/unused', purge);\n",
+                "app.get('/api/health', health);\n",
+                "app.get('/api/items', items);\n",
+            ),
+        ),
+        (
+            "src/client.ts",
+            concat!(
+                "export class ApiClient {\n",
+                "  apiFetch(p: string) { return fetch(p); }\n",
+                "  req(p: string) { return fetch(p); }\n",
+                "  loadItems() { return this.req('/api/items'); }\n",
+                "}\n",
+                "export const client = new ApiClient();\n",
+                "const c = { get: (p: string) => fetch(p) };\n",
+                "export const callObj = () => c.get('/api/items');\n",
+                "export const callEnv = () => fetch(`${process.env.API_URL}/api/items`);\n",
+            ),
+        ),
+        (
+            "src/use_client.ts",
+            "import { client } from './client';\nexport const checkHealth = () => client.apiFetch('/api/health');\n",
+        ),
+    ]);
+    let rm_unused = r4.ok(&["simulate", "DELETE /api/unused", "--sim", "remove"]);
+    assert!(
+        rm_unused.contains("breaking=false") && rm_unused.contains("0 broken caller(s)"),
+        "P1-2 unconsumed Express route counted its own registration:\n{rm_unused}"
+    );
+    let rm_purge = r4.ok(&["simulate", "purge", "--sim", "remove"]);
+    assert!(
+        rm_purge.contains("breaking=true") && rm_purge.contains("app.ts"),
+        "P1-2 removing handler purge itself must still break app.ts:\n{rm_purge}"
+    );
+    let rm_health = r4.ok(&["simulate", "GET /api/health", "--sim", "remove"]);
+    assert!(
+        rm_health.contains("breaking=true") && rm_health.contains("checkHealth"),
+        "P1-3 client.apiFetch('/api/health') missed:\n{rm_health}"
+    );
+    let rm_items = r4.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    assert!(
+        rm_items.contains("breaking=true")
+            && rm_items.contains("loadItems")
+            && rm_items.contains("callObj")
+            && rm_items.contains("callEnv"),
+        "P1-3 this.req / c.get / env callers missed:\n{rm_items}"
+    );
+    let c4 = r4.ok(&["check", "--contracts", "http"]);
+    assert!(
+        !c4.contains("[Orphan] http http::GET::/{unresolved_prefix}/api/items"),
+        "P2-7 matched env-prefixed caller still marked [Orphan]:\n{c4}"
+    );
+
+    // P2-6: route.ts with NO Next.js dep/import -> simulate remove exits 1 (unknown), not breaking=false.
+    let r4_no_next = repo_of(&[
+        ("app/api/items/route.ts", "export async function GET() { return Response.json([]); }\n"),
+        ("lib/a.ts", "export const loadItems = () => fetch('/api/items');\n"),
+    ]);
+    let rm_no_next = r4_no_next.pano(&["simulate", "GET /api/items", "--sim", "remove"]);
+    assert!(
+        !rm_no_next.status.success(),
+        "P2-6 route.ts without Next.js evidence must exit 1 (unknown), got:\n{}",
+        String::from_utf8_lossy(&rm_no_next.stdout)
+    );
+
+    // 5. P2-1, P2-4, P2-8: Class-scoped pytestmark, package.json/index.html/src/main.ts entrypoints,
+    // and `A.go` method lookup (vs explicit `file:no.go`).
+    let r5 = repo_of(&[
+        ("pkg/__init__.py", ""),
+        ("pkg/m.py", "def plain_helper():\n    return 1\n"),
+        ("tests/conftest.py", "import pytest\nfrom pkg.m import plain_helper\n@pytest.fixture\ndef svc():\n    return plain_helper()\n"),
+        (
+            "tests/test_cls_mark.py",
+            concat!(
+                "import pytest\n",
+                "class TestMarked:\n",
+                "    pytestmark = pytest.mark.usefixtures('svc')\n",
+                "    def test_m(self):\n",
+                "        pass\n",
+                "class TestOther:\n",
+                "    def test_o(self):\n",
+                "        pass\n",
+                "def test_n():\n",
+                "    pass\n",
+            ),
+        ),
+        (
+            "package.json",
+            r#"{"name":"app","main":"src/boot.ts","bin":{"cli":"src/bin_entry.ts"}}"#,
+        ),
+        ("index.html", r#"<html><body><script type="module" src="/src/web_entry.ts"></script></body></html>"#),
+        ("src/main.ts", "export const mainOk = 1;\n"),
+        ("src/boot.ts", "export const bootOk = 1;\n"),
+        ("src/bin_entry.ts", "export const binOk = 1;\n"),
+        ("src/web_entry.ts", "export const webOk = 1;\n"),
+        ("src/orphan_real.ts", "export const unused = 1;\n"),
+        (
+            "src/a_go.ts",
+            "export class A {\n  go(x: number) { return x; }\n}\nexport function callA(a: A) { return a.go(1); }\n",
+        ),
+    ]);
+    let t5 = r5.ok(&["blast", "plain_helper", "--tests"]);
+    assert!(
+        t5.contains("test_m") && !t5.contains("test_o") && !t5.contains("test_n"),
+        "P2-1 class pytestmark leaked to module or sibling class:\n{t5}"
+    );
+    let orph5 = r5.ok(&["check", "--orphans"]);
+    for live_entry in ["src/main.ts", "src/boot.ts", "src/bin_entry.ts", "src/web_entry.ts"] {
+        assert!(
+            !orph5.contains(live_entry),
+            "P2-4 entrypoint {live_entry} flagged as orphan:\n{orph5}"
+        );
+    }
+    assert!(orph5.contains("src/orphan_real.ts"), "expected real orphan:\n{orph5}");
+    let blast_ago = r5.ok(&["blast", "A.go"]);
+    assert!(blast_ago.contains("callA"), "P2-8 blast A.go missed callA:\n{blast_ago}");
+    let sim_ago = r5.ok(&["simulate", "A.go", "--sim", "remove"]);
+    assert!(
+        sim_ago.contains("breaking=true") && sim_ago.contains("callA"),
+        "P2-8 simulate A.go --sim remove missed callA:\n{sim_ago}"
+    );
+    let miss_file_go = r5.pano(&["blast", "file:no.go"]);
+    assert!(!miss_file_go.status.success(), "explicit file:no.go must still fail");
+}

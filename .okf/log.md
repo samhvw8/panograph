@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-26
+* 04:15 **Update**: Close all 14 QA v16 findings across shadowed stem twins, worktree overlay FTS, namespace/typed value reads, Express route removal, method HTTP wrappers, and strict MCP max_chars/session 404
 * 03:02 **Update**: Close QA v15 findings across pytest sync, barrel shadowing, stem precedence, blast/simulate, and MCP JSON max_chars
 * 01:52 **Update**: Close QA v14 P1-1..5 and P2-1..5 across contracts, simulate, dynamic imports, pytest fixtures, dead-code, and MCP
 * 01:00 **Update**: Document QA v13 fixes: Python unresolved/star import sync parity, env-prefix & nullish localhost change_route matching, Python http-clients & pytest fixture synthesis, precise TIA import bridge, find --limit/MORE/truncated, scoped blast/MCP tests MISSING parity, worktree Route signature, and change_sig */kw/spread support
