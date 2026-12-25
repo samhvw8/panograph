@@ -124,11 +124,12 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 
 ## `blast` and `simulate`
 
-- **Targets:** a symbol, a file path, a route (`/api/orders`, `POST /api/orders`), a contract key (`http::POST::/api/shipments`) or a table (`table::orders`).
+- **Targets:** a symbol, a file path, a route (`/api/orders`, `POST /api/orders`), a contract key (`http::POST::/api/shipments`) or a table (`table::orders`). Both `blast` and `simulate` resolve route/contract targets (`simulate 'GET /api/things/:id' --sim remove` resolves producer nodes like `blast`), and single bare non-glob symbol targets require exact/cross-case/qualified-suffix `fold_symbol` matches so `blast doomed` never silently substitutes `doomed_user`.
 - **File:** a path starts from **every** symbol of that one file, because callers link to symbols and not to files. A file with the same name in another folder does not count.
 - **Case:** an exact spelling wins, so `blast create_shipment` has one seed and lists the client `createShipment`. Without an exact spelling, every case form is a seed.
-- **Unknown target:** the CLI prints `MISSING:` and exits with `1`, in text and in JSON. The MCP tool prints the same line, and the JSON form has it as a warning. A known name with an empty answer is no miss.
-- **`FLOW:`** shows **only** the contract flows of the matches, or of the contract that the query names.
+- **Unknown target:** the CLI prints `MISSING:` and exits with `1`, in text and in JSON. The MCP tool prints the same line, and the JSON form has it as a warning. A known name with an empty answer is no miss. In `find`, a bare absent identifier ignores test-only string literals (unless `--tests` is set) and clears pre-computed split-word `flows` alongside `ranked` so `MISSING:` never prints unrelated `SRC:` bodies.
+- **`FLOW:` & `CONTRACTS:`** `FLOW:` shows **only** the contract flows of the matches, or of the contract that the query names, folding up to `12` direct matched cross-tier callers (`priority == 0`) with an explicit overflow notice whenever budget or cap omits additional flows. When a symbol query has a direct contract (`contract_relevance <= 1`), `CONTRACTS:` omits unrelated file-mate bystanders (`contract_relevance == 2`).
+- **Worktree overlay parity:** `OverlayMeta` persists `unresolved_refs` for worktree-edited files so `dynamic_boundaries` ("Where the graph stops") match a fresh index, and overlay FTS fallback uses `unicode61`-consistent whole-word token matching instead of substring matching (preventing `find router` from spuriously matching `from fastapi import APIRouter`).
 - `blast` of an HTTP handler lists **only** the consumers of the method and path that it serves. An `ANY` side matches every method.
 - **Clients of unknown method** (`fetch(url, init)`): `remove` and `change_route` report them as a `[Dynamic method]` warning while another handler stays on the path. When **no** handler is left, they break.
 - `pano_impact` takes `to` or `value` for `new_name`, `new_sig`, `new_route` and `column`, and `tools/list` describes each field of `edit`.

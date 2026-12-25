@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-25
+* 19:30 **Update**: Close QA v8 P1-1..P1-4 and P2-1/2/3/5/6/8: let/reassign/+=/ternary/helper/aliased TS client URLs, Express/Next.js empty-receiver fetch guards, MISSING zero-body/test-literal isolation, worktree overlay unresolved_refs & whole-word FTS, exact bare blast, multi-caller FLOW & bystander-free CONTRACTS, and route simulate remove.
 * 18:09 **Update**: Enforce lossless token presentation across find and blast: remove BodyGate under-budget demotion, signature clipping, sibling/boundary dropping, and default blast --limit 15 hiding; add PATHS @N= and per-file grouping to blast and skip duplicate whole-file bodies after their symbols.
 * 17:43 **Update**: Closed QA v7 parity and client-shape gaps: wildcard barrel re-export sync propagation (export * / from mod import *), 3-layer StackedGraph(base, main_delta, overlay) worktree delta pinning with fresh Pass 4 cross-tier edges, incremental find exact-symbol parity, inline axios.create/defaults.baseURL + local const/new URL/thin HTTP wrapper clients, per-symbol simulate caller dedup, and plain pano status freshness output.
 * 16:47 **Update**: Close Blind QA v6 P0/P1 findings (edge_meta registered_at hash, Express router declarations, static/unresolved client URL bases, status --json staleness, worktree FLOW route labels)

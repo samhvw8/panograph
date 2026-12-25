@@ -392,6 +392,7 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
             source,
             line_offset: u32::try_from(line_offset).unwrap_or(0),
             url_defs: BTreeMap::new(),
+            url_symbol_aliases: BTreeMap::new(),
             express_routers: HashSet::new(),
             http_client_vars: HashSet::new(),
         };
@@ -494,6 +495,7 @@ struct Doc<'t> {
     source: &'t str,
     line_offset: u32,
     url_defs: BTreeMap<String, String>,
+    url_symbol_aliases: BTreeMap<String, String>,
     express_routers: HashSet<String>,
     http_client_vars: HashSet<String>,
 }
@@ -675,8 +677,18 @@ impl<'t> Doc<'t> {
         node: Node<'t>,
         depth: usize,
     ) -> (Option<String>, Option<String>) {
-        let mut out = String::new();
-        let mut prefix_symbol: Option<String> = None;
+        self.template_string_urls_depth(node, depth)
+            .into_iter()
+            .next()
+            .unwrap_or((None, None))
+    }
+
+    fn template_string_urls_depth(
+        &self,
+        node: Node<'t>,
+        depth: usize,
+    ) -> Vec<(Option<String>, Option<String>)> {
+        let mut states: Vec<(String, Option<String>)> = vec![(String::new(), None)];
         let mut walk = node.walk();
         let mut at_start = true;
         for child in node.named_children(&mut walk) {
@@ -685,93 +697,217 @@ impl<'t> Doc<'t> {
                     let frag = self.text(child);
                     if !frag.is_empty() {
                         at_start = false;
-                        out.push_str(frag);
+                        for (out, _) in &mut states {
+                            out.push_str(frag);
+                        }
                     }
                 }
                 "template_substitution" => {
                     let inner = child.named_child(0);
+                    let mut handled = false;
                     if let Some(expr) = inner {
                         if let Some(sym) = self.constant_name(expr) {
                             let head = sym.split('.').next().unwrap_or(&sym);
                             if !sym.contains('.')
                                 && depth < 4
-                                && let Some(init) = self.local_const_init(node, &sym)
+                                && let Some(local_urls) = self.local_var_urls(node, &sym, depth + 1)
                             {
-                                let (sub_u, sub_sym) = self.client_url_depth(init, depth + 1);
-                                if let Some(u) = sub_u {
-                                    if sub_sym.is_none() {
-                                        out.push_str(&u);
-                                        at_start = false;
-                                        continue;
+                                let usable: Vec<(String, Option<String>)> = local_urls
+                                    .into_iter()
+                                    .filter_map(|(u, s)| {
+                                        let u = u?;
+                                        if s.is_none() || at_start {
+                                            Some((u, s))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect();
+                                if !usable.is_empty() {
+                                    let mut next_states = Vec::new();
+                                    for (out, psym) in &states {
+                                        for (u, sub_sym) in &usable {
+                                            let mut joined = out.clone();
+                                            joined.push_str(u);
+                                            let next_sym = if at_start && psym.is_none() {
+                                                sub_sym.clone()
+                                            } else {
+                                                psym.clone()
+                                            };
+                                            if !next_states.contains(&(joined.clone(), next_sym.clone()))
+                                                && next_states.len() < 8
+                                            {
+                                                next_states.push((joined, next_sym));
+                                            }
+                                        }
                                     }
-                                    if at_start && prefix_symbol.is_none() {
-                                        prefix_symbol = sub_sym;
-                                        out.push_str(&u);
-                                        at_start = false;
-                                        continue;
-                                    }
+                                    states = next_states;
+                                    at_start = false;
+                                    handled = true;
                                 }
                             }
-                            if self.is_locally_shadowed(node, head) {
-                                if at_start && prefix_symbol.is_none() {
-                                    out.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
-                                } else {
-                                    out.push_str(self.text(child));
+                            if !handled && self.is_locally_shadowed(node, head) {
+                                for (out, psym) in &mut states {
+                                    if at_start && psym.is_none() {
+                                        out.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
+                                    } else {
+                                        out.push_str(self.text(child));
+                                    }
                                 }
                                 at_start = false;
-                                continue;
+                                handled = true;
                             }
-                            if let Some(val) = self
-                                .url_defs
-                                .get(&sym)
-                                .cloned()
-                                .or_else(|| self.literal(expr))
+                            if !handled
+                                && let Some(val) = self
+                                    .url_defs
+                                    .get(&sym)
+                                    .cloned()
+                                    .or_else(|| self.literal(expr))
                             {
-                                out.push_str(&val);
+                                for (out, _) in &mut states {
+                                    out.push_str(&val);
+                                }
                                 at_start = false;
-                                continue;
+                                handled = true;
                             }
-                            if at_start && prefix_symbol.is_none() {
-                                prefix_symbol = Some(sym);
+                            if !handled && at_start {
+                                let resolved_sym = self.resolve_symbol_alias(&sym);
+                                for (_, psym) in &mut states {
+                                    if psym.is_none() {
+                                        *psym = Some(resolved_sym.clone());
+                                    }
+                                }
                                 at_start = false;
-                                continue;
+                                handled = true;
                             }
                         } else if let Some(val) = self
                             .eval_url_expr(expr, &self.url_defs)
                             .or_else(|| self.literal(expr))
                         {
-                            out.push_str(&val);
+                            for (out, _) in &mut states {
+                                out.push_str(&val);
+                            }
                             at_start = false;
-                            continue;
-                        } else if at_start && prefix_symbol.is_none() {
-                            out.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
+                            handled = true;
+                        } else if matches!(
+                            unwrap_expression(expr).kind(),
+                            "ternary_expression" | "conditional_expression" | "call_expression"
+                        ) && depth < 4
+                        {
+                            let sub_urls: Vec<(String, Option<String>)> = self
+                                .client_urls_depth(expr, depth + 1)
+                                .into_iter()
+                                .filter_map(|(u, s)| {
+                                    let u = u?;
+                                    if s.is_none() || at_start {
+                                        Some((u, s))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            if !sub_urls.is_empty() {
+                                let mut next_states = Vec::new();
+                                for (out, psym) in &states {
+                                    for (u, sub_sym) in &sub_urls {
+                                        let mut joined = out.clone();
+                                        joined.push_str(u);
+                                        let next_sym = if at_start && psym.is_none() {
+                                            sub_sym.clone()
+                                        } else {
+                                            psym.clone()
+                                        };
+                                        if !next_states.contains(&(joined.clone(), next_sym.clone()))
+                                            && next_states.len() < 8
+                                        {
+                                            next_states.push((joined, next_sym));
+                                        }
+                                    }
+                                }
+                                states = next_states;
+                                at_start = false;
+                                handled = true;
+                            } else if at_start {
+                                for (out, psym) in &mut states {
+                                    if psym.is_none() {
+                                        out.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
+                                    }
+                                }
+                                at_start = false;
+                                handled = true;
+                            }
+                        } else if at_start {
+                            for (out, psym) in &mut states {
+                                if psym.is_none() {
+                                    out.push_str(pano_contracts::escape::UNRESOLVED_PREFIX);
+                                }
+                            }
                             at_start = false;
-                            continue;
+                            handled = true;
                         }
                     }
-                    out.push_str(self.text(child));
-                    at_start = false;
+                    if !handled {
+                        for (out, _) in &mut states {
+                            out.push_str(self.text(child));
+                        }
+                        at_start = false;
+                    }
                 }
                 _ => {
-                    out.push_str(self.text(child));
+                    for (out, _) in &mut states {
+                        out.push_str(self.text(child));
+                    }
                     at_start = false;
                 }
             }
         }
-        (Some(out), prefix_symbol)
+        states
+            .into_iter()
+            .map(|(out, sym)| (Some(out), sym))
+            .collect()
     }
 
     /// Resolve a client URL expression into `(url, optional_cross_file_prefix_symbol)`.
     fn client_url(&self, node: Node<'t>) -> (Option<String>, Option<String>) {
-        self.client_url_depth(node, 0)
+        self.client_urls(node)
+            .into_iter()
+            .next()
+            .unwrap_or((None, None))
     }
 
-    fn client_url_depth(&self, node: Node<'t>, depth: usize) -> (Option<String>, Option<String>) {
+    /// Resolve a client URL expression into all reachable `(url, optional_cross_file_prefix_symbol)`
+    /// candidates (covering `let`/reassigned locals, `+=` mutations, ternaries, and same-file URL
+    /// helper calls).
+    fn client_urls(&self, node: Node<'t>) -> Vec<(Option<String>, Option<String>)> {
+        let mut out = Vec::new();
+        for pair in self.client_urls_depth(node, 0) {
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+        out
+    }
+
+    fn client_urls_depth(
+        &self,
+        node: Node<'t>,
+        depth: usize,
+    ) -> Vec<(Option<String>, Option<String>)> {
         if depth > 4 {
-            return (None, None);
+            return Vec::new();
         }
         let node = unwrap_expression(node);
         let kind = node.kind();
+        if matches!(kind, "ternary_expression" | "conditional_expression") {
+            let mut out = Vec::new();
+            if let Some(cons) = node.child_by_field_name("consequence") {
+                out.extend(self.client_urls_depth(cons, depth + 1));
+            }
+            if let Some(alt) = node.child_by_field_name("alternative") {
+                out.extend(self.client_urls_depth(alt, depth + 1));
+            }
+            return out;
+        }
         if kind == "new_expression"
             && let Some(ctor) = node
                 .child_by_field_name("constructor")
@@ -789,31 +925,45 @@ impl<'t> Doc<'t> {
             ) && let Some(args) = node.child_by_field_name("arguments")
                 && let Some(arg0) = args.named_child(0)
             {
-                let (mut u0, sym0) = self.client_url_depth(arg0, depth + 1);
-                if let Some(ref u) = u0 {
-                    if u.starts_with("http://") || u.starts_with("https://") {
-                        u0 = Some(strip_url_origin(u));
-                    } else if ctor_name.ends_with("URL")
-                        && sym0.is_none()
-                        && !u.starts_with('/')
-                        && let Some(arg1) = args.named_child(1)
-                        && let Some(base_path) = self.eval_url_expr(arg1, &self.url_defs)
-                    {
-                        u0 = Some(join_route_path(&base_path, u));
+                let mut out = Vec::new();
+                for (mut u0, sym0) in self.client_urls_depth(arg0, depth + 1) {
+                    if let Some(ref u) = u0 {
+                        if u.starts_with("http://") || u.starts_with("https://") {
+                            u0 = Some(strip_url_origin(u));
+                        } else if ctor_name.ends_with("URL")
+                            && sym0.is_none()
+                            && !u.starts_with('/')
+                            && let Some(arg1) = args.named_child(1)
+                            && let Some(base_path) = self.eval_url_expr(arg1, &self.url_defs)
+                        {
+                            u0 = Some(join_route_path(&base_path, u));
+                        }
                     }
+                    out.push((u0, sym0));
                 }
-                return (u0, sym0);
+                return out;
+            }
+        }
+        if kind == "call_expression"
+            && depth < 4
+            && let Some(func) = node.child_by_field_name("function").map(unwrap_expression)
+            && func.kind() == "identifier"
+        {
+            let fn_name = self.text(func).trim();
+            let helper_urls = self.same_file_url_helper_urls(node, fn_name, depth + 1);
+            if !helper_urls.is_empty() {
+                return helper_urls;
             }
         }
         if kind == "template_string" {
-            return self.template_string_parts_depth(node, depth);
+            return self.template_string_urls_depth(node, depth);
         }
         if matches!(
             kind,
             "binary_expression" | "binary_operator" | "binary" | "additive_expression"
         ) {
             if let Some(val) = self.eval_url_expr(node, &self.url_defs) {
-                return (Some(val), None);
+                return vec![(Some(val), None)];
             }
             let mut parts = Vec::new();
             let mut stack = vec![node];
@@ -833,20 +983,25 @@ impl<'t> Doc<'t> {
             }
             if let Some((&first, rest)) = parts.split_first() {
                 let first_sym = self.constant_name(first);
-                let local_first = first_sym
-                    .as_deref()
-                    .filter(|s| !s.contains('.') && depth < 4)
-                    .and_then(|s| self.local_const_init(node, s))
-                    .map(|init| self.client_url_depth(init, depth + 1));
-                if let Some((Some(fu), fsym)) = local_first {
-                    let mut joined = fu;
-                    for &part in rest {
-                        match self.literal(part) {
-                            Some(s) => joined.push_str(&s),
-                            None => joined.push_str("${expr}"),
+                if let Some(sym) = first_sym.as_deref()
+                    && !sym.contains('.')
+                    && depth < 4
+                    && let Some(local_urls) = self.local_var_urls(node, sym, depth + 1)
+                {
+                    let mut out = Vec::new();
+                    for (fu, fsym) in local_urls {
+                        let Some(mut joined) = fu else {
+                            continue;
+                        };
+                        for &part in rest {
+                            match self.literal(part) {
+                                Some(s) => joined.push_str(&s),
+                                None => joined.push_str("${expr}"),
+                            }
                         }
+                        out.push((Some(joined), fsym));
                     }
-                    return (Some(joined), fsym);
+                    return out;
                 }
                 let first_shadowed = first_sym
                     .as_deref()
@@ -873,54 +1028,66 @@ impl<'t> Doc<'t> {
                     }
                     if known {
                         if !first_shadowed && let Some(sym) = first_sym {
-                            return (Some(joined), Some(sym));
+                            return vec![(Some(joined), Some(self.resolve_symbol_alias(&sym)))];
                         }
                         if joined.starts_with('/') {
-                            return (
+                            return vec![(
                                 Some(format!(
                                     "{}{joined}",
                                     pano_contracts::escape::UNRESOLVED_PREFIX
                                 )),
                                 None,
-                            );
+                            )];
                         }
                     }
                 }
             }
-            return (self.literal(node), None);
+            return self
+                .literal(node)
+                .map(|s| vec![(Some(s), None)])
+                .unwrap_or_default();
         }
         if let Some(sym) = self.constant_name(node) {
             if !sym.contains('.')
                 && depth < 4
-                && let Some(init) = self.local_const_init(node, &sym)
+                && let Some(local_urls) = self.local_var_urls(node, &sym, depth + 1)
             {
-                return self.client_url_depth(init, depth + 1);
+                return local_urls;
             }
             let head = sym.split('.').next().unwrap_or(&sym);
             if self.is_locally_shadowed(node, head) {
-                return (None, None);
+                return Vec::new();
             }
             if let Some(val) = self.url_defs.get(&sym).cloned().or_else(|| self.literal(node)) {
-                return (Some(val), None);
+                return vec![(Some(val), None)];
             }
-            return (Some(String::new()), Some(sym));
+            return vec![(Some(String::new()), Some(self.resolve_symbol_alias(&sym)))];
         }
         if let Some(val) = self.eval_url_expr(node, &self.url_defs) {
-            return (Some(val), None);
+            return vec![(Some(val), None)];
         }
         if let Some(lit) = self.literal(node) {
-            return (Some(lit), None);
+            return vec![(Some(lit), None)];
         }
-        (None, None)
+        Vec::new()
     }
 
-    /// Return the initializer expression of a local immutable `const <name> = <val>` declared
-    /// in an enclosing block before `node`, provided `<name>` is not a parameter/catch binding
-    /// and is never mutated inside the enclosing function.
-    fn local_const_init(&self, node: Node<'t>, name: &str) -> Option<Node<'t>> {
+    /// Resolve a same-file `const`/`let`/`var` binding (`name`) at `node` into all URL values
+    /// reachable before `node`. Returns `None` when `name` is not declared in an enclosing block
+    /// (so imported or module-level constants continue to resolve via `url_defs` / `prefix_symbol`),
+    /// or `Some(urls)` when `name` is declared locally (including mutated `let` variables and `+=`
+    /// query/path appends).
+    fn local_var_urls(
+        &self,
+        node: Node<'t>,
+        name: &str,
+        depth: usize,
+    ) -> Option<Vec<(Option<String>, Option<String>)>> {
+        if depth > 4 {
+            return None;
+        }
         let mut cur = node.parent();
-        let mut fn_node = None;
-        let mut blocks = Vec::new();
+        let mut enclosing_blocks = Vec::new();
         while let Some(p) = cur {
             let k = p.kind();
             if matches!(
@@ -938,50 +1105,288 @@ impl<'t> Doc<'t> {
                     .or_else(|| p.child_by_field_name("parameter"))
                     && self.pattern_binds_name(params, name)
                 {
-                    return None;
+                    return Some(Vec::new());
                 }
-                fn_node = Some(p);
                 break;
             } else if k == "catch_clause" {
                 if let Some(param) = p.child_by_field_name("parameter")
                     && self.pattern_binds_name(param, name)
                 {
-                    return None;
+                    return Some(Vec::new());
                 }
             } else if k == "statement_block" {
-                blocks.push(p);
+                enclosing_blocks.push(p);
             }
             cur = p.parent();
         }
-        let fn_node = fn_node?;
-        if self.is_changed(fn_node, name) {
-            return None;
+        if enclosing_blocks.is_empty() {
+            enclosing_blocks.push(self.root);
         }
         let usage_start = node.start_byte();
-        for block in blocks {
+        let mut found_decl: Option<(Node<'t>, usize, Option<Node<'t>>)> = None;
+        for &block in &enclosing_blocks {
             let mut walk = block.walk();
             for stmt in block.named_children(&mut walk) {
                 if stmt.start_byte() >= usage_start {
                     break;
                 }
                 if matches!(stmt.kind(), "lexical_declaration" | "variable_declaration") {
-                    let is_const = self.text(stmt).trim_start().starts_with("const");
                     let mut sw = stmt.walk();
                     for decl in stmt.named_children(&mut sw) {
                         if decl.kind() == "variable_declarator"
                             && let Some(lhs) = decl.child_by_field_name("name")
                             && self.pattern_binds_name(lhs, name)
                         {
-                            if !is_const || lhs.kind() != "identifier" {
-                                return None;
+                            if lhs.kind() != "identifier" {
+                                return Some(Vec::new());
                             }
-                            return decl.child_by_field_name("value");
+                            found_decl = Some((block, stmt.end_byte(), decl.child_by_field_name("value")));
+                            break;
+                        }
+                    }
+                    if found_decl.is_some() {
+                        break;
+                    }
+                }
+            }
+            if found_decl.is_some() {
+                break;
+            }
+        }
+        let (decl_block, decl_end, init_node) = found_decl?;
+        // At module top-level, let immutable constants resolve via `url_defs` / `url_symbol_aliases`.
+        if decl_block.id() == self.root.id()
+            && (self.url_defs.contains_key(name) || self.url_symbol_aliases.contains_key(name))
+        {
+            return None;
+        }
+        let mut current: Vec<(Option<String>, Option<String>)> = init_node
+            .map(|init| self.client_urls_depth(init, depth + 1))
+            .unwrap_or_default();
+        let enclosing_block_ids: HashSet<usize> = enclosing_blocks.iter().map(Node::id).collect();
+        self.apply_local_mutations(
+            decl_block,
+            name,
+            decl_end,
+            usage_start,
+            &enclosing_block_ids,
+            depth,
+            &mut current,
+        );
+        let mut dedup = Vec::new();
+        for pair in current {
+            if !dedup.contains(&pair) {
+                dedup.push(pair);
+            }
+        }
+        Some(dedup)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_local_mutations(
+        &self,
+        scope: Node<'t>,
+        name: &str,
+        after_byte: usize,
+        before_byte: usize,
+        enclosing_block_ids: &HashSet<usize>,
+        depth: usize,
+        current: &mut Vec<(Option<String>, Option<String>)>,
+    ) {
+        let mut walk = scope.walk();
+        for child in scope.named_children(&mut walk) {
+            if child.start_byte() >= before_byte {
+                break;
+            }
+            if child.end_byte() <= after_byte {
+                continue;
+            }
+            if is_js_function(child.kind()) {
+                continue;
+            }
+            if child.kind() == "assignment_expression"
+                && let Some(left) = child.child_by_field_name("left")
+                && left.kind() == "identifier"
+                && self.text(left).trim() == name
+                && let Some(right) = child.child_by_field_name("right")
+            {
+                let rhs = self.client_urls_depth(right, depth + 1);
+                let unconditional = child
+                    .parent()
+                    .filter(|p| p.kind() == "expression_statement")
+                    .and_then(|p| p.parent())
+                    .is_some_and(|blk| enclosing_block_ids.contains(&blk.id()));
+                if unconditional {
+                    *current = rhs;
+                } else {
+                    current.extend(rhs);
+                }
+                continue;
+            }
+            if child.kind() == "augmented_assignment_expression"
+                && let Some(left) = child.child_by_field_name("left")
+                && left.kind() == "identifier"
+                && self.text(left).trim() == name
+                && child
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| self.text(op).trim() == "+=")
+                && let Some(right) = child.child_by_field_name("right")
+            {
+                let rhs = self.client_urls_depth(right, depth + 1);
+                let unconditional = child
+                    .parent()
+                    .filter(|p| p.kind() == "expression_statement")
+                    .and_then(|p| p.parent())
+                    .is_some_and(|blk| enclosing_block_ids.contains(&blk.id()));
+                let mut appended = Vec::new();
+                let mut all_query_only = !rhs.is_empty();
+                let mut saw_unknown = rhs.is_empty();
+                for (ru, rsym) in &rhs {
+                    if rsym.is_none()
+                        && let Some(s) = ru.as_deref()
+                    {
+                        if s.starts_with('?') || s.starts_with('&') || s.starts_with('#') {
+                            continue;
+                        }
+                        all_query_only = false;
+                        if s.starts_with('/') {
+                            for (cu, csym) in current.iter() {
+                                if let Some(base) = cu.as_deref() {
+                                    let joined = format!("{}{}", base.trim_end_matches('/'), s);
+                                    appended.push((Some(joined), csym.clone()));
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    all_query_only = false;
+                    saw_unknown = true;
+                }
+                if all_query_only {
+                    // Appending `?k=v` / `&k=v` / `#hash` preserves the route path.
+                } else if !appended.is_empty() && !saw_unknown {
+                    if unconditional {
+                        *current = appended;
+                    } else {
+                        current.extend(appended);
+                    }
+                } else if saw_unknown {
+                    let marker = (Some(pano_contracts::escape::UNRESOLVED_PREFIX.to_owned()), None);
+                    if unconditional {
+                        *current = vec![marker];
+                    } else {
+                        current.push(marker);
+                    }
+                }
+                continue;
+            }
+            self.apply_local_mutations(
+                child,
+                name,
+                after_byte,
+                before_byte,
+                enclosing_block_ids,
+                depth,
+                current,
+            );
+        }
+    }
+
+    /// Resolve URLs returned by a same-file helper function (`const url = (id) => \`/api/x/${id}\``
+    /// or `function url(id) { return ...; }`).
+    fn same_file_url_helper_urls(
+        &self,
+        call_node: Node<'t>,
+        fn_name: &str,
+        depth: usize,
+    ) -> Vec<(Option<String>, Option<String>)> {
+        if depth > 4 || !is_plain_name(fn_name) {
+            return Vec::new();
+        }
+        let mut search_scopes = Vec::new();
+        let mut cur = call_node.parent();
+        while let Some(p) = cur {
+            if p.kind() == "statement_block" {
+                search_scopes.push(p);
+            }
+            cur = p.parent();
+        }
+        search_scopes.push(self.root);
+
+        let mut fn_node: Option<Node<'t>> = None;
+        'find: for scope in search_scopes {
+            let mut walk = scope.walk();
+            for child in scope.named_children(&mut walk) {
+                let stmt = if child.kind() == "export_statement" {
+                    child.child_by_field_name("declaration").unwrap_or(child)
+                } else {
+                    child
+                };
+                if stmt.kind() == "function_declaration"
+                    && stmt
+                        .child_by_field_name("name")
+                        .is_some_and(|n| self.text(n).trim() == fn_name)
+                {
+                    fn_node = Some(stmt);
+                    break 'find;
+                }
+                if matches!(stmt.kind(), "lexical_declaration" | "variable_declaration") {
+                    let mut sw = stmt.walk();
+                    for decl in stmt.named_children(&mut sw) {
+                        if decl.kind() == "variable_declarator"
+                            && decl
+                                .child_by_field_name("name")
+                                .is_some_and(|n| self.text(n).trim() == fn_name)
+                            && let Some(val) = decl.child_by_field_name("value").map(unwrap_expression)
+                            && matches!(
+                                val.kind(),
+                                "arrow_function" | "function_expression" | "function"
+                            )
+                        {
+                            fn_node = Some(val);
+                            break 'find;
                         }
                     }
                 }
             }
         }
-        None
+        let Some(helper) = fn_node else {
+            return Vec::new();
+        };
+        let Some(body) = helper.child_by_field_name("body") else {
+            return Vec::new();
+        };
+        if body.kind() != "statement_block" {
+            return self.client_urls_depth(body, depth + 1);
+        }
+        let mut out = Vec::new();
+        let mut stack = vec![body];
+        while let Some(cur_node) = stack.pop() {
+            if cur_node.kind() == "return_statement" {
+                if let Some(expr) = cur_node.named_child(0) {
+                    out.extend(self.client_urls_depth(expr, depth + 1));
+                }
+                continue;
+            }
+            let mut walk = cur_node.walk();
+            for ch in cur_node.named_children(&mut walk) {
+                if !is_js_function(ch.kind()) {
+                    stack.push(ch);
+                }
+            }
+        }
+        out
+    }
+
+    fn resolve_symbol_alias(&self, sym: &str) -> String {
+        let mut cur = sym;
+        for _ in 0..4 {
+            match self.url_symbol_aliases.get(cur) {
+                Some(next) if next != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        cur.to_owned()
     }
 
     /// Extract the inline base URL / prefix symbol from `axios.create({ baseURL })` /
@@ -1037,7 +1442,7 @@ impl<'t> Doc<'t> {
                     if let Some(sym) = self.constant_name(val) {
                         let head = sym.split('.').next().unwrap_or(&sym);
                         if !self.is_locally_shadowed(val, head) {
-                            return Some((None, Some(sym)));
+                            return Some((None, Some(self.resolve_symbol_alias(&sym))));
                         }
                     }
                     return Some((
@@ -1985,7 +2390,44 @@ impl<'t> Doc<'t> {
             let prefix = format!("{m}.");
             known.retain(|k, _| !k.starts_with(&prefix));
         }
+        let mut aliases: BTreeMap<String, String> = BTreeMap::new();
+        for (name_opt, val_node) in &entries {
+            let Some(name) = name_opt.as_deref() else {
+                continue;
+            };
+            if mutable.contains(name) || known.contains_key(name) {
+                continue;
+            }
+            let unwrapped = unwrap_expression(*val_node);
+            if unwrapped.kind() == "object" {
+                let mut ow = unwrapped.walk();
+                for pair in unwrapped.named_children(&mut ow) {
+                    if pair.kind() == "pair"
+                        && let (Some(k), Some(v)) = (
+                            pair.child_by_field_name("key"),
+                            pair.child_by_field_name("value"),
+                        )
+                    {
+                        let key = unquote(self.text(k).trim()).unwrap_or(self.text(k).trim());
+                        let full = format!("{name}.{key}");
+                        if is_plain_name(key)
+                            && !key.contains('.')
+                            && !known.contains_key(&full)
+                            && let Some(rhs_sym) = self.constant_name(unwrap_expression(v))
+                            && rhs_sym != full
+                        {
+                            aliases.insert(full, rhs_sym);
+                        }
+                    }
+                }
+            } else if let Some(rhs_sym) = self.constant_name(unwrapped)
+                && rhs_sym != name
+            {
+                aliases.insert(name.to_owned(), rhs_sym);
+            }
+        }
         self.url_defs = known;
+        self.url_symbol_aliases = aliases;
     }
 
     /// A scope whose prefix is not a constant is dropped: its routes keep the path they state.
@@ -2183,9 +2625,9 @@ impl<'t> Doc<'t> {
                 let Some(at) = m.first("client.url") else {
                     return;
                 };
-                let (mut raw_url, mut prefix_symbol) = self.client_url(at);
                 let mut receiver = m.first("client.receiver").and_then(|n| self.name(n));
                 let mut confirmed = receiver.as_deref().is_none_or(is_client_library);
+                let mut inline_override: Option<(Option<String>, Option<String>)> = None;
                 if let Some(recv_node) = m.first("client.receiver")
                     && unwrap_expression(recv_node).kind() == "call_expression"
                 {
@@ -2193,34 +2635,10 @@ impl<'t> Doc<'t> {
                     else {
                         return;
                     };
-                    if let Some(base) = inline_base {
-                        if !base.is_empty() && prefix_symbol.is_none() {
-                            raw_url = raw_url.map(|u| join_route_path(&base, &u));
-                        }
-                    } else if prefix_symbol.is_none() {
-                        prefix_symbol = inline_sym;
-                    }
+                    inline_override = Some((inline_base, inline_sym));
                     receiver = None;
                     confirmed = true;
                 }
-                let Some(url) = raw_url
-                    .map(|u| {
-                        if rule.pack_id == "expo" {
-                            clean_route_path("expo", &u)
-                        } else {
-                            u
-                        }
-                    })
-                    .filter(|u| {
-                        if prefix_symbol.is_some() {
-                            u.is_empty() || u.starts_with('/') || is_http_target(u)
-                        } else {
-                            is_http_target(u)
-                        }
-                    })
-                else {
-                    return;
-                };
                 let bound = m.first("client.method").and_then(|n| {
                     http_verb(&self.literal(n).unwrap_or_else(|| self.text(n).to_owned()))
                 });
@@ -2248,18 +2666,54 @@ impl<'t> Doc<'t> {
                         .clone()
                         .unwrap_or_else(|| "GET".to_owned())
                 };
-                let (pack_id, rule_id) = ids();
-                out.client_calls.push(HttpClientCall {
-                    pack_id,
-                    rule_id,
-                    method: bound.or_else(from_options).unwrap_or_else(default),
-                    url,
-                    prefix_symbol,
-                    receiver,
-                    confirmed,
-                    enclosing_symbol: self.enclosing_function(at),
-                    line: self.call_line(at),
-                });
+                let method = bound.or_else(from_options).unwrap_or_else(default);
+                let enclosing_symbol = self.enclosing_function(at);
+                let line = self.call_line(at);
+                let mut emitted: HashSet<(String, Option<String>)> = HashSet::new();
+                for (mut raw_url, mut prefix_symbol) in self.client_urls(at) {
+                    if let Some((ref inline_base, ref inline_sym)) = inline_override {
+                        if let Some(base) = inline_base {
+                            if !base.is_empty() && prefix_symbol.is_none() {
+                                raw_url = raw_url.map(|u| join_route_path(base, &u));
+                            }
+                        } else if prefix_symbol.is_none() {
+                            prefix_symbol = inline_sym.clone();
+                        }
+                    }
+                    let Some(url) = raw_url
+                        .map(|u| {
+                            if rule.pack_id == "expo" {
+                                clean_route_path("expo", &u)
+                            } else {
+                                u
+                            }
+                        })
+                        .filter(|u| {
+                            if prefix_symbol.is_some() {
+                                u.is_empty() || u.starts_with('/') || is_http_target(u)
+                            } else {
+                                is_http_target(u)
+                            }
+                        })
+                    else {
+                        continue;
+                    };
+                    if !emitted.insert((url.clone(), prefix_symbol.clone())) {
+                        continue;
+                    }
+                    let (pack_id, rule_id) = ids();
+                    out.client_calls.push(HttpClientCall {
+                        pack_id,
+                        rule_id,
+                        method: method.clone(),
+                        url,
+                        prefix_symbol,
+                        receiver: receiver.clone(),
+                        confirmed,
+                        enclosing_symbol: enclosing_symbol.clone(),
+                        line,
+                    });
+                }
             }
             TsQueryEmitKind::Mount => self.emit_mount(rule, m, scopes, out),
             TsQueryEmitKind::Topic | TsQueryEmitKind::Di | TsQueryEmitKind::Table => {
@@ -2560,7 +3014,7 @@ impl<'t> Doc<'t> {
                         if !self
                             .is_locally_shadowed(node, name.split('.').next().unwrap_or(&name)) =>
                     {
-                        (String::new(), Some(name))
+                        (String::new(), Some(self.resolve_symbol_alias(&name)))
                     }
                     _ if rule.spec.emit == TsQueryEmitKind::Mount
                         && rule.pack_id == "http-clients" =>

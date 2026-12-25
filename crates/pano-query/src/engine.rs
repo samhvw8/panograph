@@ -1881,9 +1881,25 @@ impl QueryEngine {
         }) else {
             return Vec::new();
         };
-        rows.filter_map(std::result::Result::ok)
+        let mut out: Vec<UnresolvedRefInfo> = rows
+            .filter_map(std::result::Result::ok)
             .filter(|u| d1.is_live_main_file(u.file_id))
-            .collect()
+            .collect();
+        if let Some(meta) = d1.overlay_meta.as_ref() {
+            for u in &meta.unresolved_refs {
+                if u.from_nid == from_nid {
+                    out.push(UnresolvedRefInfo {
+                        from_nid: u.from_nid,
+                        file_id: u.file_id,
+                        reference_kind: u.reference_kind,
+                        line: u.line,
+                        reference_name: u.reference_name.clone(),
+                        candidates: u.candidates.clone(),
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Load all persisted contracts directly from `panograph.db` (zero disk scans).
@@ -4033,23 +4049,44 @@ impl QueryEngine {
         // Parts of the name matched other symbols. The answer must not look like a hit.
         if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
             && missing_symbols.is_empty()
-            && literal_hits.is_empty()
             && is_plain_identifier(only)
             && !self.is_part_of_a_name(only)
         {
-            let has_live_literal = self.search_literals(only, 4).into_iter().any(|h| {
-                !self.files.get(&h.file_id).is_some_and(|f| f.is_test)
-                    && h.snippet.contains(only)
-            });
-            if !has_live_literal {
+            let live_lit_hits: Vec<LiteralHit> = self
+                .search_literals(only, 8)
+                .into_iter()
+                .filter(|h| {
+                    (eff_include_tests || !self.files.get(&h.file_id).is_some_and(|f| f.is_test))
+                        && h.snippet.contains(only)
+                })
+                .collect();
+            if live_lit_hits.is_empty() {
                 missing_symbols.push((*only).to_string());
                 ranked.clear();
+                literal_hits.clear();
+                flows.clear();
+            } else {
+                let hit_files: HashSet<FileId> = live_lit_hits.iter().map(|h| h.file_id).collect();
+                ranked.retain(|m| {
+                    hit_files.contains(&m.detail.file_id)
+                        && live_lit_hits.iter().any(|h| {
+                            h.file_id == m.detail.file_id
+                                && h.line >= m.detail.start_line
+                                && h.line <= m.detail.end_line
+                        })
+                });
+                let kept_nids: HashSet<NodeId> = ranked.iter().map(|m| m.detail.nid).collect();
+                flows.retain(|fp| fp.nodes.iter().any(|n| kept_nids.contains(n)));
+                if !eff_include_tests {
+                    literal_hits.retain(|h| !self.files.get(&h.file_id).is_some_and(|f| f.is_test));
+                }
             }
         }
         if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
             && missing_symbols.iter().any(|m| m.eq_ignore_ascii_case(only))
         {
             ranked.clear();
+            flows.clear();
         }
 
         let top_nids: Vec<NodeId> = ranked.iter().take(10).map(|m| m.detail.nid).collect();
@@ -4178,6 +4215,7 @@ impl QueryEngine {
                 eff_include_tests,
                 &flow_scope,
                 &mut flows,
+                &mut warnings,
             );
         }
         if flow_scope.key_only && !is_explicit_flow_query {
@@ -4389,7 +4427,7 @@ impl QueryEngine {
         }
     }
 
-    fn resolve_contract_endpoint_node(&self, ep: &ContractEndpoint) -> Option<NodeRecord> {
+    pub(crate) fn resolve_contract_endpoint_node(&self, ep: &ContractEndpoint) -> Option<NodeRecord> {
         if let Some(nid) = ep.nid
             && let Some(rec) = self.get_node(nid)
         {
@@ -4486,6 +4524,7 @@ impl QueryEngine {
     /// Fold `Matched` and `Drift` cross-language [`ContractGroup`]s (`HTTP`, `gRPC`,
     /// `GraphQL`, `WS`, `Topic`, `Temporal`, `Table`) directly into `flows` when not already
     /// represented by a CSR `CROSS_TIER` edge.
+    #[allow(clippy::too_many_arguments)]
     fn fold_contract_flows(
         &self,
         contracts: &[ContractGroup],
@@ -4494,6 +4533,7 @@ impl QueryEngine {
         include_tests: bool,
         flow_scope: &ContractFlowScope<'_>,
         flows: &mut Vec<FlowPath>,
+        warnings: &mut Vec<String>,
     ) {
         let near = self.contract_flow_anchors(ranked);
         let mut seen_pairs: HashSet<(NodeId, NodeId)> = HashSet::new();
@@ -4565,7 +4605,7 @@ impl QueryEngine {
 
             let label = contract_group_hop_label(group);
 
-            'pair: for f_ep in from_eps.iter().take(3) {
+            'pair: for f_ep in from_eps.iter().take(16) {
                 let Some(src_rec) = self.resolve_contract_endpoint_node(f_ep) else {
                     continue;
                 };
@@ -4603,6 +4643,9 @@ impl QueryEngine {
                         label: label.clone(),
                         registered_at: Some(format!("{}:{}", f_ep.file_path, f_ep.line)),
                     });
+                    if priority == 0 {
+                        break;
+                    }
                     break 'pair;
                 }
             }
@@ -4616,13 +4659,25 @@ impl QueryEngine {
                 .then_with(|| a.dst_rec.nid.cmp(&b.dst_rec.nid))
         });
 
-        let mut added = 0usize;
+        let mut added_p0 = 0usize;
+        let mut added_other = 0usize;
+        let mut omitted_p0 = 0usize;
         for cand in cands {
-            if added >= 4 {
-                break;
-            }
-            if !seen_pairs.insert((cand.src_rec.nid, cand.dst_rec.nid)) {
-                continue;
+            if cand.priority == 0 {
+                if !seen_pairs.insert((cand.src_rec.nid, cand.dst_rec.nid)) {
+                    continue;
+                }
+                if added_p0 >= 12 {
+                    omitted_p0 += 1;
+                    continue;
+                }
+            } else {
+                if added_p0 + added_other >= 4 {
+                    continue;
+                }
+                if !seen_pairs.insert((cand.src_rec.nid, cand.dst_rec.nid)) {
+                    continue;
+                }
             }
             let from_file = self
                 .files
@@ -4634,7 +4689,9 @@ impl QueryEngine {
                 .get(&cand.dst_rec.file_id)
                 .map(|f| f.path.clone())
                 .unwrap_or_default();
-            if !seen_file_labels.insert((from_file.clone(), to_file.clone(), cand.label.clone())) {
+            if cand.priority > 0
+                && !seen_file_labels.insert((from_file.clone(), to_file.clone(), cand.label.clone()))
+            {
                 continue;
             }
             let same_name = cand.src_rec.name == cand.dst_rec.name;
@@ -4673,7 +4730,16 @@ impl QueryEngine {
                 hops: vec![hop],
                 unnamed_bridge_count: 0,
             });
-            added += 1;
+            if cand.priority == 0 {
+                added_p0 += 1;
+            } else {
+                added_other += 1;
+            }
+        }
+        if omitted_p0 > 0 {
+            warnings.push(format!(
+                "{omitted_p0} more cross-tier flow(s) omitted; run `pano blast` for the complete caller list"
+            ));
         }
     }
 
@@ -5844,25 +5910,33 @@ impl QueryEngine {
                     // `qualified_name`, and overlay `signature` so overlay `Import` and symbol
                     // rows match a fresh index.
                     if !names_one_symbol && lower.len() >= 3 {
+                        let fts_word_match = |haystack: &str, needle: &str| -> bool {
+                            !needle.is_empty()
+                                && haystack
+                                    .split(|c: char| !c.is_alphanumeric())
+                                    .any(|w| w == needle)
+                        };
                         for rec in &d1.delta_nodes {
                             if !rec.nid.is_overlay() || !d1.stacked.contains_node(rec.nid) {
                                 continue;
                             }
                             let n_low = rec.name.to_ascii_lowercase();
                             let q_low = rec.qualified_name.to_ascii_lowercase();
-                            let mut hit = n_low.contains(&lower)
-                                || q_low.contains(&lower)
+                            let mut hit = fts_word_match(&n_low, &lower)
+                                || fts_word_match(&q_low, &lower)
                                 || (!snake.is_empty()
-                                    && (n_low.contains(&snake) || q_low.contains(&snake)))
+                                    && (fts_word_match(&n_low, &snake)
+                                        || fts_word_match(&q_low, &snake)))
                                 || (!compact.is_empty()
-                                    && (n_low.contains(&compact) || q_low.contains(&compact)));
+                                    && (fts_word_match(&n_low, &compact)
+                                        || fts_word_match(&q_low, &compact)));
                             if !hit
                                 && let Some(sig) =
                                     self.get_node_detail(rec.nid).and_then(|m| m.signature)
                             {
                                 let s_low = sig.to_ascii_lowercase();
-                                hit = s_low.contains(&lower)
-                                    || (!snake.is_empty() && s_low.contains(&snake));
+                                hit = fts_word_match(&s_low, &lower)
+                                    || (!snake.is_empty() && fts_word_match(&s_low, &snake));
                             }
                             if hit {
                                 record_tok(&mut tok_best, rec.nid, 35, "overlay-substr");
@@ -8197,7 +8271,23 @@ impl QueryEngine {
             Err(err) => return Err(err.into()),
         };
         let eval = self.eval_selector(&expr)?;
-        let seeds = self.prefer_exact_case(target, eval.node_ids);
+        let mut seeds = self.prefer_exact_case(target, eval.node_ids);
+        if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
+            && !only.contains('*')
+            && !only.contains('?')
+            && self.file_by_path(target.trim()).is_none()
+        {
+            let want = crate::simulate::fold_symbol(only);
+            let suffix = format!(".{want}");
+            seeds.retain(|&nid| {
+                self.get_node(nid).is_some_and(|rec| {
+                    let qualified = crate::simulate::fold_symbol(&rec.qualified_name);
+                    crate::simulate::fold_symbol(&rec.name) == want
+                        || qualified == want
+                        || qualified.ends_with(&suffix)
+                })
+            });
+        }
         let mut res = self.blast_nodes(&seeds, depth);
         res.warnings.extend(eval.warnings);
         Ok(res)
@@ -8237,7 +8327,7 @@ impl QueryEngine {
 
     /// Contract groups that a blast of `target` starts from. A bare word names a contract only
     /// when it matches no symbol.
-    fn contract_target_groups(&self, target: &str) -> Vec<&ContractGroup> {
+    pub(crate) fn contract_target_groups(&self, target: &str) -> Vec<&ContractGroup> {
         let groups = self.contract_groups_named(target);
         if groups.is_empty()
             || is_contract_shaped(target)

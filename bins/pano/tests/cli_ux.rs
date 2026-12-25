@@ -2309,3 +2309,263 @@ fn qa_v7_p2_2_and_p2_3_dedup_broken_callers_and_human_status_freshness() {
         "plain status not fresh after sync:\n{resynced}"
     );
 }
+
+#[test]
+fn qa_v8_p1_and_p2_regressions() {
+    // 1. P1-1 (all 5 URL shapes) + P2-6 (cross-file alias const B = API_BASE) + P2-5 (simulate route remove)
+    let repo = repo_of(&[
+        (
+            "server/app.ts",
+            "import express from 'express';\nconst app = express();\nexport function getThing(req: any, res: any) { res.json({}); }\nexport function getOther(req: any, res: any) { res.json({}); }\nexport function bareThing(req: any, res: any) { res.json({}); }\napp.get('/api/things/:id', getThing);\napp.get('/api/other', getOther);\napp.get('/things/:id', bareThing);\n",
+        ),
+        ("web/consts.ts", "export const API_BASE = '/api';\n"),
+        (
+            "web/clients.ts",
+            concat!(
+                "import axios from 'axios';\n",
+                "import { API_BASE } from './consts';\n",
+                "const B = API_BASE;\n",
+                "const aliasedClient = axios.create({ baseURL: B });\n",
+                "export function viaAlias(id: string) { return aliasedClient.get(`/things/${id}`); }\n",
+                "export function viaLet(id: string) { let u = `/api/things/${id}`; return fetch(u); }\n",
+                "export function viaReassign(id: string, alt: boolean) { let u = `/api/things/${id}`; if (alt) { u = '/api/other'; } return fetch(u); }\n",
+                "export function viaPlusEq(id: string) { let u = `/api/things/${id}`; u += '?active=1'; return fetch(u); }\n",
+                "export function viaTernary(id: string, alt: boolean) { return fetch(alt ? '/api/other' : `/api/things/${id}`); }\n",
+                "const thingUrl = (id: string) => `/api/things/${id}`;\n",
+                "export function viaHelper(id: string) { return fetch(thingUrl(id)); }\n",
+                "function getMap(m: Map<string, string>) { return m; }\n",
+                "export function falseMaps(m: Map<string, string>, s: any) {\n",
+                "  getMap(m).get('/things/1');\n",
+                "  new Map().get('/things/1');\n",
+                "  s.getMap().delete('/things/1');\n",
+                "  s.getStore().get('/things/1');\n",
+                "}\n",
+            ),
+        ),
+        (
+            "tests/missing_only.test.ts",
+            "export function checkMissing() { return 'NoSuchSymbolXyz'; }\n",
+        ),
+        (
+            "src/users.ts",
+            "export function doomed_user() { return 1; }\n",
+        ),
+    ]);
+
+    let sim_route = repo.ok(&["simulate", "getThing", "--sim", "change_route", "--to", "/v2/things/:id"]);
+    for caller in ["viaAlias", "viaLet", "viaReassign", "viaPlusEq", "viaTernary", "viaHelper"] {
+        assert!(
+            sim_route.contains("breaking=true") && sim_route.contains(caller),
+            "P1-1/P2-6: simulate change_route missed `{caller}`:\n{sim_route}"
+        );
+    }
+    let sim_other = repo.ok(&["simulate", "getOther", "--sim", "change_route", "--to", "/v2/other"]);
+    assert!(
+        sim_other.contains("viaReassign") && sim_other.contains("viaTernary"),
+        "P1-1: reassigned/ternary alt branch missed getOther:\n{sim_other}"
+    );
+    let contracts = repo.ok(&["check", "--contracts"]);
+    assert!(
+        !contracts.contains("{unresolved_prefix}"),
+        "P2-6: aliased API_BASE fell back to unresolved_prefix:\n{contracts}"
+    );
+    let blast_bare = repo.ok(&["blast", "bareThing"]);
+    assert!(
+        !blast_bare.contains("falseMaps"),
+        "P1-2: Map.get/delete falsely linked to Express /things/:id:\n{blast_bare}"
+    );
+
+    // P2-5: simulate route target with --sim remove succeeds like blast
+    let sim_remove_route = repo.ok(&["simulate", "GET /api/things/:id", "--sim", "remove"]);
+    assert!(
+        sim_remove_route.contains("breaking=true") && sim_remove_route.contains("viaLet"),
+        "P2-5: simulate route --sim remove failed:\n{sim_remove_route}"
+    );
+
+    // P1-3 + P2-8: test-only literal and completely absent symbol both emit MISSING with 0 bodies
+    for absent in ["NoSuchSymbolXyz", "DoesNotExistAtAll"] {
+        let out = repo.ok(&["find", absent]);
+        assert!(
+            out.contains(&format!("MISSING: {absent}"))
+                && out.contains("0 match(es)")
+                && !out.contains("\nSRC:\n"),
+            "P1-3/P2-8: `find {absent}` hid MISSING or leaked bodies:\n{out}"
+        );
+    }
+
+    // P2-1: blast on bare absent symbol must not silently substitute `doomed_user`
+    let blast_doomed = repo.pano(&["blast", "doomed"]);
+    let doomed_out = format!(
+        "{}{}",
+        String::from_utf8_lossy(&blast_doomed.stdout),
+        String::from_utf8_lossy(&blast_doomed.stderr)
+    );
+    assert!(
+        !doomed_out.contains("doomed_user"),
+        "P2-1: `blast doomed` silently substituted `doomed_user`:\n{doomed_out}"
+    );
+
+    // P1-2 (Next.js pack): Map.get/delete in Next.js repo emits zero false HTTP contracts
+    let next_repo = repo_of(&[
+        ("package.json", r#"{"dependencies":{"next":"14.0.0"}}"#),
+        (
+            "app/api/things/[id]/route.ts",
+            "export async function GET() { return Response.json({}); }\n",
+        ),
+        (
+            "lib/cache.ts",
+            "export function readCache(m: Map<string, string>, s: any) {\n  new Map().get('/api/things/1');\n  s.getStore().delete('/api/things/1');\n}\n",
+        ),
+    ]);
+    let next_contracts = next_repo.ok(&["check", "--contracts"]);
+    assert!(
+        !next_contracts.contains("lib/cache.ts"),
+        "P1-2: Next.js pack emitted false HTTP consumer for Map.get/delete:\n{next_contracts}"
+    );
+
+    // P2-2 + P2-3: 9 cross-tier callers all shown in FLOW:, bystanders hidden from CONTRACTS:
+    let mut callers_src = String::new();
+    for i in 1..=9 {
+        callers_src.push_str(&format!(
+            "export function callItem{i}(id: string) {{ return fetch(`/api/v1/items/${{id}}`); }}\n"
+        ));
+    }
+    let multi_repo = repo_of(&[
+        (
+            "server/routes.ts",
+            concat!(
+                "import express from 'express';\n",
+                "const app = express();\n",
+                "export function apiItem(req: any, res: any) { res.json({}); }\n",
+                "export function bystanderOne(req: any, res: any) { res.json({}); }\n",
+                "export function bystanderTwo(req: any, res: any) { res.json({}); }\n",
+                "app.get('/api/v1/items/:id', apiItem);\n",
+                "app.get('/api/v1/bystander-one', bystanderOne);\n",
+                "app.get('/api/v1/bystander-two', bystanderTwo);\n",
+            ),
+        ),
+        ("web/callers.ts", &callers_src),
+    ]);
+    let find_item = multi_repo.ok(&["find", "apiItem"]);
+    for i in 1..=9 {
+        assert!(
+            find_item.contains(&format!("callItem{i}")),
+            "P2-2: `find apiItem` missed cross-tier caller callItem{i}:\n{find_item}"
+        );
+    }
+    assert!(
+        !find_item.contains("bystander-one") && !find_item.contains("bystander-two"),
+        "P2-3: `find apiItem` printed unrelated bystander routes:\n{find_item}"
+    );
+
+    // P1-4: linked git worktree preserves dynamic_boundaries AND avoids APIRouter substring noise
+    let wt_main = repo_of(&[
+        (
+            "api/orders.py",
+            "from fastapi import APIRouter\nrouter = APIRouter()\n\ndef dispatch(obj, name):\n    return getattr(obj, name)()\n",
+        ),
+    ]);
+    assert!(
+        Command::new("git")
+            .current_dir(wt_main.root())
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(wt_main.root())
+            .args(["config", "user.email", "t@example.com"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(wt_main.root())
+            .args(["config", "user.name", "Test"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(wt_main.root())
+            .args(["add", "."])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(wt_main.root())
+            .args(["commit", "-q", "-m", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(wt_main.pano(&["index"]).status.success());
+
+    let wt_dir = wt_main.root().parent().unwrap().join("wt-qa-v8");
+    let _ = fs::remove_dir_all(&wt_dir);
+    assert!(
+        Command::new("git")
+            .current_dir(wt_main.root())
+            .args(["worktree", "add", "-q", "-b", "qa-v8-wt", wt_dir.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        wt_dir.join("api/orders.py"),
+        "from fastapi import APIRouter\nrouter = APIRouter()\n\ndef dispatch(obj, name):\n    # edited in worktree\n    return getattr(obj, name)()\n",
+    )
+    .unwrap();
+    let wt_sync = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt_dir)
+        .args(["--no-daemon", "sync"])
+        .output()
+        .unwrap();
+    assert!(wt_sync.status.success());
+
+    let wt_dispatch_json = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt_dir)
+        .args(["--no-daemon", "find", "dispatch", "--json"])
+        .output()
+        .unwrap();
+    assert!(wt_dispatch_json.status.success());
+    let wt_dispatch_str = String::from_utf8_lossy(&wt_dispatch_json.stdout);
+    let wt_val: serde_json::Value = serde_json::from_str(&wt_dispatch_str).unwrap();
+    let boundaries = wt_val["data"]["result"]["dynamic_boundaries"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert!(
+        boundaries > 0,
+        "P1-4: worktree overlay dropped dynamic_boundaries:\n{wt_dispatch_str}"
+    );
+
+    let wt_router_json = Command::new(env!("CARGO_BIN_EXE_pano"))
+        .current_dir(&wt_dir)
+        .args(["--no-daemon", "find", "router", "--json"])
+        .output()
+        .unwrap();
+    assert!(wt_router_json.status.success());
+    let wt_router_val: serde_json::Value =
+        serde_json::from_slice(&wt_router_json.stdout).unwrap();
+    let wt_router_names: Vec<&str> = wt_router_val["data"]["result"]["matches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["detail"]["name"].as_str())
+        .collect();
+    assert!(
+        !wt_router_names.is_empty() && !wt_router_names.iter().any(|n| n.contains("APIRouter")),
+        "P1-4: worktree overlay matched APIRouter on `find router`: {wt_router_names:?}"
+    );
+    let _ = Command::new("git")
+        .current_dir(wt_main.root())
+        .args(["worktree", "remove", "--force", wt_dir.to_str().unwrap()])
+        .status();
+}

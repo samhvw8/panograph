@@ -656,12 +656,17 @@ pub fn pack_find_result(
     } else {
         header_block.len()
     };
+    let tier3_budget = if result.flows.len() > 4 {
+        t3_budget.max((max_chars * 22) / 100).clamp(800, 2400)
+    } else {
+        t3_budget.max(400)
+    };
     let tier3_block = render_tier3(
         engine.repo_root(),
         result,
         &legend,
         opts,
-        t3_budget.max(400),
+        tier3_budget,
     );
 
     // Pre-measure Tier 2 demand so unused Tier 2 + Tier 3 budget spills into Tier 1 (up to 70%)!
@@ -1462,10 +1467,21 @@ fn render_tier3(
             }
         };
         let mut buf = String::from(heading);
+        let mut omitted_flows = 0usize;
         for fp in &result.flows {
             let formatted = format_flow_path(repo_root, fp, legend, opts);
             if out.len() + buf.len() + formatted.len() <= budget {
                 buf.push_str(&formatted);
+            } else {
+                omitted_flows += 1;
+            }
+        }
+        if omitted_flows > 0 {
+            let note = format!(
+                "  ... (+{omitted_flows} more flow(s); raise --budget or run `pano blast`)\n"
+            );
+            if out.len() + buf.len() + note.len() <= budget.saturating_add(96) {
+                buf.push_str(&note);
             }
         }
         if buf.len() > heading.len() {
@@ -1508,10 +1524,23 @@ fn render_tier3(
         // A flow query and a contract key ask for the contract itself, so `FLOW:` does not replace it.
         let asks_for_contract =
             result.query.contains("~>") || is_contract_shaped(&result.query);
+        let has_direct_contract = result.contracts.iter().any(|c| {
+            (show_undef || c.status != crate::engine::ContractStatus::Undef)
+                && contract_relevance(c, &result.query, &result.flows, &result.matches) <= 1
+        });
+        let hide_bystanders = has_direct_contract
+            && !asks_for_contract
+            && !show_undef
+            && !result.query.contains("file:")
+            && !result.query.contains("kind:route");
         let mut ordered: Vec<&ContractGroup> = result
             .contracts
             .iter()
             .filter(|c| show_undef || c.status != crate::engine::ContractStatus::Undef)
+            .filter(|c| {
+                !hide_bystanders
+                    || contract_relevance(c, &result.query, &result.flows, &result.matches) <= 1
+            })
             .filter(|c| {
                 !(c.status == crate::engine::ContractStatus::Matched
                     && contract_shown_in_flows(c, &result.flows)

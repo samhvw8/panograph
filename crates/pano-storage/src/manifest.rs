@@ -125,6 +125,8 @@ pub struct OverlayMeta {
     pub contracts: Vec<ContractRecord>,
     #[serde(default)]
     pub edge_meta: Vec<OverlayEdgeMeta>,
+    #[serde(default)]
+    pub unresolved_refs: Vec<crate::db::UnresolvedRefRecord>,
 }
 
 impl OverlayMeta {

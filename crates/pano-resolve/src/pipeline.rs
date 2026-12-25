@@ -2099,6 +2099,12 @@ pub fn sync_worktree_overlay(
             });
         }
     }
+    let overlay_unresolved_refs: Vec<pano_storage::UnresolvedRefRecord> = resolution
+        .unresolved_refs
+        .iter()
+        .filter(|u| !tombstoned_nids.contains(&u.from_nid))
+        .map(|u| u.to_record())
+        .collect();
     let overlay_meta = OverlayMeta {
         base_epoch: main_manifest.epoch,
         overlay_seq: next_seq,
@@ -2106,6 +2112,7 @@ pub fn sync_worktree_overlay(
         added_files,
         contracts: resolution.contracts,
         edge_meta: overlay_edge_meta,
+        unresolved_refs: overlay_unresolved_refs,
     };
     overlay_meta.write_atomic(&meta_path)?;
 

@@ -955,7 +955,7 @@ pub struct ContractRecord {
 }
 
 /// Unresolved reference row stored in `unresolved_refs`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnresolvedRefRecord {
     pub from_nid: NodeId,
     pub file_id: FileId,

@@ -898,7 +898,7 @@ fn collect_transitive_impact(
 
 /// Case-, separator- and underscore-insensitive form of a symbol name, so `issueJwt`,
 /// `issue_jwt` and `Auth::issue_jwt` / `Auth.issue_jwt` compare equal.
-fn fold_symbol(name: &str) -> String {
+pub(crate) fn fold_symbol(name: &str) -> String {
     name.trim()
         .to_ascii_lowercase()
         .replace("::", ".")
@@ -934,6 +934,22 @@ fn resolve_symbol_targets(
     }
     if !exact.is_empty() {
         return Ok(engine.prefer_exact_case(symbol, exact));
+    }
+    let groups = engine.contract_target_groups(symbol);
+    if !groups.is_empty() {
+        let mut route_nids: Vec<NodeId> = Vec::new();
+        for group in &groups {
+            for ep in group.producers.iter().chain(&group.schemas) {
+                if let Some(rec) = engine.resolve_contract_endpoint_node(ep)
+                    && !route_nids.contains(&rec.nid)
+                {
+                    route_nids.push(rec.nid);
+                }
+            }
+        }
+        if !route_nids.is_empty() {
+            return Ok(route_nids);
+        }
     }
     let mut reason = format!("no symbol named `{}` in the index", symbol.trim());
     if !near.is_empty() {

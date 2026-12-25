@@ -416,10 +416,18 @@ handler_arg_index = 1
 role = "producer"
 
 [[rules]]
-id = "express-http-clients"
+id = "express-fetch-clients"
 primitive = "builder_call_route"
-receivers = ["", "axios"]
-methods = ["fetch", "get", "post", "put", "patch", "delete"]
+receivers = [""]
+methods = ["fetch"]
+path_arg_index = 0
+role = "consumer"
+
+[[rules]]
+id = "express-axios-clients"
+primitive = "builder_call_route"
+receivers = ["axios"]
+methods = ["get", "post", "put", "patch", "delete"]
 path_arg_index = 0
 role = "consumer"
 
@@ -516,10 +524,10 @@ default_method = "GET"
 role = "producer"
 
 [[rules]]
-id = "nextjs-client-fetch-and-links"
+id = "nextjs-fetch-clients"
 primitive = "builder_call_route"
-receivers = ["", "router", "axios"]
-methods = ["fetch", "push", "replace", "prefetch", "get", "post", "put", "patch", "delete"]
+receivers = [""]
+methods = ["fetch"]
 path_arg_index = 0
 role = "consumer"
 
@@ -527,6 +535,22 @@ role = "consumer"
 tag_name = "Link"
 attr_name = "href"
 http_method = "GET"
+
+[[rules]]
+id = "nextjs-router-nav"
+primitive = "builder_call_route"
+receivers = ["router"]
+methods = ["push", "replace", "prefetch"]
+path_arg_index = 0
+role = "consumer"
+
+[[rules]]
+id = "nextjs-axios-clients"
+primitive = "builder_call_route"
+receivers = ["axios"]
+methods = ["get", "post", "put", "patch", "delete"]
+path_arg_index = 0
+role = "consumer"
 "#;
 
 /// Embedded built-in FastAPI pack (`fastapi`).
