@@ -397,6 +397,77 @@ fn compound_name_outranks_one_word_names() {
 // Method drift on explicit flows
 // ============================================================================
 
+/// Names of the ranked matches of `query`, best first.
+fn ranked_names(root: &Path, query: &str) -> Vec<String> {
+    let engine = QueryEngine::open(root).unwrap();
+    let found = engine.find(query, &FindOptions::default()).unwrap();
+    found.matches.iter().map(|m| m.detail.name.clone()).collect()
+}
+
+fn assert_ranked_before(names: &[String], first: &str, second: &str) {
+    let at = |name: &str| {
+        names
+            .iter()
+            .position(|n| n == name)
+            .unwrap_or_else(|| panic!("{name} is missing in {names:?}"))
+    };
+    assert!(at(first) < at(second), "{second} ranks above {first}: {names:?}");
+}
+
+#[test]
+fn one_phrase_takes_one_leading_slot() {
+    // `MCPServer` spells out "mcp server" in full. `RemoveMCPServer` repeats that phrase, so it
+    // must not push back the best match for the remaining word "start".
+    let (_tmp, root) = index_repo(&[
+        (
+            "internal/mcp/server.go",
+            "package mcp\n\ntype Server struct{ inner int }\n\nfunc (s *Server) MCPServer() int { return s.inner }\n".to_string(),
+        ),
+        (
+            "internal/agents/mcp.go",
+            "package agents\n\nfunc RemoveMCPServer(name string) bool { return name != \"\" }\n".to_string(),
+        ),
+        (
+            "cmd/app/mcp.go",
+            "package main\n\ntype embeddedMCPStart struct{ port int }\n".to_string(),
+        ),
+    ]);
+    let names = ranked_names(&root, "MCP server start");
+    assert_eq!(names[0], "MCPServer", "{names:?}");
+    assert_ranked_before(&names, "embeddedMCPStart", "RemoveMCPServer");
+}
+
+#[test]
+fn phrase_bonus_does_not_reach_the_neighbours_of_the_named_symbol() {
+    // The query names `emitSavingsDashboard`, not the `Totals` that it takes. `Event` matches by its
+    // path, which is direct evidence.
+    let (_tmp, root) = index_repo(&[
+        (
+            "cmd/app/savings.go",
+            "package main\n\nfunc emitSavingsDashboard(t *Totals) int {\n\treturn t.TokensSaved + loadTokensSaved()\n}\n".to_string(),
+        ),
+        (
+            "cmd/app/store.go",
+            "package main\n\ntype Totals struct{ TokensSaved int }\n\nfunc loadTokensSaved() int { return 1 }\n".to_string(),
+        ),
+        (
+            "internal/savings/events.go",
+            "package savings\n\nfunc BuildDashboard(days int) int { return days }\n".to_string(),
+        ),
+        (
+            "internal/savings/event.go",
+            "package savings\n\ntype Event struct{ Day int }\n\nfunc parseEvent(line string) Event { return Event{} }\n".to_string(),
+        ),
+        (
+            "internal/tui/render.go",
+            "package tui\n\nfunc renderFrame(width int) int { return width }\n\nfunc dashboardWidth() int { return 80 }\n".to_string(),
+        ),
+    ]);
+    let names = ranked_names(&root, "savings dashboard rendering");
+    assert_eq!(names[0], "emitSavingsDashboard", "{names:?}");
+    assert_ranked_before(&names, "Event", "Totals");
+}
+
 #[test]
 fn explicit_flow_marks_a_drifted_contract_hop() {
     let (_tmp, root) = index_repo(&[

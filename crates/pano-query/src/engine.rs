@@ -550,8 +550,8 @@ struct LegacyCache {
 /// Max nodes kept per segment / substring-fallback lookup on large legacy databases.
 const LEGACY_LOOKUP_CAP: usize = 2000;
 
-/// Names that query phrases spell out (`notification bell` -> `NotificationBell`) and that take
-/// a leading slot ahead of the per-word champions.
+/// Query phrases (`notification bell` -> `NotificationBell`) whose best definition takes a leading
+/// slot ahead of the per-word champions.
 const MAX_PHRASE_CHAMPIONS: usize = 3;
 
 enum EngineBackend {
@@ -6049,8 +6049,11 @@ impl QueryEngine {
             name_low: String,
             owner_low: Option<String>,
             is_head: bool,
-            /// The query names this multi-word identifier with two neighbouring words.
-            is_phrase_named: bool,
+            /// Query phrases that this multi-word identifier spells out (`CompoundMatch::phrases`).
+            phrases: Vec<usize>,
+            /// Part of `score` that the symbol has because the query spells out its name. It says
+            /// nothing about the neighbours of the symbol.
+            name_bonus: i32,
         }
 
         let mut pre_scored: Vec<PreScored> = Vec::with_capacity(cand_map.len());
@@ -6199,15 +6202,27 @@ impl QueryEngine {
             } else {
                 None
             };
+            let mut name_bonus = 0.0;
+            let mut phrases = Vec::new();
             if let Some(cm) = compound {
                 let coverage = cm.covered as f64 / cm.words as f64;
-                score += 40.0 * (cm.covered - 1) as f64 * coverage;
-                if cm.adjacent {
-                    score += 30.0 * coverage;
+                name_bonus = 40.0 * (cm.covered - 1) as f64 * coverage;
+                if !cm.phrases.is_empty() {
+                    name_bonus += 30.0 * coverage;
                 }
+                score += name_bonus;
                 reasons.push(format!("compound-name:{}/{}", cm.covered, cm.words));
+                phrases = cm.phrases;
             }
-            let is_phrase_named = compound.is_some_and(|cm| cm.adjacent);
+            // Every factor below applies to the bonus as well, so `name_bonus` stays the exact share
+            // of the final score.
+            macro_rules! scale_score {
+                ($factor:expr) => {{
+                    let factor: f64 = $factor;
+                    score *= factor;
+                    name_bonus *= factor;
+                }};
+            }
 
             // Private/internal leading-underscore filename demotion (`_api.py`, `_asgi.py`),
             // excluding Python package markers (`__init__.py`, `__main__.py`).
@@ -6215,7 +6230,7 @@ impl QueryEngine {
             let is_private_module_file =
                 base_file.starts_with('_') && !base_file.starts_with("__");
             if is_private_module_file && !tokens.iter().any(|t| t.starts_with('_')) {
-                score *= 0.55;
+                scale_score!(0.55);
                 reasons.push("private-module-file".to_string());
             }
 
@@ -6271,7 +6286,7 @@ impl QueryEngine {
                     .filter(|(_, p)| *p >= 20)
                     .all(|&(ti, _)| is_proj_tok(tokens[ti]));
                 if all_proj_only {
-                    score *= 0.40;
+                    scale_score!(0.40);
                     reasons.push("project-name-only".to_string());
                 }
             }
@@ -6350,7 +6365,7 @@ impl QueryEngine {
             if tokens.len() >= 2
                 && matches!(rec.kind, NodeKind::Field | NodeKind::Property | NodeKind::Parameter)
             {
-                score *= 0.6;
+                scale_score!(0.6);
             }
 
             // 2. Local nested helper function (`some_fn::inner_helper`) without export flag:
@@ -6380,28 +6395,28 @@ impl QueryEngine {
             // P1-3a kind multiplier: definitions 1.25x, fields/vars 1.0x, import/export/param 0.15x.
             // Synthetic `Route` nodes are down-weighted unless the query explicitly names a `/path`.
             if local_nested_parent_underscore {
-                score *= 0.15;
+                scale_score!(0.15);
                 reasons.push("local-nested-fn".to_string());
             } else if is_local_nested_fn {
-                score *= 0.45;
+                scale_score!(0.45);
                 reasons.push("local-nested-fn".to_string());
             } else if rec.kind == NodeKind::Route && !wants_route {
-                score *= 0.55;
+                scale_score!(0.55);
             } else if has_literal_file_hit {
-                score *= 0.95;
+                scale_score!(0.95);
             } else {
-                score *= kind_ranking_multiplier(rec.kind);
+                scale_score!(kind_ranking_multiplier(rec.kind));
             }
 
             // P1-3a non-core directory penalty (`docs_src/`, `docs/`, `examples/`, `tutorials/`, ...)
             if !wants_non_core && is_non_core {
-                score *= 0.20;
+                scale_score!(0.20);
                 reasons.push("non-core-penalty".to_string());
             }
 
             // Test-file penalty unless `test:` / test token was requested
             if !include_tests && is_test {
-                score *= 0.25;
+                scale_score!(0.25);
                 reasons.push("test-penalty".to_string());
             }
 
@@ -6426,7 +6441,8 @@ impl QueryEngine {
                 name_low,
                 owner_low,
                 is_head,
-                is_phrase_named,
+                phrases,
+                name_bonus: name_bonus.round() as i32,
             });
         }
 
@@ -6448,7 +6464,7 @@ impl QueryEngine {
             }
             // Flow-spine hub: the edges that `FLOW:` rows show (renders, callbacks, cross-tier)
             // meet at this symbol, and the query names it by phrase.
-            if item.is_phrase_named {
+            if !item.phrases.is_empty() {
                 let on_spine = EdgeFlags::SYNTHESIZED | EdgeFlags::DYNAMIC | EdgeFlags::CROSS_TIER;
                 let spine_peers: HashSet<NodeId> = self
                     .forward_neighbors(item.nid)
@@ -6460,6 +6476,7 @@ impl QueryEngine {
                 if spine_peers.len() >= 2 {
                     let bonus = (5.0 * (1.0 + spine_peers.len() as f64).log2()).min(20.0);
                     item.score += bonus.round() as i32;
+                    item.name_bonus += bonus.round() as i32;
                     item.reasons.push("flow-hub".to_string());
                 }
             }
@@ -6608,7 +6625,7 @@ impl QueryEngine {
                 .iter()
                 .filter(|p| !p.is_test && !p.is_low_signal_kind && p.is_def)
                 .take(8)
-                .map(|p| (p.nid, p.file_id, p.kind, p.score))
+                .map(|p| (p.nid, p.file_id, p.kind, p.score - p.name_bonus))
                 .collect();
             let mut expanded_scores: HashMap<NodeId, (i32, &'static str)> = HashMap::new();
             let mut add_exp = |nid: NodeId, pts: i32, tag: &'static str| {
@@ -6921,7 +6938,8 @@ impl QueryEngine {
                     owner_low: qualified_owner_leaf(&rec.qualified_name)
                         .map(|s| s.to_ascii_lowercase()),
                     is_head: false,
-                    is_phrase_named: false,
+                    phrases: Vec::new(),
+                    name_bonus: 0,
                 });
             }
             expanded_items.sort_by(|a, b| {
@@ -6984,21 +7002,23 @@ impl QueryEngine {
                 promoted_indices.push(0);
                 seen_idx.insert(0);
 
-                // Then the best definition of each name that a query phrase spells out, ahead of
-                // the champions below, which answer for one word each.
-                let mut phrase_names: HashSet<&str> = HashSet::new();
-                for (idx, item) in pre_scored.iter().enumerate() {
-                    if phrase_names.len() >= MAX_PHRASE_CHAMPIONS || item.score * 2 < top_score {
+                // Then the best definition of each query phrase, ahead of the champions below, which
+                // answer for one word each. One slot per phrase: behind `MCPServer`, the name
+                // `RemoveMCPServer` says nothing new about "mcp server".
+                let mut answered: HashSet<usize> = pre_scored[0].phrases.iter().copied().collect();
+                for (idx, item) in pre_scored.iter().enumerate().skip(1) {
+                    if promoted_indices.len() > MAX_PHRASE_CHAMPIONS || item.score * 2 < top_score {
                         break;
                     }
-                    if item.is_phrase_named
-                        && !item.is_low_signal_kind
-                        && !(has_prod && item.is_test)
-                        && phrase_names.insert(item.name_low.as_str())
-                        && seen_idx.insert(idx)
+                    if item.is_low_signal_kind
+                        || (has_prod && item.is_test)
+                        || item.phrases.iter().all(|p| answered.contains(p))
                     {
-                        promoted_indices.push(idx);
+                        continue;
                     }
+                    answered.extend(&item.phrases);
+                    seen_idx.insert(idx);
+                    promoted_indices.push(idx);
                 }
 
                 // Sort per-token champions: rare/identifier tokens first, then by rank index asc.

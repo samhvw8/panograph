@@ -361,14 +361,15 @@ pub fn is_natural_language_query(input: &str, tokens: &[String]) -> bool {
 
 /// How completely a query names one multi-word identifier (`notification bell` ->
 /// `NotificationBell`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompoundMatch {
     /// Distinct query tokens that name a word of the identifier (always `>= 2`).
     pub covered: usize,
     /// Words in the identifier.
     pub words: usize,
-    /// Two neighbouring words of the identifier are neighbouring query tokens, in order.
-    pub adjacent: bool,
+    /// Phrases of the query that the identifier spells out: each is the position of the first of two
+    /// neighbouring query tokens that are also neighbouring words of the identifier, in order.
+    pub phrases: Vec<usize>,
 }
 
 /// Match the words of `name` against `query_words`: `(token position, stem)` of each plain query
@@ -390,13 +391,17 @@ pub fn compound_name_match(name: &str, query_words: &[(usize, String)]) -> Optio
     if covered < 2 {
         return None;
     }
-    let adjacent = hits
+    let phrases = hits
         .windows(2)
-        .any(|pair| matches!(pair, [Some(a), Some(b)] if *b == a + 1));
+        .filter_map(|pair| match pair {
+            [Some(a), Some(b)] if *b == a + 1 => Some(*a),
+            _ => None,
+        })
+        .collect();
     Some(CompoundMatch {
         covered,
         words: words.len(),
-        adjacent,
+        phrases,
     })
 }
 
@@ -498,11 +503,11 @@ mod tests {
             .collect();
         assert_eq!(
             compound_name_match("NotificationBell", &query),
-            Some(CompoundMatch { covered: 2, words: 2, adjacent: true })
+            Some(CompoundMatch { covered: 2, words: 2, phrases: vec![0] })
         );
         assert_eq!(
             compound_name_match("bell_row_height", &query),
-            Some(CompoundMatch { covered: 2, words: 3, adjacent: false })
+            Some(CompoundMatch { covered: 2, words: 3, phrases: vec![] })
         );
         // One-word names, one covered word and the same word twice are not compound matches.
         assert_eq!(compound_name_match("Update", &query), None);

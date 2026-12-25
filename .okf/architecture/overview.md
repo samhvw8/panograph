@@ -68,7 +68,7 @@ So an edited body prints again under the same `epoch`. A body that a small `max_
 
 ## Ranking and packing
 
-- **Compound phrases:** `notification bell` ranks `NotificationBell` above one-word matches such as `update` or `row`. The score depends on how much of the name the query covers.
+- **Compound phrases:** `notification bell` ranks `NotificationBell` above one-word matches such as `update` or `row`. The score depends on how much of the name the query covers. Each phrase gets one leading slot, so `RemoveMCPServer` does not take a second slot for `mcp server` after `MCPServer`. The bonus stays with the named symbol and does **not** raise its graph neighbors.
 - **Enclosed children:** a symbol inside a body that is already printed becomes one line (`included in ... above`).
 - **Whole bodies:** the two top-ranked large bodies print whole up to `220` lines and `7,500` characters, if the budget allows. A longer body is sliced, and each gap names the command that reads the missing lines.
 
