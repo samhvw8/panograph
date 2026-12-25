@@ -36,7 +36,8 @@ use serde::{Deserialize, Serialize};
 use crate::hygiene::{DeadCodeReport, UnreachableFilesReport, analyze_dead_code, find_unreachable_files};
 use crate::observed::{AffectedTest, TestEvidence, tia_for_symbols};
 use crate::rank_signals::{
-    PathMatch, PathTerms, fts_or_query, is_identifier_shaped_token, is_module_head, light_stem,
+    NL_FRAMING_WORDS, PathMatch, PathTerms, compound_name_match, fts_or_query,
+    is_identifier_shaped_token, is_module_head, light_stem,
     split_identifier_words_ordered,
 };
 use crate::selector::{
@@ -548,6 +549,10 @@ struct LegacyCache {
 
 /// Max nodes kept per segment / substring-fallback lookup on large legacy databases.
 const LEGACY_LOOKUP_CAP: usize = 2000;
+
+/// Names that query phrases spell out (`notification bell` -> `NotificationBell`) and that take
+/// a leading slot ahead of the per-word champions.
+const MAX_PHRASE_CHAMPIONS: usize = 3;
 
 enum EngineBackend {
     D1(Box<D1Backend>),
@@ -5575,6 +5580,23 @@ impl QueryEngine {
             .flat_map(|(_, st)| st.iter().cloned())
             .collect();
 
+        // Plain query words that can name one word of a compound identifier. Identifier-shaped
+        // tokens have their own exact-match scoring, and framing words name nothing in code.
+        let compound_query_words: Vec<(usize, String)> = if tokens.len() >= 3 {
+            query_stems
+                .iter()
+                .filter(|(ti, st)| {
+                    st.len() == 1
+                        && !is_identifier_shaped_token(tokens[*ti])
+                        && !NL_FRAMING_WORDS
+                            .contains(&tokens[*ti].to_ascii_lowercase().as_str())
+                })
+                .map(|(ti, st)| (*ti, st[0].clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut file_prior: HashMap<FileId, i32> = HashMap::new();
         if content_words.len() >= 2 {
             if let Some(fq) = fts_or_query(&content_words) {
@@ -6027,6 +6049,8 @@ impl QueryEngine {
             name_low: String,
             owner_low: Option<String>,
             is_head: bool,
+            /// The query names this multi-word identifier with two neighbouring words.
+            is_phrase_named: bool,
         }
 
         let mut pre_scored: Vec<PreScored> = Vec::with_capacity(cand_map.len());
@@ -6166,6 +6190,24 @@ impl QueryEngine {
                     reasons.push("multi-tok-name".to_string());
                 }
             }
+
+            // Compound name: two or more query words together name this one identifier
+            // (`notification bell` -> `NotificationBell`). That is stronger evidence than any
+            // one-word name (`Row`, `Update`), in proportion to how much of the name is covered.
+            let compound = if is_definition_kind(rec.kind) {
+                compound_name_match(&rec.name, &compound_query_words)
+            } else {
+                None
+            };
+            if let Some(cm) = compound {
+                let coverage = cm.covered as f64 / cm.words as f64;
+                score += 40.0 * (cm.covered - 1) as f64 * coverage;
+                if cm.adjacent {
+                    score += 30.0 * coverage;
+                }
+                reasons.push(format!("compound-name:{}/{}", cm.covered, cm.words));
+            }
+            let is_phrase_named = compound.is_some_and(|cm| cm.adjacent);
 
             // Private/internal leading-underscore filename demotion (`_api.py`, `_asgi.py`),
             // excluding Python package markers (`__init__.py`, `__main__.py`).
@@ -6384,6 +6426,7 @@ impl QueryEngine {
                 name_low,
                 owner_low,
                 is_head,
+                is_phrase_named,
             });
         }
 
@@ -6394,14 +6437,31 @@ impl QueryEngine {
             if !item.is_def || item.is_low_signal_kind {
                 continue;
             }
-            let in_degree = self
-                .reverse_neighbors(item.nid)
+            let inbound = self.reverse_neighbors(item.nid);
+            let in_degree = inbound
                 .iter()
                 .filter(|e| !matches!(e.kind, EdgeKind::Contains | EdgeKind::Imports | EdgeKind::Exports))
                 .count();
             if in_degree > 0 {
                 let bonus = (4.0 * (1.0 + in_degree as f64).log2()).min(28.0);
                 item.score += bonus.round() as i32;
+            }
+            // Flow-spine hub: the edges that `FLOW:` rows show (renders, callbacks, cross-tier)
+            // meet at this symbol, and the query names it by phrase.
+            if item.is_phrase_named {
+                let on_spine = EdgeFlags::SYNTHESIZED | EdgeFlags::DYNAMIC | EdgeFlags::CROSS_TIER;
+                let spine_peers: HashSet<NodeId> = self
+                    .forward_neighbors(item.nid)
+                    .iter()
+                    .chain(&inbound)
+                    .filter(|e| (e.flags & on_spine) != EdgeFlags::NONE)
+                    .map(|e| e.peer)
+                    .collect();
+                if spine_peers.len() >= 2 {
+                    let bonus = (5.0 * (1.0 + spine_peers.len() as f64).log2()).min(20.0);
+                    item.score += bonus.round() as i32;
+                    item.reasons.push("flow-hub".to_string());
+                }
             }
         }
 
@@ -6861,6 +6921,7 @@ impl QueryEngine {
                     owner_low: qualified_owner_leaf(&rec.qualified_name)
                         .map(|s| s.to_ascii_lowercase()),
                     is_head: false,
+                    is_phrase_named: false,
                 });
             }
             expanded_items.sort_by(|a, b| {
@@ -6922,6 +6983,23 @@ impl QueryEngine {
                 // Always keep #1 overall highest-scoring match at slot 0.
                 promoted_indices.push(0);
                 seen_idx.insert(0);
+
+                // Then the best definition of each name that a query phrase spells out, ahead of
+                // the champions below, which answer for one word each.
+                let mut phrase_names: HashSet<&str> = HashSet::new();
+                for (idx, item) in pre_scored.iter().enumerate() {
+                    if phrase_names.len() >= MAX_PHRASE_CHAMPIONS || item.score * 2 < top_score {
+                        break;
+                    }
+                    if item.is_phrase_named
+                        && !item.is_low_signal_kind
+                        && !(has_prod && item.is_test)
+                        && phrase_names.insert(item.name_low.as_str())
+                        && seen_idx.insert(idx)
+                    {
+                        promoted_indices.push(idx);
+                    }
+                }
 
                 // Sort per-token champions: rare/identifier tokens first, then by rank index asc.
                 let mut champ_entries: Vec<(bool, usize)> = best_for_tok

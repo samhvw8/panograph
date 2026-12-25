@@ -359,6 +359,47 @@ pub fn is_natural_language_query(input: &str, tokens: &[String]) -> bool {
     tokens.len() >= 7
 }
 
+/// How completely a query names one multi-word identifier (`notification bell` ->
+/// `NotificationBell`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompoundMatch {
+    /// Distinct query tokens that name a word of the identifier (always `>= 2`).
+    pub covered: usize,
+    /// Words in the identifier.
+    pub words: usize,
+    /// Two neighbouring words of the identifier are neighbouring query tokens, in order.
+    pub adjacent: bool,
+}
+
+/// Match the words of `name` against `query_words`: `(token position, stem)` of each plain query
+/// word. Returns `None` unless at least two distinct tokens each name a word of `name`.
+#[must_use]
+pub fn compound_name_match(name: &str, query_words: &[(usize, String)]) -> Option<CompoundMatch> {
+    let words = split_identifier_words_ordered(name);
+    if words.len() < 2 {
+        return None;
+    }
+    let hits: Vec<Option<usize>> = words
+        .iter()
+        .map(|w| {
+            let stem = light_stem(w);
+            query_words.iter().find(|(_, q)| *q == stem).map(|(ti, _)| *ti)
+        })
+        .collect();
+    let covered = hits.iter().flatten().collect::<HashSet<_>>().len();
+    if covered < 2 {
+        return None;
+    }
+    let adjacent = hits
+        .windows(2)
+        .any(|pair| matches!(pair, [Some(a), Some(b)] if *b == a + 1));
+    Some(CompoundMatch {
+        covered,
+        words: words.len(),
+        adjacent,
+    })
+}
+
 /// Build a BM25-friendly FTS5 query: `OR` of stemmed prefix terms (`rout* OR middlewar*`).
 ///
 /// Only plain ASCII alphanumeric words of 3+ bytes are used, so the query can never be an
@@ -446,6 +487,27 @@ mod tests {
         assert!(is_identifier_shaped_token("WebhookOutcome.NOT_OURS"));
         assert!(!is_identifier_shaped_token("notification"));
         assert!(!is_identifier_shaped_token("handler"));
+    }
+
+    #[test]
+    fn compound_names_need_two_distinct_query_words() {
+        let query: Vec<(usize, String)> = ["notification", "bell", "component", "row", "update"]
+            .iter()
+            .enumerate()
+            .map(|(i, w)| (i, light_stem(w)))
+            .collect();
+        assert_eq!(
+            compound_name_match("NotificationBell", &query),
+            Some(CompoundMatch { covered: 2, words: 2, adjacent: true })
+        );
+        assert_eq!(
+            compound_name_match("bell_row_height", &query),
+            Some(CompoundMatch { covered: 2, words: 3, adjacent: false })
+        );
+        // One-word names, one covered word and the same word twice are not compound matches.
+        assert_eq!(compound_name_match("Update", &query), None);
+        assert_eq!(compound_name_match("LiveUpdate", &query), None);
+        assert_eq!(compound_name_match("bellBell", &query), None);
     }
 
     #[test]
