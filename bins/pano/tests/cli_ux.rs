@@ -690,6 +690,11 @@ fn blast_tests_json_counts_callers_and_lists_tests() {
         rows.as_array().unwrap().iter().map(|t| t["test_name"].as_str().unwrap().into()).collect()
     };
     assert_eq!(names(&picked["affected_tests"]), names(&tests["data"]["tia"]["affected_tests"]));
+    // A row repeats nothing: no zero hit count, and no path when the file names the test.
+    for row in tests["data"]["tia"]["affected_tests"].as_array().unwrap() {
+        assert!(row["hit_count"].is_null() && row["evidence"] == "static", "{row}");
+        assert_ne!(row["file_path"], row["test_name"], "{row}");
+    }
     // A simulation needs the callers that it breaks.
     let sim = repo.json(&["blast", "save_order", "--tests", "--sim", "remove"]);
     assert!(sim["data"]["blast"]["direct_callers"].is_array());

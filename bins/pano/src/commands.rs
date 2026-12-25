@@ -458,7 +458,51 @@ struct BlastJsonReport<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     simulation: Option<&'a SimulationReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    tia: Option<&'a TiaReport>,
+    tia: Option<TiaJson<'a>>,
+}
+
+/// JSON view of [`TiaReport`]. A repository has hundreds of affected tests, so a row leaves out
+/// what it would only repeat: the path of a test named by its file, and a hit count of zero.
+#[derive(Debug, Serialize)]
+struct TiaJson<'a> {
+    changed_symbols: &'a [NodeId],
+    affected_tests: Vec<TiaRow<'a>>,
+    observed_test_count: usize,
+    static_test_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct TiaRow<'a> {
+    test_name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_path: Option<&'a str>,
+    evidence: TestEvidence,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hit_count: Option<u32>,
+    distance: u8,
+    covered_targets: &'a [String],
+}
+
+impl<'a> TiaJson<'a> {
+    fn new(tia: &'a TiaReport) -> Self {
+        Self {
+            changed_symbols: &tia.changed_symbols,
+            affected_tests: tia
+                .affected_tests
+                .iter()
+                .map(|t| TiaRow {
+                    test_name: &t.test_name,
+                    file_path: (t.file_path != t.test_name).then_some(t.file_path.as_str()),
+                    evidence: t.evidence,
+                    hit_count: (t.hit_count > 0).then_some(t.hit_count),
+                    distance: t.distance,
+                    covered_targets: &t.covered_targets,
+                })
+                .collect(),
+            observed_test_count: tia.observed_test_count,
+            static_test_count: tia.static_test_count,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -614,7 +658,7 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
                 },
                 coverage_import: report.coverage_import.as_ref(),
                 simulation: report.simulation.as_ref(),
-                tia: report.tia.as_ref(),
+                tia: report.tia.as_ref().map(TiaJson::new),
             },
         );
         let code = emit_json(&env);
