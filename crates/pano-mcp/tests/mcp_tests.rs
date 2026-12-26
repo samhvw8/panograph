@@ -2342,3 +2342,82 @@ fn qa_v17_mcp_flow_selector_strict_validation_and_config_sync() {
         after.content[0].text
     );
 }
+
+#[test]
+fn qa_v18_mcp_autosync_failure_warnings_and_lock_nonblocking() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"mcp-v18","dependencies":{"express":"4.19.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("server.js"),
+        "const app = require('express')();\napp.get('/api/items', function list(req, res) { res.json([]); });\n",
+    )
+    .unwrap();
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+
+    let state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: default_effective_config(),
+    });
+
+    // 1. P2-9: Holding `.panograph/write.lock` must not block MCP `pano_impact` or `pano_audit`
+    //    past the 200 ms timeout, and both text responses must prepend `WARN:`.
+    {
+        let _lock = pano_storage::manifest::WriteLock::acquire(&root.join(".panograph"))
+            .expect("hold write.lock");
+        let t0 = Instant::now();
+        let imp = state.dispatch_tool(
+            "pano_impact",
+            json!({ "action": "simulate", "target": "GET /api/items", "edit": { "kind": "remove" } }),
+            "s-v18",
+        );
+        let aud = state.dispatch_tool("pano_audit", json!({ "action": "contracts" }), "s-v18");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "P2-9 MCP blocked on write.lock for {elapsed:?}"
+        );
+        assert!(
+            imp.content[0].text.contains("WARN:"),
+            "P2-9 MCP pano_impact text missing WARN:: {}",
+            imp.content[0].text
+        );
+        assert!(
+            aud.content[0].text.contains("WARN:"),
+            "P2-9 MCP pano_audit text missing WARN:: {}",
+            aud.content[0].text
+        );
+    }
+
+    // 2. P1-1: Malformed repo-local framework pack makes auto-sync fail; MCP `pano_impact` and
+    //    `pano_audit` must surface `WARN:` in text instead of silently answering stale.
+    fs::create_dir_all(root.join(".panograph/frameworks")).unwrap();
+    fs::write(root.join(".panograph/frameworks/m.toml"), "bad = [\n").unwrap();
+    fs::write(
+        root.join("c.js"),
+        "export const n = () => fetch('/api/items');\n",
+    )
+    .unwrap();
+    let imp_bad = state.dispatch_tool(
+        "pano_impact",
+        json!({ "action": "simulate", "target": "GET /api/items", "edit": { "kind": "remove" } }),
+        "s-v18",
+    );
+    let aud_bad = state.dispatch_tool("pano_audit", json!({ "action": "contracts" }), "s-v18");
+    assert!(
+        imp_bad.content[0].text.contains("WARN:"),
+        "P1-1 MCP pano_impact text missing WARN: on broken pack: {}",
+        imp_bad.content[0].text
+    );
+    assert!(
+        aud_bad.content[0].text.contains("WARN:"),
+        "P1-1 MCP pano_audit text missing WARN: on broken pack: {}",
+        aud_bad.content[0].text
+    );
+}

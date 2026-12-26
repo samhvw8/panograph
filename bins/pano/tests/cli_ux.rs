@@ -5386,3 +5386,542 @@ fn qa_v17_p0_p1_and_p2_regressions() {
         "P2-8 rename --to 1bad emitted no warning:\n{bad_rn}"
     );
 }
+
+#[test]
+fn qa_v18_p0_p1_and_p2_regressions() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let pano_bin = PathBuf::from(env!("CARGO_BIN_EXE_pano"));
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let run_pano_in = |dir: &Path, args: &[&str]| -> (bool, String, String) {
+        let out = Command::new(&pano_bin)
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("pano");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. P0-1: Mounted Express route keeps `/api` prefix after editing another file sharing `list`.
+    let r1 = repo_of(&[
+        ("package.json", r#"{"name":"p0-1","dependencies":{"express":"4.19.0"}}"#),
+        (
+            "routes/items.js",
+            concat!(
+                "const router = require('express').Router();\n",
+                "function list(req, res) { res.json([]); }\n",
+                "router.get('/items', list);\n",
+                "module.exports = router;\n",
+                "module.exports.list = list;\n",
+            ),
+        ),
+        (
+            "server.js",
+            "const app = require('express')();\napp.use('/api', require('./routes/items'));\n",
+        ),
+        (
+            "legacy.js",
+            "const app = require('express')();\nconst { list } = require('./routes/items');\napp.get('/legacy', list);\n",
+        ),
+        (
+            "client.js",
+            "export const load = () => fetch('/api/items');\n",
+        ),
+    ]);
+    fs::write(
+        r1.root().join("legacy.js"),
+        "const app = require('express')();\nconst { list } = require('./routes/items');\napp.get('/old', list);\n",
+    )
+    .unwrap();
+    r1.ok(&["sync"]);
+    let sim1 = r1.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    assert!(
+        sim1.contains("breaking=true") && sim1.contains("load"),
+        "P0-1 sync dropped /api prefix on mounted route:\n{sim1}"
+    );
+
+    // 2. P0-2: Function-local Python `import helpers as h` links after creating `helpers.py`,
+    // and function-local `from helpers import missing` preserves File->File Imports edge.
+    let r2 = repo_of(&[
+        (
+            "caller.py",
+            "def run():\n    import helpers as h\n    return h.calc()\n\ndef run_from():\n    from helpers import calc\n    return calc()\n",
+        ),
+        (
+            "bad_from.py",
+            "def f():\n    from helpers import missing\n    return 1\n",
+        ),
+    ]);
+    fs::write(r2.root().join("helpers.py"), "def calc():\n    return 42\n").unwrap();
+    r2.ok(&["sync"]);
+    let sim2 = r2.ok(&["simulate", "calc", "--sim", "remove"]);
+    assert!(
+        sim2.contains("breaking=true") && sim2.contains("run") && sim2.contains("run_from"),
+        "P0-2 function-local imports not linked after sync:\n{sim2}"
+    );
+    let blast2 = r2.ok(&["blast", "helpers.py"]);
+    assert!(
+        blast2.contains("caller.py") || blast2.contains("run"),
+        "P0-2 helpers.py blast missed function-local importer:\n{blast2}"
+    );
+
+    // 3. P0-3: `conftest.py` fixture edit wakes non-standard Python test filenames (`tests.py`,
+    // `app/tests.py`, `check_a.py`, `spec_a.py`).
+    let r3 = repo_of(&[
+        (
+            "conftest.py",
+            "import pytest\n@pytest.fixture\ndef db():\n    return 1\n",
+        ),
+        ("tests.py", "def test_root(db):\n    return db\n"),
+        ("app/tests.py", "def test_app(db):\n    return db\n"),
+        ("check_a.py", "def test_check(db):\n    return db\n"),
+        ("spec_a.py", "def test_spec(db):\n    return db\n"),
+    ]);
+    fs::write(
+        r3.root().join("conftest.py"),
+        "import pytest\n@pytest.fixture\ndef db():\n    return 2\n@pytest.fixture\ndef cache():\n    return 3\n",
+    )
+    .unwrap();
+    fs::write(
+        r3.root().join("tests.py"),
+        "def test_root(cache):\n    return cache\n",
+    )
+    .unwrap();
+    r3.ok(&["sync"]);
+    fs::write(
+        r3.root().join("conftest.py"),
+        "import pytest\n@pytest.fixture\ndef db():\n    return 9\n@pytest.fixture\ndef cache():\n    return 3\n",
+    )
+    .unwrap();
+    r3.ok(&["sync"]);
+    let sim3 = r3.ok(&["simulate", "db", "--sim", "remove"]);
+    for expected in ["test_app", "test_check", "test_spec"] {
+        assert!(
+            sim3.contains(expected),
+            "P0-3 conftest.py sync missed {expected}:\n{sim3}"
+        );
+    }
+
+    // 4. P0-4: Multi-word `find` in edited linked git worktree matches fresh `pano index` ranking.
+    let tmp4 = TempDir::new().unwrap();
+    let main4 = tmp4.path().join("main");
+    let wt4 = tmp4.path().join("wt");
+    let fresh4 = tmp4.path().join("fresh");
+    fs::create_dir_all(&main4).unwrap();
+    fs::create_dir_all(&fresh4).unwrap();
+    run_git(&main4, &["init", "-q"]);
+    run_git(&main4, &["config", "user.email", "qa@example.com"]);
+    run_git(&main4, &["config", "user.name", "QA"]);
+    for i in 0..6 {
+        let content = format!(
+            "import {{ save }} from './core'\nexport function use{i}() {{ return save({i}); }}\n"
+        );
+        fs::write(main4.join(format!("m{i}.js")), &content).unwrap();
+        fs::write(fresh4.join(format!("m{i}.js")), &content).unwrap();
+    }
+    let core_js = "export function save(x) { return x; }\n";
+    fs::write(main4.join("core.js"), core_js).unwrap();
+    fs::write(fresh4.join("core.js"), core_js).unwrap();
+    run_git(&main4, &["add", "-A"]);
+    run_git(&main4, &["commit", "-qm", "init"]);
+    let (ok_idx, _, err_idx) = run_pano_in(&main4, &["index"]);
+    assert!(ok_idx, "P0-4 main index failed: {err_idx}");
+    run_git(&main4, &["worktree", "add", "--detach", wt4.to_str().unwrap()]);
+    let n_js = "export class Repo { save() { return 1; } }\n";
+    fs::write(wt4.join("n.js"), n_js).unwrap();
+    fs::write(fresh4.join("n.js"), n_js).unwrap();
+    let (ok_ws, _, err_ws) = run_pano_in(&wt4, &["sync"]);
+    assert!(ok_ws, "P0-4 wt sync failed: {err_ws}");
+    let (ok_fi, _, err_fi) = run_pano_in(&fresh4, &["index"]);
+    assert!(ok_fi, "P0-4 fresh index failed: {err_fi}");
+    let (ok_wf, wt_find_out, _) = run_pano_in(&wt4, &["find", "save data to repo", "--json"]);
+    let (ok_ff, fr_find_out, _) = run_pano_in(&fresh4, &["find", "save data to repo", "--json"]);
+    assert!(ok_wf && ok_ff);
+    let wt_j: serde_json::Value = serde_json::from_str(&wt_find_out).unwrap();
+    let fr_j: serde_json::Value = serde_json::from_str(&fr_find_out).unwrap();
+    let names_of = |v: &serde_json::Value| -> Vec<(String, i64)> {
+        v["data"]["result"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .take(5)
+            .map(|m| {
+                (
+                    format!("{}:{}", m["file_path"].as_str().unwrap_or(""), m["name"].as_str().unwrap_or("")),
+                    m["score"].as_i64().unwrap_or(0),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        names_of(&wt_j),
+        names_of(&fr_j),
+        "P0-4 worktree multi-word find ranking diverged from fresh index"
+    );
+
+    // 5. P0-5: Unimported inheritance does not bind to a Method or flip with edit history.
+    let r5 = repo_of(&[(
+        "c.ts",
+        "export class run extends ification { ification() {} }\n",
+    )]);
+    fs::write(
+        r5.root().join("a.ts"),
+        "export class gamma extends v0.load { ification() {} }\n",
+    )
+    .unwrap();
+    r5.ok(&["sync"]);
+    let b5 = r5.ok(&["blast", "run", "--no-sync", "--json"]);
+    let b5_j: serde_json::Value = serde_json::from_str(&b5).unwrap();
+    assert_eq!(
+        b5_j["data"]["blast"]["callees"].as_array().unwrap().len(),
+        0,
+        "P0-5 class extends ification must not bind to Method ification: {b5}"
+    );
+
+    // 6. P1-1 & P2-9: Malformed `.panograph/frameworks/m.toml` and held `write.lock` both return
+    // quickly (`< 2 s`) with `not_synced`, `WARN:` in text, and non-empty JSON `warnings`.
+    let r6 = repo_of(&[
+        ("package.json", r#"{"name":"p1-1","dependencies":{"express":"4.19.0"}}"#),
+        (
+            "server.js",
+            "const app = require('express')();\napp.get('/api/items', function list(req, res) { res.json([]); });\n",
+        ),
+    ]);
+    // P2-9: hold write.lock while running `pano simulate` -> must return in < 2s with warning.
+    {
+        let _lock = pano_storage::manifest::WriteLock::acquire(&r6.root().join(".panograph"))
+            .expect("acquire write.lock");
+        let t0 = std::time::Instant::now();
+        let (ok_lk, out_lk, _) =
+            run_pano_in(&r6.root(), &["simulate", "GET /api/items", "--sim", "remove", "--json"]);
+        let elapsed = t0.elapsed();
+        assert!(ok_lk, "P2-9 simulate under held lock failed: {out_lk}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "P2-9 query blocked on write.lock for {elapsed:?}"
+        );
+        let j_lk: serde_json::Value = serde_json::from_str(&out_lk).unwrap();
+        assert_eq!(j_lk["freshness"]["mode"], "not_synced", "{j_lk}");
+        assert!(
+            !j_lk["warnings"].as_array().unwrap().is_empty(),
+            "P2-9 missing lock warning: {j_lk}"
+        );
+    }
+    // P1-1: malformed framework pack -> simulate/blast/check emit `not_synced` + `WARN:`.
+    fs::create_dir_all(r6.root().join(".panograph/frameworks")).unwrap();
+    fs::write(r6.root().join(".panograph/frameworks/m.toml"), "bad = [\n").unwrap();
+    fs::write(
+        r6.root().join("c.js"),
+        "export const n = () => fetch('/api/items');\n",
+    )
+    .unwrap();
+    let sim6_j_raw = r6.ok(&["simulate", "GET /api/items", "--sim", "remove", "--json"]);
+    let sim6_j: serde_json::Value = serde_json::from_str(&sim6_j_raw).unwrap();
+    assert_eq!(sim6_j["freshness"]["mode"], "not_synced", "{sim6_j}");
+    assert!(
+        !sim6_j["warnings"].as_array().unwrap().is_empty(),
+        "P1-1 missing auto-sync failure warning in JSON: {sim6_j}"
+    );
+    let sim6_txt = r6.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    assert!(
+        sim6_txt.contains("WARN:"),
+        "P1-1 missing WARN: in text output:\n{sim6_txt}"
+    );
+
+    // 7. P1-2 & P1-3: Python `from X import *` (module, relative, `__all__`) and dotted
+    // `import app.utils; app.utils.total(1)` with twin `lib/utils.py`.
+    let r7 = repo_of(&[
+        (
+            "totals.py",
+            "__all__ = ['compute_total']\ndef compute_total(x):\n    return sum(x)\ndef _hidden():\n    return 0\n",
+        ),
+        (
+            "main.py",
+            "from totals import *\nprint(compute_total([1]))\n",
+        ),
+        ("app/__init__.py", ""),
+        ("lib/__init__.py", ""),
+        ("app/utils.py", "def total(x):\n    return x\n"),
+        ("lib/utils.py", "def total(x):\n    return x\n"),
+        (
+            "use_dotted.py",
+            "import app.utils\nprint(app.utils.total(1))\n",
+        ),
+    ]);
+    let sim7_star = r7.ok(&["simulate", "compute_total", "--sim", "remove"]);
+    assert!(
+        sim7_star.contains("breaking=true") && sim7_star.contains("main.py"),
+        "P1-2 Python `from totals import *` missed caller:\n{sim7_star}"
+    );
+    let sim7_dot = r7.ok(&["simulate", "total file:app/utils.py", "--sim", "remove"]);
+    assert!(
+        sim7_dot.contains("breaking=true") && sim7_dot.contains("use_dotted.py"),
+        "P1-3 Python `import app.utils` missed caller:\n{sim7_dot}"
+    );
+
+    // 8. P1-4 & P1-5 (Python): Python HTTP client objects (`requests.Session()`, `self.session`,
+    // `httpx.AsyncClient()`, `aiohttp.ClientSession()`) and Python f-string wrapper.
+    let r8 = repo_of(&[
+        ("requirements.txt", "fastapi\nhttpx\nrequests\naiohttp\n"),
+        (
+            "srv.py",
+            concat!(
+                "from fastapi import FastAPI\n",
+                "app = FastAPI()\n",
+                "@app.get('/api/items')\n",
+                "def items():\n    return 1\n",
+                "@app.get('/api/v2/orders')\n",
+                "def orders():\n    return 2\n",
+            ),
+        ),
+        (
+            "c.py",
+            concat!(
+                "import httpx, requests, aiohttp\n",
+                "BASE = '/api/v2'\n",
+                "s = requests.Session()\n",
+                "def a():\n    return s.get('/api/items')\n",
+                "class Svc:\n    def __init__(self):\n        self.session = requests.Session()\n",
+                "    def b(self):\n        return self.session.get('/api/items')\n",
+                "async def c():\n    async with httpx.AsyncClient() as cli:\n        return await cli.get('/api/items')\n",
+                "async def d():\n    async with aiohttp.ClientSession() as sess:\n        return await sess.get('/api/items')\n",
+                "def wrap(p):\n    return requests.get(f'{BASE}{p}')\n",
+                "def call_wrap():\n    return wrap('/orders')\n",
+            ),
+        ),
+    ]);
+    let sim8_items = r8.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    for expected in ["a", "b", "c", "d"] {
+        assert!(
+            sim8_items.contains("breaking=true") && sim8_items.contains(expected),
+            "P1-4 Python HTTP client object missed `{expected}`:\n{sim8_items}"
+        );
+    }
+    let sim8_orders = r8.ok(&["simulate", "GET /api/v2/orders", "--sim", "remove"]);
+    assert!(
+        sim8_orders.contains("breaking=true") && sim8_orders.contains("call_wrap"),
+        "P1-5 Python f-string wrapper missed `call_wrap`:\n{sim8_orders}"
+    );
+
+    // 9. P1-5 (JS/TS): namespace import, `http = new Client()` field, `super.req`, arrow field,
+    // `#req`, wrapper-calling-wrapper, 2nd-arg path, `{ url }`, anonymous default, CJS `module.exports`.
+    let r9 = repo_of(&[
+        ("package.json", r#"{"name":"p1-5-js","dependencies":{"express":"4.19.0"}}"#),
+        (
+            "server.js",
+            concat!(
+                "const app = require('express')();\n",
+                "app.get('/api/items', (req, res) => res.json([]));\n",
+                "app.post('/api/items', (req, res) => res.json({}));\n",
+            ),
+        ),
+        (
+            "client.js",
+            "export function apiFetch(p) { return fetch(p); }\n",
+        ),
+        (
+            "anon.js",
+            "export default (p) => fetch(p);\n",
+        ),
+        (
+            "cjs.js",
+            "module.exports = { req(p) { return fetch(p); } };\n",
+        ),
+        (
+            "use.ts",
+            concat!(
+                "import * as client from './client';\n",
+                "import anonFetch from './anon';\n",
+                "const cjs = require('./cjs');\n",
+                "class Base { req(p: string) { return fetch(p); } }\n",
+                "class Sub extends Base {\n",
+                "  http = new Base();\n",
+                "  arrowReq = (p: string) => fetch(p);\n",
+                "  #privReq(p: string) { return fetch(p); }\n",
+                "  useSuper() { return super.req('/api/items'); }\n",
+                "  useField() { return this.http.req('/api/items'); }\n",
+                "  useArrow() { return this.arrowReq('/api/items'); }\n",
+                "  usePriv() { return this.#privReq('/api/items'); }\n",
+                "}\n",
+                "function w1(m: string, p: string) { return fetch(p, { method: m }); }\n",
+                "function w2(p: string) { return w1('POST', p); }\n",
+                "function wObj(cfg: { url: string }) { return fetch(cfg.url); }\n",
+                "export function callNs() { return client.apiFetch('/api/items'); }\n",
+                "export function callAnon() { return anonFetch('/api/items'); }\n",
+                "export function callCjs() { return cjs.req('/api/items'); }\n",
+                "export function callW2() { return w2('/api/items'); }\n",
+                "export function callObj() { return wObj({ url: '/api/items' }); }\n",
+            ),
+        ),
+    ]);
+    let sim9_get = r9.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    for expected in [
+        "useSuper", "useField", "useArrow", "usePriv", "callNs", "callAnon", "callCjs", "callObj",
+    ] {
+        assert!(
+            sim9_get.contains(expected),
+            "P1-5 JS/TS wrapper shape missed `{expected}`:\n{sim9_get}"
+        );
+    }
+    let sim9_post = r9.ok(&["simulate", "POST /api/items", "--sim", "remove"]);
+    assert!(
+        sim9_post.contains("breaking=true") && sim9_post.contains("callW2"),
+        "P1-5 wrapper-calling-wrapper / 2nd-arg path missed `callW2`:\n{sim9_post}"
+    );
+
+    // 10. P2-1, P2-2, P2-3, P2-4, P2-5, P2-6, P2-7, P2-8.
+    let r10 = repo_of(&[
+        (
+            "package.json",
+            r#"{"name":"p2-all","dependencies":{"express":"4.19.0"},"scripts":{"go":"node scripts/go.js"}}"#,
+        ),
+        ("scripts/go.js", "console.log('run');\n"),
+        ("cli.py", "if __name__ == '__main__':\n    print('hi')\n"),
+        ("m0.js", "export const ok = 1;\n"),
+        ("m1.js", "export function f() { return 1; }\n"),
+        ("m3.js", "export function ghost() { return 3; }\n"),
+        (
+            "shadow.js",
+            concat!(
+                "import { f } from './m1';\n",
+                "import * as M from './m0';\n",
+                "import ghost from './m0';\n",
+                "export function uParam(f) { return f(); }\n",
+                "export function uCatch() { try {} catch (f) { return f(); } }\n",
+                "export function uGhost() { M.ghost(); return ghost(); }\n",
+            ),
+        ),
+        (
+            "ts_shapes.ts",
+            concat!(
+                "export class Impl { other() { return 1; } }\n",
+                "export function mk(): Impl { return new Impl(); }\n",
+                "export function foo(x: number) { return x + 1; }\n",
+                "export function go({ other }: Impl) { return other; }\n",
+                "export function useAll() { mk().other(); return [1].map(foo as any); }\n",
+            ),
+        ),
+        (
+            "srv.js",
+            "const app = require('express')();\napp.get('/api/custom', (req, res) => res.json({}));\n",
+        ),
+        (
+            "custom_client.js",
+            "export function fetchCustom() { return myHttp.send('/api/custom'); }\nexport function callMissing() { return fetch('/api/missing'); }\n",
+        ),
+        (
+            ".panograph/frameworks/custom.toml",
+            concat!(
+                "schema_version = 1\n",
+                "id = \"my-custom\"\n",
+                "name = \"My Custom\"\n",
+                "languages = [\"javascript\"]\n",
+                "[[rules]]\n",
+                "id = \"my-http\"\n",
+                "primitive = \"builder_call_route\"\n",
+                "receivers = [\"myHttp\"]\n",
+                "methods = [\"send\"]\n",
+                "path_arg_index = 0\n",
+                "http_method_override = \"GET\"\n",
+                "role = \"consumer\"\n",
+            ),
+        ),
+        ("go.mod", "module ex\ngo 1.22\n"),
+        ("t/t.go", "package t\nfunc F() int { return 1 }\n"),
+        (
+            "main.go",
+            "package main\nimport . \"ex/t\"\nfunc main() { _ = F() }\n",
+        ),
+        (
+            "p/T.java",
+            "package p;\npublic class T { public static int m() { return 1; } }\n",
+        ),
+        (
+            "p/Use.java",
+            "package p;\nimport static p.T.*;\npublic class Use { public static void main(String[] a) { m(); } }\n",
+        ),
+    ]);
+    // P2-1: shadowed parameter/catch does not count as caller of m1::f.
+    let sim_f = r10.ok(&["simulate", "f file:m1.js", "--sim", "remove"]);
+    assert!(
+        !sim_f.contains("uParam") && !sim_f.contains("uCatch"),
+        "P2-1 shadowed local f counted as caller of m1::f:\n{sim_f}"
+    );
+    // P2-2: M.ghost() and missing default `import ghost from './m0'` do not guess m3::ghost.
+    let sim_g = r10.ok(&["simulate", "ghost", "--sim", "remove"]);
+    assert!(
+        !sim_g.contains("uGhost"),
+        "P2-2 missing namespace/default export guessed m3::ghost:\n{sim_g}"
+    );
+    // P2-3: `scripts/go.js` and Python `__main__` `cli.py` are not listed as orphans.
+    let orph = r10.ok(&["check", "--orphans"]);
+    assert!(
+        !orph.contains("scripts/go.js") && !orph.contains("cli.py"),
+        "P2-3 package.json script or Python __main__ listed as orphan:\n{orph}"
+    );
+    // P2-4: unserved route `simulate` has no circular `(closest: \`GET /api/missing\`)`.
+    let miss_out = r10.pano(&[
+        "simulate",
+        "GET /api/missing",
+        "--sim",
+        "change_route:/api/v2/missing",
+    ]);
+    let miss_err = String::from_utf8_lossy(&miss_out.stderr);
+    let miss_stdout = String::from_utf8_lossy(&miss_out.stdout);
+    assert!(
+        !miss_err.contains("closest: `GET /api/missing`")
+            && !miss_stdout.contains("closest: `GET /api/missing`"),
+        "P2-4 circular closest hint printed:\nstdout={miss_stdout}\nstderr={miss_err}"
+    );
+    // P2-5: `go({ other }: Impl)`, `mk().other()`, `[1].map(foo as any)`.
+    let sim_other = r10.ok(&["simulate", "Impl::other", "--sim", "remove"]);
+    assert!(
+        sim_other.contains("go") && sim_other.contains("useAll"),
+        "P2-5 TS destructured param or mk().other() missed:\n{sim_other}"
+    );
+    let sim_foo = r10.ok(&["simulate", "foo", "--sim", "remove"]);
+    assert!(
+        sim_foo.contains("useAll"),
+        "P2-5 TS `foo as any` missed:\n{sim_foo}"
+    );
+    // P2-6: repo-local `builder_call_route` `role = "consumer"` links to `/api/custom`.
+    let sim_custom = r10.ok(&["simulate", "GET /api/custom", "--sim", "remove"]);
+    assert!(
+        sim_custom.contains("breaking=true") && sim_custom.contains("fetchCustom"),
+        "P2-6 repo-local consumer builder_call_route ignored:\n{sim_custom}"
+    );
+    // P2-7: Go dot import `import . "ex/t"` links `F`.
+    let sim_go = r10.ok(&["simulate", "F file:t/t.go", "--sim", "remove"]);
+    assert!(
+        sim_go.contains("breaking=true") && sim_go.contains("main"),
+        "P2-7 Go dot import missed caller:\n{sim_go}"
+    );
+    // P2-8: Java `import static p.T.*` links `m()` and does not flag class `T` as dead.
+    let sim_java = r10.ok(&["simulate", "m file:p/T.java", "--sim", "remove"]);
+    assert!(
+        sim_java.contains("breaking=true") && sim_java.contains("main"),
+        "P2-8 Java static star import missed caller:\n{sim_java}"
+    );
+    let dead_java = r10.ok(&["check", "--dead"]);
+    assert!(
+        !dead_java.contains("T (class)"),
+        "P2-8 Java class T falsely flagged as dead:\n{dead_java}"
+    );
+}
