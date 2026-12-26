@@ -3565,7 +3565,7 @@ impl<'t> Doc<'t> {
                                             .child_by_field_name("key")
                                             .is_some_and(|k| self.text(k).trim() == "method")
                                     {
-                                        ch.child_by_field_name("value").and_then(&method_ident_of)
+                                        ch.child_by_field_name("value").and_then(method_ident_of)
                                     } else {
                                         None
                                     };
