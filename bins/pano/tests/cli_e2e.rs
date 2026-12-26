@@ -3251,7 +3251,9 @@ fn committed_all_harness_plugin_manifests_are_valid_and_schema_conformant() {
     }
 
     // 9. `pano hook session-start` works for codex/cursor/gemini (JSON hookSpecificOutput).
-    let repo_str = repo_root.to_str().unwrap();
+    let hook_tmp = TempDir::new().unwrap();
+    fs::create_dir_all(hook_tmp.path().join(".panograph")).unwrap();
+    let repo_str = hook_tmp.path().to_str().unwrap();
     for harness in ["codex", "cursor", "gemini"] {
         let out = pano_bin()
             .args(["hook", "session-start", "--harness", harness])
