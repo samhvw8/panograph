@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-26
+* 08:51 **Update**: Close all 23 Blind QA v19 findings: __all__ sync/+=, late handler HTTP sync, worktree BM25 parity, Go first non-test sync, JS/Py HTTP wrappers, read-only/health/viz warnings, deterministic viz SVG, MCP read/edit/protocol validation
 * 07:32 **Update**: Close all 19 Blind QA v18 findings (P0=5, P1=5, P2=9): route/synth sync fixpoint, worktree overlay.db FTS5 parity, non-blocking write.lock & auto-sync warnings, Python star/dotted/local imports & HTTP client objects, expanded HTTP wrapper shapes, and P2 guards
 * 05:49 **Update**: Closed all 16 Blind QA v17 findings (P0=3, P1=5, P2=8): worktree route-closure ordering & status hash parity, workspace config fingerprinting for manifests/tsconfig/packs, worktree infix literal scan & deterministic collision/rank order, block-scoped dynamic import()/require(), adjacent pytest fixture(name=...) binding, cross-file subclass/singleton/injected/Python HTTP wrappers & inherited singleton resolution, TS typed member value reads (this.s.im, destructuring, single-letter interface Overrides), env-prefixed producer Matched status, unserved route remove/change_route exit-1 parity, missing named-import guard, invalid rename identifier warning, and strict MCP schema/bounds/flow-selector handling.
 * 04:15 **Update**: Close all 14 QA v16 findings across shadowed stem twins, worktree overlay FTS, namespace/typed value reads, Express route removal, method HTTP wrappers, and strict MCP max_chars/session 404

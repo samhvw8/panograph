@@ -5925,3 +5925,357 @@ fn qa_v18_p0_p1_and_p2_regressions() {
         "P2-8 Java class T falsely flagged as dead:\n{dead_java}"
     );
 }
+
+#[test]
+fn qa_v19_p0_p1_and_p2_regressions() {
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let run_pano_in = |dir: &Path, args: &[&str]| -> (bool, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_pano"))
+            .current_dir(dir)
+            .arg("--no-daemon")
+            .args(args)
+            .output()
+            .expect("spawn pano");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. P0-1 + P2-11: Editing Python `__all__` (widen, narrow, remove) and `__all__ += [...]`
+    //    converges across `sync` and `--force-compact`.
+    let r1 = repo_of(&[
+        (
+            "totals.py",
+            "__all__ = ['total']\ndef total():\n    return 1\ndef extra():\n    return 2\ndef more():\n    return 3\n",
+        ),
+        (
+            "use.py",
+            "from totals import *\ndef b():\n    return extra()\ndef c():\n    return total()\ndef d():\n    return more()\n",
+        ),
+    ]);
+    let s1_before = r1.ok(&["simulate", "extra", "--sim", "remove"]);
+    assert!(
+        s1_before.contains("breaking=false"),
+        "P0-1 baseline extra should not be exported:\n{s1_before}"
+    );
+    fs::write(
+        r1.root().join("totals.py"),
+        "__all__ = ['total', 'extra']\n__all__ += ['more']\ndef total():\n    return 1\ndef extra():\n    return 2\ndef more():\n    return 3\n",
+    )
+    .unwrap();
+    r1.ok(&["sync"]);
+    let s1_extra = r1.ok(&["simulate", "extra", "--sim", "remove"]);
+    assert!(
+        s1_extra.contains("breaking=true") && s1_extra.contains("b (use.py"),
+        "P0-1 widening __all__ did not wake star-importer on sync:\n{s1_extra}"
+    );
+    let s1_more = r1.ok(&["simulate", "more", "--sim", "remove"]);
+    assert!(
+        s1_more.contains("breaking=true") && s1_more.contains("d (use.py"),
+        "P2-11 __all__ += ['more'] missed caller d:\n{s1_more}"
+    );
+    // Narrow __all__ to drop `total`:
+    fs::write(
+        r1.root().join("totals.py"),
+        "__all__ = ['extra']\ndef total():\n    return 1\ndef extra():\n    return 2\ndef more():\n    return 3\n",
+    )
+    .unwrap();
+    r1.ok(&["sync"]);
+    let s1_narrow = r1.ok(&["simulate", "total", "--sim", "remove"]);
+    assert!(
+        s1_narrow.contains("breaking=false"),
+        "P0-1 narrowing __all__ left stale caller on sync:\n{s1_narrow}"
+    );
+
+    // 2. P0-2: Creating `handlers.js` after `server.js` + `client.js` preserves the HTTP client
+    //    edge on incremental `sync`.
+    let r2 = repo_of(&[
+        ("package.json", r#"{"name":"p02","dependencies":{"express":"4.19.0"}}"#),
+        (
+            "server.js",
+            "const { h0 } = require('./handlers');\nconst app = require('express')();\napp.get('/users', h0);\n",
+        ),
+        (
+            "client.js",
+            "export function load() { return fetch('/users'); }\n",
+        ),
+    ]);
+    fs::write(
+        r2.root().join("handlers.js"),
+        "function h0(req, res) { res.json(1); }\nmodule.exports = { h0 };\n",
+    )
+    .unwrap();
+    r2.ok(&["sync"]);
+    let s2 = r2.ok(&["simulate", "h0", "--sim", "remove"]);
+    assert!(
+        s2.contains("breaking=true") && s2.contains("load (client.js"),
+        "P0-2 late-created handler lost HTTP client caller on sync:\n{s2}"
+    );
+
+    // 3. P0-3 + P2-12 + P2-13: Linked-worktree multi-word `find` scores/order match fresh
+    //    `pano index`, `find` scores are monotonically non-increasing, and `check --impl` target
+    //    order is identical in main and worktree.
+    let tmp3 = TempDir::new().unwrap();
+    let main3 = tmp3.path().join("main");
+    let wt3 = tmp3.path().join("wt");
+    let fresh3 = tmp3.path().join("fresh");
+    fs::create_dir_all(&main3).unwrap();
+    fs::create_dir_all(&fresh3).unwrap();
+    run_git(&main3, &["init", "-q"]);
+    run_git(&main3, &["config", "user.email", "qa@example.com"]);
+    run_git(&main3, &["config", "user.name", "QA"]);
+    let item4 = "def load_cache():\n    return 1\nclass Base:\n    pass\n";
+    let sync5 = "def a():\n    '''key path repo'''\ndef save_sync_load():\n    '''read load path'''\nclass Base:\n    pass\n";
+    let key3 = "def b():\n    '''item load cache'''\nclass Base:\n    pass\n";
+    for d in [&main3, &fresh3] {
+        fs::write(d.join("item4.py"), item4).unwrap();
+        fs::write(d.join("sync5.py"), sync5).unwrap();
+    }
+    fs::write(fresh3.join("key3.py"), key3).unwrap();
+    run_git(&main3, &["add", "-A"]);
+    run_git(&main3, &["commit", "-qm", "init"]);
+    assert!(run_pano_in(&main3, &["index"]).0);
+    run_git(&main3, &["worktree", "add", "--detach", wt3.to_str().unwrap()]);
+    fs::write(wt3.join("key3.py"), key3).unwrap();
+    assert!(run_pano_in(&wt3, &["sync"]).0);
+    assert!(run_pano_in(&fresh3, &["index"]).0);
+    let (_, wt_f_raw, _) = run_pano_in(&wt3, &["find", "cache user path", "--json"]);
+    let (_, fr_f_raw, _) = run_pano_in(&fresh3, &["find", "cache user path", "--json"]);
+    let wt_f: serde_json::Value = serde_json::from_str(&wt_f_raw).unwrap();
+    let fr_f: serde_json::Value = serde_json::from_str(&fr_f_raw).unwrap();
+    let extract_matches = |v: &serde_json::Value| -> Vec<(String, String, i64)> {
+        v["data"]["result"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["detail"]["file_path"].as_str().unwrap_or("").to_string(),
+                    m["detail"]["name"].as_str().unwrap_or("").to_string(),
+                    m["score"].as_i64().unwrap_or(0),
+                )
+            })
+            .collect()
+    };
+    let wt_m = extract_matches(&wt_f);
+    let fr_m = extract_matches(&fr_f);
+    assert!(!wt_m.is_empty(), "P0-3 expected non-empty find matches");
+    assert_eq!(wt_m, fr_m, "P0-3 worktree find scores/order diverged from fresh index");
+    for w in wt_m.windows(2) {
+        assert!(
+            w[0].2 >= w[1].2,
+            "P2-12 find scores not monotonic: {:?} before {:?}",
+            w[0],
+            w[1]
+        );
+    }
+    let (_, wt_imp_raw, _) = run_pano_in(&wt3, &["check", "--impl", "Base", "--json"]);
+    let (_, fr_imp_raw, _) = run_pano_in(&fresh3, &["check", "--impl", "Base", "--json"]);
+    let wt_imp: serde_json::Value = serde_json::from_str(&wt_imp_raw).unwrap();
+    let fr_imp: serde_json::Value = serde_json::from_str(&fr_imp_raw).unwrap();
+    let target_paths = |v: &serde_json::Value| -> Vec<String> {
+        v["data"]["implementations"]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["file_path"].as_str().unwrap_or("").to_string())
+            .collect()
+    };
+    assert_eq!(
+        target_paths(&wt_imp),
+        target_paths(&fr_imp),
+        "P2-13 check --impl target order diverged in worktree"
+    );
+
+    // 4. P0-4: Go importer re-resolves when a package gains its first non-test file.
+    let r4 = repo_of(&[
+        ("go.mod", "module ex\n\ngo 1.22\n"),
+        (
+            "main.go",
+            "package main\n\nimport \"ex/u\"\n\nfunc main() { var x u.T; _ = x }\n",
+        ),
+        (
+            "u/u_test.go",
+            "package u\n\nimport \"testing\"\n\nfunc TestT(t *testing.T) { _ = T{} }\n",
+        ),
+    ]);
+    fs::write(r4.root().join("u/u.go"), "package u\n\ntype T struct{}\n").unwrap();
+    r4.ok(&["sync"]);
+    let b4 = r4.ok(&["blast", "u/u.go"]);
+    assert!(
+        b4.contains("direct callers: 1"),
+        "P0-4 Go importer not re-resolved after u/u.go added:\n{b4}"
+    );
+
+    // 5. P0-5: Route handler used without an import is not reported dead after sync.
+    let r5 = repo_of(&[
+        ("package.json", r#"{"name":"p05","dependencies":{"express":"4.19.0"}}"#),
+        (
+            "server.js",
+            "const app = require('express')();\napp.get('/users', h0);\n",
+        ),
+    ]);
+    fs::write(
+        r5.root().join("handlers.js"),
+        "function h0(req, res) { res.json(1); }\n",
+    )
+    .unwrap();
+    r5.ok(&["sync"]);
+    let d5 = r5.ok(&["check", "--dead"]);
+    assert!(
+        !d5.contains("h0 (function)"),
+        "P0-5 unimported route handler h0 falsely reported dead after sync:\n{d5}"
+    );
+
+    // 6. P1-1 + P1-2 + P1-3 + P2-14: JS `{ url, method }` / `o.url` / `axios({ url, method })`,
+    //    Python `requests.request` / `Session().request` / trailing-slash `base_url` + relative
+    //    `'orders'`, and FastAPI `app.add_api_route('/users', fn)`.
+    let r6 = repo_of(&[
+        ("package.json", r#"{"name":"p1","dependencies":{"express":"4.19.0","axios":"1.7.0"}}"#),
+        ("requirements.txt", "fastapi\nhttpx\nrequests\naiohttp\n"),
+        (
+            "server.js",
+            "const app = require('express')();\napp.get('/api/items', (req, res) => res.json([]));\n",
+        ),
+        (
+            "wrap.js",
+            concat!(
+                "import axios from 'axios';\n",
+                "export function send({ url, method }) { return fetch('/api' + url, { method }); }\n",
+                "export function sendObj(o) { return fetch('/api' + o.url, { method: o.method }); }\n",
+                "export function sendAx({ url, method }) { return axios({ url: '/api' + url, method }); }\n",
+                "export function go1() { return send({ url: '/items', method: 'GET' }); }\n",
+                "export function go2() { return sendObj({ url: '/items', method: 'GET' }); }\n",
+                "export function go3() { return sendAx({ url: '/items', method: 'GET' }); }\n",
+            ),
+        ),
+        (
+            "api.py",
+            concat!(
+                "from fastapi import FastAPI\n",
+                "app = FastAPI()\n",
+                "def list_users():\n    return []\n",
+                "app.add_api_route('/users', list_users)\n",
+                "@app.get('/api/orders')\n",
+                "def list_orders():\n    return []\n",
+            ),
+        ),
+        (
+            "py_clients.py",
+            concat!(
+                "import requests, httpx, aiohttp\n",
+                "def c_req():\n    return requests.request('GET', '/users')\n",
+                "def c_sess():\n    return requests.Session().request('GET', '/users')\n",
+                "def c_httpx():\n    return httpx.Client(base_url='http://h/api/').get('orders')\n",
+                "async def c_aio():\n    async with aiohttp.ClientSession('http://h/api/') as s:\n        return await s.get('orders')\n",
+            ),
+        ),
+    ]);
+    let s6_items = r6.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    for expected in ["go1", "go2", "go3"] {
+        assert!(
+            s6_items.contains(expected),
+            "P1-1 JS object-arg wrapper missed {expected}:\n{s6_items}"
+        );
+    }
+    let s6_users = r6.ok(&["simulate", "GET /users", "--sim", "remove"]);
+    for expected in ["c_req", "c_sess"] {
+        assert!(
+            s6_users.contains(expected),
+            "P1-2/P2-14 Python request() or FastAPI add_api_route missed {expected}:\n{s6_users}"
+        );
+    }
+    let s6_orders = r6.ok(&["simulate", "GET /api/orders", "--sim", "remove"]);
+    for expected in ["c_httpx", "c_aio"] {
+        assert!(
+            s6_orders.contains(expected),
+            "P1-3 trailing-slash base_url + relative 'orders' missed {expected}:\n{s6_orders}"
+        );
+    }
+
+    // 7. P2-1, P2-2, P2-4, P2-5, P2-10: Same-line bare block shadowing, `find` `WARN:` under lock,
+    //    `viz` stale warning & deterministic SHA-256, and CJS/Python renamed exports.
+    let r7 = repo_of(&[
+        ("m.js", "export function f() { return 1; }\n"),
+        (
+            "u.js",
+            "import { f } from './m';\nexport function u1() { { const f = () => 3; f(); } return f(); }\n",
+        ),
+        ("cjs_m.js", "function y() { return 1; }\nmodule.exports = { pub: y };\n"),
+        (
+            "cjs_u.js",
+            "const { pub } = require('./cjs_m');\nexport function callPub() { return pub(); }\n",
+        ),
+        ("py_m.py", "def yp():\n    return 1\npubp = yp\n"),
+        (
+            "py_u.py",
+            "from py_m import pubp\ndef call_pubp():\n    return pubp()\n",
+        ),
+    ]);
+    let s7_f = r7.ok(&["simulate", "f file:m.js", "--sim", "remove"]);
+    assert!(
+        s7_f.contains("breaking=true") && s7_f.contains("u1"),
+        "P2-1 same-line bare block shadowed real return f():\n{s7_f}"
+    );
+    let s7_y = r7.ok(&["simulate", "y file:cjs_m.js", "--sim", "remove"]);
+    assert!(
+        s7_y.contains("breaking=true") && s7_y.contains("callPub"),
+        "P2-10 CJS module.exports = {{ pub: y }} missed caller callPub:\n{s7_y}"
+    );
+    let s7_yp = r7.ok(&["simulate", "yp file:py_m.py", "--sim", "remove"]);
+    assert!(
+        s7_yp.contains("breaking=true") && s7_yp.contains("call_pubp"),
+        "P2-10 Python pubp = yp missed caller call_pubp:\n{s7_yp}"
+    );
+    // P2-5: 3 runs of `pano viz --out` produce byte-identical SHA-256.
+    let svg_out = r7.root().join("out.svg");
+    let mut shas = Vec::new();
+    for _ in 0..3 {
+        let j: serde_json::Value = serde_json::from_str(&r7.ok(&[
+            "viz",
+            "--out",
+            svg_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        shas.push(j["data"]["sha256"].as_str().unwrap().to_string());
+    }
+    assert!(
+        shas.windows(2).all(|w| w[0] == w[1]),
+        "P2-5 viz SVG not byte-stable across runs: {shas:?}"
+    );
+    // P2-2 + P2-4: held write.lock -> `find` prints `WARN:` and `viz --json` carries warnings.
+    {
+        let _lock = pano_storage::manifest::WriteLock::acquire(&r7.root().join(".panograph"))
+            .expect("acquire write.lock");
+        let f_txt = r7.ok(&["find", "u1"]);
+        assert!(
+            f_txt.contains("WARN:"),
+            "P2-2 find text missing WARN: under held lock:\n{f_txt}"
+        );
+        let v_j: serde_json::Value = serde_json::from_str(&r7.ok(&[
+            "viz",
+            "--out",
+            svg_out.to_str().unwrap(),
+            "--json",
+        ]))
+        .unwrap();
+        assert!(
+            !v_j["warnings"].as_array().unwrap().is_empty(),
+            "P2-4 viz --json missing warnings under held lock: {v_j}"
+        );
+    }
+}

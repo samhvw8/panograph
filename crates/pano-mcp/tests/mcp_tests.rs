@@ -2421,3 +2421,164 @@ fn qa_v18_mcp_autosync_failure_warnings_and_lock_nonblocking() {
         aud_bad.content[0].text
     );
 }
+
+#[test]
+fn qa_v19_mcp_health_freshness_read_eof_edit_validation_and_protocol_version() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"mcp-v19","dependencies":{"express":"4.19.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("server.js"),
+        "export function list(req, res) { return []; }\n",
+    )
+    .unwrap();
+    index_project(&root, &default_effective_config(), &IndexOptions::default()).unwrap();
+
+    let state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: default_effective_config(),
+    });
+
+    // 1. P2-6: `mode="read"` with `offset=99999` past EOF returns an explicit error, not empty READ.
+    let read_eof = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "server.js", "mode": "read", "offset": 99999 }),
+        "s-v19",
+    );
+    assert!(
+        read_eof.content[0].text.contains("exceeds file length"),
+        "P2-6 read past EOF should report error, got: {}",
+        read_eof.content[0].text
+    );
+    let read_eof_json = state.execute_v1_query(
+        "query",
+        "json",
+        json!({ "query": "server.js", "mode": "read", "offset": 99999 }),
+        "s-v19",
+    );
+    assert!(
+        read_eof_json.is_err(),
+        "P2-6 JSON mode=read past EOF should fail"
+    );
+
+    // 2. P2-7 & P2-8: empty `new_name: ""` and cross-kind `remove` with `new_name` are rejected.
+    let empty_rename = state.dispatch_tool(
+        "pano_impact",
+        json!({
+            "action": "simulate",
+            "target": "list",
+            "edit": { "kind": "rename", "new_name": "" }
+        }),
+        "s-v19",
+    );
+    assert!(
+        empty_rename.content[0].text.contains("must be non-empty"),
+        "P2-7 empty rename should be rejected: {}",
+        empty_rename.content[0].text
+    );
+    let bad_remove = state.dispatch_tool(
+        "pano_impact",
+        json!({
+            "action": "simulate",
+            "target": "list",
+            "edit": { "kind": "remove", "new_name": "other" }
+        }),
+        "s-v19",
+    );
+    assert!(
+        bad_remove.content[0].text.contains("not valid for edit kind"),
+        "P2-8 remove with new_name should be rejected: {}",
+        bad_remove.content[0].text
+    );
+
+    // 3. P1-4: `pano_audit` `health` reports `not_synced` + warnings under held `write.lock`
+    //    and malformed repo-local pack.
+    {
+        let _lock = pano_storage::manifest::WriteLock::acquire(&root.join(".panograph"))
+            .expect("hold write.lock");
+        let h_txt = state.dispatch_tool("pano_audit", json!({ "action": "health" }), "s-v19");
+        assert!(
+            h_txt.content[0].text.contains("WARN:"),
+            "P1-4 health text missing WARN: under lock: {}",
+            h_txt.content[0].text
+        );
+        let h_json = state.dispatch_tool(
+            "pano_audit",
+            json!({ "action": "health", "format": "json" }),
+            "s-v19",
+        );
+        let hv: Value = serde_json::from_str(&h_json.content[0].text).unwrap();
+        assert_eq!(hv["freshness"]["mode"], "not_synced", "P1-4 lock health: {hv}");
+        assert!(
+            !hv["warnings"].as_array().unwrap().is_empty(),
+            "P1-4 lock health missing warnings: {hv}"
+        );
+    }
+
+    fs::create_dir_all(root.join(".panograph/frameworks")).unwrap();
+    fs::write(root.join(".panograph/frameworks/m.toml"), "bad = [\n").unwrap();
+    fs::write(
+        root.join("extra.js"),
+        "export function x() { return 1; }\n",
+    )
+    .unwrap();
+    let h_bad_raw = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "health", "format": "json" }),
+        "s-v19",
+    );
+    let h_bad: Value = serde_json::from_str(&h_bad_raw.content[0].text).unwrap();
+    assert_eq!(
+        h_bad["freshness"]["mode"], "not_synced",
+        "P1-4 broken pack health: {h_bad}"
+    );
+    assert!(
+        !h_bad["warnings"].as_array().unwrap().is_empty(),
+        "P1-4 broken pack health missing warnings: {h_bad}"
+    );
+
+    // 4. P2-9: Streamable HTTP `/mcp` rejects unsupported `MCP-Protocol-Version` with HTTP 400.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let handle = bind_http_server(
+            Arc::new(state),
+            HttpServerConfig {
+                listen_addr: "127.0.0.1:0".to_string(),
+                allow_remote: false,
+                token: None,
+                ..HttpServerConfig::default()
+            },
+        )
+        .await
+        .expect("bind loopback");
+        let addr = handle.local_addr();
+        let resp = raw_http_request(
+            addr,
+            "POST",
+            "/mcp",
+            &[
+                ("Content-Type", "application/json"),
+                ("MCP-Protocol-Version", "1999-01-01"),
+            ],
+            br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            400,
+            "P2-9 expected 400 on unsupported MCP-Protocol-Version, got status {} body={}",
+            resp.status,
+            resp.text()
+        );
+        handle.shutdown().await;
+    });
+}
