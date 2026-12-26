@@ -1759,6 +1759,12 @@ fn decode_roaring_section(bytes: &[u8]) -> Result<HashMap<(BitmapTag, u32), Roar
         ));
     }
     let count = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let max_possible = (bytes.len() - 4) / 12;
+    if count > max_possible {
+        return Err(StorageError::CorruptGraph(format!(
+            "ROARING entry count {count} exceeds section bounds (max {max_possible})"
+        )));
+    }
     let mut pos = 4usize;
     let mut map = HashMap::with_capacity(count);
 
