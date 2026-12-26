@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex};
 use pano_core::config::DEFAULT_DAEMON_MAX_REPOS;
 use pano_core::{
     CliOverrides, ContractKind, EffectiveConfig, EnvOverrides, Freshness, FreshnessMode,
-    PanoEnvelope, validate_repo_rel_path,
+    PanoEnvelope, TELEMETRY_SCHEMA_VERSION, TelemetryEvent, extract_query_predicates,
+    repo_telemetry_tag, scrub_telemetry_query, validate_repo_rel_path,
 };
 use pano_query::{
     BlastResult, ContractQuery, ContractStatus, ContractsReport, DEFAULT_MAX_CHARS,
@@ -31,7 +32,7 @@ use pano_resolve::{
     SyncMode, SyncOptions, has_unsynced_changes, sync_project, sync_worktree_overlay_with_options,
 };
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, CurrentManifest, WORKTREE_MANIFEST_FILE, WorktreeManifest};
-use pano_storage::{StorageError, open_db_rw};
+use pano_storage::{StorageError, TelemetryBatcher, now_unix_secs, open_db_rw};
 use pano_workspace::{GitCheckout, discover_repo};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -584,11 +585,13 @@ pub struct McpServerState {
     default_repo_root: Option<PathBuf>,
     pool: Arc<RepoPool>,
     effective_config: EffectiveConfig,
+    telemetry: Arc<TelemetryBatcher>,
 }
 
 impl McpServerState {
     #[must_use]
     pub fn new(opts: McpServerOptions) -> Self {
+        let telemetry = Arc::new(TelemetryBatcher::new(opts.effective_config.telemetry.clone()));
         let pool = Arc::new(RepoPool::new(
             opts.max_repos,
             opts.auto_sync,
@@ -598,7 +601,17 @@ impl McpServerState {
             default_repo_root: opts.default_repo_root,
             pool,
             effective_config: opts.effective_config,
+            telemetry,
         }
+    }
+
+    #[must_use]
+    pub fn telemetry(&self) -> &Arc<TelemetryBatcher> {
+        &self.telemetry
+    }
+
+    pub fn flush_telemetry(&self) {
+        self.telemetry.flush();
     }
 
     #[must_use]
@@ -818,20 +831,103 @@ impl McpServerState {
     /// Execute one of the 3 orthogonal MCP tools and return a [`ToolCallResult`].
     #[must_use]
     pub fn dispatch_tool(&self, tool_name: &str, args: Value, session_id: &str) -> ToolCallResult {
+        let started = std::time::Instant::now();
         // Strip optional OpenCode server prefix (`panograph_pano_query` / `codegraph_pano_query`).
         let normalized = tool_name
             .strip_prefix("panograph_")
             .or_else(|| tool_name.strip_prefix("pano_mcp_"))
             .unwrap_or(tool_name);
 
-        match normalized {
+        let project_arg = args
+            .get("project_path")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let raw_query = args
+            .get("query")
+            .or_else(|| args.get("target"))
+            .or_else(|| args.get("selector"))
+            .or_else(|| args.get("action"))
+            .or_else(|| args.get("check"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let op_name = match normalized {
+            "pano_query" => match args.get("mode").and_then(Value::as_str) {
+                Some("map") => "map",
+                Some("read") => "read",
+                Some("flow") => "flow",
+                _ => "find",
+            },
+            "pano_impact" => match args.get("action").and_then(Value::as_str) {
+                Some("simulate") => "simulate",
+                Some("tests") => "tests",
+                Some("contracts") => "contracts",
+                _ => "blast",
+            },
+            "pano_audit" => match args.get("check").and_then(Value::as_str) {
+                Some("contracts") => "contracts",
+                Some("dead_code") => "dead_code",
+                Some("cycles") => "cycles",
+                Some("health") => "health",
+                _ => "check",
+            },
+            _ => normalized,
+        };
+
+        let res = match normalized {
             "pano_query" => self.exec_pano_query(args, session_id),
             "pano_impact" => self.exec_pano_impact(args),
             "pano_audit" => self.exec_pano_audit(args),
             other => ToolCallResult::recoverable(format!(
                 "Unknown tool '{other}'. Available Panograph tools: pano_query, pano_impact, pano_audit."
             )),
-        }
+        };
+
+        let text = res
+            .content
+            .first()
+            .map(|c| c.text.as_str())
+            .unwrap_or_default();
+        let bytes = res.content.iter().map(|c| c.text.len()).sum::<usize>();
+        let seen_saved = text
+            .lines()
+            .filter(|l| l.contains("@seen") && !l.starts_with("PANO:"))
+            .count();
+        let hits = parse_mcp_hits(text);
+        let fresh = parse_mcp_freshness(text);
+        let repo_tag = self
+            .resolve_project_root(project_arg.as_deref())
+            .ok()
+            .map(|p| repo_telemetry_tag(&p));
+        let preds = raw_query
+            .as_deref()
+            .map(extract_query_predicates)
+            .unwrap_or_default();
+        let scrubbed_q = if self.effective_config.telemetry.record_queries {
+            raw_query
+                .as_deref()
+                .map(scrub_telemetry_query)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let ev = TelemetryEvent {
+            ts: now_unix_secs(),
+            v: TELEMETRY_SCHEMA_VERSION,
+            src: "mcp".to_string(),
+            op: op_name.to_string(),
+            harness: std::env::var("HORDO_HARNESS").ok().filter(|s| !s.is_empty()),
+            repo: repo_tag,
+            ms: TelemetryEvent::round_ms(started.elapsed().as_secs_f64() * 1000.0),
+            fresh,
+            hits,
+            bytes,
+            seen_saved,
+            preds,
+            q: scrubbed_q,
+        };
+        self.telemetry.record(&ev);
+
+        res
     }
 
     /// Execute a `/v1/query` remote call returning either a strict `pano.v1` JSON envelope
@@ -3689,4 +3785,66 @@ fn format_health_text(report: &StatusReport) -> String {
         report.active_ignore_sources.len()
     ));
     out
+}
+
+fn parse_mcp_hits(text: &str) -> Option<usize> {
+    let first = text.lines().next().unwrap_or_default();
+    if first.starts_with("PANO:") {
+        // `PANO: find '...' | 12 match(es) · ...`
+        if let Some(idx) = first.find(" match(es)") {
+            let before = &first[..idx];
+            if let Some(num_str) = before.split_whitespace().last() {
+                if let Ok(n) = num_str.parse::<usize>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    if text.starts_with("BLAST:") {
+        if let Some(idx) = first.find(" seed(s)") {
+            let before = first[..idx].trim_end();
+            let digits: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                return Some(n);
+            }
+        }
+    }
+    if text.starts_with("CONTRACTS:") {
+        if let Some(idx) = first.find(" group(s)") {
+            let before = &first[..idx];
+            if let Some(num_str) = before.split_whitespace().last() {
+                if let Ok(n) = num_str.parse::<usize>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    if text.contains("0 match(es)") || text.contains("no matches found") || text.contains("MISSING:") {
+        return Some(0);
+    }
+    None
+}
+
+fn parse_mcp_freshness(text: &str) -> Option<String> {
+    let first = text.lines().next().unwrap_or_default();
+    if first.contains("[not synced]") || first.contains("not_synced") {
+        Some("not_synced".to_string())
+    } else if first.contains("[ro]") || first.contains("[legacy") {
+        Some("ro".to_string())
+    } else if first.contains("[stale]") {
+        Some("stale".to_string())
+    } else if first.contains("[synced") || first.contains("[delta") {
+        Some("delta".to_string())
+    } else if first.contains("[fresh]") {
+        Some("fresh".to_string())
+    } else {
+        None
+    }
 }

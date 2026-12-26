@@ -28,6 +28,12 @@ pub const DEFAULT_DAEMON_IDLE_TTL_SECS: u64 = 900;
 /// Default maximum watched repositories for opt-in background daemon.
 pub const DEFAULT_DAEMON_MAX_REPOS: usize = 8;
 
+/// Default maximum active telemetry JSONL file size in bytes (2 MiB -> <= 4 MiB total ring).
+pub const DEFAULT_TELEMETRY_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Default RAM batch flush interval in seconds for long-lived `pano mcp` and `pano daemon`.
+pub const DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS: u64 = 60;
+
 /// Errors returned during TOML schema validation or configuration resolution.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ConfigError {
@@ -175,6 +181,36 @@ impl Default for IgnoreConfig {
     }
 }
 
+/// `[telemetry]` configuration section (local-only SSD-safe JSONL usage telemetry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelemetryConfig {
+    pub enabled: bool,
+    pub max_bytes: u64,
+    pub flush_interval_secs: u64,
+    pub record_queries: bool,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_bytes: DEFAULT_TELEMETRY_MAX_BYTES,
+            flush_interval_secs: DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS,
+            record_queries: true,
+        }
+    }
+}
+
+/// Optional project-level `[telemetry]` overrides in `.panograph/config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryOverride {
+    pub enabled: Option<bool>,
+    pub max_bytes: Option<u64>,
+    pub flush_interval_secs: Option<u64>,
+    pub record_queries: Option<bool>,
+}
+
 /// `[mcp]` configuration section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -223,6 +259,8 @@ pub struct UserConfig {
     pub mcp: McpConfig,
     #[serde(default)]
     pub remote: RemoteConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
 }
 
 impl Default for UserConfig {
@@ -233,6 +271,7 @@ impl Default for UserConfig {
             ignore: IgnoreConfig::default(),
             mcp: McpConfig::default(),
             remote: RemoteConfig::default(),
+            telemetry: TelemetryConfig::default(),
         }
     }
 }
@@ -281,6 +320,8 @@ pub struct ProjectConfig {
     pub ignore: Option<IgnoreOverride>,
     #[serde(default)]
     pub remote: Option<RemoteOverride>,
+    #[serde(default)]
+    pub telemetry: Option<TelemetryOverride>,
 }
 
 impl Default for ProjectConfig {
@@ -290,6 +331,7 @@ impl Default for ProjectConfig {
             daemon: None,
             ignore: None,
             remote: None,
+            telemetry: None,
         }
     }
 }
@@ -309,6 +351,8 @@ impl ProjectConfig {
 pub struct EnvOverrides {
     /// Raw value of `PANO_DAEMON` (e.g. `"0"`, `"off"`, `"false"`, `"auto"`, `"on"`, `"1"`).
     pub pano_daemon: Option<String>,
+    /// Raw value of `PANO_TELEMETRY` (`"0"` / `"off"` disables local telemetry immediately).
+    pub pano_telemetry: Option<String>,
     pub mcp_transport: Option<McpTransport>,
     pub mcp_sse_listen: Option<String>,
     pub remote_url: Option<String>,
@@ -346,6 +390,8 @@ pub struct EffectiveConfig {
     pub ignore: IgnoreConfig,
     pub mcp: McpConfig,
     pub remote: RemoteConfig,
+    #[serde(default)]
+    pub telemetry: TelemetryConfig,
     pub cli_ignore_files: Vec<String>,
     pub cli_excludes: Vec<String>,
     pub no_ignore: bool,
@@ -379,6 +425,7 @@ impl EffectiveConfig {
         let mut ignore = user.ignore.clone();
         let mut mcp = user.mcp.clone();
         let mut remote = user.remote.clone();
+        let mut telemetry = user.telemetry.clone();
 
         // Merge project overrides (except daemon.mode when user-global daemon.mode is Off).
         if let Some(proj) = project {
@@ -415,6 +462,23 @@ impl EffectiveConfig {
                 }
                 if let Some(token_env) = &rem.token_env {
                     remote.token_env = Some(token_env.clone());
+                }
+            }
+            if let Some(tel) = &proj.telemetry {
+                if let Some(enabled) = tel.enabled {
+                    // User-global `enabled = false` stays off unless explicitly overridden via env.
+                    if user.telemetry.enabled {
+                        telemetry.enabled = enabled;
+                    }
+                }
+                if let Some(max_bytes) = tel.max_bytes {
+                    telemetry.max_bytes = max_bytes;
+                }
+                if let Some(flush) = tel.flush_interval_secs {
+                    telemetry.flush_interval_secs = flush;
+                }
+                if let Some(rq) = tel.record_queries {
+                    telemetry.record_queries = rq;
                 }
             }
         }
@@ -483,11 +547,20 @@ impl EffectiveConfig {
             remote.mode = mode;
         }
 
+        if let Some(raw_tel) = &env_overrides.pano_telemetry {
+            match raw_tel.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => telemetry.enabled = false,
+                "1" | "on" | "true" | "yes" => telemetry.enabled = true,
+                _ => {}
+            }
+        }
+
         Ok(Self {
             daemon,
             ignore,
             mcp,
             remote,
+            telemetry,
             cli_ignore_files: cli_overrides.ignore_files.clone(),
             cli_excludes: cli_overrides.excludes.clone(),
             no_ignore: cli_overrides.no_ignore,

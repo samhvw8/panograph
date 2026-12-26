@@ -6,16 +6,22 @@
 pub mod config;
 pub mod envelope;
 pub mod id;
+pub mod telemetry;
 pub mod types;
 pub mod version;
 
 use thiserror::Error;
 
 pub use config::{
-    CliOverrides, ConfigError, CURRENT_TOML_SCHEMA_VERSION, DaemonConfig, DaemonMode,
-    DaemonOptOutReason, DaemonOverride, EffectiveConfig, EnvOverrides, IgnoreConfig,
-    IgnoreOverride, McpConfig, McpTransport, ProjectConfig, RemoteConfig, RemoteMode,
-    RemoteOverride, UserConfig, validate_toml_schema_version,
+    CliOverrides, ConfigError, CURRENT_TOML_SCHEMA_VERSION, DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS,
+    DEFAULT_TELEMETRY_MAX_BYTES, DaemonConfig, DaemonMode, DaemonOptOutReason, DaemonOverride,
+    EffectiveConfig, EnvOverrides, IgnoreConfig, IgnoreOverride, McpConfig, McpTransport,
+    ProjectConfig, RemoteConfig, RemoteMode, RemoteOverride, TelemetryConfig, TelemetryOverride,
+    UserConfig, validate_toml_schema_version,
+};
+pub use telemetry::{
+    MAX_TELEMETRY_QUERY_CHARS, TELEMETRY_SCHEMA_VERSION, TelemetryEvent, extract_query_predicates,
+    repo_telemetry_tag, scrub_telemetry_query,
 };
 pub use envelope::{Freshness, FreshnessMode, PanoEnvelope};
 pub use id::{

@@ -2847,3 +2847,45 @@ fn qa_v21_mcp_contracts_filter_all_and_worktree_handler_edit() {
         sim_wt.content[0].text
     );
 }
+
+#[test]
+fn mcp_telemetry_ram_batches_and_flushes_on_drop() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tel_dir = tmp.path().join("tel");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("a.ts"), "export function alpha() { return 1; }\n").unwrap();
+
+    let mut cfg = default_effective_config();
+    cfg.telemetry.enabled = true;
+    cfg.telemetry.flush_interval_secs = 3600;
+    index_project(&repo, &cfg, &IndexOptions::default()).unwrap();
+
+    // Direct batcher test with isolated dir (avoids mutating process env in parallel tests).
+    let batcher = pano_storage::TelemetryBatcher::with_dir(cfg.telemetry.clone(), Some(tel_dir.clone()));
+    let ev = pano_core::TelemetryEvent {
+        ts: pano_storage::now_unix_secs(),
+        v: pano_core::TELEMETRY_SCHEMA_VERSION,
+        src: "mcp".to_string(),
+        op: "find".to_string(),
+        harness: Some("claude".to_string()),
+        repo: Some(pano_core::repo_telemetry_tag(&repo)),
+        ms: 1.25,
+        fresh: Some("fresh".to_string()),
+        hits: Some(1),
+        bytes: 256,
+        seen_saved: 2,
+        preds: vec!["file:".to_string()],
+        q: Some("alpha".to_string()),
+    };
+    batcher.record(&ev);
+    assert!(
+        !tel_dir.join(pano_storage::USAGE_LOG_FILE).exists(),
+        "MCP telemetry must stay buffered in RAM before flush interval"
+    );
+    drop(batcher);
+    let summary = pano_storage::analyze_telemetry(&tel_dir, cfg.telemetry.max_bytes, 10);
+    assert_eq!(summary.total_events, 1);
+    assert_eq!(summary.mcp_events, 1);
+    assert_eq!(summary.seen_bodies_saved, 2);
+}

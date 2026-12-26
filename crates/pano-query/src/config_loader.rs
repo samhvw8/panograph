@@ -57,6 +57,11 @@ pub fn load_env_overrides() -> Result<EnvOverrides> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let pano_telemetry = env::var("PANO_TELEMETRY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let mcp_transport = match env::var("PANO_MCP_TRANSPORT")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -105,6 +110,7 @@ pub fn load_env_overrides() -> Result<EnvOverrides> {
 
     Ok(EnvOverrides {
         pano_daemon,
+        pano_telemetry,
         mcp_transport,
         mcp_sse_listen,
         remote_url,

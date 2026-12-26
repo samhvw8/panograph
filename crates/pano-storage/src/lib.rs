@@ -15,6 +15,7 @@ pub mod manifest;
 pub mod migrate;
 pub mod overlay;
 pub mod portable;
+pub mod telemetry;
 
 use thiserror::Error;
 
@@ -46,6 +47,13 @@ pub use overlay::{DeltaGraph, DeltaGraphBuilder, StackedGraph};
 pub use portable::{
     PortableBundleMetadata, PortablePackOptions, PortableUnpackOptions, pack_portable_snapshot,
     unpack_portable_snapshot,
+};
+pub use telemetry::{
+    OpStats, TelemetryBatcher, TelemetrySummary, USAGE_LOG_FILE, USAGE_PREV_FILE, ZeroHitEntry,
+    analyze_telemetry, append_telemetry_bytes, clear_telemetry_files,
+    env_telemetry_enabled_override, is_telemetry_enabled, now_unix_secs, read_telemetry_events,
+    record_event_direct, record_event_to_dir, resolve_telemetry_dir, serialize_event_line,
+    telemetry_disk_bytes,
 };
 
 /// Current binary format version for `graph.cg` / `delta.cg`.

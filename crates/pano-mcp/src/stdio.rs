@@ -40,8 +40,23 @@ where
 {
     let mut lines = BufReader::new(reader).lines();
     let session_id = format!("stdio-{}", std::process::id());
+    let flush_secs = state.telemetry().config().flush_interval_secs.max(1);
+    let mut flush_tick = tokio::time::interval(std::time::Duration::from_secs(flush_secs));
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Skip the immediate initial tick so idle servers perform zero syscalls.
+    flush_tick.tick().await;
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let next = tokio::select! {
+            line = lines.next_line() => line?,
+            _ = flush_tick.tick() => {
+                state.telemetry().flush_if_due();
+                continue;
+            }
+        };
+        let Some(line) = next else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -64,16 +79,19 @@ where
                 if err.kind() == std::io::ErrorKind::BrokenPipe {
                     break;
                 }
+                state.flush_telemetry();
                 return Err(err.into());
             }
             if let Err(err) = writer.flush().await {
                 if err.kind() == std::io::ErrorKind::BrokenPipe {
                     break;
                 }
+                state.flush_telemetry();
                 return Err(err.into());
             }
         }
     }
 
+    state.flush_telemetry();
     Ok(())
 }

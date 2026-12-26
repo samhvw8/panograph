@@ -436,8 +436,28 @@ pub async fn bind_http_server(
     });
 
     let router = build_router(Arc::clone(&app_state));
-    let mut serve_shutdown = shutdown_rx;
+    let mut serve_shutdown = shutdown_rx.clone();
+    let mut tel_shutdown = shutdown_rx;
+    let tel_mcp = Arc::clone(&app_state.mcp);
     let grace = config.shutdown_grace;
+
+    tokio::spawn(async move {
+        let secs = tel_mcp.telemetry().config().flush_interval_secs.max(1);
+        let mut tick = tokio::time::interval(Duration::from_secs(secs));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    tel_mcp.telemetry().flush_if_due();
+                }
+                _ = tel_shutdown.wait_for(|&v| v) => {
+                    tel_mcp.flush_telemetry();
+                    break;
+                }
+            }
+        }
+    });
 
     let join_handle = tokio::spawn(async move {
         let server = axum::serve(listener, router).with_graceful_shutdown(async move {
