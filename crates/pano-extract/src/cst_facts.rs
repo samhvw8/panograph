@@ -18,7 +18,7 @@ use crate::facts_extract::{
     is_control_flow_keyword, is_sql_statement_or_subquery, looks_like_route_path,
     migration_seq_from_path, scan_sql_text_into, strip_quotes,
 };
-use crate::scope_tree::{CstPos, ScopeTree};
+use crate::scope_tree::{CstPos, ScopeTree, ScopeWindowTuple};
 
 /// Facts collected directly from one parsed Tree-sitter CST (merged into [`FileFacts`] during
 /// extraction with zero re-parsing).
@@ -209,7 +209,7 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
         local: String,
         module: String,
         exported: Option<String>,
-        scope_window: Option<((u32, u32), (u32, u16, u32, u16))>,
+        scope_window: Option<ScopeWindowTuple>,
     ) {
         if local.is_empty() || module.is_empty() {
             return;
@@ -1153,7 +1153,7 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
         arr_pat: Node<'t>,
         specs: &[Option<String>],
         line: u32,
-        scope_win: Option<((u32, u32), (u32, u16, u32, u16))>,
+        scope_win: Option<ScopeWindowTuple>,
     ) {
         let mut c = arr_pat.walk();
         for (idx, elem) in arr_pat.named_children(&mut c).enumerate() {
@@ -1168,7 +1168,7 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
         pat: Node<'t>,
         spec: &str,
         line: u32,
-        scope_win: Option<((u32, u32), (u32, u16, u32, u16))>,
+        scope_win: Option<ScopeWindowTuple>,
         is_namespace_ident: bool,
     ) {
         match pat.kind() {
@@ -1741,7 +1741,7 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
         }
     }
 
-    fn walk_rust_use_tree(&mut self, node: Node<'t>, prefix: &str, line: u32) {
+    fn walk_rust_use_tree(&mut self, node: Node<'t>, prefix: &str, _line: u32) {
         match node.kind() {
             "identifier" => {
                 let nm = self.text(node).trim();
@@ -1803,13 +1803,13 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
                     None => prefix.to_owned(),
                 };
                 if let Some(list) = node.child_by_field_name("list") {
-                    self.walk_rust_use_tree(list, &new_prefix, line);
+                    self.walk_rust_use_tree(list, &new_prefix, _line);
                 }
             }
             "use_list" => {
                 let mut c = node.walk();
                 for ch in node.named_children(&mut c) {
-                    self.walk_rust_use_tree(ch, prefix, line);
+                    self.walk_rust_use_tree(ch, prefix, _line);
                 }
             }
             "use_wildcard" => {
@@ -2532,22 +2532,19 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
 }
 
 fn unwrap_expr(mut n: Node<'_>) -> Node<'_> {
-    loop {
-        match n.kind() {
-            "parenthesized_expression"
+    while matches!(
+        n.kind(),
+        "parenthesized_expression"
             | "as_expression"
             | "satisfies_expression"
             | "non_null_expression"
             | "type_assertion"
-            | "instantiation_expression" => {
-                if let Some(inner) = n.named_child(0) {
-                    n = inner;
-                    continue;
-                }
-                break;
-            }
-            _ => break,
-        }
+            | "instantiation_expression"
+    ) {
+        let Some(inner) = n.named_child(0) else {
+            break;
+        };
+        n = inner;
     }
     n
 }

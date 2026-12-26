@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::aliases::WorkspaceTsAliases;
 use crate::package_links::PackageLinks;
+use crate::read_deps::{LangFamily, ReadDep, ReadDepRecorder, canonical_contract_dep_key};
 use crate::receiver::{
     CallShape, is_common_method_name, is_initials_of, is_js_builtin, is_own_type_receiver,
     may_name_type, names_type, receiver_tail,
@@ -278,6 +279,8 @@ pub struct ResolutionOutput {
     pub active_pack_ids: Vec<String>,
     /// Additional nodes materialized during resolution (e.g. Pass 4 HTTP `NodeKind::Route` nodes).
     pub synthesized_nodes: Vec<AllocatedSymbol>,
+    /// Recorded Salsa read-dependency hashes per resolved file (persisted to `file_deps`).
+    pub file_deps: HashMap<FileId, Vec<i64>>,
     pub stats: ResolutionStats,
 }
 
@@ -1644,6 +1647,18 @@ pub(crate) fn resolve_workspace_with_allocator(
         out.stats.synthesized_edges += 1;
     }
 
+    out.file_deps = record_workspace_read_deps(
+        &idx,
+        files,
+        &import_table,
+        &export_graph,
+        &supertypes,
+        &all_type_hints,
+        &edge_map,
+        &out.contracts,
+        target_files,
+    );
+
     out.contract_links = contract_links;
     out.edges = edge_map.into_values().collect();
     out.unresolved_refs.sort_by(|a, b| {
@@ -1657,6 +1672,561 @@ pub(crate) fn resolve_workspace_with_allocator(
     });
 
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_workspace_read_deps(
+    idx: &WorkspaceIndex<'_>,
+    files: &[ResolvedFileInput],
+    import_table: &HashMap<FileId, FileImportBindings>,
+    export_graph: &ModuleExportGraph,
+    supertypes: &HashMap<NodeId, Vec<NodeId>>,
+    all_type_hints: &HashMap<FileId, FileTypeHints>,
+    edge_map: &BTreeMap<(NodeId, NodeId, EdgeKind, u32), ResolvedEdge>,
+    contracts: &[ContractRecord],
+    target_files: Option<&HashSet<FileId>>,
+) -> HashMap<FileId, Vec<i64>> {
+    let rec = ReadDepRecorder::new(target_files);
+
+    // Precompute `(file_id, callsite_line, dst_name)` for edges that resolved within the same file:
+    // adding a same-named symbol in an unrelated file cannot beat same-file precedence.
+    let mut same_file_resolved: HashMap<FileId, HashSet<(u32, &str)>> = HashMap::new();
+    for edge in edge_map.values() {
+        if let (Some(src), Some(dst)) = (idx.node_by_id.get(&edge.src), idx.node_by_id.get(&edge.dst))
+            && src.file_id == dst.file_id
+        {
+            same_file_resolved
+                .entry(src.file_id)
+                .or_default()
+                .insert((edge.callsite_line, dst.name.as_str()));
+        }
+    }
+
+    // Precompute `fid -> outgoing reexport target fids` from `export_graph` once (O(E)).
+    let mut reexport_targets_by_fid: HashMap<FileId, Vec<FileId>> = HashMap::new();
+    for (&sfid, targets) in &export_graph.wildcard_reexports {
+        reexport_targets_by_fid
+            .entry(sfid)
+            .or_default()
+            .extend(targets.iter().copied());
+    }
+    for ((sfid, _), entries) in &export_graph.named_reexports {
+        reexport_targets_by_fid
+            .entry(*sfid)
+            .or_default()
+            .extend(entries.iter().map(|(tfid, _)| *tfid));
+    }
+    for ((sfid, _), targets) in &export_graph.namespace_reexports {
+        reexport_targets_by_fid
+            .entry(*sfid)
+            .or_default()
+            .extend(targets.iter().copied());
+    }
+
+    // Helper: walk all transitive supertypes of `start_nid` and record `TypeHierarchy` on `fid`.
+    let record_supertypes_chain = |fid: FileId, family: LangFamily, start_nid: NodeId| {
+        let mut q = VecDeque::new();
+        let mut seen = HashSet::new();
+        if let Some(sym) = idx.node_by_id.get(&start_nid) {
+            rec.record(
+                fid,
+                ReadDep::TypeHierarchy {
+                    family,
+                    type_name: &sym.name,
+                },
+            );
+        }
+        seen.insert(start_nid);
+        q.push_back((start_nid, 0usize));
+        while let Some((cur, depth)) = q.pop_front() {
+            if depth >= 8 {
+                continue;
+            }
+            if let Some(parents) = supertypes.get(&cur) {
+                for &p in parents {
+                    if seen.insert(p) {
+                        if let Some(psym) = idx.node_by_id.get(&p) {
+                            rec.record(
+                                fid,
+                                ReadDep::TypeHierarchy {
+                                    family,
+                                    type_name: &psym.name,
+                                },
+                            );
+                        }
+                        q.push_back((p, depth + 1));
+                    }
+                }
+            }
+        }
+    };
+
+    for file in files {
+        let fid = file.file_id;
+        if !rec.tracks(fid) {
+            continue;
+        }
+        let family = LangFamily::from_lang_code(file.lang_code);
+        let pkg_root = package_root_for(idx, file.pkg_id);
+
+        // 1. ModuleSpec & PackageDir probes (every import, binding, reexport, and import ref — hits & misses).
+        let own_dir = parent_posix_dir(&file.rel_path);
+        if family == LangFamily::Go {
+            rec.record(
+                fid,
+                ReadDep::PackageDir {
+                    family,
+                    dir_path: own_dir,
+                },
+            );
+        }
+        for imp in &file.file_facts.imports {
+            rec.record_module_spec(fid, family, &file.rel_path, &imp.module_path, pkg_root);
+            if family == LangFamily::Go {
+                let clean = imp.module_path.trim_matches('/');
+                if !clean.is_empty() {
+                    rec.record(
+                        fid,
+                        ReadDep::PackageDir {
+                            family,
+                            dir_path: clean,
+                        },
+                    );
+                    let parts: Vec<&str> = clean.split('/').collect();
+                    for i in 1..parts.len() {
+                        let suffix = parts[i..].join("/");
+                        rec.record(
+                            fid,
+                            ReadDep::PackageDir {
+                                family,
+                                dir_path: &suffix,
+                            },
+                        );
+                    }
+                }
+            } else if family == LangFamily::Jvm
+                && (imp.module_path.ends_with(".*") || imp.imported_names.iter().any(|n| n == "*"))
+            {
+                let dir = imp.module_path.trim_end_matches(".*").replace('.', "/");
+                if !dir.is_empty() {
+                    rec.record(
+                        fid,
+                        ReadDep::PackageDir {
+                            family,
+                            dir_path: &dir,
+                        },
+                    );
+                }
+            }
+        }
+        for b in &file.file_facts.import_bindings {
+            rec.record_module_spec(fid, family, &file.rel_path, &b.module, pkg_root);
+            if family == LangFamily::Python
+                && let Some(exp) = b.exported.as_deref().filter(|s| *s != "*")
+            {
+                rec.record_module_spec(
+                    fid,
+                    family,
+                    &file.rel_path,
+                    &format!("{}.{exp}", b.module),
+                    pkg_root,
+                );
+            }
+        }
+        for rx in &file.file_facts.reexports {
+            if let Some(m) = rx.module.as_deref() {
+                rec.record_module_spec(fid, family, &file.rel_path, m, pkg_root);
+            }
+        }
+        for eref in &file.refs {
+            if matches!(eref.edge_kind, EdgeKind::Imports | EdgeKind::Exports) {
+                rec.record_module_spec(fid, family, &file.rel_path, &eref.target_name, pkg_root);
+            }
+        }
+
+        // 2. ExportSurface dependencies (namespace, wildcard, default, re-export, and barrel
+        //    importers + their transitive barrels). Pure explicit named imports (`import { a }`)
+        //    rely on `SymbolLookup` + reverse edges so adding an unrelated export does not wake them.
+        if let Some(bindings) = import_table.get(&fid) {
+            let mut visited_exp = HashSet::new();
+            let mut eq = VecDeque::new();
+            let has_broad_import = !file.file_facts.reexports.is_empty()
+                || is_barrel_file(&file.rel_path)
+                || file.refs.iter().any(|r| r.edge_kind == EdgeKind::Exports)
+                || file
+                    .file_facts
+                    .import_bindings
+                    .iter()
+                    .any(|b| b.exported.is_none() || b.exported.as_deref() == Some("*"))
+                || file
+                    .file_facts
+                    .imports
+                    .iter()
+                    .any(|i| i.imported_names.iter().any(|n| n == "*"));
+            if has_broad_import {
+                for &tfid in &bindings.imported_files {
+                    if tfid != fid && visited_exp.insert(tfid) {
+                        eq.push_back((tfid, 0usize));
+                    }
+                }
+            }
+            for fids in bindings.namespace_bindings.values() {
+                for &tfid in fids {
+                    if tfid != fid && visited_exp.insert(tfid) {
+                        eq.push_back((tfid, 0usize));
+                    }
+                }
+            }
+            for (_, _, fids) in &bindings.scoped_namespace_bindings {
+                for &tfid in fids {
+                    if tfid != fid && visited_exp.insert(tfid) {
+                        eq.push_back((tfid, 0usize));
+                    }
+                }
+            }
+            // Also record ExportSurface for any imported target file that is itself a barrel/re-exporter
+            // so transitive barrel edits always wake explicit named importers too.
+            for &tfid in &bindings.imported_files {
+                if tfid != fid && reexport_targets_by_fid.contains_key(&tfid) && visited_exp.insert(tfid) {
+                    eq.push_back((tfid, 0usize));
+                }
+            }
+            // Explicit named imports record `SymbolLookup` for every imported name (even if unused yet).
+            for b in &file.file_facts.import_bindings {
+                if let Some(exp) = b.exported.as_deref().filter(|s| *s != "*") {
+                    rec.record(
+                        fid,
+                        ReadDep::SymbolLookup {
+                            family,
+                            symbol_name: exp,
+                        },
+                    );
+                }
+            }
+            for imp in &file.file_facts.imports {
+                for n in &imp.imported_names {
+                    if n != "*" {
+                        rec.record(
+                            fid,
+                            ReadDep::SymbolLookup {
+                                family,
+                                symbol_name: n,
+                            },
+                        );
+                    }
+                }
+            }
+            while let Some((tfid, depth)) = eq.pop_front() {
+                rec.record(fid, ReadDep::ExportSurface { target_file_id: tfid });
+                if depth >= 8 {
+                    continue;
+                }
+                if let Some(nexts) = reexport_targets_by_fid.get(&tfid) {
+                    for &nfid in nexts {
+                        if nfid != fid && visited_exp.insert(nfid) {
+                            eq.push_back((nfid, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Python `conftest.py` ancestor config probes + fixture parameter lookups.
+        if file.language == "python" {
+            rec.record_ancestor_conftest(fid, &file.rel_path);
+            for attr in &file.file_facts.attrs {
+                if attr.name.ends_with("usefixtures") {
+                    for a in &attr.args {
+                        rec.record(
+                            fid,
+                            ReadDep::SymbolLookup {
+                                family: LangFamily::Python,
+                                symbol_name: a,
+                            },
+                        );
+                    }
+                }
+            }
+            for sym in &file.nodes {
+                if (sym.kind == NodeKind::Function || sym.kind == NodeKind::Method)
+                    && let Some(sig) = sym.signature.as_deref()
+                    && let Some(open) = sig.find('(')
+                    && let Some(close) = sig[open + 1..].find(')')
+                {
+                    for raw_p in sig[open + 1..open + 1 + close].split(',') {
+                        let pname = raw_p
+                            .split([':', '='])
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_start_matches('*');
+                        if !pname.is_empty() && pname != "self" && pname != "cls" {
+                            rec.record(
+                                fid,
+                                ReadDep::SymbolLookup {
+                                    family: LangFamily::Python,
+                                    symbol_name: pname,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. TypeHierarchy (own types + Extends/Implements bases + receiver types + transitive supertypes)
+        //    and SymbolLookup probes.
+        let mut probed_types: HashSet<&str> = HashSet::new();
+        for sym in &file.nodes {
+            if is_type_node_kind(sym.kind) || sym.kind == NodeKind::TypeAlias {
+                record_supertypes_chain(fid, family, sym.nid);
+            }
+            if let Some(owner) = owner_name_from_qname(&sym.qualified_name, &sym.name) {
+                probed_types.insert(owner);
+            }
+        }
+        let mut typed_receivers: HashSet<&str> = HashSet::new();
+        if let Some(hints) = all_type_hints.get(&fid) {
+            for ((_, var), ty) in &hints.scoped {
+                typed_receivers.insert(var.as_str());
+                let clean = ty
+                    .split(['<', '|', '&', '[', ' '])
+                    .next()
+                    .unwrap_or(ty)
+                    .trim();
+                if !clean.is_empty() {
+                    probed_types.insert(clean);
+                }
+            }
+            for (var, ty) in hints.file_wide.iter().chain(hints.fields.iter()) {
+                typed_receivers.insert(var.as_str());
+                let clean = ty
+                    .split(['<', '|', '&', '[', ' '])
+                    .next()
+                    .unwrap_or(ty)
+                    .trim();
+                if !clean.is_empty() {
+                    probed_types.insert(clean);
+                }
+            }
+        }
+        let own_type_names: HashSet<&str> = file
+            .nodes
+            .iter()
+            .filter(|s| is_type_node_kind(s.kind) || s.kind == NodeKind::TypeAlias)
+            .map(|s| s.name.as_str())
+            .collect();
+        let same_file_hits = same_file_resolved.get(&fid);
+        for eref in &file.refs {
+            if is_hard_negative_ref(eref, &file.language) {
+                continue;
+            }
+            if matches!(eref.edge_kind, EdgeKind::Imports | EdgeKind::Exports) {
+                continue;
+            }
+            let tname = eref.target_name.trim();
+            if !tname.is_empty() {
+                let resolved_in_own_file =
+                    same_file_hits.is_some_and(|s| s.contains(&(eref.line, tname)));
+                let record_sym = !resolved_in_own_file
+                    && match eref.receiver.as_deref() {
+                        None => true,
+                        Some(recv) => {
+                            let head = recv.split(['.', ':']).next().unwrap_or(recv).trim();
+                            let tail = recv
+                                .strip_suffix("()")
+                                .unwrap_or(recv)
+                                .rsplit(['.', ':'])
+                                .next()
+                                .unwrap_or(head)
+                                .trim();
+                            let receiver_is_typed = is_own_type_receiver(head)
+                                || typed_receivers.contains(head)
+                                || typed_receivers.contains(tail)
+                                || own_type_names.contains(head);
+                            !receiver_is_typed && !is_common_method_name(tname)
+                        }
+                    };
+                if record_sym {
+                    rec.record(
+                        fid,
+                        ReadDep::SymbolLookup {
+                            family,
+                            symbol_name: tname,
+                        },
+                    );
+                }
+                if matches!(
+                    eref.edge_kind,
+                    EdgeKind::Extends
+                        | EdgeKind::Implements
+                        | EdgeKind::Instantiates
+                        | EdgeKind::TypeOf
+                ) {
+                    let base = tname.rsplit(['.', ':']).next().unwrap_or(tname);
+                    probed_types.insert(base);
+                }
+            }
+            if let Some(recv) = eref.receiver.as_deref() {
+                let head = recv.split(['.', ':']).next().unwrap_or(recv).trim();
+                let tail = recv.rsplit(['.', ':']).next().unwrap_or(recv).trim();
+                if !head.is_empty() && !is_own_type_receiver(head) {
+                    rec.record(
+                        fid,
+                        ReadDep::SymbolLookup {
+                            family,
+                            symbol_name: head,
+                        },
+                    );
+                    probed_types.insert(head);
+                }
+                if !tail.is_empty() && tail != head && !is_own_type_receiver(tail) {
+                    probed_types.insert(tail);
+                }
+            }
+        }
+        for read in &file.file_facts.value_reads {
+            rec.record(
+                fid,
+                ReadDep::SymbolLookup {
+                    family,
+                    symbol_name: &read.name,
+                },
+            );
+            if let Some(recv) = read.receiver.as_deref() {
+                let clean = recv.strip_prefix("__type:").unwrap_or(recv);
+                let head = clean.split(['.', ':']).next().unwrap_or(clean).trim();
+                if !head.is_empty() && !is_own_type_receiver(head) {
+                    rec.record(
+                        fid,
+                        ReadDep::SymbolLookup {
+                            family,
+                            symbol_name: head,
+                        },
+                    );
+                    probed_types.insert(head);
+                }
+            }
+        }
+        for ty in probed_types {
+            rec.record(
+                fid,
+                ReadDep::TypeHierarchy {
+                    family,
+                    type_name: ty,
+                },
+            );
+            if let Some(nids) = idx.global_by_name.get(ty) {
+                for &tnid in nids {
+                    if let Some(tsym) = idx.node_by_id.get(&tnid)
+                        && shares_types(file.lang_code, tsym.lang_code)
+                        && (is_type_node_kind(tsym.kind) || tsym.kind == NodeKind::TypeAlias)
+                    {
+                        record_supertypes_chain(fid, family, tnid);
+                    }
+                }
+            }
+        }
+
+        // 5. ContractEndpoint & LangFamily-scoped ContractHandlerSymbol probes.
+        for r in &file.file_facts.routes {
+            let ck = canonical_contract_dep_key(&pano_contracts::http_contract_key(&r.method, &r.path));
+            rec.record(fid, ReadDep::ContractEndpoint { canonical_key: &ck });
+            if let Some(router_var) = r.owner.as_deref() {
+                let mk = format!("mount:{router_var}");
+                rec.record(fid, ReadDep::ContractEndpoint { canonical_key: &mk });
+            }
+            if let Some(h) = r.handler.as_deref() {
+                let htail = h.rsplit(['.', ':']).next().unwrap_or(h).trim();
+                if !htail.is_empty() {
+                    rec.record(
+                        fid,
+                        ReadDep::ContractHandlerSymbol {
+                            family,
+                            symbol_name: htail,
+                        },
+                    );
+                }
+            }
+        }
+        for c in &file.file_facts.client_calls {
+            let ck = canonical_contract_dep_key(&pano_contracts::http_contract_key(&c.method, &c.url));
+            rec.record(fid, ReadDep::ContractEndpoint { canonical_key: &ck });
+            if let Some(sym) = c.prefix_symbol.as_deref() {
+                rec.record(
+                    fid,
+                    ReadDep::SymbolLookup {
+                        family,
+                        symbol_name: sym,
+                    },
+                );
+            }
+            if let Some(recv) = c.receiver.as_deref() {
+                let mk = format!("mount:{recv}");
+                rec.record(fid, ReadDep::ContractEndpoint { canonical_key: &mk });
+                rec.record(
+                    fid,
+                    ReadDep::SymbolLookup {
+                        family,
+                        symbol_name: recv,
+                    },
+                );
+            }
+        }
+        for m in &file.file_facts.mounts {
+            let mk = format!("mount:{}", m.target);
+            rec.record(fid, ReadDep::ContractEndpoint { canonical_key: &mk });
+            if let Some(owner_var) = m.owner.as_deref() {
+                let omk = format!("mount:{owner_var}");
+                rec.record(fid, ReadDep::ContractEndpoint { canonical_key: &omk });
+            }
+            if m.target_is_module {
+                rec.record_module_spec(fid, family, &file.rel_path, &m.target, pkg_root);
+            }
+            if let Some(sym) = m.prefix_symbol.as_deref() {
+                rec.record(
+                    fid,
+                    ReadDep::SymbolLookup {
+                        family,
+                        symbol_name: sym,
+                    },
+                );
+            }
+        }
+        for t in &file.file_facts.topic_events {
+            let ck = canonical_contract_dep_key(&t.key);
+            rec.record(fid, ReadDep::ContractEndpoint { canonical_key: &ck });
+        }
+    }
+
+    // Record emitted Pass 4 contracts per file (covers topics, tables, env, DI, route handlers).
+    for c in contracts {
+        let fid = c.file_id;
+        if !rec.tracks(fid) {
+            continue;
+        }
+        let ck = canonical_contract_dep_key(&c.key);
+        rec.record(fid, ReadDep::ContractEndpoint { canonical_key: &ck });
+        if let Some(meta_raw) = c.meta_json.as_deref()
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(meta_raw)
+            && let Some(sym) = v.get("symbol_name").and_then(|s| s.as_str())
+        {
+            let tail = sym.rsplit(['.', ':']).next().unwrap_or(sym).trim();
+            if !tail.is_empty()
+                && let Some(file) = files.iter().find(|f| f.file_id == fid)
+            {
+                rec.record(
+                    fid,
+                    ReadDep::ContractHandlerSymbol {
+                        family: LangFamily::from_lang_code(file.lang_code),
+                        symbol_name: tail,
+                    },
+                );
+            }
+        }
+    }
+
+    rec.into_sorted_map()
 }
 
 // ============================================================================
@@ -2170,10 +2740,8 @@ impl FileImportBindings {
     /// Look up namespace target files for `name` at `(line, col)`, preferring the tightest
     /// enclosing scoped binding over file-wide `namespace_bindings`.
     fn lookup_namespace_at_pos(&self, name: &str, line: u32, col: Option<u16>) -> Option<&[FileId]> {
-        let mut best: Option<(
-            (u32, u16, std::cmp::Reverse<u32>, std::cmp::Reverse<u16>),
-            &[FileId],
-        )> = None;
+        type ScopeScore = (u32, u16, std::cmp::Reverse<u32>, std::cmp::Reverse<u16>);
+        let mut best: Option<(ScopeScore, &[FileId])> = None;
         for (win, local, fids) in &self.scoped_namespace_bindings {
             if win.contains(line, col) && local == name {
                 let key = win.tightness_key();
@@ -2191,10 +2759,8 @@ impl FileImportBindings {
     /// Look up named import `NodeId`s for `name` at `(line, col)`, preferring the tightest
     /// enclosing scoped binding over file-wide `named_bindings`.
     fn lookup_named_at_pos(&self, name: &str, line: u32, col: Option<u16>) -> Option<&[NodeId]> {
-        let mut best: Option<(
-            (u32, u16, std::cmp::Reverse<u32>, std::cmp::Reverse<u16>),
-            &[NodeId],
-        )> = None;
+        type ScopeScore = (u32, u16, std::cmp::Reverse<u32>, std::cmp::Reverse<u16>);
+        let mut best: Option<(ScopeScore, &[NodeId])> = None;
         for (win, local, nids) in &self.scoped_named_bindings {
             if win.contains(line, col) && local == name {
                 let key = win.tightness_key();

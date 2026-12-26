@@ -118,11 +118,12 @@ impl FlowExpr {
                 let mut sym: Option<String> = None;
                 for p in parts {
                     let (seg, seg_sym) = p.eval(arg_values)?;
-                    if out.is_empty() {
+                    if out.is_empty()
+                        || seg.starts_with("http://")
+                        || seg.starts_with("https://")
+                    {
                         out = seg;
-                    } else if seg.starts_with("http://") || seg.starts_with("https://") {
-                        out = seg;
-                    } else if out.ends_with('/') || seg.starts_with('/') || out.is_empty() {
+                    } else if out.ends_with('/') || seg.starts_with('/') {
                         out = join_route_path(&out, &seg);
                     } else {
                         out.push_str(&seg);
@@ -525,25 +526,23 @@ fn analyze_body<'t>(
                 node.child_by_field_name("function"),
                 node.child_by_field_name("arguments"),
             )
-        {
-            if let Some((url_flow, method_flow)) =
+            && let Some((url_flow, method_flow)) =
                 match_sink_call(func, args, owner, params, pos, is_py, url_defs, class_fields, known)
-                && url_flow.mentions_param()
-            {
-                let start_ln = pos.start_line(node);
-                let end_ln = pos.end_line(node).max(start_ln);
-                let inner_lines: Vec<u32> = (start_ln..=end_ln).collect();
-                return Some(WrapperFlowSummary {
-                    owner: owner.clone(),
-                    name: name.to_owned(),
-                    url_flow,
-                    method_flow,
-                    is_top_level: is_top,
-                    line,
-                    inner_ranges: vec![pos.byte_range(node)],
-                    inner_lines,
-                });
-            }
+            && url_flow.mentions_param()
+        {
+            let start_ln = pos.start_line(node);
+            let end_ln = pos.end_line(node).max(start_ln);
+            let inner_lines: Vec<u32> = (start_ln..=end_ln).collect();
+            return Some(WrapperFlowSummary {
+                owner: owner.clone(),
+                name: name.to_owned(),
+                url_flow,
+                method_flow,
+                is_top_level: is_top,
+                line,
+                inner_ranges: vec![pos.byte_range(node)],
+                inner_lines,
+            });
         }
         let mut c = node.walk();
         for ch in node.named_children(&mut c) {
@@ -1024,14 +1023,13 @@ fn collect_class_base_fields(
             )
         {
             let ot = pos.text(obj).trim();
-            if (is_py && (ot == "self" || ot == "cls")) || (!is_py && ot == "this") {
-                if let Some(owner) = enclosing_class_name(node, pos)
-                    && let Some(s) = eval_const_str(r, pos, url_defs)
-                {
-                    out.entry(owner)
-                        .or_default()
-                        .insert(pos.text(prop).trim().to_owned(), s);
-                }
+            if ((is_py && (ot == "self" || ot == "cls")) || (!is_py && ot == "this"))
+                && let Some(owner) = enclosing_class_name(node, pos)
+                && let Some(s) = eval_const_str(r, pos, url_defs)
+            {
+                out.entry(owner)
+                    .or_default()
+                    .insert(pos.text(prop).trim().to_owned(), s);
             }
         }
         let mut c = node.walk();
@@ -1115,10 +1113,8 @@ fn obj_prop_value<'t>(obj: Node<'t>, key: &str, pos: CstPos<'_>) -> Option<Node<
                     return Some(v);
                 }
             }
-            "shorthand_property_identifier" => {
-                if pos.text(ch).trim() == key {
-                    return Some(ch);
-                }
+            "shorthand_property_identifier" if pos.text(ch).trim() == key => {
+                return Some(ch);
             }
             _ => {}
         }

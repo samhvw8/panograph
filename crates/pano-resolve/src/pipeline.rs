@@ -518,6 +518,9 @@ pub fn index_project(
         }
 
         persist_resolution_outputs(&db, &resolution)?;
+        for (&fid, dep_hashes) in &resolution.file_deps {
+            db.replace_file_deps(fid, dep_hashes)?;
+        }
 
         db.set_version_envelope(&current_env)?;
         db.set_metadata("ignore_fingerprint", &ignore_fp_hex)?;
@@ -1534,6 +1537,9 @@ pub fn sync_project(
         }
 
         persist_resolution_outputs(&db, &resolution)?;
+        for (&fid, dep_hashes) in &resolution.file_deps {
+            db.replace_file_deps(fid, dep_hashes)?;
+        }
         keys::persist(
             &db,
             changed_resolved_by_fid
@@ -2431,6 +2437,11 @@ pub fn sync_worktree_overlay_with_options(
                 "INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');
                  INSERT INTO file_content_fts(file_content_fts) VALUES('optimize');",
             )?;
+            for (&fid, dep_hashes) in &resolution.file_deps {
+                if overlay_fids.contains(&fid) {
+                    ov_db.replace_file_deps(fid, dep_hashes)?;
+                }
+            }
             tx.commit()?;
         }
         drop(ov_db);

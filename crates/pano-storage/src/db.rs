@@ -944,13 +944,10 @@ impl PanoDb {
 
     /// Count rows present in `file_surfaces` (returns `0` on legacy `v1` schemas lacking the table).
     pub fn count_file_surfaces(&self) -> Result<usize> {
-        let count: i64 = match self
+        let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM file_surfaces", [], |r| r.get(0))
-        {
-            Ok(c) => c,
-            Err(_) => 0,
-        };
+            .unwrap_or_default();
         Ok(usize::try_from(count).unwrap_or(0))
     }
 

@@ -118,13 +118,6 @@ pub(crate) fn may_name_type(var: &str, type_name: &str) -> bool {
     same_name(var, type_name) || (is_role && !t.is_empty() && (v.ends_with(&t) || t.ends_with(&v)))
 }
 
-/// `true` when one receiver name can fit both types, as `store` does for `GraphStore` and
-/// `DiskStore`.
-pub(crate) fn share_last_word(a: &str, b: &str) -> bool {
-    words(a).last() == words(b).last()
-        || words(a).iter().map(|w| w.chars().next()).eq(words(b).iter().map(|w| w.chars().next()))
-}
-
 /// `true` when `var` is the initials of `type_name`, as in `cg` for `CodeGraph`.
 #[must_use]
 pub fn is_initials_of(var: &str, type_name: &str) -> bool {

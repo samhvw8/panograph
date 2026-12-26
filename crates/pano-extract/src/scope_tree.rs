@@ -14,6 +14,9 @@ use tree_sitter::Node;
 
 use crate::tree::Utf16Map;
 
+/// 1-based `((start_line, end_line), (start_line, start_col, end_line, end_col))` lexical scope window.
+pub(crate) type ScopeWindowTuple = ((u32, u32), (u32, u16, u32, u16));
+
 /// Dense identifier for a node in a [`ScopeTree`]. `ScopeId(0)` is always the module/file root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct ScopeId(pub(crate) u32);
@@ -267,10 +270,7 @@ impl ScopeTree {
 
     /// Return the 1-based `((start_line, end_line), (start_line, start_col, end_line, end_col))`
     /// of the innermost non-module scope covering `byte_offset`, or `None` at module top level.
-    pub(crate) fn non_module_scope_window(
-        &self,
-        byte_offset: usize,
-    ) -> Option<((u32, u32), (u32, u16, u32, u16))> {
+    pub(crate) fn non_module_scope_window(&self, byte_offset: usize) -> Option<ScopeWindowTuple> {
         let sid = self.scope_at_byte(byte_offset);
         if sid == ScopeId(0) {
             return None;
@@ -281,10 +281,7 @@ impl ScopeTree {
 
     /// Return the 1-based `((start_line, end_line), span)` of the enclosing function/callback scope
     /// covering `byte_offset`, or `None` if at module top level.
-    pub(crate) fn enclosing_function_window(
-        &self,
-        byte_offset: usize,
-    ) -> Option<((u32, u32), (u32, u16, u32, u16))> {
+    pub(crate) fn enclosing_function_window(&self, byte_offset: usize) -> Option<ScopeWindowTuple> {
         let sid = self.enclosing_function_or_module(self.scope_at_byte(byte_offset));
         if sid == ScopeId(0) {
             return None;

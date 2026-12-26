@@ -167,6 +167,58 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
     for (name, value) in &file.file_facts.string_constants {
         contract_entries.push(format!("SC_CONST|{name}|{value}"));
     }
+    for (name, value) in &file.file_facts.url_defs {
+        contract_entries.push(format!("URL_DEF|{name}|{value}"));
+    }
+    for r in &file.file_facts.routes {
+        contract_entries.push(format!(
+            "RT|{}|{}|{}|{:?}|{:?}|{:?}",
+            r.pack_id, r.method, r.path, r.handler, r.owner, r.owner_scope
+        ));
+    }
+    for c in &file.file_facts.client_calls {
+        contract_entries.push(format!(
+            "CC|{}|{}|{}|{:?}|{:?}|{}|{:?}",
+            c.pack_id,
+            c.method,
+            c.url,
+            c.prefix_symbol,
+            c.receiver,
+            c.confirmed,
+            c.enclosing_symbol
+        ));
+    }
+    for t in &file.file_facts.topic_events {
+        contract_entries.push(format!(
+            "TE|{}|{:?}|{}|{:?}|{:?}",
+            t.pack_id, t.contract_kind, t.key, t.role, t.symbol
+        ));
+    }
+    for h in &file.file_facts.call_hints {
+        contract_entries.push(format!(
+            "CH|{}|{:?}|{}|{}",
+            h.pack_id, h.from, h.to, h.label
+        ));
+    }
+    // Python wildcard imports (`from mod import *`) re-expose imported symbols to importers.
+    if file.language == "python" {
+        for imp in &file.file_facts.imports {
+            if imp.imported_names.iter().any(|n| n == "*") {
+                export_entries.push(format!("PY_STAR|{}", imp.module_path));
+            }
+        }
+    }
+    // If the file has inheritance edges, changing which module a base class is imported from
+    // changes the resolved type hierarchy for downstream callers.
+    if file.refs.iter().any(|r| {
+        matches!(r.edge_kind, EdgeKind::Extends | EdgeKind::Implements)
+    }) {
+        for b in &file.file_facts.import_bindings {
+            export_entries.push(format!("HIER_IMP|{}|{}|{:?}", b.local, b.module, b.exported));
+        }
+    }
+    export_entries.sort();
+    export_entries.dedup();
     contract_entries.sort();
     contract_entries.dedup();
 
