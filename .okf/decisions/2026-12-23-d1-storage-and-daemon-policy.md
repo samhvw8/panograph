@@ -6,7 +6,7 @@ tags: [decision, storage, d1, mmap, sqlite, daemon, worktree]
 keywords: [rusqlite, rkyv, memmap2, roaring, fst, yoke, flock, wal, immutable, overlay, ub-guardrails, mode-off]
 covers: ["crates/pano-storage/**", "crates/pano-core/**", "formal/**"]
 status: stable
-generated: { by: process:panograph-bootstrap, at: "2026-12-23T17:02:00Z" }
+generated: { by: process:panograph-v3.6, at: "2026-12-26T11:45:00+07:00" }
 ---
 
 # Context
@@ -19,10 +19,10 @@ Legacy `codegraph` stores TEXT-keyed rows in SQLite (`343 MB` on `gortex`), clon
 
 Use a dual-store layout under `.panograph/`:
 
-- **`panograph.db`**: Bundled SQLite (`rusqlite` with `bundled` and `modern_sqlite`, WAL + FTS5) storing integer-keyed canonical metadata, docstrings, signatures, persisted contracts, migrations, unresolved references, passive observed edges, and FTS5 indexes (including high-signal error and config literals).
+- **`panograph.db` (Schema v2):** Bundled SQLite (`rusqlite` with `bundled` and `modern_sqlite`, WAL + FTS5) storing integer-keyed canonical metadata, docstrings, signatures, persisted contracts, migrations, unresolved references, passive observed edges, FTS5 indexes (including high-signal error and config literals), `file_surfaces(file_id, surface_blob)` (canonical zstd-compressed `b"PFS2"` `PersistedFileSurface` blobs unifying untouched-file hydration across `sync`, `--force-compact`, and linked worktree overlays with zero disk re-reads), and `file_deps(dep_hash, file_id)` (Pass 1–5 recorded Salsa read-dependency hashes powering generic transitive fixpoint wakeup). Older Schema v1 databases upgrade automatically via `V1ToV2FileSurfacesAndDepsStep` (`pano migrate` or auto `FullIndexFallback` on first sync).
 - **`graph.cg`**: Immutable 64-byte-aligned compiled graph snapshot (`rkyv` flat Pod SoA + forward/reverse CSR with `callsite_line` + Roaring bitmaps + 4 BurntSushi `fst` lexicons + `POSTINGS_U32`) opened read-only via `mmap`.
 - **`delta.cg`**: Small incremental overlay written under a shared OS `flock` for fast `1..32` dirty-file updates (`<6 ms`), compacted atomically into `graph.<epoch+1>.cg` once thresholds are exceeded.
-- **Stacked Worktree Overlays (`overlay.{db,cg}`)**: Linked git worktrees allocate node IDs in the bit-31 namespace (`[0x8000_0000 ..= 0xFFFF_FFFE]`, base IDs in `[1 ..= 0x7FFF_FFFF]`) and compose associatively over the main base snapshot with `<50 ms` spawn time and `<5 MB` typical delta size.
+- **Stacked Worktree Overlays (`overlay.{db,cg}`)**: Linked git worktrees allocate node IDs in the bit-31 namespace (`[0x8000_0000 ..= 0xFFFF_FFFE]`, base IDs in `[1 ..= 0x7FFF_FFFF]`) and compose associatively over the main base snapshot with `<50 ms` spawn time and `<5 MB` typical delta size. `overlay.db` atomically updates `files`, `nodes`, `contracts`, `file_surfaces`, `file_deps`, and FTS5 tables for overlay files while keeping main's `panograph.db` 100% read-only.
 
 Alternative storage engines lacking FTS5 or safe multi-process WAL/RO semantics (such as Turso) are rejected.
 

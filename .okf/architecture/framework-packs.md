@@ -1,12 +1,12 @@
 ---
 type: Architecture
 title: Framework Packs and Dynamic Dispatch
-description: 34 built-in framework packs, 7 rule primitives including ts_query, repo-local packs, and 7 synthesizers for calls that no single call site spells out.
-tags: [architecture, frameworks, contracts, ts-query, synthesizers]
-keywords: [framework pack, frameworks toml, ts_query, tree-sitter query, scm, route, contract, custom framework, synthesizer, dynamic dispatch, event emitter, zustand, pinia, mixin, jsx, fetch options, method drift, router prefix, unresolved_prefix, dynamic mount, include_router, as_view, class-based view]
-covers: ["crates/pano-contracts/src/**", "crates/pano-extract/src/ts_query.rs", "crates/pano-resolve/src/synthesizers/**"]
+description: 37 built-in framework packs, 7 rule primitives including ts_query Overlay Engine v2 (flow/guard/orm/env/inject + native set_included_ranges), repo-local packs, and 7 synthesizers for calls that no single call site spells out.
+tags: [architecture, frameworks, contracts, ts-query, synthesizers, injections]
+keywords: [framework pack, frameworks toml, ts_query, tree-sitter query, scm, route, contract, custom framework, synthesizer, dynamic dispatch, event emitter, zustand, pinia, mixin, jsx, fetch options, method drift, router prefix, unresolved_prefix, dynamic mount, include_router, as_view, class-based view, overlay engine, flow, guard, orm, env-overlays, injections, set_included_ranges]
+covers: ["crates/pano-contracts/src/**", "crates/pano-extract/src/ts_query.rs", "crates/pano-extract/src/injection.rs", "crates/pano-extract/src/cst_facts.rs", "crates/pano-extract/src/scope_tree.rs", "crates/pano-extract/src/wrapper_flow.rs", "crates/pano-resolve/src/synthesizers/**"]
 status: stable
-generated: { by: process:panograph-v3.6, at: "2026-12-25T12:52:00+07:00" }
+generated: { by: process:panograph-v3.6, at: "2026-12-26T11:45:00+07:00" }
 ---
 
 # Overview
@@ -25,9 +25,11 @@ A framework pack is one TOML file with rules that turn source code into contract
 | 6 | `async_topic_and_rpc` | Topics, queues, RPC, GraphQL, and WebSocket events |
 | 7 | `ts_query` | Anything a tree-sitter query (`.scm`) can match |
 
-`ts_query` rules run on the live syntax tree in the single extraction pass. `emit` says what a match becomes, for example `route`, `scope` (a route prefix), or `edge`. In an `edge` rule, **only** the labels `call` and `render` give a `Calls` edge. Other labels give a `References` edge.
+`ts_query` rules run on the live Tree-sitter 0.25 syntax tree in the single extraction pass (`crates/pano-extract/src/ts_query.rs`), alongside CST fact extraction (`cst_facts.rs`), exact byte-range lexical `ScopeTree` (`scope_tree.rs`, `ImportBinding.scope_span`), and unified intra-file `WrapperFlowSummary` (`wrapper_flow.rs`). Supported `emit` kinds: `route`, `scope`, `client`, `mount`, `topic`, `edge`, `di`, `table`, plus Overlay Engine v2 kinds `flow` (`@flow.from`, `@flow.to`, `@flow.sink`, `@flow.method`, `@flow.prefix`), `guard` (`@guard.middleware`, `@guard.target`), `orm` / `schema` (`@schema.table`, `@schema.model`, `@schema.column`, `@schema.relation`, `@schema.op`), `env` (`@env.key`, strictly key-only via `EnvKeyOnly::strict_key`), and `inject` (`@inject.content`, optional `@inject.language` or `inject_language`). In `edge`, `flow`, and `guard` rules, the labels `call`, `render`, `flow`, and `guard` emit `Calls` edges (and `append_synthesized_refs` matches named `from` symbols even for top-level registrations such as `guardWith(requireAuth, handleOrder)`). Other labels emit `References` edges.
 
-**SQL tables** come from `.sql` files, one-line strings, and triple-quoted or backtick strings that start with a statement. A name that a `WITH` clause defines is **not** a table in that statement. `FOR UPDATE`, `ON DUPLICATE KEY UPDATE`, `EXTRACT(x FROM y)`, `IS DISTINCT FROM` and `FROM fn(...)` name no table.
+**Native host-to-guest range injection (`crates/pano-extract/src/injection.rs`):** `emit = "inject"` matches invoke `Parser::set_included_ranges` (`tree::parse_included_ranges_no_observe`, recursion depth `<= 2`) over exact UTF-8 byte/point ranges (splitting template strings at `string_fragment` nodes to skip `${...}` interpolations), preserving exact original host file line and column numbers with zero false positives in host or guest comments. Supports GraphQL (`tree-sitter-graphql 0.3.0`, also powering standalone `.graphql`/`.gql` CST extraction), HTML `<script>` -> JS/TS (`tree-sitter-html 0.23.2`), YAML (`tree-sitter-yaml 0.7.2`), and comment-aware range-sliced SQL (`tree-sitter-sequel 0.3.13` was intentionally skipped because its `45.8 MB` C parser table would bloat the static binary; `tree-sitter-dockerfile-updated` was skipped for legacy `tree-sitter >= 0.21` coupling).
+
+**SQL tables** come from `.sql` files, `emit = "inject"` SQL templates/calls, one-line CST string literals, and triple-quoted or backtick CST string literals that start with a statement (never inside comments). A name that a `WITH` clause defines is **not** a table in that statement. `FOR UPDATE`, `ON DUPLICATE KEY UPDATE`, `EXTRACT(x FROM y)`, `IS DISTINCT FROM` and `FROM fn(...)` name no table.
 
 A Python signature references the functions it names, such as `Depends(get_conn)` or `key=normalize`, so `blast get_conn` lists the endpoints. Express middleware between the path and the handler gets **no** route edge. `blast` shows it as an import of the route file.
 
@@ -70,11 +72,11 @@ A route finds its handler through the import, also under an alias. The general r
 
 `path("invoices/", InvoiceView.as_view())` resolves to the class `InvoiceView`. A client that states its verb also gets an edge to the method for that verb, for example `InvoiceView::get`. The class has dispatch edges to each verb method that it defines. An inherited method has no edge.
 
-# Built-in Packs (34)
+# Built-in Packs (37)
 
-`angular`, `aspnet`, `astro`, `axum`, `codeigniter`, `django`, `drupal`, `elysia`, `env-config`, `expo`, `express`, `fastapi`, `flask`, `gin`, `go-http`, `goframe`, `grpc-async`, `http-clients`, `laravel`, `nestjs`, `nextjs`, `nuxt`, `play`, `rails`, `razor`, `react`, `react-router`, `spring`, `sql-migrations`, `sveltekit`, `tanstack-router`, `tauri`, `vapor`, `vue-router`.
+`angular`, `aspnet`, `astro`, `axum`, `codeigniter`, `django`, `drupal`, `elysia`, `env-config`, `env-overlays`, `expo`, `express`, `fastapi`, `flask`, `gin`, `go-http`, `goframe`, `grpc-async`, `http-clients`, `injections`, `laravel`, `nestjs`, `nextjs`, `nuxt`, `orm-overlays`, `play`, `rails`, `razor`, `react`, `react-router`, `spring`, `sql-migrations`, `sveltekit`, `tanstack-router`, `tauri`, `vapor`, `vue-router`.
 
-The list in code is `builtin_pack_tomls()` in `crates/pano-contracts/src/toml_pack.rs`.
+The list in code is `builtin_pack_tomls()` in `crates/pano-contracts/src/toml_pack.rs`. `env-overlays`, `orm-overlays`, and `injections` ship with `detect_deps = []` (always active) and execute purely via declarative Tree-sitter `.scm` queries.
 
 # Repo-Local Packs
 

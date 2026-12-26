@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-26
+* 11:47 **Update**: Implement Pillars 1-5: Tree-sitter 0.25 CST facts/ScopeTree/WrapperFlowSummary, Schema v2 PersistedFileSurface, Pass 1-5 file_deps fixpoint, .scm Overlay Engine v2 with native range injection, and 220-seed differential sync proptest
 * 10:09 **Update**: Close QA v20 P0/P1/P2 findings
 * 08:51 **Update**: Close all 23 Blind QA v19 findings: __all__ sync/+=, late handler HTTP sync, worktree BM25 parity, Go first non-test sync, JS/Py HTTP wrappers, read-only/health/viz warnings, deterministic viz SVG, MCP read/edit/protocol validation
 * 07:32 **Update**: Close all 19 Blind QA v18 findings (P0=5, P1=5, P2=9): route/synth sync fixpoint, worktree overlay.db FTS5 parity, non-blocking write.lock & auto-sync warnings, Python star/dotted/local imports & HTTP client objects, expanded HTTP wrapper shapes, and P2 guards
