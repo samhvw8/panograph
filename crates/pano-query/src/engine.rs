@@ -2677,11 +2677,10 @@ impl QueryEngine {
                             }
                         }
                     }
-                    // Worktree overlay nodes (Bit-31) are not written to main's read-only SQLite
-                    // `nodes_fts`: match whole alphanumeric words across `name`, `qualified_name`,
-                    // `signature`, and `docstring` so overlay `Import` and signature-referencing
-                    // nodes match a fresh index identically.
-                    if d1.is_worktree_overlay && !lower.is_empty() {
+                    // Worktree overlay nodes (Bit-31) are only absent from SQLite `nodes_fts`
+                    // when no `overlay.db` was built; skip manual fallback when `overlay.db`
+                    // already indexes all overlay nodes so worktree matches fresh `index` 100%.
+                    if !d1.has_overlay_db && d1.is_worktree_overlay && !lower.is_empty() {
                         let fts_word_match = |haystack: &str, needle: &str| -> bool {
                             !needle.is_empty()
                                 && haystack
@@ -2889,9 +2888,11 @@ impl QueryEngine {
                 }
             }
 
-            // Scan modified/added worktree overlay files on disk (main's FTS5 does not have
-            // their updated contents).
-            if d1.is_worktree_overlay && hits.len() < limit {
+            // Scan modified/added worktree overlay files on disk ONLY when `overlay.db` is
+            // absent (when `has_overlay_db` is true, `file_content_fts` already indexes them,
+            // and running a raw substring scan here would produce extra non-FTS hits on
+            // compound identifiers like `"sigmaX"`).
+            if !d1.has_overlay_db && d1.is_worktree_overlay && hits.len() < limit {
                 let mut overlay_fids: Vec<FileId> =
                     d1.overlay_added_files.iter().copied().collect();
                 overlay_fids.sort_unstable();
@@ -4007,9 +4008,9 @@ impl QueryEngine {
                 true
             };
 
-            let rank_endpoint = |nid: NodeId| -> (u8, u8, u8, u32) {
+            let rank_endpoint = |nid: NodeId| -> (u8, u8, u8, String, u32, String, u8) {
                 let Some(rec) = self.get_node(nid) else {
-                    return (3, 1, 1, nid.raw());
+                    return (3, 1, 1, String::new(), u32::MAX, String::new(), u8::MAX);
                 };
                 let kind_rank = if is_definition_kind(rec.kind) {
                     0u8
@@ -4027,7 +4028,15 @@ impl QueryEngine {
                     (rec.flags & NODE_FLAG_TEST) != 0
                         || self.files.get(&rec.file_id).is_some_and(|f| f.is_test),
                 );
-                (kind_rank, non_core, is_test, nid.raw())
+                (
+                    kind_rank,
+                    non_core,
+                    is_test,
+                    fp.to_owned(),
+                    rec.start_line,
+                    rec.qualified_name,
+                    rec.kind as u8,
+                )
             };
 
             let mut leg_nodes: Vec<Vec<NodeId>> = Vec::with_capacity(leg_bitmaps.len());
@@ -4905,11 +4914,31 @@ impl QueryEngine {
         }
 
         cands.sort_by(|a, b| {
+            let a_src_fp = self
+                .files
+                .get(&a.src_rec.file_id)
+                .map_or("", |f| f.path.as_str());
+            let b_src_fp = self
+                .files
+                .get(&b.src_rec.file_id)
+                .map_or("", |f| f.path.as_str());
+            let a_dst_fp = self
+                .files
+                .get(&a.dst_rec.file_id)
+                .map_or("", |f| f.path.as_str());
+            let b_dst_fp = self
+                .files
+                .get(&b.dst_rec.file_id)
+                .map_or("", |f| f.path.as_str());
             a.priority
                 .cmp(&b.priority)
                 .then_with(|| b.cross_file.cmp(&a.cross_file))
-                .then_with(|| a.src_rec.nid.cmp(&b.src_rec.nid))
-                .then_with(|| a.dst_rec.nid.cmp(&b.dst_rec.nid))
+                .then_with(|| a_src_fp.cmp(b_src_fp))
+                .then_with(|| a.src_rec.start_line.cmp(&b.src_rec.start_line))
+                .then_with(|| a.src_rec.qualified_name.cmp(&b.src_rec.qualified_name))
+                .then_with(|| a_dst_fp.cmp(b_dst_fp))
+                .then_with(|| a.dst_rec.start_line.cmp(&b.dst_rec.start_line))
+                .then_with(|| a.dst_rec.qualified_name.cmp(&b.dst_rec.qualified_name))
         });
 
         let p0_cap = if max_chars > crate::knapsack::DEFAULT_MAX_CHARS {
@@ -5317,7 +5346,7 @@ impl QueryEngine {
                         .collect();
                     cands.sort_by_key(|&nid| {
                         let Some(rec) = self.get_node(nid) else {
-                            return (3u8, 1u8, 1u8, nid.raw());
+                            return (3u8, 1u8, 1u8, String::new(), u32::MAX, String::new(), u8::MAX);
                         };
                         let kind_rank = if is_definition_kind(rec.kind) {
                             0u8
@@ -5338,7 +5367,15 @@ impl QueryEngine {
                             (rec.flags & NODE_FLAG_TEST) != 0
                                 || self.files.get(&rec.file_id).is_some_and(|f| f.is_test),
                         );
-                        (kind_rank, non_core, is_test, nid.raw())
+                        (
+                            kind_rank,
+                            non_core,
+                            is_test,
+                            fp.to_owned(),
+                            rec.start_line,
+                            rec.qualified_name,
+                            rec.kind as u8,
+                        )
                     });
                     cands.truncate(12);
                     cands
@@ -5412,7 +5449,14 @@ impl QueryEngine {
                 if !node_in_scope(src) {
                     continue;
                 }
-                for edge in self.forward_neighbors(src) {
+                let mut fwd = self.forward_neighbors(src);
+                fwd.sort_by(|a, b| {
+                    self.canonical_node_sort_key(a.peer)
+                        .cmp(&self.canonical_node_sort_key(b.peer))
+                        .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+                        .then_with(|| a.callsite_line.cmp(&b.callsite_line))
+                });
+                for edge in fwd {
                     if edge.peer == src
                         || !all_def_set.contains(&edge.peer)
                         || !is_flow_traversable_edge(&edge, &direct_opts)
@@ -5540,7 +5584,10 @@ impl QueryEngine {
             }
         }
         if !top_dirs.is_empty() && anchor_nids.len() < 48 {
-            for (&fid, fe) in &self.files {
+            let mut sorted_files: Vec<(FileId, &FileEntry)> =
+                self.files.iter().map(|(&fid, fe)| (fid, fe)).collect();
+            sorted_files.sort_by(|(_, a), (_, b)| a.path.cmp(&b.path));
+            for (fid, fe) in sorted_files {
                 if anchor_nids.len() >= 48 {
                     break;
                 }
@@ -5600,8 +5647,20 @@ impl QueryEngine {
         let mut turns: HashMap<(NodeId, bool, u8), usize> = HashMap::new();
 
         for &anchor in &anchor_nids {
-            let fwd = self.forward_neighbors(anchor);
-            let rev = self.reverse_neighbors(anchor);
+            let mut fwd = self.forward_neighbors(anchor);
+            fwd.sort_by(|a, b| {
+                self.canonical_node_sort_key(a.peer)
+                    .cmp(&self.canonical_node_sort_key(b.peer))
+                    .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+                    .then_with(|| a.callsite_line.cmp(&b.callsite_line))
+            });
+            let mut rev = self.reverse_neighbors(anchor);
+            rev.sort_by(|a, b| {
+                self.canonical_node_sort_key(a.peer)
+                    .cmp(&self.canonical_node_sort_key(b.peer))
+                    .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+                    .then_with(|| a.callsite_line.cmp(&b.callsite_line))
+            });
             for (is_fwd, edges) in [(true, fwd), (false, rev)] {
                 for edge in edges {
                     if edge.kind == EdgeKind::Contains {
@@ -5711,8 +5770,14 @@ impl QueryEngine {
                 .then_with(|| b_ct.cmp(&a_ct))
                 .then_with(|| b.weight.cmp(&a.weight))
                 .then_with(|| a.turn.cmp(&b.turn))
-                .then_with(|| a.src.cmp(&b.src))
-                .then_with(|| a.dst.cmp(&b.dst))
+                .then_with(|| {
+                    self.canonical_node_sort_key(a.src)
+                        .cmp(&self.canonical_node_sort_key(b.src))
+                })
+                .then_with(|| {
+                    self.canonical_node_sort_key(a.dst)
+                        .cmp(&self.canonical_node_sort_key(b.dst))
+                })
         });
 
         let mut shown_labels: HashSet<String> = HashSet::new();
@@ -8392,9 +8457,18 @@ impl QueryEngine {
 
             let mut expanded_any = false;
             // Several callsites of one callee are parallel edges. Follow the first only, so each
-            // node sequence appears once and repeats cannot use up `max_paths`.
+            // node sequence appears once and repeats cannot use up `max_paths`. Sort peers by
+            // canonical location rather than raw `NodeId` so Bit-31 worktree IDs never shift
+            // path discovery order.
             let mut expanded_peers: HashSet<NodeId> = HashSet::new();
-            for edge in self.forward_neighbors(curr) {
+            let mut fwd = self.forward_neighbors(curr);
+            fwd.sort_by(|a, b| {
+                self.canonical_node_sort_key(a.peer)
+                    .cmp(&self.canonical_node_sort_key(b.peer))
+                    .then_with(|| (a.kind as u8).cmp(&(b.kind as u8)))
+                    .then_with(|| a.callsite_line.cmp(&b.callsite_line))
+            });
+            for edge in fwd {
                 if !is_flow_traversable_edge(&edge, opts) || !expanded_peers.insert(edge.peer) {
                     continue;
                 }
@@ -8994,6 +9068,20 @@ impl QueryEngine {
         }
     }
 
+    /// Canonical location/name sort key independent of raw `NodeId` (so Bit-31 worktree
+    /// overlay IDs order identically to fresh-index IDs).
+    pub(crate) fn canonical_node_sort_key(&self, nid: NodeId) -> (String, u32, String, u8) {
+        let Some(rec) = self.get_node(nid) else {
+            return (String::new(), u32::MAX, String::new(), u8::MAX);
+        };
+        let fp = self
+            .files
+            .get(&rec.file_id)
+            .map(|f| f.path.clone())
+            .unwrap_or_default();
+        (fp, rec.start_line, rec.qualified_name, rec.kind as u8)
+    }
+
     /// Direct and transitive callers of `seeds` within `max_depth` hops. `linked` are further
     /// direct callers that a contract connects and that may have no graph edge.
     ///
@@ -9008,7 +9096,14 @@ impl QueryEngine {
         let mut direct = Vec::new();
         let mut transitive = Vec::new();
         let mut reached: HashSet<NodeId> = HashSet::new();
-        let mut queue: VecDeque<(NodeId, u8)> = seeds.iter().map(|&s| (s, 0)).collect();
+        let mut level: Vec<NodeId> = Vec::new();
+        for &s in seeds {
+            if !level.contains(&s) {
+                level.push(s);
+            }
+        }
+        level.sort_by_key(|&n| self.canonical_node_sort_key(n));
+        let mut linked_next: Vec<NodeId> = Vec::new();
         for &(nid, kind) in linked {
             if reached.insert(nid)
                 && let Some(detail) = self.node_facts(nid)
@@ -9020,23 +9115,50 @@ impl QueryEngine {
                     direct.push(impacted_symbol(detail, 1, kind, EdgeFlags::CROSS_TIER));
                 }
                 if !seed_set.contains(&nid) {
-                    queue.push_back((nid, 1));
+                    linked_next.push(nid);
                 }
             }
         }
 
-        while let Some((curr, dist)) = queue.pop_front() {
-            if dist >= max_depth {
-                continue;
+        // Expand BFS level-by-level in canonical `(peer_location, edge_kind_priority, curr_location)`
+        // order so Bit-31 worktree overlay `NodeId`s never flip which edge kind claims a node.
+        for dist in 0..max_depth {
+            let mut candidates: Vec<(AdjacentEdge, NodeId)> = Vec::new();
+            for &curr in &level {
+                for edge in self.reverse_neighbors(curr) {
+                    let is_seed = seed_set.contains(&edge.peer);
+                    if edge.kind == EdgeKind::Contains
+                        || (is_seed && (dist > 0 || edge.peer == curr))
+                        || reached.contains(&edge.peer)
+                    {
+                        continue;
+                    }
+                    candidates.push((edge, curr));
+                }
             }
-            for edge in self.reverse_neighbors(curr) {
-                let is_seed = seed_set.contains(&edge.peer);
-                if edge.kind == EdgeKind::Contains
-                    || (is_seed && (dist > 0 || edge.peer == curr))
-                    || !reached.insert(edge.peer)
-                {
+            candidates.sort_by(|(ea, ca), (eb, cb)| {
+                self.canonical_node_sort_key(ea.peer)
+                    .cmp(&self.canonical_node_sort_key(eb.peer))
+                    .then_with(|| {
+                        blast_edge_kind_priority(ea.kind).cmp(&blast_edge_kind_priority(eb.kind))
+                    })
+                    .then_with(|| {
+                        self.canonical_node_sort_key(*ca)
+                            .cmp(&self.canonical_node_sort_key(*cb))
+                    })
+                    .then_with(|| ea.callsite_line.cmp(&eb.callsite_line))
+            });
+
+            let mut next_level: Vec<NodeId> = if dist == 0 {
+                std::mem::take(&mut linked_next)
+            } else {
+                Vec::new()
+            };
+            for (edge, _curr) in candidates {
+                if !reached.insert(edge.peer) {
                     continue;
                 }
+                let is_seed = seed_set.contains(&edge.peer);
                 let Some(detail) = self.node_facts(edge.peer) else {
                     continue;
                 };
@@ -9052,9 +9174,15 @@ impl QueryEngine {
                     }
                 }
                 if !is_seed {
-                    queue.push_back((edge.peer, dist + 1));
+                    next_level.push(edge.peer);
                 }
             }
+            if next_level.is_empty() {
+                break;
+            }
+            next_level.sort_by_key(|&n| self.canonical_node_sort_key(n));
+            next_level.dedup();
+            level = next_level;
         }
         sort_impacted(&mut direct);
         sort_impacted(&mut transitive);
@@ -9065,14 +9193,31 @@ impl QueryEngine {
     fn callees_of(&self, seeds: &[NodeId]) -> Vec<ImpactedSymbol> {
         let mut seen: HashSet<NodeId> = seeds.iter().copied().collect();
         let mut callees = Vec::new();
+        let mut candidates: Vec<(AdjacentEdge, NodeId)> = Vec::new();
         for &s in seeds {
             for edge in self.forward_neighbors(s) {
-                if edge.kind != EdgeKind::Contains
-                    && seen.insert(edge.peer)
-                    && let Some(detail) = self.node_facts(edge.peer)
-                {
-                    callees.push(impacted_symbol(detail, 1, edge.kind, edge.flags));
+                if edge.kind != EdgeKind::Contains && !seen.contains(&edge.peer) {
+                    candidates.push((edge, s));
                 }
+            }
+        }
+        candidates.sort_by(|(ea, ca), (eb, cb)| {
+            self.canonical_node_sort_key(ea.peer)
+                .cmp(&self.canonical_node_sort_key(eb.peer))
+                .then_with(|| {
+                    blast_edge_kind_priority(ea.kind).cmp(&blast_edge_kind_priority(eb.kind))
+                })
+                .then_with(|| {
+                    self.canonical_node_sort_key(*ca)
+                        .cmp(&self.canonical_node_sort_key(*cb))
+                })
+                .then_with(|| ea.callsite_line.cmp(&eb.callsite_line))
+        });
+        for (edge, _) in candidates {
+            if seen.insert(edge.peer)
+                && let Some(detail) = self.node_facts(edge.peer)
+            {
+                callees.push(impacted_symbol(detail, 1, edge.kind, edge.flags));
             }
         }
         sort_impacted(&mut callees);
@@ -10155,13 +10300,41 @@ pub(crate) fn contract_group_matches(group: &ContractGroup, target: &str) -> boo
     }
 }
 
+/// Deterministic edge-kind preference when two paths reach the same peer at the same BFS depth.
+/// Semantic usage edges beat re-export/import plumbing, and `Exports` beats `Imports`.
+const fn blast_edge_kind_priority(kind: EdgeKind) -> u8 {
+    match kind {
+        EdgeKind::Calls => 0,
+        EdgeKind::Overrides => 1,
+        EdgeKind::Extends => 2,
+        EdgeKind::Implements => 3,
+        EdgeKind::Instantiates => 4,
+        EdgeKind::References => 5,
+        EdgeKind::TypeOf => 6,
+        EdgeKind::Returns => 7,
+        EdgeKind::Decorates => 8,
+        EdgeKind::Exports => 9,
+        EdgeKind::Imports => 10,
+        EdgeKind::Contains => 11,
+    }
+}
+
+/// Strip trailing `/` on non-root HTTP paths while preserving root `/` (`"/"`, `"http::get::/"`,
+/// `"get /"`).
+fn trim_non_root_trailing_slash(raw: &str) -> &str {
+    if raw == "/" || raw.ends_with("::/") || raw.ends_with(" /") {
+        raw
+    } else {
+        raw.trim_end_matches('/')
+    }
+}
+
 /// True when `route` (`/api/orders`, `POST /api/orders`, `http::POST::/api/orders` or a
 /// gRPC/WS key) names this contract group. Compares whole paths, never path suffixes.
 pub(crate) fn route_matches(group: &ContractGroup, route: &str) -> bool {
     let norm = |raw: &str| {
-        normalize_contract_key(group.contract_type, raw)
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
+        let normalized = normalize_contract_key(group.contract_type, raw).to_ascii_lowercase();
+        trim_non_root_trailing_slash(&normalized).to_owned()
     };
     let key = norm(&group.key);
     let want = norm(route);
@@ -10179,7 +10352,13 @@ pub(crate) fn route_matches(group: &ContractGroup, route: &str) -> bool {
             Some((verb, path)) => {
                 path == key_path && (verb == key_verb || verb == "ANY" || key_verb == "ANY")
             }
-            None => key_path.trim_start_matches('/') == want.trim_start_matches('/'),
+            None => {
+                if want == "/" {
+                    key_path == "/"
+                } else {
+                    key_path.trim_start_matches('/') == want.trim_start_matches('/')
+                }
+            }
         };
     }
     key.strip_suffix(&want)
