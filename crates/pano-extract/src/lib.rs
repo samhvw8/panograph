@@ -120,7 +120,6 @@ use pano_core::{
 use pano_grammars::{DocFormat, LanguageId};
 use rayon::prelude::*;
 pub use ts_query::{QUERY_MATCH_LIMIT, TsQueryError, TsQuerySet};
-pub use facts_extract::{populate_js_module_surface, populate_py_module_surface};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

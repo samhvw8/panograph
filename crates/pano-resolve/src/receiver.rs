@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::lexer::{Dialect, Tokens};
 use crate::synthesizers::scan::{constructed_class, functions, local_types, rust_constructor};
 
@@ -139,7 +141,7 @@ fn fold_name(name: &str) -> String {
 }
 
 /// How a call is written in the source, for references that arrive without a receiver.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallShape {
     /// `run(..)`
     Bare,
@@ -150,7 +152,7 @@ pub enum CallShape {
 }
 
 /// Shapes of the calls whose reference may have lost its receiver.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallShapes {
     by_name: HashMap<String, Vec<(u32, CallShape)>>,
     /// `(method, line, type)` of `Type::new(..).method()`.
@@ -241,7 +243,7 @@ fn rust_chain_type<'a>(t: &Tokens<'a>, call: usize) -> Option<&'a str> {
 }
 
 /// Declared types that signatures alone do not carry.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeclaredTypes {
     /// `(field, type)` for struct fields, which the Rust extractor does not emit as nodes.
     pub fields: Vec<(String, String)>,

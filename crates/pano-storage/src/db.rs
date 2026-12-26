@@ -262,6 +262,19 @@ CREATE TABLE IF NOT EXISTS scip_ext_refs (
     occ_count      INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_scip_ext_refs_file ON scip_ext_refs(file_id);
+
+CREATE TABLE IF NOT EXISTS file_surfaces (
+    file_id        INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+    surface_blob   BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_deps (
+    dep_hash       INTEGER NOT NULL,
+    file_id        INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+    PRIMARY KEY (dep_hash, file_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_file_deps_file ON file_deps(file_id);
 "#;
 
 /// How a SQLite connection was opened under the `0444`/`0555` fallback protocol.
@@ -918,6 +931,117 @@ impl PanoDb {
             contracts,
             is_portable: true,
         })
+    }
+
+    /// Persist (insert or replace) the canonical serialized `FileSurface` blob for `file_id`.
+    pub fn upsert_file_surface(&self, file_id: FileId, surface_blob: &[u8]) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT OR REPLACE INTO file_surfaces (file_id, surface_blob) VALUES (?1, ?2)",
+        )?;
+        stmt.execute(params![i64::from(file_id.raw()), surface_blob])?;
+        Ok(())
+    }
+
+    /// Count rows present in `file_surfaces` (returns `0` on legacy `v1` schemas lacking the table).
+    pub fn count_file_surfaces(&self) -> Result<usize> {
+        let count: i64 = match self
+            .conn
+            .query_row("SELECT COUNT(*) FROM file_surfaces", [], |r| r.get(0))
+        {
+            Ok(c) => c,
+            Err(_) => 0,
+        };
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Load serialized `FileSurface` blobs for a specific subset of `file_ids`.
+    pub fn load_file_surfaces(
+        &self,
+        file_ids: &[FileId],
+    ) -> Result<std::collections::HashMap<FileId, Vec<u8>>> {
+        let mut out = std::collections::HashMap::with_capacity(file_ids.len());
+        if file_ids.is_empty() {
+            return Ok(out);
+        }
+        let Ok(mut stmt) = self
+            .conn
+            .prepare_cached("SELECT surface_blob FROM file_surfaces WHERE file_id = ?1")
+        else {
+            return Ok(out);
+        };
+        for &fid in file_ids {
+            if let Some(blob) = stmt
+                .query_row(params![i64::from(fid.raw())], |r| r.get::<_, Vec<u8>>(0))
+                .optional()?
+            {
+                out.insert(fid, blob);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Load all persisted `FileSurface` blobs excluding `excluded_fids`.
+    pub fn load_all_file_surfaces(
+        &self,
+        excluded_fids: &std::collections::HashSet<FileId>,
+    ) -> Result<std::collections::HashMap<FileId, Vec<u8>>> {
+        let mut out = std::collections::HashMap::new();
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT file_id, surface_blob FROM file_surfaces")
+        else {
+            return Ok(out);
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((FileId(r.get::<_, u32>(0)?), r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for row in rows {
+            let (fid, blob) = row?;
+            if !excluded_fids.contains(&fid) {
+                out.insert(fid, blob);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Replace all recorded read-dependency hashes for `file_id`.
+    pub fn replace_file_deps(&self, file_id: FileId, dep_hashes: &[i64]) -> Result<()> {
+        let fid_i64 = i64::from(file_id.raw());
+        let mut del = self
+            .conn
+            .prepare_cached("DELETE FROM file_deps WHERE file_id = ?1")?;
+        del.execute(params![fid_i64])?;
+        if dep_hashes.is_empty() {
+            return Ok(());
+        }
+        let mut ins = self.conn.prepare_cached(
+            "INSERT OR IGNORE INTO file_deps (dep_hash, file_id) VALUES (?1, ?2)",
+        )?;
+        for &h in dep_hashes {
+            ins.execute(params![h, fid_i64])?;
+        }
+        Ok(())
+    }
+
+    /// Query all distinct `FileId`s that recorded any read-dependency in `dep_hashes`.
+    pub fn query_files_by_dep_hashes(&self, dep_hashes: &[i64]) -> Result<Vec<FileId>> {
+        if dep_hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Ok(mut stmt) = self
+            .conn
+            .prepare_cached("SELECT file_id FROM file_deps WHERE dep_hash = ?1")
+        else {
+            return Ok(Vec::new());
+        };
+        let mut out = std::collections::BTreeSet::new();
+        for &h in dep_hashes {
+            let rows = stmt.query_map(params![h], |r| Ok(FileId(r.get::<_, u32>(0)?)))?;
+            for row in rows {
+                out.insert(row?);
+            }
+        }
+        Ok(out.into_iter().collect())
     }
 }
 

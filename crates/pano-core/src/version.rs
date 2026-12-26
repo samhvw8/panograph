@@ -10,7 +10,7 @@ use thiserror::Error;
 pub const UPGRADE_COMMAND: &str = "mise up github:samhvw8/panograph";
 
 /// Current SQLite schema version (`panograph.db`).
-pub const CURRENT_DB_SCHEMA_VER: u32 = 1;
+pub const CURRENT_DB_SCHEMA_VER: u32 = 2;
 
 /// Current binary `mmap` snapshot format version (`graph.cg` / `delta.cg`).
 pub const CURRENT_CG_FORMAT_VER: u32 = 1;
@@ -636,7 +636,8 @@ mod tests {
             breaking: true,
         }));
 
-        let disk = VersionEnvelope::current();
+        let mut disk = VersionEnvelope::current();
+        disk.db_schema_ver = 1;
         let mut target_v2 = disk.clone();
         target_v2.db_schema_ver = 2;
 

@@ -11,6 +11,7 @@
 use std::collections::HashSet;
 
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::lexer::{Dialect, Tokens};
 use crate::passes::ResolvedFileInput;
@@ -28,7 +29,7 @@ pub(crate) mod scan;
 pub mod swift_objc_bridge;
 
 /// Which synthesizer a fact belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SynthPass {
     EventEmitter,
     GoFuncField,
@@ -53,7 +54,7 @@ impl SynthPass {
         }
     }}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
     Define,
     Bind,
@@ -62,7 +63,7 @@ pub enum Role {
 
 /// One observation in one file. What `receiver`, `target`, `index` and `slot` hold is documented
 /// in the module of the pass.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SynthFact {
     pub pass: SynthPass,
     pub role: Role,

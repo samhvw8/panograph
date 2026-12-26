@@ -73,6 +73,49 @@ pub trait SqliteMigrationStep: MigrationStep {
     fn apply(&self, tx: &Transaction<'_>) -> Result<()>;
 }
 
+/// Built-in additive SQLite migration `v1 -> v2` adding `file_surfaces` and `file_deps`.
+pub struct V1ToV2FileSurfacesAndDepsStep;
+
+impl MigrationStep for V1ToV2FileSurfacesAndDepsStep {
+    fn id(&self) -> &'static str {
+        "v1_to_v2_file_surfaces_and_deps"
+    }
+
+    fn source_version(&self) -> u32 {
+        1
+    }
+
+    fn target_version(&self) -> u32 {
+        2
+    }
+
+    fn description(&self) -> &'static str {
+        "Add persisted file_surfaces and recorded file_deps tables"
+    }
+
+    fn is_breaking(&self) -> bool {
+        false
+    }
+}
+
+impl SqliteMigrationStep for V1ToV2FileSurfacesAndDepsStep {
+    fn apply(&self, tx: &Transaction<'_>) -> Result<()> {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS file_surfaces (
+                 file_id      INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+                 surface_blob BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS file_deps (
+                 dep_hash     INTEGER NOT NULL,
+                 file_id      INTEGER NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+                 PRIMARY KEY (dep_hash, file_id)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_file_deps_file ON file_deps(file_id);",
+        )?;
+        Ok(())
+    }
+}
+
 /// Unified, idempotent migration runner for a repository root.
 pub struct MigrationRunner {
     current_env: VersionEnvelope,
@@ -82,7 +125,9 @@ pub struct MigrationRunner {
 
 impl Default for MigrationRunner {
     fn default() -> Self {
-        Self::new(VersionEnvelope::current())
+        let mut runner = Self::new(VersionEnvelope::current());
+        runner.register_step(Box::new(V1ToV2FileSurfacesAndDepsStep));
+        runner
     }
 }
 

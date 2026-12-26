@@ -16,6 +16,7 @@ pub mod receiver;
 pub mod rust_source;
 pub mod slicer;
 pub mod source_facts;
+pub mod surface_codec;
 pub mod synthesizers;
 
 use pano_contracts::ContractError;

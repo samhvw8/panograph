@@ -491,8 +491,10 @@ fn db_canonical_schema_fts5_contracts_observed_and_e302_rejection() {
     let db_path = tmp.path().join("panograph.db");
     let db = open_db_rw(&db_path).unwrap();
 
-    assert_eq!(db.schema_version().unwrap(), 1);
+    assert_eq!(db.schema_version().unwrap(), 2);
     assert!(db.integrity_check_ok().unwrap());
+    assert_eq!(db.count_file_surfaces().unwrap(), 0);
+    assert!(db.query_files_by_dep_hashes(&[42]).unwrap().is_empty());
 
     // Canonical metadata keys.
     db.set_metadata("ignore_fingerprint", "deadbeef").unwrap();
@@ -909,8 +911,10 @@ fn migrate_versioned_step_chain_and_automatic_backups() {
     CgSnapshotBuilder::write_atomic(&input, &pano_dir.join("snapshots/graph.1.cg")).unwrap();
     drop(db);
 
+    let mut v1_env = VersionEnvelope::current();
+    v1_env.db_schema_ver = 1;
     let v1_manifest = CurrentManifest {
-        version_envelope: VersionEnvelope::current(),
+        version_envelope: v1_env,
         repo_fingerprint: "11".repeat(32),
         base_commit_oid: "22".repeat(20),
         epoch: 1,

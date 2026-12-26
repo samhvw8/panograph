@@ -62,6 +62,7 @@ use crate::passes::{
 };
 use crate::receiver::{may_name_type, names_type, receiver_tail};
 use crate::source_facts::SourceFacts;
+use crate::surface_codec::{PersistedFileSurface, decode_surface, encode_surface};
 use crate::synthesizers::keys::{self, ChangedSource};
 use crate::synthesizers::route_keys::{self, RoutePlan};
 use crate::synthesizers::{Anchors, add_uses, add_uses_to_files};
@@ -435,6 +436,15 @@ pub fn index_project(
         iface_map.insert(f.file_id.raw(), hex_encode(&f.interface_hash));
     }
 
+    // Pre-encode canonical `PersistedFileSurface` blobs in parallel via `rayon` before the SQLite TX.
+    let encoded_surfaces: Vec<(FileId, Vec<u8>)> = resolved_inputs
+        .par_iter()
+        .map(|resolved| {
+            let surface = PersistedFileSurface::from_resolved(resolved);
+            encode_surface(&surface).map(|blob| (resolved.file_id, blob))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     db.begin_bulk_load()?;
     {
         let tx = DbTxGuard::begin(&db)?;
@@ -490,6 +500,11 @@ pub fn index_project(
                 resolved.nodes.iter().chain(extra_nodes.iter().copied()).map(|n| n.name.as_str()),
                 &file_meta.source_bytes,
             )?;
+        }
+
+        // Persist canonical `PersistedFileSurface` blobs for exact O(1) incremental hydration.
+        for (fid, blob) in &encoded_surfaces {
+            db.upsert_file_surface(*fid, blob)?;
         }
 
         // Persist `nid_collisions` for exact incremental allocator replay.
@@ -659,6 +674,11 @@ pub fn sync_project(
     let _class = guard_write_access(&manifest.version_envelope, &current_env)?;
 
     let db = open_db_rw(&db_path)?;
+    if manifest.version_envelope.db_schema_ver < pano_core::CURRENT_DB_SCHEMA_VER {
+        drop(db);
+        drop(lock);
+        return full_index();
+    }
     let Some(active_packs) = load_active_packs(&db)? else {
         drop(db);
         drop(lock);
@@ -712,6 +732,11 @@ pub fn sync_project(
             occupied_fids.insert(tf.file_id.raw());
             tracked_by_path.insert(tf.path.clone(), tf);
         }
+    }
+    if !tracked_by_path.is_empty() && db.count_file_surfaces()? < tracked_by_path.len() {
+        drop(db);
+        drop(lock);
+        return full_index();
     }
 
     let walked_set: HashSet<&str> = walk.files.iter().map(String::as_str).collect();
@@ -1255,7 +1280,7 @@ pub fn sync_project(
             .collect();
 
         let mut all_resolved_inputs: Vec<ResolvedFileInput> =
-            load_untouched_files_from_db(&canonical_root, &db, &removed_or_reextracted, &dependents)?;
+            load_untouched_files_from_db(&db, &removed_or_reextracted, &dependents)?;
         for resolved in changed_resolved_by_fid.values() {
             all_resolved_inputs.push(resolved.clone());
         }
@@ -1412,6 +1437,8 @@ pub fn sync_project(
                 resolved.nodes.iter().chain(extra_nodes.iter().copied()).map(|n| n.name.as_str()),
                 &meta.source_bytes,
             )?;
+            let surface_blob = encode_surface(&PersistedFileSurface::from_resolved(resolved))?;
+            db.upsert_file_surface(*fid, &surface_blob)?;
         }
         // Upsert any synthesized route nodes for untouched 1-hop re-resolved dependents.
         for (&fid, extra_nodes) in &synth_by_fid {
@@ -2397,6 +2424,8 @@ pub fn sync_worktree_overlay_with_options(
                         .map(|n| n.name.as_str()),
                     source_bytes,
                 )?;
+                let surface_blob = encode_surface(&PersistedFileSurface::from_resolved(of))?;
+                ov_db.upsert_file_surface(of.file_id, &surface_blob)?;
             }
             ov_db.conn().execute_batch(
                 "INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');
@@ -3615,12 +3644,12 @@ fn load_snapshot_slice_for_dirty_files(
         }
     }
 
-    // 2. Chase barrel re-export chains (<= MAX_REEXPORT_DEPTH) via `base_snap` CSR `Imports`
-    // edges and JS/TS `ReexportFact`s, and load all nodes of imported files via indexed
+    // 2. Chase barrel re-export chains (<= MAX_REEXPORT_DEPTH) directly from persisted
+    // `file_surfaces` (zero disk re-reads, zero regex re-parsing) and load nodes via indexed
     // `WHERE file_id = ?1`.
     let mut materialized_nodes: HashMap<NodeId, (NodeRecord, Option<NodeId>)> = HashMap::new();
     let mut extra_refs_by_file: HashMap<FileId, Vec<ExtractedRef>> = HashMap::new();
-    let mut hydrated_js_facts: HashMap<FileId, FileFacts> = HashMap::new();
+    let mut loaded_surfaces: HashMap<FileId, PersistedFileSurface> = HashMap::new();
 
     {
         let mut file_nodes_stmt = db.conn().prepare_cached(
@@ -3704,87 +3733,84 @@ fn load_snapshot_slice_for_dirty_files(
                     }
                 }
                 let lang_str = language_name(lang_code);
-                if is_js_ts_family(lang_code) && (is_barrel || has_exports_edge || depth == 0)
-                    && let Ok(src) = fs::read_to_string(repo_root.join(rel_path))
+                if (is_js_ts_family(lang_code) && (is_barrel || has_exports_edge || depth == 0)
+                    || lang_str == "python")
+                    && let Ok(mut raw_map) = db.load_file_surfaces(&[fid])
+                    && let Some(blob) = raw_map.remove(&fid)
+                    && let Some(surface) = decode_surface(&blob)
                 {
-                    let mut ff = FileFacts::new(fid, rel_path.to_owned(), lang_str);
-                    pano_extract::populate_js_module_surface(&src, &mut ff);
-                    for rx in &ff.reexports {
-                        if let Some(mod_path) = rx.module.as_deref()
-                            && let Some(targets) =
-                                path_index.resolve_specifier(rel_path, lang_str, pkg_id, mod_path)
-                        {
-                            for tfid in targets {
-                                if tfid != fid
-                                    && !excluded_fids.contains(&tfid)
-                                    && imported_fids.insert(tfid)
-                                {
-                                    barrel_queue.push_back((tfid, depth + 1));
+                    let ff = &surface.file_facts;
+                    if is_js_ts_family(lang_code) {
+                        for rx in &ff.reexports {
+                            if let Some(mod_path) = rx.module.as_deref()
+                                && let Some(targets) =
+                                    path_index.resolve_specifier(rel_path, lang_str, pkg_id, mod_path)
+                            {
+                                for tfid in targets {
+                                    if tfid != fid
+                                        && !excluded_fids.contains(&tfid)
+                                        && imported_fids.insert(tfid)
+                                    {
+                                        barrel_queue.push_back((tfid, depth + 1));
+                                    }
                                 }
                             }
                         }
-                    }
-                    // Also follow 2-step `import { nm } from './t'; export { nm as Again };`
-                    // and `import { nm } from './t'; export default nm;` targets.
-                    for b in &ff.import_bindings {
-                        let reexported_locally = ff.default_export.as_deref()
-                            == Some(b.local.as_str())
-                            || ff
-                                .reexports
-                                .iter()
-                                .any(|rx| rx.module.is_none() && rx.imported == b.local);
-                        if reexported_locally
-                            && let Some(targets) =
+                        for b in &ff.import_bindings {
+                            let reexported_locally = ff.default_export.as_deref()
+                                == Some(b.local.as_str())
+                                || ff
+                                    .reexports
+                                    .iter()
+                                    .any(|rx| rx.module.is_none() && rx.imported == b.local);
+                            if reexported_locally
+                                && let Some(targets) =
+                                    path_index.resolve_specifier(rel_path, lang_str, pkg_id, &b.module)
+                            {
+                                for tfid in targets {
+                                    if tfid != fid
+                                        && !excluded_fids.contains(&tfid)
+                                        && imported_fids.insert(tfid)
+                                    {
+                                        barrel_queue.push_back((tfid, depth + 1));
+                                    }
+                                }
+                            }
+                        }
+                    } else if lang_str == "python" {
+                        for b in &ff.import_bindings {
+                            if let Some(targets) =
                                 path_index.resolve_specifier(rel_path, lang_str, pkg_id, &b.module)
-                        {
-                            for tfid in targets {
-                                if tfid != fid
-                                    && !excluded_fids.contains(&tfid)
-                                    && imported_fids.insert(tfid)
-                                {
-                                    barrel_queue.push_back((tfid, depth + 1));
+                            {
+                                for tfid in targets {
+                                    if tfid != fid
+                                        && !excluded_fids.contains(&tfid)
+                                        && imported_fids.insert(tfid)
+                                    {
+                                        barrel_queue.push_back((tfid, depth + 1));
+                                    }
+                                }
+                            }
+                            if let Some(orig) = b.exported.as_deref().filter(|n| *n != "*")
+                                && let Some(targets) = path_index.resolve_specifier(
+                                    rel_path,
+                                    lang_str,
+                                    pkg_id,
+                                    &format!("{}.{orig}", b.module),
+                                )
+                            {
+                                for tfid in targets {
+                                    if tfid != fid
+                                        && !excluded_fids.contains(&tfid)
+                                        && imported_fids.insert(tfid)
+                                    {
+                                        barrel_queue.push_back((tfid, depth + 1));
+                                    }
                                 }
                             }
                         }
                     }
-                    hydrated_js_facts.insert(fid, ff);
-                } else if lang_str == "python"
-                    && let Ok(src) = fs::read_to_string(repo_root.join(rel_path))
-                {
-                    let mut ff = FileFacts::new(fid, rel_path.to_owned(), lang_str);
-                    pano_extract::populate_py_module_surface(&src, &mut ff);
-                    for b in &ff.import_bindings {
-                        if let Some(targets) =
-                            path_index.resolve_specifier(rel_path, lang_str, pkg_id, &b.module)
-                        {
-                            for tfid in targets {
-                                if tfid != fid
-                                    && !excluded_fids.contains(&tfid)
-                                    && imported_fids.insert(tfid)
-                                {
-                                    barrel_queue.push_back((tfid, depth + 1));
-                                }
-                            }
-                        }
-                        if let Some(orig) = b.exported.as_deref().filter(|n| *n != "*")
-                            && let Some(targets) = path_index.resolve_specifier(
-                                rel_path,
-                                lang_str,
-                                pkg_id,
-                                &format!("{}.{orig}", b.module),
-                            )
-                        {
-                            for tfid in targets {
-                                if tfid != fid
-                                    && !excluded_fids.contains(&tfid)
-                                    && imported_fids.insert(tfid)
-                                {
-                                    barrel_queue.push_back((tfid, depth + 1));
-                                }
-                            }
-                        }
-                    }
-                    hydrated_js_facts.insert(fid, ff);
+                    loaded_surfaces.insert(fid, surface);
                 }
             }
         }
@@ -3972,7 +3998,10 @@ fn load_snapshot_slice_for_dirty_files(
     let mut visited_types: HashSet<NodeId> = HashSet::new();
     let mut imported_var_edges: Vec<(FileId, NodeId, NodeId, EdgeKind, u32)> = Vec::new();
     for (&nid, (rec, _)) in &materialized_nodes {
-        if imported_fids.contains(&rec.file_id) && is_type_node_kind(rec.kind) && visited_types.insert(nid) {
+        if imported_fids.contains(&rec.file_id)
+            && (is_type_node_kind(rec.kind) || rec.kind == NodeKind::TypeAlias)
+            && visited_types.insert(nid)
+        {
             type_queue.push_back((nid, 0));
         } else if imported_fids.contains(&rec.file_id)
             && matches!(
@@ -4028,7 +4057,7 @@ fn load_snapshot_slice_for_dirty_files(
         materialized_nodes
             .entry(tnid)
             .or_insert_with(|| (trec.clone(), reverse_contains_parent(tnid)));
-        if !is_type_node_kind(trec.kind) {
+        if !is_type_node_kind(trec.kind) && trec.kind != NodeKind::TypeAlias {
             continue;
         }
         for (peer, kind, line) in forward_neighbors_live(tnid) {
@@ -4253,41 +4282,102 @@ fn load_snapshot_slice_for_dirty_files(
         nodes_by_file.entry(rec.file_id).or_default().push(sym);
     }
 
+    // Guarantee every untouched sliced file carries its `NodeKind::File` (`kind = 0`) node so
+    // `build_import_table` and `supertypes` see the exact same file anchor as `index_project`.
+    let missing_file_node_fids: Vec<FileId> = nodes_by_file
+        .iter()
+        .filter(|(_, syms)| !syms.iter().any(|s| s.kind == NodeKind::File))
+        .map(|(&fid, _)| fid)
+        .collect();
+    if !missing_file_node_fids.is_empty() {
+        let mut fstmt = db.conn().prepare_cached(
+            "SELECT nid, file_id, pkg_id, kind, language, flags, arity, start_line, end_line, name, qualified_name
+             FROM nodes WHERE file_id = ?1 AND kind = 0 LIMIT 1",
+        )?;
+        for fid in missing_file_node_fids {
+            let mut rows = fstmt.query_map(params![i64::from(fid.raw())], |r| {
+                Ok(NodeRecord {
+                    nid: NodeId(r.get::<_, u32>(0)?),
+                    file_id: FileId(r.get::<_, u32>(1)?),
+                    pkg_id: PackageId(r.get::<_, u32>(2)?),
+                    kind: NodeKind::File,
+                    lang: r.get::<_, u8>(4)?,
+                    flags: r.get::<_, u32>(5)?,
+                    arity: r.get::<_, u8>(6)?,
+                    start_line: r.get::<_, u32>(7)?,
+                    end_line: r.get::<_, u32>(8)?,
+                    name: r.get::<_, String>(9)?,
+                    qualified_name: r.get::<_, String>(10)?,
+                })
+            })?;
+            if let Some(Ok(rec)) = rows.next() {
+                nodes_by_file
+                    .entry(fid)
+                    .or_default()
+                    .push(node_record_to_allocated_symbol(&rec, None));
+            }
+        }
+    }
+
+    let missing_surface_fids: Vec<FileId> = nodes_by_file
+        .keys()
+        .copied()
+        .filter(|fid| !loaded_surfaces.contains_key(fid))
+        .collect();
+    if !missing_surface_fids.is_empty()
+        && let Ok(raw_surfaces) = db.load_file_surfaces(&missing_surface_fids)
+    {
+        for (fid, blob) in raw_surfaces {
+            if let Some(surface) = decode_surface(&blob) {
+                loaded_surfaces.insert(fid, surface);
+            }
+        }
+    }
+
     let mut out = Vec::with_capacity(nodes_by_file.len());
     for (fid, mut syms) in nodes_by_file {
         let Some(&(rel_path, pkg_id, lang_code)) = tracked_meta.get(&fid) else {
             continue;
         };
         syms.sort_by_key(|s| s.nid);
-        let local_key_map: HashMap<String, NodeId> = syms
-            .iter()
-            .map(|s| (s.local_key.clone(), s.nid))
-            .collect();
-        let is_test_file = is_test_file(rel_path, &syms);
-        let refs = extra_refs_by_file.remove(&fid).unwrap_or_default();
+        let extra_refs = extra_refs_by_file.remove(&fid).unwrap_or_default();
         let lang_str = language_name(lang_code);
-        let mut file_facts = hydrated_js_facts
-            .remove(&fid)
-            .unwrap_or_else(|| FileFacts::new(fid, rel_path.to_owned(), lang_str));
-        if file_facts.default_export.is_none() {
+        if let Some(surface) = loaded_surfaces.remove(&fid) {
+            let mut hydrated =
+                surface.hydrate(fid, pkg_id, rel_path.to_owned(), lang_code, syms);
+            if hydrated.file_facts.default_export.is_none() {
+                hydrated.file_facts.default_export = hydrated
+                    .nodes
+                    .iter()
+                    .find(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+                    .map(|s| s.name.clone());
+            }
+            out.push(hydrated);
+        } else {
+            let local_key_map: HashMap<String, NodeId> = syms
+                .iter()
+                .map(|s| (s.local_key.clone(), s.nid))
+                .collect();
+            let is_test_file = is_test_file(rel_path, &syms);
+            let mut file_facts = FileFacts::new(fid, rel_path.to_owned(), lang_str);
             file_facts.default_export = syms
                 .iter()
                 .find(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
                 .map(|s| s.name.clone());
+            out.push(ResolvedFileInput {
+                file_id: fid,
+                pkg_id,
+                rel_path: rel_path.to_owned(),
+                language: lang_str.to_owned(),
+                lang_code,
+                is_test_file,
+                nodes: syms,
+                local_key_map,
+                refs: extra_refs,
+                file_facts,
+                source: SourceFacts::default(),
+            });
         }
-        out.push(ResolvedFileInput {
-            file_id: fid,
-            pkg_id,
-            rel_path: rel_path.to_owned(),
-            language: lang_str.to_owned(),
-            lang_code,
-            is_test_file,
-            nodes: syms,
-            local_key_map,
-            refs,
-            file_facts,
-            source: SourceFacts::default(),
-        });
     }
 
     Ok((out, targeted_contracts, stored_nodes))
@@ -4655,7 +4745,6 @@ fn load_allocator_state_excluding(
 }
 
 fn load_untouched_files_from_db(
-    repo_root: &Path,
     db: &PanoDb,
     excluded_fids: &HashSet<FileId>,
     dependents: &HashMap<FileId, DependentFile>,
@@ -4814,6 +4903,7 @@ fn load_untouched_files_from_db(
         }
     }
 
+    let mut raw_surfaces = db.load_all_file_surfaces(excluded_fids)?;
     let mut out = Vec::with_capacity(file_meta.len());
     for (fid, rel_path, pkg_id, lang_code) in file_meta {
         let mut syms = nodes_by_file.remove(&fid).unwrap_or_default();
@@ -4821,6 +4911,18 @@ fn load_untouched_files_from_db(
 
         if let Some(dep) = dependents.get(&fid) {
             out.push(dependent_file_input(fid, dep, syms));
+        } else if let Some(blob) = raw_surfaces.remove(&fid)
+            && let Some(surface) = decode_surface(&blob)
+        {
+            let mut hydrated = surface.hydrate(fid, pkg_id, rel_path, lang_code, syms);
+            if hydrated.file_facts.default_export.is_none() {
+                hydrated.file_facts.default_export = hydrated
+                    .nodes
+                    .iter()
+                    .find(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+                    .map(|s| s.name.clone());
+            }
+            out.push(hydrated);
         } else {
             let local_key_map: HashMap<String, NodeId> = syms
                 .iter()
@@ -4830,24 +4932,10 @@ fn load_untouched_files_from_db(
             let refs = refs_by_file.remove(&fid).unwrap_or_default();
             let lang_str = language_name(lang_code);
             let mut file_facts = FileFacts::new(fid, rel_path.clone(), lang_str);
-            if is_js_ts_family(lang_code)
-                && (is_barrel_file(&rel_path)
-                    || files_with_exports.contains(&fid)
-                    || refs.iter().any(|r| r.edge_kind == EdgeKind::Exports))
-                && let Ok(src) = fs::read_to_string(repo_root.join(&rel_path))
-            {
-                pano_extract::populate_js_module_surface(&src, &mut file_facts);
-            } else if lang_str == "python"
-                && let Ok(src) = fs::read_to_string(repo_root.join(&rel_path))
-            {
-                pano_extract::populate_py_module_surface(&src, &mut file_facts);
-            }
-            if file_facts.default_export.is_none() {
-                file_facts.default_export = syms
-                    .iter()
-                    .find(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
-                    .map(|s| s.name.clone());
-            }
+            file_facts.default_export = syms
+                .iter()
+                .find(|s| (s.flags & NODE_FLAG_DEFAULT_EXPORT) != 0)
+                .map(|s| s.name.clone());
             out.push(ResolvedFileInput {
                 file_id: fid,
                 pkg_id,
