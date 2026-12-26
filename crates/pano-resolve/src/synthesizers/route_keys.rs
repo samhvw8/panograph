@@ -192,16 +192,21 @@ pub(crate) struct RoutePlan {
     pub(crate) rows: Rows,
 }
 
-/// (role, key, line, framework) of the HTTP contracts of one file.
-type HttpContracts = BTreeSet<(u8, String, u32, String)>;
+/// (role, key, line, framework, symbol_name) of the HTTP contracts of one file.
+type HttpContracts = BTreeSet<(u8, String, u32, String, Option<String>)>;
 
 fn stored_http_contracts(db: &PanoDb) -> Result<HashMap<FileId, HttpContracts>> {
     let mut stmt = db.conn().prepare_cached(
-        "SELECT file_id, role, key, line, COALESCE(source_tag, '') FROM contracts
+        "SELECT file_id, role, key, line, COALESCE(source_tag, ''), meta_json FROM contracts
          WHERE contract_type = ?1",
     )?;
     let rows = stmt.query_map(params![ContractKind::Http as u8], |r| {
-        Ok((FileId(r.get(0)?), (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        let meta_json: Option<String> = r.get(5)?;
+        let sym = meta_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+            .and_then(|v| v.get("symbol_name")?.as_str().map(str::to_owned));
+        Ok((FileId(r.get(0)?), (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, sym)))
     })?;
     let mut out: HashMap<FileId, HttpContracts> = HashMap::new();
     for row in rows {
@@ -214,19 +219,23 @@ fn stored_http_contracts(db: &PanoDb) -> Result<HashMap<FileId, HttpContracts>> 
 fn http_contracts(contracts: Vec<EmittedContract>) -> HashMap<FileId, HttpContracts> {
     let mut out: HashMap<FileId, HttpContracts> = HashMap::new();
     for c in contracts.into_iter().filter(|c| c.contract_type == ContractKind::Http) {
-        out.entry(c.file_id).or_default().insert((c.role as u8, c.key, c.line, c.framework_id));
+        out.entry(c.file_id)
+            .or_default()
+            .insert((c.role as u8, c.key, c.line, c.framework_id, c.symbol_name));
     }
     out
 }
 
 /// Paths of the contracts that only one of the two sets holds. A line shift is no difference.
 fn moved_paths(old: &HttpContracts, new: &HttpContracts) -> BTreeSet<String> {
-    let keys = |set: &HttpContracts| -> BTreeSet<(u8, String)> {
-        set.iter().map(|(role, key, ..)| (*role, key.clone())).collect()
+    let keys = |set: &HttpContracts| -> BTreeSet<(u8, String, Option<String>)> {
+        set.iter()
+            .map(|(role, key, _, _, sym)| (*role, key.clone(), sym.clone()))
+            .collect()
     };
     keys(old)
         .symmetric_difference(&keys(new))
-        .filter_map(|(_, key)| parse_http_contract_key(key).map(|(_, path)| path.to_owned()))
+        .filter_map(|(_, key, _)| parse_http_contract_key(key).map(|(_, path)| path.to_owned()))
         .collect()
 }
 
@@ -333,9 +342,13 @@ pub(crate) fn plan(
 
     // Did the change touch what decides the paths of other files?
     let mut moves_others = new_or_gone.iter().any(|p| asked.modules.contains(module_word(p)));
+    let mut imports_changed: BTreeSet<FileId> = BTreeSet::new();
     for file in changed_ids.iter().chain(deleted) {
         let old = rows.remove(file).unwrap_or_default();
         let new = new_rows.get(file).cloned().unwrap_or_default();
+        if old.modules != new.modules || old.names != new.names {
+            imports_changed.insert(*file);
+        }
         let is_asked = files
             .get(file)
             .is_none_or(|&(path, ..)| asked.modules.contains(module_word(path)));
@@ -385,6 +398,21 @@ pub(crate) fn plan(
     for file in suspects.iter().copied().chain(gone) {
         let (old, new) = (stored.get(&file).unwrap_or(&none), current.get(&file).unwrap_or(&none));
         paths.extend(moved_paths(old, new));
+        // A re-resolved producer file may bind an existing route path to a newly-created or
+        // rebound handler symbol (`server.js` -> `handlers.js::h0`), so wake its consumers too
+        // whenever another file woke it or its own contracts/imports changed (not on a pure
+        // comment/body edit with identical contracts and imports).
+        if re_resolve.contains(&file)
+            && (!changed_ids.contains(&file) || old != new || imports_changed.contains(&file))
+        {
+            for (role, key, ..) in old.iter().chain(new.iter()) {
+                if *role == ContractRole::Producer as u8
+                    && let Some((_, p)) = parse_http_contract_key(key)
+                {
+                    paths.insert(p.to_owned());
+                }
+            }
+        }
         if old != new && !changed_ids.contains(&file) {
             dirty.insert(file);
         }

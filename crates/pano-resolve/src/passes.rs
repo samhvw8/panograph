@@ -774,11 +774,11 @@ pub(crate) fn resolve_workspace_with_allocator(
             }
         }
 
-        let shadowed_set: HashSet<(u32, &str)> = file
+        let shadowed_set: HashSet<(u32, u16, &str)> = file
             .file_facts
             .shadowed_names
             .iter()
-            .map(|(line, name)| (*line, name.as_str()))
+            .map(|(line, col, name)| (*line, *col, name.as_str()))
             .collect();
 
         for eref in &file.refs {
@@ -808,7 +808,7 @@ pub(crate) fn resolve_workspace_with_allocator(
             if eref.receiver.is_none()
                 && eref.edge_kind == EdgeKind::Calls
                 && !has_scoped_named_import
-                && shadowed_set.contains(&(eref.line, eref.target_name.as_str()))
+                && shadowed_set.contains(&(eref.line, eref.col, eref.target_name.as_str()))
             {
                 if let Some(caller_sym) = idx.node_by_id.get(&from_nid)
                     && let Some(cands) = idx
@@ -915,7 +915,7 @@ pub(crate) fn resolve_workspace_with_allocator(
             // namespace import `import * as M from './m0'` whose module has no `ghost`, must
             // stay unresolved instead of guessing an unrelated symbol in another file.
             let is_missing_ns_member = eref.receiver.as_deref().is_some_and(|recv| {
-                !shadowed_set.contains(&(eref.line, recv))
+                !shadowed_set.contains(&(eref.line, eref.col, recv))
                     && bindings.is_some_and(|b| {
                         b.lookup_namespace_at(recv, eref.line)
                             .is_some_and(|tfs| !tfs.is_empty())
@@ -2329,7 +2329,30 @@ impl ModuleExportGraph {
             } else {
                 let (local_real, local_shim) = Self::lookup_direct_split(idx, fid, &name);
                 if !local_real.is_empty() {
-                    found.extend(local_real);
+                    found.extend(local_real.iter().copied());
+                    // If `pub = y` in Python (or `exports.pub = y`) created a local Variable /
+                    // Constant / Property alias node alongside a same-file `named_reexports` entry
+                    // pointing to the underlying function/class `y`, also chase `(fid, y)` so both
+                    // `simulate pub` and `simulate y` find callers of `pub`.
+                    let all_alias_holders = local_real.iter().all(|nid| {
+                        idx.node_by_id.get(nid).is_some_and(|s| {
+                            matches!(
+                                s.kind,
+                                NodeKind::Variable | NodeKind::Constant | NodeKind::Property
+                            )
+                        })
+                    });
+                    if all_alias_holders
+                        && depth < MAX_REEXPORT_DEPTH
+                        && let Some(entries) = self.named_reexports.get(&(fid, name.clone()))
+                    {
+                        for (tfid, orig) in entries {
+                            if *tfid == fid && orig != &name && visited.insert((*tfid, orig.clone()))
+                            {
+                                queue.push_back((*tfid, orig.clone(), depth + 1));
+                            }
+                        }
+                    }
                     continue;
                 }
                 if !local_shim.is_empty() {
@@ -3855,11 +3878,18 @@ fn probe_file_candidates(
 
     // 4. Directory match (Go package directories only; Python/JS/TS directories require
     //    an explicit `__init__.py` or `index.*` barrel registered in `file_by_stem`).
+    //    Excludes `*_test.go` files because Go package imports never expose test files.
     if caller_language == "go"
         && let Some(dir_files) = idx.files_by_dir.get(trimmed)
-        && !dir_files.is_empty()
     {
-        return Some(dir_files.clone());
+        let non_test: Vec<FileId> = dir_files
+            .iter()
+            .copied()
+            .filter(|fid| !idx.test_files.contains(fid))
+            .collect();
+        if !non_test.is_empty() {
+            return Some(non_test);
+        }
     }
 
     None
@@ -7473,9 +7503,15 @@ impl<'a> PathOnlyIndex<'a> {
         }
         if caller_language == "go"
             && let Some(dir_files) = self.files_by_dir.get(trimmed)
-            && !dir_files.is_empty()
         {
-            return Some(dir_files.clone());
+            let non_test: Vec<FileId> = dir_files
+                .iter()
+                .copied()
+                .filter(|fid| !self.test_files.contains(fid))
+                .collect();
+            if !non_test.is_empty() {
+                return Some(non_test);
+            }
         }
         None
     }

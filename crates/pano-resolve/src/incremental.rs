@@ -85,6 +85,12 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
             rx.exported,
         ));
     }
+    if let Some(ref py_all) = file.file_facts.py_all {
+        let mut sorted = py_all.clone();
+        sorted.sort();
+        sorted.dedup();
+        export_entries.push(format!("PY_ALL|{}", sorted.join(",")));
+    }
     export_entries.sort();
     export_entries.dedup();
 

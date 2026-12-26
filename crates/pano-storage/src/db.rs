@@ -716,10 +716,16 @@ impl PanoDb {
         Ok(())
     }
 
-    /// Search `nodes_fts` returning matching `NodeId`s ordered by BM25 rank.
+    /// Search `nodes_fts` returning matching `NodeId`s ordered by BM25 rank with deterministic
+    /// path/line/name tie-breaking (independent of `NodeId` / Bit-31 overlay rowid ordering).
     pub fn search_nodes_fts(&self, query: &str, limit: usize) -> Result<Vec<NodeId>> {
         let mut stmt = self.conn.prepare(
-            "SELECT rowid FROM nodes_fts WHERE nodes_fts MATCH ?1 ORDER BY bm25(nodes_fts) LIMIT ?2",
+            "SELECT n.nid FROM nodes_fts
+             JOIN nodes n ON n.nid = nodes_fts.rowid
+             JOIN files f ON f.file_id = n.file_id
+             WHERE nodes_fts MATCH ?1
+             ORDER BY ROUND(bm25(nodes_fts), 6) ASC, f.path ASC, n.start_line ASC, n.qualified_name ASC
+             LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![query, limit as i64], |r| r.get::<_, i64>(0))?;
         let mut out = Vec::new();

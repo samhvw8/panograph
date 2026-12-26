@@ -142,7 +142,9 @@ pub(crate) fn affected_files(
         for s in &differing {
             out.extend(q.files_into_symbol(s)?);
         }
-        if reexports || default_changed {
+        // Any modified Python file whose interface changed (including `__all__` add/edit/remove
+        // or top-level alias updates) can change what `from mod import *` / importers bind.
+        if reexports || default_changed || ext.language == "python" {
             out.extend(q.files_into_file(fid)?);
             out.extend(q.transitive_importers(workspace, fid)?);
         } else {
@@ -177,6 +179,7 @@ pub(crate) fn affected_files(
     for s in &symbols {
         by_name.entry(&s.name).or_default().push(s);
     }
+    out.extend(q.contract_files_naming_symbols(&by_name)?);
     let links = PackageLinks::load(workspace.repo_root, workspace.packages);
     let mut owner_users: HashMap<String, HashSet<FileId>> = HashMap::new();
     for (name, syms) in by_name {
@@ -945,6 +948,15 @@ impl Queries<'_> {
         let new_files: HashSet<FileId> = added.iter().map(|(f, _)| *f).collect();
         for (_, ext) in added.iter().filter(|(_, e)| e.language == "go") {
             let dir = parent_posix_dir(&ext.rel_path);
+            let all_dir_go: Vec<FileId> = workspace
+                .files
+                .iter()
+                .filter(|(_, (path, _, _))| path.ends_with(".go") && parent_posix_dir(path) == dir)
+                .map(|(&f, _)| f)
+                .collect();
+            for &f in all_dir_go.iter().filter(|f| !new_files.contains(f)) {
+                importers.extend(self.files_importing(f)?);
+            }
             let siblings: Vec<FileId> = workspace
                 .files
                 .iter()
@@ -955,14 +967,49 @@ impl Queries<'_> {
                 })
                 .map(|(&f, _)| f)
                 .collect();
-            for &f in siblings.iter().filter(|f| !new_files.contains(f)) {
-                importers.extend(self.files_importing(f)?);
-            }
             let path_of = |f: FileId| workspace.files.get(&f).map(|&(p, _, _)| p);
-            new_anchor |= pick_go_package_anchor(&siblings, FileId(0), path_of)
-                .is_some_and(|anchor| new_files.contains(&anchor));
+            new_anchor |= (!siblings.is_empty() && siblings.iter().all(|f| new_files.contains(f)))
+                || pick_go_package_anchor(&siblings, FileId(0), path_of)
+                    .is_some_and(|anchor| new_files.contains(&anchor));
         }
         Ok((importers, new_anchor))
+    }
+
+    /// Files that declare a contract naming a changed symbol in `meta_json.symbol_name`
+    /// (e.g. `app.get('/users', h0)` without an explicit import when `h0` is created later).
+    fn contract_files_naming_symbols(
+        &self,
+        by_name: &HashMap<&str, Vec<&Changed>>,
+    ) -> Result<BTreeSet<FileId>> {
+        let mut out = BTreeSet::new();
+        if by_name.is_empty() {
+            return Ok(out);
+        }
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT DISTINCT file_id, meta_json FROM contracts WHERE meta_json IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((FileId(r.get(0)?), r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (fid, meta_json) = row?;
+            if self.changed.contains(&fid) {
+                continue;
+            }
+            let Some(sym) = serde_json::from_str::<serde_json::Value>(&meta_json)
+                .ok()
+                .and_then(|v| v.get("symbol_name")?.as_str().map(str::to_owned))
+            else {
+                continue;
+            };
+            let matched = by_name.contains_key(sym.as_str())
+                || sym
+                    .rsplit(['.', ':'])
+                    .next()
+                    .is_some_and(|leaf| !leaf.is_empty() && by_name.contains_key(leaf));
+            if matched {
+                out.insert(fid);
+            }
+        }
+        Ok(out)
     }
 
     fn file_rel_path(&self, fid: FileId) -> Result<Option<String>> {

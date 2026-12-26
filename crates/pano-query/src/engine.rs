@@ -3086,7 +3086,7 @@ impl QueryEngine {
                          JOIN nodes n ON n.nid = nodes_fts.rowid
                          JOIN files f ON f.file_id = n.file_id
                          WHERE nodes_fts MATCH ?1 AND f.path LIKE ?2
-                         ORDER BY bm25(nodes_fts, 3.0, 2.0, 1.0, 1.0)
+                         ORDER BY ROUND(bm25(nodes_fts, 3.0, 2.0, 1.0, 1.0), 6) ASC, f.path ASC, n.start_line ASC, n.qualified_name ASC
                          LIMIT ?3",
                     ) else {
                         return out;
@@ -3109,9 +3109,11 @@ impl QueryEngine {
                     return out;
                 }
                 let Ok(mut stmt) = d1.db.conn().prepare_cached(
-                    "SELECT rowid FROM nodes_fts
+                    "SELECT n.nid FROM nodes_fts
+                     JOIN nodes n ON n.nid = nodes_fts.rowid
+                     JOIN files f ON f.file_id = n.file_id
                      WHERE nodes_fts MATCH ?1
-                     ORDER BY bm25(nodes_fts, 3.0, 2.0, 1.0, 1.0)
+                     ORDER BY ROUND(bm25(nodes_fts, 3.0, 2.0, 1.0, 1.0), 6) ASC, f.path ASC, n.start_line ASC, n.qualified_name ASC
                      LIMIT ?2",
                 ) else {
                     return out;
@@ -3201,7 +3203,7 @@ impl QueryEngine {
                 let Ok(mut stmt) = d1.db.conn().prepare_cached(
                     "SELECT rowid, bm25(file_content_fts, 0.0, 0.5, 2.0, 1.0, 1.0) AS r
                      FROM file_content_fts WHERE file_content_fts MATCH ?1
-                     ORDER BY r LIMIT ?2",
+                     ORDER BY ROUND(r, 6) ASC, file_path ASC LIMIT ?2",
                 ) else {
                     return out;
                 };
@@ -6644,7 +6646,7 @@ impl QueryEngine {
                                 .get(&fid)
                                 .is_some_and(|v| v.iter().any(|(_, m)| *m >= PathMatch::BasenameWord)));
                     let mut seeded = 0usize;
-                    let mut top_defs: Vec<(bool, u32, NodeId)> = Vec::new();
+                    let mut top_defs: Vec<(bool, u32, String, NodeId)> = Vec::new();
                     for nid in self.nodes_in_file_fast(fid, 400) {
                         let Some(rec) = self.get_node(nid) else {
                             continue;
@@ -6680,14 +6682,14 @@ impl QueryEngine {
                             && !rec.name.starts_with('_')
                         {
                             let exp = (rec.flags & NODE_FLAG_EXPORTED) != 0;
-                            top_defs.push((!exp, rec.start_line, nid));
+                            top_defs.push((!exp, rec.start_line, rec.qualified_name.clone(), nid));
                         }
                     }
                     // For top body-BM25 files where concepts live in comments/bodies,
                     // also seed up to 4 principal definitions so key symbols surface.
                     if allow_topfile_seed && seeded < 4 && !top_defs.is_empty() {
-                        top_defs.sort_unstable();
-                        for (_, _, nid) in top_defs.into_iter().take(4) {
+                        top_defs.sort();
+                        for (_, _, _, nid) in top_defs.into_iter().take(4) {
                             let acc = cand_map.entry(nid).or_default();
                             acc.base_score += (24 - (rank_idx as i32 * 3)).max(12);
                             acc.reasons.push("body-bm25-topfile".to_string());
@@ -7690,7 +7692,7 @@ impl QueryEngine {
                 }
                 // 2. Members contained inside a matched type/container (`Config` -> `from_envvar`, `from_file`)
                 if is_container_kind(seed_kind) {
-                    let mut member_cands: Vec<(usize, usize, u32, NodeId)> = Vec::new();
+                    let mut member_cands: Vec<(usize, usize, u32, String, NodeId)> = Vec::new();
                     for edge in self.forward_neighbors(seed_nid) {
                         if edge.kind != EdgeKind::Contains {
                             continue;
@@ -7714,6 +7716,7 @@ impl QueryEngine {
                                     usize::MAX - q_overlap,
                                     usize::MAX - in_deg,
                                     mrec.start_line,
+                                    mrec.qualified_name.clone(),
                                     edge.peer,
                                 ));
                                 if member_cands.len() >= 32 {
@@ -7722,8 +7725,8 @@ impl QueryEngine {
                             }
                         }
                     }
-                    member_cands.sort_unstable();
-                    for (_, _, _, peer) in member_cands.into_iter().take(10) {
+                    member_cands.sort();
+                    for (_, _, _, _, peer) in member_cands.into_iter().take(10) {
                         let base = (seed_score * 48 / 100).min(max_expanded_score);
                         add_exp(peer, base, "1hop-member");
                     }
@@ -8018,6 +8021,7 @@ impl QueryEngine {
                 }
 
                 let mut reordered = Vec::with_capacity(pre_scored.len());
+                let promoted_len = promoted_indices.len();
                 let mut slots: Vec<Option<PreScored>> =
                     pre_scored.into_iter().map(Some).collect();
                 for idx in promoted_indices {
@@ -8027,6 +8031,13 @@ impl QueryEngine {
                 }
                 for item in slots.into_iter().flatten() {
                     reordered.push(item);
+                }
+                // Lift promoted champion scores to match the slot they were promoted ahead of so
+                // reported scores stay non-increasing without altering rank order.
+                for i in (0..promoted_len).rev() {
+                    if i + 1 < reordered.len() && reordered[i].score < reordered[i + 1].score {
+                        reordered[i].score = reordered[i + 1].score;
+                    }
                 }
                 pre_scored = reordered;
             }
@@ -8070,6 +8081,16 @@ impl QueryEngine {
             lead.extend(deferred);
             lead.extend(weak_tail);
             pre_scored = lead;
+        }
+
+        // Enforce non-increasing reported scores after diversity / prod-over-test slot ordering
+        // without changing the ranked order itself.
+        let mut score_ceil = i32::MAX;
+        for item in &mut pre_scored {
+            if item.score > score_ceil {
+                item.score = score_ceil;
+            }
+            score_ceil = item.score;
         }
 
         // Materialize full `NodeDetail` (SQLite signature/docstring lookup) ONLY for the top 80
@@ -9667,11 +9688,17 @@ impl QueryEngine {
         } else {
             exact_case
         };
-        let targets: Vec<NodeDetail> = if exact_ci.iter().any(|d| is_type(d.kind)) {
+        let mut targets: Vec<NodeDetail> = if exact_ci.iter().any(|d| is_type(d.kind)) {
             exact_ci.into_iter().filter(|d| is_type(d.kind)).collect()
         } else {
             exact_ci
         };
+        targets.sort_by(|a, b| {
+            a.file_path
+                .cmp(&b.file_path)
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+        });
         let seed_nids: Vec<NodeId> = targets.iter().map(|d| d.nid).collect();
 
         let ancestors = self.walk_hierarchy(&seed_nids, true);
@@ -9735,6 +9762,7 @@ impl QueryEngine {
                 .cmp(&b.depth)
                 .then_with(|| a.file_path.cmp(&b.file_path))
                 .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.qualified_name.cmp(&b.qualified_name))
         });
         out
     }

@@ -1469,6 +1469,43 @@ pub fn sync_project(
             }
         }
 
+        // Defense-in-depth for cross-tier / synthesized edges whose `src` belongs to an untouched
+        // file outside `re_resolve_set`: replace stale cross-tier edges at that callsite and mark
+        // `src`'s file touched so `build_cumulative_delta` includes the updated outgoing edge.
+        {
+            let mut src_file_stmt = db
+                .conn()
+                .prepare_cached("SELECT file_id FROM nodes WHERE nid = ?1")?;
+            let mut del_stale_ct = db.conn().prepare_cached(
+                "DELETE FROM edges WHERE src = ?1 AND kind = ?2 AND callsite_line = ?3 AND (flags & ?4) != 0",
+            )?;
+            let mut src_fid_cache: HashMap<NodeId, Option<FileId>> = HashMap::new();
+            let mut cleared_ct: HashSet<(NodeId, u8, u32)> = HashSet::new();
+            for edge in &resolution.edges {
+                let src_fid = *src_fid_cache.entry(edge.src).or_insert_with(|| {
+                    src_file_stmt
+                        .query_row(params![i64::from(edge.src.raw())], |r| r.get::<_, u32>(0))
+                        .ok()
+                        .map(FileId)
+                });
+                if let Some(sfid) = src_fid
+                    && !re_resolve_set.contains(&sfid)
+                {
+                    if edge.flags.contains(EdgeFlags::CROSS_TIER)
+                        && cleared_ct.insert((edge.src, edge.kind as u8, edge.callsite_line))
+                    {
+                        del_stale_ct.execute(params![
+                            i64::from(edge.src.raw()),
+                            i64::from(edge.kind as u8),
+                            i64::from(edge.callsite_line),
+                            i64::from(EdgeFlags::CROSS_TIER.bits()),
+                        ])?;
+                    }
+                    touched_since_base.insert(sfid);
+                }
+            }
+        }
+
         persist_resolution_outputs(&db, &resolution)?;
         keys::persist(
             &db,
@@ -2285,6 +2322,9 @@ pub fn sync_worktree_overlay_with_options(
             }
         }
         let mut hide_fids: HashSet<FileId> = tombstoned_file_ids.clone();
+        for of in &overlay_files {
+            hide_fids.insert(of.file_id);
+        }
         for info in main_files.values() {
             if !base_fids.contains(&info.file_id) {
                 hide_fids.insert(info.file_id);
@@ -2358,6 +2398,10 @@ pub fn sync_worktree_overlay_with_options(
                     source_bytes,
                 )?;
             }
+            ov_db.conn().execute_batch(
+                "INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');
+                 INSERT INTO file_content_fts(file_content_fts) VALUES('optimize');",
+            )?;
             tx.commit()?;
         }
         drop(ov_db);
