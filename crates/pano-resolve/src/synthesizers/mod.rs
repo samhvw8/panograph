@@ -172,7 +172,7 @@ pub(crate) fn collect_definitions(dialect: Dialect, t: &Tokens<'_>) -> Vec<Synth
         Dialect::Cpp => cpp_templates::collect_definitions(t, &mut out),
         Dialect::Swift => swift_objc_bridge::collect_swift_definitions(t, &mut out),
         Dialect::ObjC => swift_objc_bridge::collect_objc_definitions(t, &mut out),
-        Dialect::Rust => {}
+        Dialect::Rust | Dialect::Java => {}
     }
     out
 }
@@ -191,7 +191,7 @@ fn collect_uses(dialect: Dialect, t: &Tokens<'_>, anchors: &Anchors, out: &mut V
         Dialect::Cpp => cpp_templates::collect_uses(t, anchors, out),
         Dialect::Swift => swift_objc_bridge::collect_swift_uses(t, anchors, out),
         Dialect::ObjC => swift_objc_bridge::collect_objc_uses(t, anchors, out),
-        Dialect::Rust => {}
+        Dialect::Rust | Dialect::Java => {}
     }
 }
 
@@ -202,7 +202,7 @@ const fn passes_of(dialect: Dialect) -> &'static [SynthPass] {
         Dialect::Go => &[SynthPass::GoFuncField],
         Dialect::Cpp => &[SynthPass::CppTemplates],
         Dialect::Swift | Dialect::ObjC => &[SynthPass::SwiftObjcBridge],
-        Dialect::Rust => &[],
+        Dialect::Rust | Dialect::Java => &[],
     }
 }
 

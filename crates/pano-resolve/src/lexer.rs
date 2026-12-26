@@ -13,6 +13,7 @@ pub(crate) enum Dialect {
     Go,
     Rust,
     Cpp,
+    Java,
     Swift,
     ObjC,
 }
@@ -26,6 +27,7 @@ impl Dialect {
             "go" => Self::Go,
             "rust" => Self::Rust,
             "cpp" | "cuda" => Self::Cpp,
+            "java" | "csharp" => Self::Java,
             "swift" => Self::Swift,
             "objc" | "objcpp" => Self::ObjC,
             _ => return None,

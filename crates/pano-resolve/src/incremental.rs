@@ -64,6 +64,20 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
             dec_joined,
         ));
     }
+    // Include inheritance / interface clauses (position-independent) so adding, removing, or
+    // changing `extends`/`implements` always breaks Salsa early cutoff even when a language's
+    // class `signature` omits its base classes.
+    for eref in &file.refs {
+        if matches!(eref.edge_kind, EdgeKind::Extends | EdgeKind::Implements) {
+            symbol_entries.push(format!(
+                "EXT|{}|{}|{}|{}",
+                eref.from_key,
+                eref.edge_kind as u8,
+                eref.receiver.as_deref().unwrap_or(""),
+                eref.target_name,
+            ));
+        }
+    }
     symbol_entries.sort();
 
     // Include barrel re-export specifiers (without line numbers) and JS/TS default export +
@@ -139,8 +153,15 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
     // Router mounts, client base URLs and prefix constants decide paths in other files.
     for m in &file.file_facts.mounts {
         contract_entries.push(format!(
-            "MT|{}|{:?}|{:?}|{}|{}|{}|{:?}",
-            m.pack_id, m.owner, m.owner_scope, m.target, m.target_is_module, m.prefix, m.prefix_symbol,
+            "MT|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}",
+            m.pack_id,
+            m.owner,
+            m.owner_scope,
+            m.target,
+            m.target_is_module,
+            m.prefix,
+            m.prefix_symbol,
+            m.default_method,
         ));
     }
     for (name, value) in &file.file_facts.string_constants {

@@ -106,7 +106,7 @@ fn parse_param_items<'a>(
 ) -> Vec<Param<'a>> {
     let mut out: Vec<Param<'a>> = Vec::with_capacity(items.len());
     for &(start, end) in items {
-        if dialect == Dialect::Cpp {
+        if matches!(dialect, Dialect::Cpp | Dialect::Java) {
             let stop = (start..end).find(|&i| t.is(i, "=")).unwrap_or(end);
             let name = stop.checked_sub(1).filter(|&i| i > start).and_then(|i| t.ident(i));
             out.push(Param {
@@ -221,6 +221,36 @@ pub(crate) fn functions<'a>(t: &Tokens<'a>, dialect: Dialect) -> Vec<FnScope<'a>
                     out.push(f);
                 }
             }
+            Dialect::Java | Dialect::Cpp => {
+                if let Some(name) = t.ident(i)
+                    && t.is(i + 1, "(")
+                    && !matches!(
+                        name,
+                        "if" | "for"
+                            | "while"
+                            | "switch"
+                            | "catch"
+                            | "synchronized"
+                            | "return"
+                            | "new"
+                            | "super"
+                            | "this"
+                            | "assert"
+                            | "throw"
+                            | "sizeof"
+                    )
+                    && i > 0
+                    && !matches!(t.text(i - 1), "." | "?." | "->" | "::" | "new" | "=")
+                    && let Some(close) = t.close_of(i + 1)
+                    && let Some(body) = body_after(t, close + 1)
+                {
+                    out.push(FnScope {
+                        name,
+                        params: parse_params(t, dialect, i + 1),
+                        body,
+                    });
+                }
+            }
             Dialect::Swift if t.text(i) == "func" => {
                 let (Some(name), Some(close)) = (t.ident(i + 1), t.close_of(i + 2)) else {
                     continue;
@@ -326,7 +356,8 @@ pub(crate) fn constructed_class<'a>(
     if dialect == Dialect::Go && t.is(i, "&") {
         i += 1;
     }
-    let has_new = matches!(dialect, Dialect::JsTs | Dialect::Cpp) && t.text(i) == "new";
+    let has_new =
+        matches!(dialect, Dialect::JsTs | Dialect::Cpp | Dialect::Java) && t.text(i) == "new";
     if has_new {
         i += 1;
     }
@@ -351,6 +382,7 @@ pub(crate) fn constructed_class<'a>(
         Dialect::Go if open == "(" => name.strip_prefix("New").filter(|n| is_class_name(n)),
         Dialect::Python | Dialect::Swift if open == "(" => is_class_name(name).then_some(name),
         Dialect::Cpp if has_new || matches!(open, "(" | "{") => is_class_name(name).then_some(name),
+        Dialect::Java if has_new && matches!(open, "(" | "<") => is_class_name(name).then_some(name),
         _ => None,
     }
 }
@@ -428,8 +460,17 @@ pub(crate) fn local_types<'a>(
             continue;
         }
         match dialect {
-            Dialect::Cpp | Dialect::ObjC => {
-                // `Foo v;`, `Foo &v = ..`, `Player *p = ..`
+            Dialect::Cpp | Dialect::ObjC | Dialect::Java => {
+                // `var d = new D();` (Java 10+ / C# `var`)
+                if dialect == Dialect::Java
+                    && name == "var"
+                    && let Some(var) = t.ident(i + 1)
+                    && t.is(i + 2, "=")
+                {
+                    set(var, constructed_class(t, dialect, i + 3));
+                    continue;
+                }
+                // `Foo v;`, `Foo &v = ..`, `Player *p = ..`, `D d = new D();`
                 if !is_class_name(name) {
                     continue;
                 }

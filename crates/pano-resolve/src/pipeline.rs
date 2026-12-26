@@ -4057,7 +4057,7 @@ fn load_snapshot_slice_for_dirty_files(
                         materialized_nodes
                             .entry(peer)
                             .or_insert_with(|| (srec, reverse_contains_parent(peer)));
-                        if depth < 4 && visited_types.insert(peer) {
+                        if depth < 8 && visited_types.insert(peer) {
                             type_queue.push_back((peer, depth + 1));
                         }
                     }

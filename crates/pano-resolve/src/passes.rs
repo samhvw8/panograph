@@ -4211,6 +4211,10 @@ pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> File
     }
     for (field, ty) in &file.source.declared.fields {
         hints.fields.insert(field.clone(), ty.clone());
+        if matches!(file.language.as_str(), "java" | "csharp") {
+            hints.declared.insert(field.clone());
+            hints.file_wide.entry(field.clone()).or_insert_with(|| ty.clone());
+        }
     }
     // `new Set()` is the built-in one, whatever classes the rest of the workspace has.
     let is_builtin = |ty: &str| {
@@ -4242,15 +4246,19 @@ pub(crate) fn extract_file_receiver_type_hints(file: &ResolvedFileInput) -> File
                 .factories
                 .insert((var_name.to_owned(), recv.to_owned()));
         }
+        let is_ctor_type = |name: &str| {
+            is_pascal_type_name(name)
+                || (name.len() == 1 && name.chars().all(|c| c.is_ascii_uppercase()))
+        };
         let inferred_type = if let Some(recv) = call.receiver.as_deref()
-            && is_pascal_type_name(recv)
+            && is_ctor_type(recv)
             && is_constructor_name(&call.callee)
         {
             Some(recv.to_owned())
-        } else if is_pascal_type_name(&call.callee) {
+        } else if is_ctor_type(&call.callee) {
             Some(call.callee.clone())
         } else if let Some(rest) = call.callee.strip_prefix("New")
-            && is_pascal_type_name(rest)
+            && is_ctor_type(rest)
         {
             Some(rest.to_owned())
         } else {
@@ -5494,12 +5502,13 @@ pub(crate) fn resolve_type_name(
 
     // 4. Unique global type (respecting test isolation and Gate-4 exported preference)
     if let Some(nids) = idx.global_by_name.get(clean) {
+        let allow_alias = is_js_ts_family(file.lang_code);
         let mut filtered: Vec<NodeId> = nids
             .iter()
             .copied()
             .filter(|&nid| {
                 idx.node_by_id.get(&nid).is_some_and(|s| {
-                    is_type_node_kind(s.kind)
+                    (is_type_node_kind(s.kind) || (allow_alias && s.kind == NodeKind::TypeAlias))
                         && shares_types(s.lang_code, file.lang_code)
                         && (file.is_test_file || !s.is_test)
                         && idx.can_link(file, bindings, s, file.is_test_file)
@@ -5964,6 +5973,7 @@ pub(crate) const fn pass5_kind_matches(edge_kind: EdgeKind, node_kind: NodeKind)
                 | NodeKind::Trait
                 | NodeKind::Protocol
                 | NodeKind::Enum
+                | NodeKind::TypeAlias
         ),
         EdgeKind::Instantiates => matches!(
             node_kind,
@@ -6022,13 +6032,20 @@ fn resolve_route_handler_node(
     pkg_id: PackageId,
     route_nid: NodeId,
 ) -> Option<NodeId> {
+    let contract_lang = idx
+        .nodes_by_file
+        .get(&contract.file_id)
+        .and_then(|nids| nids.first())
+        .and_then(|nid| idx.node_by_id.get(nid))
+        .map(|s| s.lang_code);
     let is_handler_sym = |nid: NodeId| -> bool {
         nid != route_nid
             && idx.node_by_id.get(&nid).is_some_and(|s| {
                 !matches!(
                     s.kind,
                     NodeKind::File | NodeKind::Route | NodeKind::Import | NodeKind::Export
-                )
+                ) && contract_lang
+                    .is_none_or(|rl| route_handler_languages_compatible(rl, s.lang_code))
             })
     };
     let file_convention_verb = is_file_convention_verb_contract(contract);
@@ -6617,13 +6634,15 @@ fn pick_type_candidate(
     cands: &[NodeId],
     caller_lang: u8,
 ) -> Option<NodeId> {
+    let allow_alias = is_js_ts_family(caller_lang);
     let mut types: Vec<NodeId> = cands
         .iter()
         .copied()
         .filter(|&nid| {
-            idx.node_by_id
-                .get(&nid)
-                .is_some_and(|s| is_type_node_kind(s.kind) && shares_types(s.lang_code, caller_lang))
+            idx.node_by_id.get(&nid).is_some_and(|s| {
+                (is_type_node_kind(s.kind) || (allow_alias && s.kind == NodeKind::TypeAlias))
+                    && shares_types(s.lang_code, caller_lang)
+            })
         })
         .collect();
     if types.is_empty() {
@@ -6632,8 +6651,22 @@ fn pick_type_candidate(
     types.sort_by(|&a, &b| {
         let sa = idx.node_by_id.get(&a);
         let sb = idx.node_by_id.get(&b);
-        let ka = sa.map(|s| (s.lang_code != caller_lang, !s.is_exported, s.qualified_name.as_str()));
-        let kb = sb.map(|s| (s.lang_code != caller_lang, !s.is_exported, s.qualified_name.as_str()));
+        let ka = sa.map(|s| {
+            (
+                s.kind == NodeKind::TypeAlias,
+                s.lang_code != caller_lang,
+                !s.is_exported,
+                s.qualified_name.as_str(),
+            )
+        });
+        let kb = sb.map(|s| {
+            (
+                s.kind == NodeKind::TypeAlias,
+                s.lang_code != caller_lang,
+                !s.is_exported,
+                s.qualified_name.as_str(),
+            )
+        });
         ka.cmp(&kb).then_with(|| a.cmp(&b))
     });
     types.first().copied()
@@ -6647,12 +6680,13 @@ fn pick_unique_type_candidate(
     caller_lang: u8,
     caller_is_test: bool,
 ) -> Option<NodeId> {
+    let allow_alias = is_js_ts_family(caller_lang);
     let mut types: Vec<NodeId> = cands
         .iter()
         .copied()
         .filter(|&nid| {
             idx.node_by_id.get(&nid).is_some_and(|s| {
-                is_type_node_kind(s.kind)
+                (is_type_node_kind(s.kind) || (allow_alias && s.kind == NodeKind::TypeAlias))
                     && shares_types(s.lang_code, caller_lang)
                     && (caller_is_test || !s.is_test)
             })
@@ -6702,7 +6736,9 @@ fn kind_compatible(edge_kind: EdgeKind, node_kind: NodeKind) -> bool {
                 | NodeKind::Variable
                 | NodeKind::Constant
         ),
-        EdgeKind::Extends | EdgeKind::Implements => is_type_node_kind(node_kind),
+        EdgeKind::Extends | EdgeKind::Implements => {
+            is_type_node_kind(node_kind) || node_kind == NodeKind::TypeAlias
+        }
         EdgeKind::Instantiates => {
             is_type_node_kind(node_kind) || node_kind == NodeKind::EnumMember
         }
@@ -6786,6 +6822,18 @@ fn is_abstract_interface_kind(idx: &WorkspaceIndex<'_>, nid: NodeId) -> bool {
             NodeKind::Interface | NodeKind::Trait | NodeKind::Protocol
         )
     })
+}
+
+/// `true` when an HTTP/RPC route declared in `route_lang` can bind an in-process handler symbol
+/// implemented in `handler_lang` (same language/family, or declarative config -> any code language).
+pub(crate) fn route_handler_languages_compatible(route_lang: u8, handler_lang: u8) -> bool {
+    if shares_types(route_lang, handler_lang) {
+        return true;
+    }
+    matches!(
+        crate::language_name(route_lang),
+        "yaml" | "json" | "toml" | "xml" | "html" | "markdown" | "unknown"
+    )
 }
 
 /// `true` when code in one language can use a type declared in the other.
@@ -7048,19 +7096,28 @@ fn parse_param_types_with_field_flags(sig: &str) -> Vec<(String, String, bool)> 
             }
             continue;
         }
-        // `name *Type` (Go) or `Type name` (Java, C#, C++)
-        let tokens: Vec<&str> = p.split_whitespace().collect();
+        // `name *Type` (Go) or `[modifiers] Type name` (Java, C#, C++)
+        let tokens: Vec<&str> = p
+            .split_whitespace()
+            .filter(|tok| {
+                !tok.starts_with('@')
+                    && !matches!(
+                        *tok,
+                        "final" | "const" | "readonly" | "in" | "out" | "ref" | "params"
+                    )
+            })
+            .collect();
         if tokens.len() >= 2 {
-            let t0 = extract_core_type_ident(tokens[0]);
-            let t1 = extract_core_type_ident(tokens[1]);
+            let t0 = extract_core_type_ident(tokens[tokens.len() - 2]);
+            let t1 = extract_core_type_ident(tokens[tokens.len() - 1]);
             if let (Some(ty), Some(name)) = (t0, t1)
-                && is_pascal_type_name(ty)
-                && !is_pascal_type_name(name)
+                && is_type_annotation_ident(ty, &generic_params)
+                && !is_type_annotation_ident(name, &generic_params)
             {
                 out.push((name.to_owned(), ty.to_owned(), false));
             } else if let (Some(name), Some(ty)) = (t0, t1)
-                && is_pascal_type_name(ty)
-                && !is_pascal_type_name(name)
+                && is_type_annotation_ident(ty, &generic_params)
+                && !is_type_annotation_ident(name, &generic_params)
             {
                 out.push((name.to_owned(), ty.to_owned(), false));
             }
@@ -7078,14 +7135,37 @@ fn parse_param_types_from_signature(sig: &str) -> Vec<(String, String)> {
 }
 
 fn parse_type_annotation_from_decl(sig: &str) -> Option<String> {
-    let rhs = sig.split_once(':')?.1;
-    let ty = extract_core_type_ident(rhs)?;
     let empty = HashSet::new();
-    if is_type_annotation_ident(ty, &empty) {
-        Some(ty.to_owned())
-    } else {
-        None
+    if let Some((_, rhs)) = sig.split_once(':') {
+        let ty = extract_core_type_ident(rhs)?;
+        return is_type_annotation_ident(ty, &empty).then(|| ty.to_owned());
     }
+    // Java / C# / C++ field declaration without `:` (`private final D d = new D();` or `D d;`).
+    let lhs = sig.split('=').next().unwrap_or(sig).trim().trim_end_matches(';');
+    let toks: Vec<&str> = lhs
+        .split_whitespace()
+        .filter(|tok| {
+            !tok.starts_with('@')
+                && !matches!(
+                    *tok,
+                    "public"
+                        | "private"
+                        | "protected"
+                        | "internal"
+                        | "static"
+                        | "final"
+                        | "readonly"
+                        | "volatile"
+                        | "transient"
+                        | "const"
+                )
+        })
+        .collect();
+    if toks.len() >= 2 {
+        let ty = extract_core_type_ident(toks[toks.len() - 2])?;
+        return is_type_annotation_ident(ty, &empty).then(|| ty.to_owned());
+    }
+    None
 }
 
 /// Head type name of a declaration, seen through references and Rust smart pointers.

@@ -258,6 +258,7 @@ impl DeclaredTypes {
         match dialect {
             Dialect::Rust => collect_rust_fields(toks, &mut out.fields),
             Dialect::Go => collect_go(toks, &mut out),
+            Dialect::Java => collect_java_fields(toks, &mut out.fields),
             _ => {}
         }
         collect_locals(dialect, toks, &mut out.scoped);
@@ -385,6 +386,44 @@ fn collect_rust_fields(t: &Tokens<'_>, out: &mut Vec<(String, String)>) {
             {
                 out.push((name.to_owned(), ty.to_owned()));
             }
+        }
+    }
+}
+
+fn collect_java_fields(t: &Tokens<'_>, out: &mut Vec<(String, String)>) {
+    for i in 0..t.len() {
+        if !matches!(t.text(i), "class" | "record" | "struct") || t.ident(i + 1).is_none() {
+            continue;
+        }
+        let mut j = i + 2;
+        while j < t.len() && !matches!(t.text(j), "{" | ";") {
+            j = t.close_of(j).unwrap_or(j) + 1;
+        }
+        if !t.is(j, "{") {
+            continue;
+        }
+        let Some(end) = t.close_of(j) else { continue };
+        let mut k = j + 1;
+        while k < end {
+            // Skip nested blocks (method bodies, inner classes, initializers).
+            if t.is(k, "{") {
+                k = t.close_of(k).unwrap_or(k) + 1;
+                continue;
+            }
+            if let Some(ty) = t.ident(k)
+                && crate::synthesizers::scan::is_class_name(ty)
+                && !matches!(ty, "String" | "Object" | "Integer" | "Long" | "Boolean" | "Double")
+            {
+                let after_ty = t.angle_end(k + 1).unwrap_or(k + 1);
+                // Exclude arrays (`Type[] x`).
+                if !t.is(after_ty, "[")
+                    && let Some(field) = t.ident(after_ty)
+                    && matches!(t.text(after_ty + 1), ";" | "=" | ",")
+                {
+                    out.push((field.to_owned(), ty.to_owned()));
+                }
+            }
+            k += 1;
         }
     }
 }

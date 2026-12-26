@@ -17,9 +17,10 @@ use pano_workspace::DiscoveredPackage;
 use rusqlite::params;
 
 use crate::passes::{
-    MAX_REEXPORT_DEPTH, PathOnlyIndex, is_barrel_file, is_js_ts_family, is_test_rel_path, is_type_node_kind,
-    owner_name_from_qname, parent_posix_dir, pass5_kind_matches, path_container_names,
-    pick_go_package_anchor, shares_types, split_last_path_symbol,
+    MAX_REEXPORT_DEPTH, PathOnlyIndex, is_barrel_file, is_js_ts_family, is_test_rel_path,
+    is_type_node_kind, owner_name_from_qname, parent_posix_dir, pass5_kind_matches,
+    path_container_names, pick_go_package_anchor, route_handler_languages_compatible, shares_types,
+    split_last_path_symbol,
 };
 use crate::package_links::PackageLinks;
 use crate::receiver::{
@@ -108,6 +109,9 @@ pub(crate) fn affected_files(
     let mut symbols: Vec<Changed> = Vec::new();
     // Files that see the changed file through an import, so their lookups reach its new names.
     let mut importers: HashSet<FileId> = HashSet::new();
+    // Type names whose base-class / interface hierarchy changed (so callers of those types or
+    // any of their transitive subclasses must be re-resolved).
+    let mut hierarchy_seed_types: BTreeSet<String> = BTreeSet::new();
 
     for &(fid, ext) in added {
         symbols.extend(q.new_symbols(workspace, fid, ext));
@@ -115,7 +119,13 @@ pub(crate) fn affected_files(
         wake_pytest_conftest_dependents(workspace, &changed_files, &ext.rel_path, &mut out);
     }
     for &fid in deleted {
-        symbols.extend(q.stored_symbols(fid)?);
+        let old_syms = q.stored_symbols(fid)?;
+        for s in &old_syms {
+            if is_type_node_kind(s.kind) || s.kind == NodeKind::TypeAlias {
+                hierarchy_seed_types.insert(s.name.clone());
+            }
+        }
+        symbols.extend(old_syms);
         let direct = q.files_into_file(fid)?;
         out.extend(q.expand_reverse_importers(direct)?);
         out.extend(q.transitive_importers(workspace, fid)?);
@@ -152,15 +162,87 @@ pub(crate) fn affected_files(
         }
         let waiting = q.waiting_importers(fid, &differing)?;
         out.extend(q.expand_reverse_importers(waiting)?);
-        out.extend(q.descendant_files(fid)?);
+        let descs = q.descendant_files(fid)?;
+        let old_hier = q.stored_hierarchy_refs(fid)?;
+        let new_hier = new_hierarchy_refs(ext);
+        let hier_changed = old_hier != new_hier
+            || ((!old_hier.is_empty() || !new_hier.is_empty())
+                && differing.iter().any(|s| s.kind == NodeKind::Import));
+        if hier_changed {
+            for n in &ext.nodes {
+                if is_type_node_kind(n.kind) || n.kind == NodeKind::TypeAlias {
+                    hierarchy_seed_types.insert(n.name.clone());
+                }
+            }
+            for tname in q.stored_type_names(fid)? {
+                hierarchy_seed_types.insert(tname);
+            }
+            out.extend(q.files_into_file(fid)?);
+            out.extend(q.transitive_importers(workspace, fid)?);
+            for &desc_fid in &descs {
+                for tname in q.stored_type_names(desc_fid)? {
+                    hierarchy_seed_types.insert(tname);
+                }
+                out.extend(q.files_into_file(desc_fid)?);
+                out.extend(q.transitive_importers(workspace, desc_fid)?);
+            }
+        }
+        out.extend(descs);
         symbols.extend(differing);
     }
 
     out.extend(q.users_of_changed_inits(workspace, &symbols, added, deleted)?);
-    for s in symbols.iter().filter(|s| is_type_node_kind(s.kind)) {
+    for s in symbols
+        .iter()
+        .filter(|s| is_type_node_kind(s.kind) || s.kind == NodeKind::TypeAlias)
+    {
         for fid in q.files_waiting_for_base(&s.name)? {
             out.insert(fid);
-            out.extend(q.descendant_files(fid)?);
+            for tname in q.stored_type_names(fid)? {
+                hierarchy_seed_types.insert(tname);
+            }
+            out.extend(q.files_into_file(fid)?);
+            out.extend(q.transitive_importers(workspace, fid)?);
+            for desc_fid in q.descendant_files(fid)? {
+                out.insert(desc_fid);
+                for tname in q.stored_type_names(desc_fid)? {
+                    hierarchy_seed_types.insert(tname);
+                }
+                out.extend(q.files_into_file(desc_fid)?);
+                out.extend(q.transitive_importers(workspace, desc_fid)?);
+            }
+        }
+    }
+    if !hierarchy_seed_types.is_empty() {
+        let mut extra_subtypes: HashMap<String, Vec<String>> = HashMap::new();
+        for &(_, ext) in added.iter().chain(modified.iter()) {
+            for (sub, _, base) in new_hierarchy_refs(ext) {
+                if !sub.is_empty() && !base.is_empty() {
+                    extra_subtypes.entry(base).or_default().push(sub);
+                }
+            }
+        }
+        let mut all_hier_types = BTreeSet::new();
+        let mut hq: VecDeque<String> = hierarchy_seed_types.into_iter().collect();
+        while let Some(tname) = hq.pop_front() {
+            if !all_hier_types.insert(tname.clone()) {
+                continue;
+            }
+            for desc in q.type_and_descendants(&tname)? {
+                if !all_hier_types.contains(&desc) {
+                    hq.push_back(desc);
+                }
+            }
+            if let Some(subs) = extra_subtypes.get(&tname) {
+                for sub in subs {
+                    if !all_hier_types.contains(sub) {
+                        hq.push_back(sub.clone());
+                    }
+                }
+            }
+        }
+        for tname in &all_hier_types {
+            out.extend(q.files_using_type(tname)?);
         }
     }
     let newly = q.newly_satisfied_imports(workspace, added, &symbols)?;
@@ -179,7 +261,7 @@ pub(crate) fn affected_files(
     for s in &symbols {
         by_name.entry(&s.name).or_default().push(s);
     }
-    out.extend(q.contract_files_naming_symbols(&by_name)?);
+    out.extend(q.contract_files_naming_symbols(workspace, &by_name)?);
     let links = PackageLinks::load(workspace.repo_root, workspace.packages);
     let mut owner_users: HashMap<String, HashSet<FileId>> = HashMap::new();
     for (name, syms) in by_name {
@@ -683,6 +765,11 @@ impl Queries<'_> {
              WHERE status = 1 AND reference_name >= ?1 AND reference_name < ?2",
             &[&format!("{type_name}."), &format!("{type_name}/")],
         )?);
+        out.extend(self.files(
+            "SELECT DISTINCT file_id FROM unresolved_refs
+             WHERE status = 1 AND reference_name >= ?1 AND reference_name < ?2",
+            &[&format!("{type_name}::"), &format!("{type_name}:;")],
+        )?);
         out.extend(self.files_into_members_of(type_name)?);
         // An `impl` block can sit in another file than its type.
         out.extend(self.files(
@@ -975,10 +1062,67 @@ impl Queries<'_> {
         Ok((importers, new_anchor))
     }
 
+    /// Stored `(subtype_name, edge_kind, base_name)` inheritance/interface edges and unresolved
+    /// hierarchy references originating in `fid`.
+    fn stored_hierarchy_refs(&self, fid: FileId) -> Result<BTreeSet<(String, u8, String)>> {
+        let mut out = BTreeSet::new();
+        let mut stmt = self.db.conn().prepare_cached(
+            "SELECT s.name, e.kind, d.name FROM edges e
+             JOIN nodes s ON s.nid = e.src
+             JOIN nodes d ON d.nid = e.dst
+             WHERE s.file_id = ?1 AND e.kind IN (?2, ?3)",
+        )?;
+        for row in stmt.query_map(
+            params![
+                i64::from(fid.raw()),
+                EdgeKind::Extends as u8,
+                EdgeKind::Implements as u8
+            ],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, u8>(1)?, r.get::<_, String>(2)?)),
+        )? {
+            out.insert(row?);
+        }
+        let mut ustmt = self.db.conn().prepare_cached(
+            "SELECT COALESCE(s.name, ''), u.reference_kind, u.name_tail FROM unresolved_refs u
+             LEFT JOIN nodes s ON s.nid = u.from_nid
+             WHERE u.file_id = ?1 AND u.status = 1 AND u.reference_kind IN (?2, ?3)",
+        )?;
+        for row in ustmt.query_map(
+            params![
+                i64::from(fid.raw()),
+                EdgeKind::Extends as u8,
+                EdgeKind::Implements as u8
+            ],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, u8>(1)?, r.get::<_, String>(2)?)),
+        )? {
+            out.insert(row?);
+        }
+        Ok(out)
+    }
+
+    fn stored_type_names(&self, fid: FileId) -> Result<Vec<String>> {
+        let mut stmt = self
+            .db
+            .conn()
+            .prepare_cached("SELECT kind, name FROM nodes WHERE file_id = ?1")?;
+        let mut out = Vec::new();
+        for row in stmt.query_map(params![i64::from(fid.raw())], |r| {
+            Ok((r.get::<_, u8>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (kind_raw, name) = row?;
+            let kind = NodeKind::from_u8(kind_raw).unwrap_or(NodeKind::Function);
+            if is_type_node_kind(kind) || kind == NodeKind::TypeAlias {
+                out.push(name);
+            }
+        }
+        Ok(out)
+    }
+
     /// Files that declare a contract naming a changed symbol in `meta_json.symbol_name`
     /// (e.g. `app.get('/users', h0)` without an explicit import when `h0` is created later).
     fn contract_files_naming_symbols(
         &self,
+        workspace: &WorkspaceFiles<'_>,
         by_name: &HashMap<&str, Vec<&Changed>>,
     ) -> Result<BTreeSet<FileId>> {
         let mut out = BTreeSet::new();
@@ -994,18 +1138,25 @@ impl Queries<'_> {
             if self.changed.contains(&fid) {
                 continue;
             }
+            let Some(&(_, _, contract_lang)) = workspace.files.get(&fid) else {
+                continue;
+            };
             let Some(sym) = serde_json::from_str::<serde_json::Value>(&meta_json)
                 .ok()
                 .and_then(|v| v.get("symbol_name")?.as_str().map(str::to_owned))
             else {
                 continue;
             };
-            let matched = by_name.contains_key(sym.as_str())
-                || sym
-                    .rsplit(['.', ':'])
+            let cands = by_name.get(sym.as_str()).or_else(|| {
+                sym.rsplit(['.', ':'])
                     .next()
-                    .is_some_and(|leaf| !leaf.is_empty() && by_name.contains_key(leaf));
-            if matched {
+                    .filter(|leaf| !leaf.is_empty())
+                    .and_then(|leaf| by_name.get(leaf))
+            });
+            if cands.is_some_and(|list| {
+                list.iter()
+                    .any(|ch| route_handler_languages_compatible(contract_lang, ch.lang))
+            }) {
                 out.insert(fid);
             }
         }
@@ -1024,6 +1175,33 @@ impl Queries<'_> {
             Ok(None)
         }
     }
+}
+
+/// Extract `(subtype_name, edge_kind, base_name)` for every `Extends`/`Implements` reference
+/// in `ext`.
+fn new_hierarchy_refs(ext: &ExtractedFile) -> BTreeSet<(String, u8, String)> {
+    let mut name_by_key: HashMap<&str, &str> = HashMap::new();
+    for n in &ext.nodes {
+        name_by_key.insert(n.local_key.as_str(), n.name.as_str());
+    }
+    let mut out = BTreeSet::new();
+    for r in &ext.refs {
+        if matches!(r.edge_kind, EdgeKind::Extends | EdgeKind::Implements) {
+            let sub = name_by_key
+                .get(r.from_key.as_str())
+                .copied()
+                .unwrap_or("")
+                .to_owned();
+            let base = r
+                .target_name
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(&r.target_name)
+                .to_owned();
+            out.insert((sub, r.edge_kind as u8, base));
+        }
+    }
+    out
 }
 
 /// Stem and index-directory keys matching `passes::register_file_stems`.
