@@ -774,6 +774,13 @@ pub(crate) fn resolve_workspace_with_allocator(
             }
         }
 
+        let shadowed_set: HashSet<(u32, &str)> = file
+            .file_facts
+            .shadowed_names
+            .iter()
+            .map(|(line, name)| (*line, name.as_str()))
+            .collect();
+
         for eref in &file.refs {
             // --- Pass 0: Hard Negative Gate ---
             if is_hard_negative_ref(eref, &file.language) {
@@ -789,6 +796,51 @@ pub(crate) fn resolve_workspace_with_allocator(
                     .node_by_id
                     .get(&from_nid)
                     .is_some_and(|n| n.is_test);
+
+            // P2-1: A bare call whose name is lexically shadowed by an enclosing local
+            // parameter, variable, `catch` binding, or local function must never resolve to an
+            // imported or global symbol of the same name.
+            let has_scoped_named_import = bindings.is_some_and(|b| {
+                b.scoped_named_bindings.iter().any(|&(lo, hi, ref local, _)| {
+                    lo <= eref.line && eref.line <= hi && local == &eref.target_name
+                })
+            });
+            if eref.receiver.is_none()
+                && eref.edge_kind == EdgeKind::Calls
+                && !has_scoped_named_import
+                && shadowed_set.contains(&(eref.line, eref.target_name.as_str()))
+            {
+                if let Some(caller_sym) = idx.node_by_id.get(&from_nid)
+                    && let Some(cands) = idx
+                        .by_file_and_name
+                        .get(&(file.file_id, eref.target_name.clone()))
+                {
+                    let local_nested = cands.iter().copied().find(|&nid| {
+                        nid != from_nid
+                            && idx.node_by_id.get(&nid).is_some_and(|s| {
+                                s.kind == NodeKind::Function
+                                    && s.start_line >= caller_sym.start_line
+                                    && s.end_line <= caller_sym.end_line
+                            })
+                    });
+                    if let Some(dst_nid) = local_nested {
+                        if insert_edge(ResolvedEdge {
+                            src: from_nid,
+                            dst: dst_nid,
+                            kind: eref.edge_kind,
+                            callsite_line: eref.line,
+                            col: eref.col,
+                            flags: eref.flags,
+                            confidence: 95,
+                            pass: 3,
+                            meta: None,
+                        }) {
+                            out.stats.pass3_resolved += 1;
+                        }
+                    }
+                }
+                continue;
+            }
 
             // `LIMIT.load()` also reads `LIMIT`. Languages with `value_reads` report it there.
             if let Some(dst) = receiver_variable(&idx, file, type_hints, eref, from_nid) {
@@ -858,12 +910,22 @@ pub(crate) fn resolve_workspace_with_allocator(
                 }
             }
 
-            // P2-7: An explicit named import from a resolved in-repo module that does not
-            // export that name must stay unresolved instead of guessing an unrelated symbol.
-            if eref.receiver.is_none()
-                && file.source.call_shapes.of(&eref.target_name, eref.line)
-                    != Some(CallShape::OnSelf)
-                && bindings.is_some_and(|b| b.is_missing_named(&eref.target_name, eref.line))
+            // P2-7 / P2-2: An explicit named or default import from a resolved in-repo module
+            // that does not export that name, OR a member call `M.ghost()` on an explicit
+            // namespace import `import * as M from './m0'` whose module has no `ghost`, must
+            // stay unresolved instead of guessing an unrelated symbol in another file.
+            let is_missing_ns_member = eref.receiver.as_deref().is_some_and(|recv| {
+                !shadowed_set.contains(&(eref.line, recv))
+                    && bindings.is_some_and(|b| {
+                        b.lookup_namespace_at(recv, eref.line)
+                            .is_some_and(|tfs| !tfs.is_empty())
+                    })
+            });
+            if is_missing_ns_member
+                || (eref.receiver.is_none()
+                    && file.source.call_shapes.of(&eref.target_name, eref.line)
+                        != Some(CallShape::OnSelf)
+                    && bindings.is_some_and(|b| b.is_missing_named(&eref.target_name, eref.line)))
             {
                 out.stats.unresolved_count += 1;
                 let ref_name = full_ref_name(eref);
@@ -1046,7 +1108,7 @@ pub(crate) fn resolve_workspace_with_allocator(
                             });
                         }
                     }
-                } else if !bindings.is_some_and(|fb| fb.external.contains(&b.local)) {
+                } else {
                     let ref_name = b.module.clone();
                     let kind = EdgeKind::Imports as u8;
                     if unresolved_dedup.insert((file_nid, kind, 1, ref_name.clone())) {
@@ -2052,9 +2114,7 @@ impl FileImportBindings {
     /// True when `name` at `line` is bound to an explicit named import from a resolved in-repo
     /// module that does not export that name (and has no overriding resolved binding).
     fn is_missing_named(&self, name: &str, line: u32) -> bool {
-        if self.lookup_named_at(name, line).is_some()
-            || self.lookup_namespace_at(name, line).is_some()
-        {
+        if self.lookup_named_at(name, line).is_some() {
             return false;
         }
         self.missing_named.contains(name)
@@ -2580,6 +2640,8 @@ fn build_import_table(
         v.dedup();
     }
 
+    let file_by_id: HashMap<FileId, &ResolvedFileInput> =
+        files.iter().map(|f| (f.file_id, f)).collect();
     let mut table: HashMap<FileId, FileImportBindings> = HashMap::with_capacity(files.len());
     let mut in_repo: HashMap<String, bool> = HashMap::new();
 
@@ -2724,6 +2786,30 @@ fn build_import_table(
             if let Some(alias) = imp.alias.as_deref()
                 && !alias.is_empty()
             {
+                if file.language == "go" && alias == "." {
+                    // Go dot import (`import . "ex/t"`): expose all exported symbols of the
+                    // target package unqualified in `named_bindings`.
+                    for &tfid in &target_files {
+                        if let Some(nids) = idx.nodes_by_file.get(&tfid) {
+                            for &nid in nids {
+                                if let Some(sym) = idx.node_by_id.get(&nid)
+                                    && sym.is_exported
+                                    && !matches!(
+                                        sym.kind,
+                                        NodeKind::File | NodeKind::Import | NodeKind::Export
+                                    )
+                                {
+                                    bindings
+                                        .named_bindings
+                                        .entry(sym.name.clone())
+                                        .or_default()
+                                        .push(nid);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 bindings
                     .namespace_bindings
                     .entry(alias.to_owned())
@@ -2751,6 +2837,17 @@ fn build_import_table(
                             .extend(syms);
                     }
                 }
+            } else if file.language == "python"
+                && imp.imported_names.is_empty()
+                && imp.module_path.contains('.')
+            {
+                // `import app.utils` binds the dotted attribute path `app.utils` (NOT bare
+                // `utils`, which would collide with `lib/utils.py`).
+                bindings
+                    .namespace_bindings
+                    .entry(imp.module_path.clone())
+                    .or_default()
+                    .extend(target_files.iter().copied());
             } else if let Some(last_seg) = module_tail_segment(&imp.module_path) {
                 bindings
                     .namespace_bindings
@@ -2799,20 +2896,71 @@ fn build_import_table(
                         }
                     }
                     while let Some((tfid, depth)) = wqueue.pop_front() {
+                        let target_file = file_by_id.get(&tfid).copied();
+                        let is_py_target = target_file
+                            .is_some_and(|tf| tf.language == "python")
+                            || file.language == "python";
+                        let py_all = target_file.and_then(|tf| tf.file_facts.py_all.as_deref());
+                        let allows_py_name = |name: &str| -> bool {
+                            match py_all {
+                                Some(list) => list.iter().any(|allowed| allowed == name),
+                                None => !name.starts_with('_'),
+                            }
+                        };
                         if let Some(nids) = idx.nodes_by_file.get(&tfid) {
                             for &nid in nids {
                                 if let Some(sym) = idx.node_by_id.get(&nid)
-                                    && sym.is_exported
                                     && !matches!(
                                         sym.kind,
-                                        NodeKind::File | NodeKind::Import | NodeKind::Export
+                                        NodeKind::File
+                                            | NodeKind::Import
+                                            | NodeKind::Export
+                                            | NodeKind::Parameter
                                     )
                                 {
+                                    let wildcard_visible = if is_py_target {
+                                        owner_name_from_qname(&sym.qualified_name, &sym.name)
+                                            .is_none()
+                                            && allows_py_name(&sym.name)
+                                    } else {
+                                        sym.is_exported
+                                    };
+                                    if wildcard_visible {
+                                        bindings
+                                            .named_bindings
+                                            .entry(sym.name.clone())
+                                            .or_default()
+                                            .push(nid);
+                                    }
+                                }
+                            }
+                        }
+                        if is_py_target {
+                            // Also expose re-exported names from `pkg/__init__.py` (e.g.
+                            // `from .sub import f` followed by `from pkg import *`).
+                            for ((rfid, exported_name), targets) in &export_graph.named_reexports {
+                                if *rfid != tfid || !allows_py_name(exported_name) {
+                                    continue;
+                                }
+                                let syms = export_graph.lookup(idx, &[tfid], exported_name);
+                                if !syms.is_empty() {
                                     bindings
                                         .named_bindings
-                                        .entry(sym.name.clone())
+                                        .entry(exported_name.clone())
                                         .or_default()
-                                        .push(nid);
+                                        .extend(syms);
+                                } else {
+                                    for (nfid, orig) in targets {
+                                        if let Some(nids) =
+                                            idx.by_file_and_name.get(&(*nfid, orig.clone()))
+                                        {
+                                            bindings
+                                                .named_bindings
+                                                .entry(exported_name.clone())
+                                                .or_default()
+                                                .extend(nids.iter().copied());
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2869,12 +3017,77 @@ fn build_import_table(
                     &mut bindings,
                     &mut seen_files,
                 );
-                if let Some(last_seg) = module_tail_segment(&eref.target_name) {
+                let is_py_dotted_import = file.language == "python"
+                    && eref.target_name.contains('.')
+                    && file.file_facts.imports.iter().any(|imp| {
+                        imp.line == eref.line
+                            && imp.module_path == eref.target_name
+                            && imp.imported_names.is_empty()
+                            && imp.alias.is_none()
+                    });
+                if is_py_dotted_import {
+                    bindings
+                        .namespace_bindings
+                        .entry(eref.target_name.clone())
+                        .or_default()
+                        .extend(target_files.iter().copied());
+                } else if let Some(last_seg) = module_tail_segment(&eref.target_name) {
                     bindings
                         .namespace_bindings
                         .entry(last_seg.to_owned())
                         .or_default()
                         .extend(target_files.iter().copied());
+                    // Java/Kotlin/C# type import (`import p.T`, `import static p.T.*`): record a
+                    // symbol-level `Imports` edge to `Class T` so `check --dead` does not flag `T`
+                    // as dead, and for Java `import static p.T.*` expose static members of `T`.
+                    if matches!(file.language.as_str(), "java" | "kotlin" | "csharp") {
+                        for &tfid in &target_files {
+                            if let Some(nids) = idx.by_file_and_name.get(&(tfid, last_seg.to_owned())) {
+                                for &snid in nids {
+                                    if idx
+                                        .node_by_id
+                                        .get(&snid)
+                                        .is_some_and(|s| is_type_node_kind(s.kind))
+                                    {
+                                        bindings.symbol_import_edges.push((snid, eref.line));
+                                    }
+                                }
+                            }
+                        }
+                        if file.language == "java" {
+                            let is_static_star = file.nodes.iter().any(|n| {
+                                n.kind == NodeKind::Import
+                                    && n.start_line == eref.line
+                                    && n.signature.as_deref().is_some_and(|sig| {
+                                        sig.contains("static ") && sig.contains(".*")
+                                    })
+                            });
+                            if is_static_star {
+                                for &tfid in &target_files {
+                                    if let Some(nids) = idx.nodes_by_file.get(&tfid) {
+                                        for &nid in nids {
+                                            if let Some(sym) = idx.node_by_id.get(&nid)
+                                                && !matches!(
+                                                    sym.kind,
+                                                    NodeKind::File
+                                                        | NodeKind::Import
+                                                        | NodeKind::Export
+                                                        | NodeKind::Parameter
+                                                )
+                                                && !is_type_node_kind(sym.kind)
+                                            {
+                                                bindings
+                                                    .named_bindings
+                                                    .entry(sym.name.clone())
+                                                    .or_default()
+                                                    .push(nid);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 // Rust `use crate::foo::bar` where `bar` is a symbol inside `foo.rs`.
                 if let Some((mod_prefix, sym_name)) = split_last_path_symbol(&eref.target_name)
@@ -2898,6 +3111,23 @@ fn build_import_table(
                 for &tfid in &mod_files {
                     if tfid != file.file_id && seen_files.insert(tfid) {
                         bindings.imported_files.push(tfid);
+                    }
+                }
+                if file.language == "java"
+                    && let Some(owner_seg) = module_tail_segment(mod_prefix)
+                {
+                    for &tfid in &mod_files {
+                        if let Some(nids) = idx.by_file_and_name.get(&(tfid, owner_seg.to_owned())) {
+                            for &snid in nids {
+                                if idx
+                                    .node_by_id
+                                    .get(&snid)
+                                    .is_some_and(|s| is_type_node_kind(s.kind))
+                                {
+                                    bindings.symbol_import_edges.push((snid, eref.line));
+                                }
+                            }
+                        }
                     }
                 }
                 let syms = export_graph.lookup(idx, &mod_files, sym_name);
@@ -3132,6 +3362,32 @@ fn build_import_table(
                                             .entry(b.local.clone())
                                             .or_default()
                                             .extend(syms);
+                                    }
+                                } else if is_js_ts_family(file.lang_code)
+                                    && file.file_facts.imports.iter().any(|imp| {
+                                        imp.is_default
+                                            && imp.module_path == b.module
+                                            && imp.alias.as_deref() == Some(b.local.as_str())
+                                    })
+                                    && !idx
+                                        .by_file_and_name
+                                        .get(&(file.file_id, b.local.clone()))
+                                        .is_some_and(|nids| {
+                                            nids.iter().any(|n| {
+                                                idx.node_by_id
+                                                    .get(n)
+                                                    .is_some_and(|s| s.kind != NodeKind::Import)
+                                            })
+                                        })
+                                {
+                                    // P2-2: Default import `import ghost from './m0'` when `./m0`
+                                    // has no default export must not guess an unrelated `ghost`.
+                                    if let Some((lo, hi)) = b.scope_lines {
+                                        bindings
+                                            .scoped_missing_named
+                                            .push((lo, hi, b.local.clone()));
+                                    } else {
+                                        bindings.missing_named.insert(b.local.clone());
                                     }
                                 }
                             }
@@ -4762,11 +5018,15 @@ fn resolve_value_read(
                 ValueTarget::NoVariable
             };
         }
-        // 5. Typed instance or `this` method/property passed as a value (`xs.map(obj.method)`,
-        //    `onClick={this.handleClick}`).
+        // 5. Typed instance, destructured typed parameter (`__type:Impl`), or `this`
+        //    method/property passed as a value (`xs.map(obj.method)`, `onClick={this.handleClick}`).
         let caller_scope = idx.node_by_id.get(&from_nid).map(|s| s.name.as_str());
         let mut owner_nids: Vec<NodeId> = Vec::new();
-        if recv == "this" || recv == "self" {
+        if let Some(ty_name) = recv.strip_prefix("__type:") {
+            if let Some(owner_nid) = resolve_type_name(idx, file, bindings, ty_name, None) {
+                owner_nids.push(owner_nid);
+            }
+        } else if recv == "this" || recv == "self" {
             if let Some(caller_sym) = idx.node_by_id.get(&from_nid)
                 && let Some(owner_name) =
                     owner_name_from_qname(&caller_sym.qualified_name, &caller_sym.name)
@@ -5027,11 +5287,55 @@ pub(crate) fn resolve_pass2(
         }
     }
 
-    // 2c. Chained field receiver (`this.repo.save()` -> recv == "this.repo")
+    // 2c. Chained field receiver (`this.repo.save()` -> recv == "this.repo") and call-result
+    //     receiver (`mk().other()` -> recv == "mk()").
     let clean_recv = recv
         .strip_prefix("this.")
         .or_else(|| recv.strip_prefix("self."))
         .unwrap_or(recv);
+
+    if let Some(fn_recv_raw) = recv.strip_suffix("()") {
+        let fn_name = fn_recv_raw
+            .strip_prefix("this.")
+            .or_else(|| fn_recv_raw.strip_prefix("self."))
+            .unwrap_or(fn_recv_raw);
+        let mut fn_cands: Vec<NodeId> = Vec::new();
+        if let Some(nids) = idx.by_file_and_name.get(&(file.file_id, fn_name.to_owned())) {
+            fn_cands.extend(nids.iter().copied());
+        }
+        if fn_cands.is_empty()
+            && let Some(bound) = bindings.and_then(|b| b.lookup_named_at(fn_name, eref.line))
+        {
+            fn_cands.extend(bound.iter().copied());
+        }
+        if fn_cands.is_empty()
+            && let Some(nids) = idx.by_pkg_and_name.get(&(file.pkg_id, fn_name.to_owned()))
+        {
+            fn_cands.extend(nids.iter().copied());
+        }
+        for fn_nid in fn_cands {
+            if let Some(fn_sym) = idx.node_by_id.get(&fn_nid)
+                && matches!(fn_sym.kind, NodeKind::Function | NodeKind::Method)
+                && let Some(sig) = fn_sym.signature.as_deref()
+                && let Some(ret_ty) = parse_return_type_from_signature(sig)
+                && let Some(type_nid) = resolve_type_name(idx, file, bindings, &ret_ty, None)
+            {
+                let dyn_flag = if is_abstract_interface_kind(idx, type_nid) {
+                    EdgeFlags::DYNAMIC
+                } else {
+                    EdgeFlags::NONE
+                };
+                if let Some(member) = lookup_member_direct(idx, type_nid, &eref.target_name) {
+                    return Some((member, 92, dyn_flag));
+                }
+                if let Some(member) =
+                    find_member_in_supertypes(idx, supertypes, type_nid, &eref.target_name)
+                {
+                    return Some((member, 89, dyn_flag));
+                }
+            }
+        }
+    }
 
     // Resolve receiver variable -> declared TypeName via local/file hints, or directly as TypeName
     let certain_type = type_hints.certain_type(caller_sym.map(|s| s.name.as_str()), recv);
@@ -5136,26 +5440,74 @@ pub(crate) fn resolve_type_name(
     if file.language == "go" {
         return go_type(idx, file, bindings, clean);
     }
-    if let Some(nids) = idx.by_pkg_and_name.get(&(file.pkg_id, clean.to_owned()))
-        && let Some(t) = pick_type_candidate(idx, nids, file.lang_code)
+    let has_implicit_pkg_scope = matches!(
+        file.language.as_str(),
+        "java"
+            | "csharp"
+            | "ruby"
+            | "kotlin"
+            | "swift"
+            | "cpp"
+            | "c"
+            | "objc"
+            | "scala"
+            | "php"
+            | "dart"
+            | "rust"
+    );
+    if has_implicit_pkg_scope
+        && let Some(nids) = idx.by_pkg_and_name.get(&(file.pkg_id, clean.to_owned()))
+        && let Some(t) = pick_unique_type_candidate(idx, nids, file.lang_code, file.is_test_file)
     {
         return Some(t);
     }
 
-    // 4. Unique global type (respecting test isolation)
+    // 4. Unique global type (respecting test isolation and Gate-4 exported preference)
     if let Some(nids) = idx.global_by_name.get(clean) {
-        let filtered: Vec<NodeId> = nids
+        let mut filtered: Vec<NodeId> = nids
             .iter()
             .copied()
             .filter(|&nid| {
                 idx.node_by_id.get(&nid).is_some_and(|s| {
                     is_type_node_kind(s.kind)
-                        && s.lang_code == file.lang_code
+                        && shares_types(s.lang_code, file.lang_code)
                         && (file.is_test_file || !s.is_test)
                         && idx.can_link(file, bindings, s, file.is_test_file)
                 })
             })
             .collect();
+        if filtered.iter().any(|nid| {
+            idx.node_by_id
+                .get(nid)
+                .is_some_and(|s| s.lang_code == file.lang_code)
+        }) {
+            filtered.retain(|nid| {
+                idx.node_by_id
+                    .get(nid)
+                    .is_some_and(|s| s.lang_code == file.lang_code)
+            });
+        }
+        if filtered.iter().any(|nid| {
+            idx.node_by_id.get(nid).is_some_and(|s| s.is_exported)
+        }) {
+            filtered.retain(|nid| {
+                idx.node_by_id.get(nid).is_some_and(|s| s.is_exported)
+            });
+        }
+        if filtered.len() > 1 {
+            let same_pkg: Vec<NodeId> = filtered
+                .iter()
+                .copied()
+                .filter(|nid| {
+                    idx.node_by_id
+                        .get(nid)
+                        .is_some_and(|s| s.pkg_id == file.pkg_id)
+                })
+                .collect();
+            if same_pkg.len() == 1 {
+                return Some(same_pkg[0]);
+            }
+        }
         if filtered.len() == 1 {
             return Some(filtered[0]);
         }
@@ -5467,13 +5819,12 @@ pub(crate) fn resolve_pass5(
         }
     }
 
-    // Gate 3: Kind-compatibility gate.
-    if pass5_has_kind_filter(eref.edge_kind)
-        && cands
-            .iter()
-            .any(|s| pass5_kind_matches(eref.edge_kind, s.kind))
-    {
+    // Gate 3: Kind-compatibility gate (strict so type edges never bind to methods/variables).
+    if pass5_has_kind_filter(eref.edge_kind) {
         cands.retain(|s| pass5_kind_matches(eref.edge_kind, s.kind));
+        if cands.is_empty() {
+            return Pass5Outcome::Unresolved;
+        }
     }
 
     // Gate 4: Visibility — prefer exported definitions globally.
@@ -5575,7 +5926,7 @@ pub(crate) const fn pass5_kind_matches(edge_kind: EdgeKind, node_kind: NodeKind)
                 | NodeKind::Variable
                 | NodeKind::Constant
         ),
-        EdgeKind::Extends | EdgeKind::Implements | EdgeKind::Instantiates => matches!(
+        EdgeKind::Extends | EdgeKind::Implements => matches!(
             node_kind,
             NodeKind::Class
                 | NodeKind::Struct
@@ -5583,6 +5934,16 @@ pub(crate) const fn pass5_kind_matches(edge_kind: EdgeKind, node_kind: NodeKind)
                 | NodeKind::Trait
                 | NodeKind::Protocol
                 | NodeKind::Enum
+        ),
+        EdgeKind::Instantiates => matches!(
+            node_kind,
+            NodeKind::Class
+                | NodeKind::Struct
+                | NodeKind::Interface
+                | NodeKind::Trait
+                | NodeKind::Protocol
+                | NodeKind::Enum
+                | NodeKind::EnumMember
         ),
         EdgeKind::TypeOf | EdgeKind::Returns => matches!(
             node_kind,
@@ -6177,6 +6538,9 @@ fn is_type_target(
     {
         return true;
     }
+    if !kind_compatible(eref.edge_kind, sym.kind) {
+        return false;
+    }
     if !is_supertype || file.language != "rust" {
         return true;
     }
@@ -6235,15 +6599,64 @@ fn pick_type_candidate(
     if types.is_empty() {
         return None;
     }
-    types.sort_by_key(|&nid| {
-        let same_lang = idx
-            .node_by_id
-            .get(&nid)
-            .is_some_and(|s| s.lang_code == caller_lang);
-        let exported = idx.node_by_id.get(&nid).is_some_and(|s| s.is_exported);
-        (!same_lang, !exported, nid)
+    types.sort_by(|&a, &b| {
+        let sa = idx.node_by_id.get(&a);
+        let sb = idx.node_by_id.get(&b);
+        let ka = sa.map(|s| (s.lang_code != caller_lang, !s.is_exported, s.qualified_name.as_str()));
+        let kb = sb.map(|s| (s.lang_code != caller_lang, !s.is_exported, s.qualified_name.as_str()));
+        ka.cmp(&kb).then_with(|| a.cmp(&b))
     });
     types.first().copied()
+}
+
+/// Like [`pick_type_candidate`], but returns `None` when two or more distinct files tie at the
+/// highest `(!same_lang, !exported)` priority tier so unimported lookups never depend on `NodeId`.
+fn pick_unique_type_candidate(
+    idx: &WorkspaceIndex<'_>,
+    cands: &[NodeId],
+    caller_lang: u8,
+    caller_is_test: bool,
+) -> Option<NodeId> {
+    let mut types: Vec<NodeId> = cands
+        .iter()
+        .copied()
+        .filter(|&nid| {
+            idx.node_by_id.get(&nid).is_some_and(|s| {
+                is_type_node_kind(s.kind)
+                    && shares_types(s.lang_code, caller_lang)
+                    && (caller_is_test || !s.is_test)
+            })
+        })
+        .collect();
+    if types.is_empty() {
+        return None;
+    }
+    if types.iter().any(|nid| {
+        idx.node_by_id
+            .get(nid)
+            .is_some_and(|s| s.lang_code == caller_lang)
+    }) {
+        types.retain(|nid| {
+            idx.node_by_id
+                .get(nid)
+                .is_some_and(|s| s.lang_code == caller_lang)
+        });
+    }
+    if types.iter().any(|nid| {
+        idx.node_by_id.get(nid).is_some_and(|s| s.is_exported)
+    }) {
+        types.retain(|nid| {
+            idx.node_by_id.get(nid).is_some_and(|s| s.is_exported)
+        });
+    }
+    let distinct_files: HashSet<FileId> = types
+        .iter()
+        .filter_map(|nid| idx.node_by_id.get(nid).map(|s| s.file_id))
+        .collect();
+    if distinct_files.len() > 1 {
+        return None;
+    }
+    pick_type_candidate(idx, &types, caller_lang)
 }
 
 fn kind_compatible(edge_kind: EdgeKind, node_kind: NodeKind) -> bool {
@@ -6259,8 +6672,9 @@ fn kind_compatible(edge_kind: EdgeKind, node_kind: NodeKind) -> bool {
                 | NodeKind::Variable
                 | NodeKind::Constant
         ),
-        EdgeKind::Extends | EdgeKind::Implements | EdgeKind::Instantiates => {
-            is_type_node_kind(node_kind)
+        EdgeKind::Extends | EdgeKind::Implements => is_type_node_kind(node_kind),
+        EdgeKind::Instantiates => {
+            is_type_node_kind(node_kind) || node_kind == NodeKind::EnumMember
         }
         EdgeKind::TypeOf | EdgeKind::Returns => {
             is_type_node_kind(node_kind)
@@ -6280,6 +6694,59 @@ pub(crate) const fn is_type_node_kind(kind: NodeKind) -> bool {
             | NodeKind::Protocol
             | NodeKind::Enum
     )
+}
+
+/// Extract a concrete return type identifier from a function/method signature
+/// (`function mk(): Impl`, `fn mk() -> Result<Impl, Err>`, `def mk() -> Impl`,
+/// `async function mk(): Promise<Impl>`).
+fn parse_return_type_from_signature(sig: &str) -> Option<String> {
+    // Find the closing `)` of the parameter list.
+    let close_paren = sig.rfind(')')?;
+    let after = sig[close_paren + 1..].trim();
+    let raw_ret = after
+        .strip_prefix("->")
+        .or_else(|| after.strip_prefix(':'))
+        .map(str::trim)?;
+    let raw_ret = raw_ret
+        .split(['{', ';', '='])
+        .next()
+        .unwrap_or(raw_ret)
+        .trim();
+    if raw_ret.is_empty() {
+        return None;
+    }
+    // Unwrap common generic wrapper types (`Promise<T>`, `Option<T>`, `Result<T, E>`, `Arc<T>`, `Box<T>`).
+    let mut cur = raw_ret;
+    for _ in 0..3 {
+        let trimmed = cur
+            .trim()
+            .trim_start_matches('&')
+            .trim_start_matches("mut ")
+            .trim();
+        if let Some((outer, rest)) = trimmed.split_once('<')
+            && matches!(
+                outer.trim().rsplit(['.', ':']).next().unwrap_or(""),
+                "Promise" | "Option" | "Result" | "Box" | "Arc" | "Rc" | "Vec" | "Array" | "Readonly" | "Partial" | "Required" | "Awaited"
+            )
+        {
+            let inner = rest.trim_end_matches('>').split(',').next().unwrap_or("").trim();
+            if !inner.is_empty() {
+                cur = inner;
+                continue;
+            }
+        }
+        cur = trimmed;
+        break;
+    }
+    let head = cur
+        .split(['<', '|', '&', '[', ' ', '\t', '\n'])
+        .next()?
+        .trim();
+    let leaf = head.rsplit(['.', ':']).next().unwrap_or(head).trim();
+    (!leaf.is_empty()
+        && leaf.starts_with(|c: char| c.is_ascii_uppercase())
+        && leaf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+    .then(|| leaf.to_owned())
 }
 
 fn is_abstract_interface_kind(idx: &WorkspaceIndex<'_>, nid: NodeId) -> bool {
