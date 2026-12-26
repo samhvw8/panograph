@@ -57,10 +57,10 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - label: apple-darwin (aarch64 + x86_64)
-            target: aarch64-apple-darwin
-            extra_target: x86_64-apple-darwin
-            os: macos-latest
+          - label: apple-darwin (x86_64 + aarch64)
+            target: x86_64-apple-darwin
+            extra_target: aarch64-apple-darwin
+            os: macos-15-intel
             archive: tar.gz
             bin_name: pano
             smoke_test: true
