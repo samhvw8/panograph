@@ -1036,10 +1036,7 @@ fn wake_pytest_conftest_dependents(
         if !in_scope {
             continue;
         }
-        let is_conftest = path == "conftest.py" || path.ends_with("/conftest.py");
-        if is_conftest || is_test_rel_path(path) {
-            out.insert(fid);
-        }
+        out.insert(fid);
     }
 }
 

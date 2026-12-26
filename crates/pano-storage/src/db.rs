@@ -732,6 +732,45 @@ impl PanoDb {
         Ok(out)
     }
 
+    /// Copy this database into a fresh single-file temporary SQLite database at `dst_path`
+    /// without mutating the source database (even if the source directory is `0444`/`0555`).
+    pub fn clone_to_temp_single_file(&self, dst_path: &Path) -> Result<PanoDb> {
+        let dst_wal = PathBuf::from(format!("{}-wal", dst_path.display()));
+        let dst_shm = PathBuf::from(format!("{}-shm", dst_path.display()));
+        for p in [dst_path, &dst_wal, &dst_shm] {
+            if p.exists() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        let src_db = match &self.mode {
+            DbOpenMode::ReadOnlyCheckpointedCache { cache_path } => cache_path.as_path(),
+            _ => self.source_path.as_path(),
+        };
+        fs::copy(src_db, dst_path)?;
+        let src_wal = PathBuf::from(format!("{}-wal", src_db.display()));
+        if src_wal.exists() && fs::metadata(&src_wal).map(|m| m.len()).unwrap_or(0) > 0 {
+            fs::copy(&src_wal, &dst_wal)?;
+            let src_shm = PathBuf::from(format!("{}-shm", src_db.display()));
+            if src_shm.exists() {
+                let _ = fs::copy(&src_shm, &dst_shm);
+            }
+        }
+        let dst_conn = Connection::open(dst_path)?;
+        dst_conn.execute_batch(
+            "PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA journal_mode = MEMORY;
+             PRAGMA synchronous = OFF;
+             PRAGMA foreign_keys = OFF;",
+        )?;
+        let _ = fs::remove_file(&dst_wal);
+        let _ = fs::remove_file(&dst_shm);
+        Ok(PanoDb {
+            conn: dst_conn,
+            mode: DbOpenMode::ReadWrite,
+            source_path: dst_path.to_path_buf(),
+        })
+    }
+
     /// Validate that every stored path across `packages` and `files` obeys the POSIX `E302` portability invariant.
     pub fn validate_all_portable_paths(&self) -> Result<()> {
         {

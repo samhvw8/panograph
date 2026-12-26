@@ -235,6 +235,26 @@ impl WriteLock {
         }
     }
 
+    /// Attempt to acquire an exclusive OS `flock`, waiting up to `timeout` before
+    /// returning [`StorageError::LockHeld`].
+    pub fn acquire_timeout(panograph_dir: &Path, timeout: std::time::Duration) -> Result<Self> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match Self::try_acquire(panograph_dir) {
+                Ok(lock) => return Ok(lock),
+                Err(StorageError::LockHeld { path }) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(StorageError::LockHeld { path });
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     /// Lock file path.
     #[must_use]
     pub fn path(&self) -> &Path {

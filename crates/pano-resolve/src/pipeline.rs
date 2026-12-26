@@ -156,6 +156,9 @@ pub struct SyncOptions {
     pub force_compact: bool,
     /// Optional explicit dependency names to activate framework packs.
     pub extra_deps: Vec<String>,
+    /// Optional timeout when acquiring `.panograph/write.lock`. `None` blocks until acquired;
+    /// `Some(d)` returns `StorageError::LockHeld` if another writer holds the lock past `d`.
+    pub lock_timeout: Option<std::time::Duration>,
 }
 
 /// Execution mode chosen by [`sync_project`].
@@ -647,7 +650,10 @@ pub fn sync_project(
     }
 
     ensure_index_dir(&panograph_dir)?;
-    let lock = WriteLock::acquire(&panograph_dir)?;
+    let lock = match opts.lock_timeout {
+        Some(timeout) => WriteLock::acquire_timeout(&panograph_dir, timeout)?,
+        None => WriteLock::acquire(&panograph_dir)?,
+    };
     let manifest = CurrentManifest::read_from(&manifest_path)?;
     let current_env = VersionEnvelope::current();
     let _class = guard_write_access(&manifest.version_envelope, &current_env)?;
@@ -1014,26 +1020,11 @@ pub fn sync_project(
     )?;
 
     let mut reader = FileReader::new(&canonical_root, &queries, &workspace.files);
-    let route_plan = plan_routes(
-        &db,
-        route_keys::Change {
-            files: &workspace.files,
-            changed: changed_facts,
-            deleted: &deleted_fids,
-            moved_paths: added_extracted
-                .iter()
-                .map(|f| f.extracted.rel_path.as_str())
-                .chain(deleted_files.iter().map(|f| f.path.as_str()))
-                .collect(),
-            re_resolve: &dirty_plan.re_resolve_files,
-        },
-        &mut reader,
-        &packages,
-        &opts.extra_deps,
-        &active_packs,
-    )?;
-    dirty_plan.re_resolve_files.extend(&route_plan.dirty);
-
+    let moved_paths: Vec<&str> = added_extracted
+        .iter()
+        .map(|f| f.extracted.rel_path.as_str())
+        .chain(deleted_files.iter().map(|f| f.path.as_str()))
+        .collect();
     let changed_sources: Vec<ChangedSource<'_>> = added_extracted
         .iter()
         .chain(&modified_extracted)
@@ -1043,16 +1034,52 @@ pub fn sync_project(
             source: &f.source_bytes,
         })
         .collect();
-    let synth_plan = keys::plan(
-        &db,
-        &workspace,
-        &changed_sources,
-        &deleted_fids,
-        &dirty_plan.re_resolve_files,
-        // The symbols of these files are what they were.
-        &dirty_plan.early_cutoff_files.union(&route_plan.dirty).copied().collect(),
-    )?;
-    dirty_plan.re_resolve_files.extend(&synth_plan.dirty);
+
+    // Fixpoint between route planning and synthesizer planning: if `keys::plan` wakes an
+    // untouched route-defining file (e.g. shared handler `list`), `plan_routes` must re-run with
+    // that file in `re_resolve` so its mounting parent file (`server.js`) is loaded into context.
+    let mut route_plan = RoutePlan::default();
+    let mut synth_plan = keys::SynthPlan::default();
+    let mut route_dirty_all: BTreeSet<FileId> = BTreeSet::new();
+    for _ in 0..4 {
+        let prev_len = dirty_plan.re_resolve_files.len();
+        route_plan = plan_routes(
+            &db,
+            route_keys::Change {
+                files: &workspace.files,
+                changed: changed_facts.clone(),
+                deleted: &deleted_fids,
+                moved_paths: moved_paths.clone(),
+                re_resolve: &dirty_plan.re_resolve_files,
+            },
+            &mut reader,
+            &packages,
+            &opts.extra_deps,
+            &active_packs,
+        )?;
+        route_dirty_all.extend(&route_plan.dirty);
+        dirty_plan.re_resolve_files.extend(&route_plan.dirty);
+
+        let body_only_set: BTreeSet<FileId> = dirty_plan
+            .early_cutoff_files
+            .union(&route_dirty_all)
+            .copied()
+            .collect();
+        synth_plan = keys::plan(
+            &db,
+            &workspace,
+            &changed_sources,
+            &deleted_fids,
+            &dirty_plan.re_resolve_files,
+            // The symbols of these files are what they were.
+            &body_only_set,
+        )?;
+        dirty_plan.re_resolve_files.extend(&synth_plan.dirty);
+
+        if dirty_plan.re_resolve_files.len() == prev_len {
+            break;
+        }
+    }
 
     // If any modified file's interface actually changed on the subset fast path, load the full
     // interface hash map so we can persist the updated map cleanly.
@@ -1577,6 +1604,16 @@ pub fn sync_worktree_overlay(
     main_root: &Path,
     config: &EffectiveConfig,
 ) -> Result<OverlayReport> {
+    sync_worktree_overlay_with_options(wt_root, main_root, config, None)
+}
+
+/// Synchronize a linked git worktree overlay with an optional `write.lock` acquisition timeout.
+pub fn sync_worktree_overlay_with_options(
+    wt_root: &Path,
+    main_root: &Path,
+    config: &EffectiveConfig,
+    lock_timeout: Option<std::time::Duration>,
+) -> Result<OverlayReport> {
     let started = Instant::now();
     let canonical_wt = fs::canonicalize(wt_root)?;
     let canonical_main = fs::canonicalize(main_root)?;
@@ -1586,7 +1623,10 @@ pub fn sync_worktree_overlay(
     ensure_index_dir(&wt_pano)?;
 
     // Acquire write lock strictly on the worktree directory (main stays 100% read-only!).
-    let _wt_lock = WriteLock::acquire(&wt_pano)?;
+    let _wt_lock = match lock_timeout {
+        Some(timeout) => WriteLock::acquire_timeout(&wt_pano, timeout)?,
+        None => WriteLock::acquire(&wt_pano)?,
+    };
 
     let main_manifest = CurrentManifest::read_from(&main_pano.join(CURRENT_MANIFEST_FILE))?;
     let pinned_base_path = pin_worktree_base(&main_pano, &wt_pano, main_manifest.epoch)?;
@@ -1680,6 +1720,7 @@ pub fn sync_worktree_overlay(
     wt_stats.sort_unstable();
 
     let overlay_path = wt_pano.join("overlay.cg");
+    let overlay_db_path = wt_pano.join("overlay.db");
     let meta_path = wt_pano.join(OVERLAY_META_FILE);
     let wt_manifest_path = wt_pano.join(WORKTREE_MANIFEST_FILE);
     let state_path = wt_pano.join(OVERLAY_STATE_FILE);
@@ -1706,6 +1747,10 @@ pub fn sync_worktree_overlay(
             .and_then(|raw| serde_json::from_slice::<OverlayState>(&raw).ok())
         && state.hash == state_hash
         && state.overlay_seq == wt_manifest.overlay_seq
+        && (overlay_db_path.exists()
+            || (state.overlay_nodes == 0
+                && state.tombstoned_nodes == 0
+                && expected_delta_rel.is_none()))
     {
         return Ok(OverlayReport {
             worktree_root: canonical_wt,
@@ -1908,9 +1953,9 @@ pub fn sync_worktree_overlay(
             }
         }
 
-        // 2. Plan cross-file route/wrapper context on the expanded `re_resolve` set. If
-        //    `plan_routes` marks additional consumer files dirty, include them and refresh
-        //    `route_plan.context` once so every re-resolved consumer has its wrapper files.
+        // 2. Fixpoint between cross-file route/wrapper planning and synthesizer key planning
+        //    so unchanged main files woken by either (`plan.dirty` or `synth.dirty`) are promoted
+        //    into `wt_extracted` + `wt_modified_fids` and load their route/synth context cleanly.
         let active_packs = main_packs.clone().unwrap_or_default();
         let run_plan = |extracted: &[(FileId, PackageId, ExtractedFile, Vec<u8>)],
                         reader: &mut FileReader<'_>|
@@ -1940,27 +1985,65 @@ pub fn sync_worktree_overlay(
                 &active_packs,
             )
         };
-        let mut plan = run_plan(&wt_extracted, &mut reader)?;
-        let already_in_wt: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
-        let mut extra_route_dirty: Vec<FileId> = plan
-            .dirty
-            .iter()
-            .copied()
-            .filter(|f| live_files.contains_key(f) && !already_in_wt.contains(f))
-            .collect();
-        extra_route_dirty.sort_unstable();
-        extra_route_dirty.dedup();
-        if !extra_route_dirty.is_empty() {
-            reader.read(&extra_route_dirty);
-            for file in extra_route_dirty {
-                if let (Some((source, extracted)), Some(&(_, pkg_id, _))) =
-                    (reader.read.remove(&file), live_files.get(&file))
-                {
-                    wt_modified_fids.insert(file);
-                    wt_extracted.push((file, pkg_id, extracted, source));
+        let mut plan = RoutePlan::default();
+        for _ in 0..4 {
+            let prev_len = wt_extracted.len();
+            plan = run_plan(&wt_extracted, &mut reader)?;
+            let mut extra_dirty: Vec<FileId> = {
+                let already: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
+                plan.dirty
+                    .iter()
+                    .copied()
+                    .filter(|f| live_files.contains_key(f) && !already.contains(f))
+                    .collect()
+            };
+            let re_resolve_now: BTreeSet<FileId> = wt_extracted
+                .iter()
+                .map(|f| f.0)
+                .chain(extra_dirty.iter().copied())
+                .collect();
+            let synth_sources: Vec<ChangedSource<'_>> = wt_extracted
+                .iter()
+                .map(|(fid, _, ext, bytes)| ChangedSource {
+                    file: *fid,
+                    extracted: ext,
+                    source: bytes,
+                })
+                .collect();
+            let synth_check = keys::plan(
+                &main_db,
+                &wt_workspace,
+                &synth_sources,
+                &deleted_vec,
+                &re_resolve_now,
+                &BTreeSet::new(),
+            )?;
+            {
+                let already: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
+                extra_dirty.extend(
+                    synth_check
+                        .dirty
+                        .iter()
+                        .copied()
+                        .filter(|f| live_files.contains_key(f) && !already.contains(f)),
+                );
+            }
+            extra_dirty.sort_unstable();
+            extra_dirty.dedup();
+            if !extra_dirty.is_empty() {
+                reader.read(&extra_dirty);
+                for file in extra_dirty {
+                    if let (Some((source, extracted)), Some(&(_, pkg_id, _))) =
+                        (reader.read.remove(&file), live_files.get(&file))
+                    {
+                        wt_modified_fids.insert(file);
+                        wt_extracted.push((file, pkg_id, extracted, source));
+                    }
                 }
             }
-            plan = run_plan(&wt_extracted, &mut reader)?;
+            if wt_extracted.len() == prev_len {
+                break;
+            }
         }
         (plan, active_packs)
     };
@@ -2184,6 +2267,102 @@ pub fn sync_worktree_overlay(
         fs::remove_file(&state_path)?;
     }
     overlay_graph.write_atomic(&overlay_path)?;
+
+    // Materialize `<wt_pano>/overlay.db` so multi-word `find` BM25 (`nodes_fts`,
+    // `file_content_fts`) reflects worktree additions, edits, and deletions identically to a
+    // fresh `pano index` while keeping `main`'s `panograph.db` 100% read-only.
+    if wt_extracted.is_empty() && wt_deleted_fids.is_empty() && main_delta.is_none() {
+        if overlay_db_path.exists() {
+            let _ = fs::remove_file(&overlay_db_path);
+        }
+    } else {
+        let mut base_fids = base_snap.all_file_ids();
+        if let Some(d) = &main_delta {
+            for rec in d.added_nodes.values() {
+                if !d.tombstone_nids.contains(rec.nid.raw()) {
+                    base_fids.insert(rec.file_id);
+                }
+            }
+        }
+        let mut hide_fids: HashSet<FileId> = tombstoned_file_ids.clone();
+        for info in main_files.values() {
+            if !base_fids.contains(&info.file_id) {
+                hide_fids.insert(info.file_id);
+            }
+        }
+        let tmp_db_path = wt_pano.join(format!("overlay.db.tmp.{next_seq}"));
+        let ov_db = main_db.clone_to_temp_single_file(&tmp_db_path)?;
+        let now_secs = unix_timestamp_secs();
+        let mut synth_by_fid: HashMap<FileId, Vec<&AllocatedSymbol>> = HashMap::new();
+        for sym in &resolution.synthesized_nodes {
+            synth_by_fid.entry(sym.file_id).or_default().push(sym);
+        }
+        let bytes_by_fid: HashMap<FileId, (&ExtractedFile, &[u8])> = wt_extracted
+            .iter()
+            .map(|(fid, _, ext, bytes)| (*fid, (ext, bytes.as_slice())))
+            .collect();
+        {
+            let tx = DbTxGuard::begin(&ov_db)?;
+            {
+                let mut del_nodes = ov_db
+                    .conn()
+                    .prepare_cached("DELETE FROM nodes WHERE file_id = ?1")?;
+                let mut del_files = ov_db
+                    .conn()
+                    .prepare_cached("DELETE FROM files WHERE file_id = ?1")?;
+                for &fid in &hide_fids {
+                    let raw = i64::from(fid.raw());
+                    del_nodes.execute(params![raw])?;
+                    del_files.execute(params![raw])?;
+                    ov_db.delete_file_content_fts_by_id(fid)?;
+                }
+            }
+            for of in &overlay_files {
+                let Some(&(ext, source_bytes)) = bytes_by_fid.get(&of.file_id) else {
+                    continue;
+                };
+                let extra_nodes = synth_by_fid
+                    .get(&of.file_id)
+                    .map_or(&[][..], Vec::as_slice);
+                let total_nodes = of.nodes.len().saturating_add(extra_nodes.len());
+                ov_db.upsert_file(&FileRecord {
+                    file_id: of.file_id,
+                    path: of.rel_path.clone(),
+                    pkg_id: of.pkg_id,
+                    content_hash: ext.content_hash.to_vec(),
+                    git_blob_oid: None,
+                    language: of.lang_code,
+                    size: i64::try_from(source_bytes.len()).unwrap_or(i64::MAX),
+                    modified_at: now_secs,
+                    indexed_at: now_secs,
+                    node_count: u32::try_from(total_nodes).unwrap_or(u32::MAX),
+                    flags: 0,
+                    errors: None,
+                    scip_doc_hash: None,
+                })?;
+                for sym in &of.nodes {
+                    ov_db.upsert_node(&symbol_to_node_row(sym))?;
+                }
+                for sym in extra_nodes {
+                    ov_db.upsert_node(&symbol_to_node_row(sym))?;
+                }
+                insert_file_fts(
+                    &ov_db,
+                    of.file_id,
+                    &of.rel_path,
+                    &of.file_facts,
+                    of.nodes
+                        .iter()
+                        .chain(extra_nodes.iter().copied())
+                        .map(|n| n.name.as_str()),
+                    source_bytes,
+                )?;
+            }
+            tx.commit()?;
+        }
+        drop(ov_db);
+        fs::rename(&tmp_db_path, &overlay_db_path)?;
+    }
 
     let mut tombstoned_fids_sorted: Vec<u32> =
         tombstoned_file_ids.iter().map(|f| f.raw()).collect();

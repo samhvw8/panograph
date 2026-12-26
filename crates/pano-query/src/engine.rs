@@ -590,6 +590,7 @@ struct D1Backend {
     db: PanoDb,
     db_path: PathBuf,
     is_worktree_overlay: bool,
+    has_overlay_db: bool,
     is_read_only: bool,
     epoch: u64,
     /// Extra live node lookup for delta/overlay additions not in base FSTs.
@@ -607,13 +608,22 @@ struct D1Backend {
 }
 
 impl D1Backend {
-    /// True if `fid`'s rows in `main_db` (`contracts`, `file_content_fts`) are live in this view.
+    /// True if `fid`'s rows in `main_db` (`contracts`, `unresolved_refs`, `edge_meta`) are live.
     fn is_live_main_file(&self, fid: FileId) -> bool {
         if !self.is_worktree_overlay {
             return true;
         }
         !self.overlay_tombstoned_files.contains(&fid)
             && self.base_file_ids.as_ref().is_none_or(|b| b.contains(&fid))
+    }
+
+    /// True if `fid`'s FTS5 rows (`file_content_fts`, `nodes_fts`) in `self.db` are live.
+    fn is_live_fts_file(&self, fid: FileId) -> bool {
+        if self.has_overlay_db {
+            true
+        } else {
+            self.is_live_main_file(fid)
+        }
     }
 }
 
@@ -731,8 +741,15 @@ impl QueryEngine {
         is_worktree: bool,
         opts: EngineOpenOptions,
     ) -> Result<Self> {
-        let (stacked, db_path, epoch, is_worktree_overlay, overlay_meta, base_file_ids) =
-            if is_worktree {
+        let (
+            stacked,
+            db_path,
+            epoch,
+            is_worktree_overlay,
+            has_overlay_db,
+            overlay_meta,
+            base_file_ids,
+        ) = if is_worktree {
                 let wt_manifest_path = pano_dir.join(WORKTREE_MANIFEST_FILE);
                 let main_root_opt = pano_workspace::discover_repo(&root)
                     .ok()
@@ -808,7 +825,8 @@ impl QueryEngine {
                     .and_then(Path::parent)
                     .map(|p| p.join("panograph.db"))
                     .unwrap_or_else(|| pano_dir.join("panograph.db"));
-                let chosen_db = if overlay_db.exists() {
+                let has_overlay_db = overlay_db.exists();
+                let chosen_db = if has_overlay_db {
                     overlay_db
                 } else if pano_dir.join("panograph.db").exists() {
                     pano_dir.join("panograph.db")
@@ -817,7 +835,15 @@ impl QueryEngine {
                 } else {
                     base_db
                 };
-                (stacked, chosen_db, epoch, true, overlay_meta, Some(base_fids))
+                (
+                    stacked,
+                    chosen_db,
+                    epoch,
+                    true,
+                    has_overlay_db,
+                    overlay_meta,
+                    Some(base_fids),
+                )
             } else {
                 let manifest = CurrentManifest::read_from(&pano_dir.join(CURRENT_MANIFEST_FILE))?;
                 let snapshots_dir = pano_dir.join("snapshots");
@@ -830,7 +856,15 @@ impl QueryEngine {
                     None => None,
                 };
                 let stacked = StackedGraph::new(base, delta, None)?;
-                (stacked, pano_dir.join("panograph.db"), epoch, false, None, None)
+                (
+                    stacked,
+                    pano_dir.join("panograph.db"),
+                    epoch,
+                    false,
+                    false,
+                    None,
+                    None,
+                )
             };
 
         let db = open_db_ro(&db_path, &opts.ro_options)?;
@@ -1011,6 +1045,7 @@ impl QueryEngine {
                 db,
                 db_path: db_path.to_path_buf(),
                 is_worktree_overlay,
+                has_overlay_db,
                 is_read_only,
                 epoch,
                 delta_nodes,
@@ -2815,7 +2850,7 @@ impl QueryEngine {
                                 break;
                             }
                             let fid = FileId(row.0 as u32);
-                            if !d1.is_live_main_file(fid) || !seen_files.insert(fid) {
+                            if !d1.is_live_fts_file(fid) || !seen_files.insert(fid) {
                                 continue;
                             }
                             base_indexed_hit = true;
@@ -3180,7 +3215,7 @@ impl QueryEngine {
                         continue;
                     };
                     let fid = FileId(id);
-                    if d1.is_live_main_file(fid) && self.files.contains_key(&fid) {
+                    if d1.is_live_fts_file(fid) && self.files.contains_key(&fid) {
                         out.push((fid, score));
                     }
                 }
@@ -6131,7 +6166,7 @@ impl QueryEngine {
                     // `nodes_fts`: apply the same `!names_one_symbol` gate and check `name`,
                     // `qualified_name`, and overlay `signature` so overlay `Import` and symbol
                     // rows match a fresh index.
-                    if !names_one_symbol && !lower.is_empty() {
+                    if !d1.has_overlay_db && !names_one_symbol && !lower.is_empty() {
                         let fts_word_match = |haystack: &str, needle: &str| -> bool {
                             !needle.is_empty()
                                 && haystack
