@@ -19,9 +19,12 @@ macro_rules! stack_guard {
 }
 
 // --- Clean native Rust glue modules (0 warnings allowed) ---
+mod cst_facts;
 mod facts_extract;
 mod langs;
 mod routes;
+mod scope_tree;
+mod wrapper_flow;
 
 // --- Verbatim salvaged extractor, document, and pre-parse modules ---
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
@@ -117,9 +120,7 @@ use pano_core::{
 use pano_grammars::{DocFormat, LanguageId};
 use rayon::prelude::*;
 pub use ts_query::{QUERY_MATCH_LIMIT, TsQueryError, TsQuerySet};
-pub use facts_extract::{
-    extract_js_default_export_name, populate_js_module_surface, populate_py_module_surface,
-};
+pub use facts_extract::{populate_js_module_surface, populate_py_module_surface};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -984,8 +985,34 @@ fn decode_emit_out(
 
     let mut warnings = parse_warnings_json(errors_json.as_deref());
     warnings.append(&mut found.warnings);
+    let has_cst = found.cst.has_cst;
     let mut file_facts =
-        facts_extract::extract_code_facts(rel_path, language, content, &nodes, &refs);
+        facts_extract::extract_code_facts(rel_path, language, content, &nodes, has_cst);
+    let reads = std::mem::take(&mut found.value_reads);
+    found.append_to(&mut file_facts);
+    // Backfill walker `EdgeKind::Imports` refs only when CST extraction did not already record
+    // an `ImportFact` for the same `(line, module_path)`.
+    {
+        let mut seen_imports: HashSet<(u32, String)> = file_facts
+            .imports
+            .iter()
+            .map(|i| (i.line, i.module_path.clone()))
+            .collect();
+        for r in &refs {
+            if r.edge_kind == EdgeKind::Imports
+                && !r.target_name.is_empty()
+                && seen_imports.insert((r.line, r.target_name.clone()))
+            {
+                file_facts.imports.push(pano_contracts::ImportFact {
+                    module_path: r.target_name.clone(),
+                    imported_names: Vec::new(),
+                    alias: None,
+                    is_default: false,
+                    line: r.line,
+                });
+            }
+        }
+    }
     let mut local_exported_names: HashSet<&str> = HashSet::new();
     if let Some(ref def_name) = file_facts.default_export {
         local_exported_names.insert(def_name.as_str());
@@ -1007,8 +1034,6 @@ fn decode_emit_out(
             }
         }
     }
-    let reads = std::mem::take(&mut found.value_reads);
-    found.append_to(&mut file_facts);
     routes::append_file_route_facts(rel_path, language, content, &mut file_facts);
     append_synthesized_refs(&file_facts, &nodes, &mut refs);
     file_facts.value_reads = value_reads::attribute(reads, &nodes);

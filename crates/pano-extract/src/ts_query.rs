@@ -288,6 +288,7 @@ pub(crate) struct Collected {
     url_defs: BTreeMap<String, String>,
     /// Inner `fetch(...)` lines inside thin HTTP wrapper bodies suppressed from `builder_call_route`.
     suppressed_call_lines: HashSet<u32>,
+    pub(crate) cst: crate::cst_facts::CstCollected,
     pub(crate) value_reads: Vec<crate::value_reads::Read>,
     pub(crate) shadowed_names: Vec<(u32, u16, String)>,
     pub(crate) warnings: Vec<String>,
@@ -296,6 +297,7 @@ pub(crate) struct Collected {
 impl Collected {
     /// Move the facts into `facts`, sorted and without repeats.
     pub(crate) fn append_to(self, facts: &mut FileFacts) {
+        self.cst.apply_to(facts);
         facts.routes.extend(self.routes);
         facts.client_calls.extend(self.client_calls);
         facts.mounts.extend(self.mounts);
@@ -422,8 +424,44 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
         doc.collect_express_routers(language);
         doc.collect_python_http_clients(language);
         active.out.url_defs.extend(doc.url_defs.clone());
+        let pos = crate::scope_tree::CstPos {
+            source,
+            map,
+            line_offset: doc.line_offset,
+        };
+        let scopes = crate::scope_tree::ScopeTree::build(doc.root, pos, language);
+        crate::cst_facts::collect(
+            doc.root,
+            pos,
+            &scopes,
+            &active.rel_path,
+            language,
+            &mut active.out.cst,
+        );
         run_rules(&set, &doc, &active.rel_path, language, &mut active.out);
         doc.expand_http_wrappers(language, &mut active.out);
+        let wf = crate::wrapper_flow::summarize_and_expand(doc.root, pos, language, &doc.url_defs);
+        active.out.suppressed_call_lines.extend(wf.suppressed_lines);
+        for m in wf.mounts {
+            if !active
+                .out
+                .mounts
+                .iter()
+                .any(|existing| existing.target == m.target && existing.owner == m.owner)
+            {
+                active.out.mounts.push(m);
+            }
+        }
+        for c in wf.client_calls {
+            if !active
+                .out
+                .client_calls
+                .iter()
+                .any(|existing| existing.line == c.line && existing.url == c.url && existing.method == c.method)
+            {
+                active.out.client_calls.push(c);
+            }
+        }
         doc.path_constants(language, &mut active.out.constants);
         let source = crate::value_reads::Source {
             root: doc.root,

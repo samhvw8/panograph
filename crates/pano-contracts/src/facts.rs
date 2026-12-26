@@ -502,6 +502,11 @@ pub struct ImportBinding {
     /// bindings (e.g. `import('./m').then(m => m.run())`); `None` means file-wide.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_lines: Option<(u32, u32)>,
+    /// Optional 1-based inclusive `(start_line, start_col, end_line, end_col)` lexical scope
+    /// derived from exact Tree-sitter CST `start_byte..end_byte` ranges so same-line sibling
+    /// blocks (`{ const m = await import('./a'); m.f(); } m.f();`) stay strictly isolated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_span: Option<(u32, u16, u32, u16)>,
 }
 
 /// A route declaration read from the syntax tree.

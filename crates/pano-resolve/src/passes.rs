@@ -801,8 +801,8 @@ pub(crate) fn resolve_workspace_with_allocator(
             // parameter, variable, `catch` binding, or local function must never resolve to an
             // imported or global symbol of the same name.
             let has_scoped_named_import = bindings.is_some_and(|b| {
-                b.scoped_named_bindings.iter().any(|&(lo, hi, ref local, _)| {
-                    lo <= eref.line && eref.line <= hi && local == &eref.target_name
+                b.scoped_named_bindings.iter().any(|(win, local, _)| {
+                    win.contains(eref.line, Some(eref.col)) && local == &eref.target_name
                 })
             });
             if eref.receiver.is_none()
@@ -870,7 +870,8 @@ pub(crate) fn resolve_workspace_with_allocator(
                 from_nid,
             ) {
                 if let Some(recv) = eref.receiver.as_deref()
-                    && let Some(bound) = bindings.and_then(|b| b.lookup_named_at(recv, eref.line))
+                    && let Some(bound) =
+                        bindings.and_then(|b| b.lookup_named_at_pos(recv, eref.line, Some(eref.col)))
                 {
                     for &bnid in bound {
                         if bnid != dst_nid
@@ -917,7 +918,7 @@ pub(crate) fn resolve_workspace_with_allocator(
             let is_missing_ns_member = eref.receiver.as_deref().is_some_and(|recv| {
                 !shadowed_set.contains(&(eref.line, eref.col, recv))
                     && bindings.is_some_and(|b| {
-                        b.lookup_namespace_at(recv, eref.line)
+                        b.lookup_namespace_at_pos(recv, eref.line, Some(eref.col))
                             .is_some_and(|tfs| !tfs.is_empty())
                     })
             });
@@ -925,7 +926,9 @@ pub(crate) fn resolve_workspace_with_allocator(
                 || (eref.receiver.is_none()
                     && file.source.call_shapes.of(&eref.target_name, eref.line)
                         != Some(CallShape::OnSelf)
-                    && bindings.is_some_and(|b| b.is_missing_named(&eref.target_name, eref.line)))
+                    && bindings.is_some_and(|b| {
+                        b.is_missing_named_at_pos(&eref.target_name, eref.line, Some(eref.col))
+                    }))
             {
                 out.stats.unresolved_count += 1;
                 let ref_name = full_ref_name(eref);
@@ -2079,16 +2082,56 @@ pub(crate) fn register_file_stems<'a>(
 // Pass 1: Import Resolution & Re-Export Chasing
 // ============================================================================
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScopeWindow {
+    pub(crate) lines: (u32, u32),
+    pub(crate) span: Option<(u32, u16, u32, u16)>,
+}
+
+impl ScopeWindow {
+    fn from_binding(b: &ImportBinding) -> Option<Self> {
+        match (b.scope_lines, b.scope_span) {
+            (Some(lines), span) => Some(Self { lines, span }),
+            (None, Some(span)) => Some(Self {
+                lines: (span.0, span.2),
+                span: Some(span),
+            }),
+            (None, None) => None,
+        }
+    }
+
+    pub(crate) fn contains(&self, line: u32, col: Option<u16>) -> bool {
+        if let (Some((sl, sc, el, ec)), Some(c)) = (self.span, col) {
+            (sl, sc) <= (line, c) && (line, c) <= (el, ec)
+        } else {
+            self.lines.0 <= line && line <= self.lines.1
+        }
+    }
+
+    fn tightness_key(&self) -> (u32, u16, std::cmp::Reverse<u32>, std::cmp::Reverse<u16>) {
+        if let Some((sl, sc, el, ec)) = self.span {
+            (el, ec, std::cmp::Reverse(sl), std::cmp::Reverse(sc))
+        } else {
+            (
+                self.lines.1,
+                u16::MAX,
+                std::cmp::Reverse(self.lines.0),
+                std::cmp::Reverse(0),
+            )
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct FileImportBindings {
     /// Local symbol name -> exact resolved `NodeId`s (from named imports & re-exports).
     pub(crate) named_bindings: HashMap<String, Vec<NodeId>>,
     /// Local namespace/module alias -> target `FileId`s.
     pub(crate) namespace_bindings: HashMap<String, Vec<FileId>>,
-    /// Callback-scoped named bindings `(start_line, end_line, local_name, nids)` for `.then(({ a }) => ...)`.
-    pub(crate) scoped_named_bindings: Vec<(u32, u32, String, Vec<NodeId>)>,
-    /// Callback-scoped namespace bindings `(start_line, end_line, local_name, fids)` for `.then(m => ...)`.
-    pub(crate) scoped_namespace_bindings: Vec<(u32, u32, String, Vec<FileId>)>,
+    /// Scoped named bindings `(window, local_name, nids)` for block/callback-local imports.
+    pub(crate) scoped_named_bindings: Vec<(ScopeWindow, String, Vec<NodeId>)>,
+    /// Scoped namespace bindings `(window, local_name, fids)` for block/callback-local imports.
+    pub(crate) scoped_namespace_bindings: Vec<(ScopeWindow, String, Vec<FileId>)>,
     /// Ordered list of imported `FileId`s.
     imported_files: Vec<FileId>,
     /// File-level `Imports` edges `(target_file_id, line)`.
@@ -2101,8 +2144,8 @@ pub(crate) struct FileImportBindings {
     external: HashSet<String>,
     /// Local names explicitly imported from a resolved in-repo module that does not export them.
     missing_named: HashSet<String>,
-    /// Scoped missing named imports `(start_line, end_line, local_name)`.
-    scoped_missing_named: Vec<(u32, u32, String)>,
+    /// Scoped missing named imports `(window, local_name)`.
+    scoped_missing_named: Vec<(ScopeWindow, String)>,
 }
 
 impl FileImportBindings {
@@ -2111,53 +2154,63 @@ impl FileImportBindings {
         recv.split(['.', ':']).next().is_some_and(|head| self.external.contains(head))
     }
 
-    /// True when `name` at `line` is bound to an explicit named import from a resolved in-repo
-    /// module that does not export that name (and has no overriding resolved binding).
-    fn is_missing_named(&self, name: &str, line: u32) -> bool {
-        if self.lookup_named_at(name, line).is_some() {
+    /// True when `name` at `(line, col)` is bound to an explicit named import from a resolved
+    /// in-repo module that does not export that name (and has no overriding resolved binding).
+    fn is_missing_named_at_pos(&self, name: &str, line: u32, col: Option<u16>) -> bool {
+        if self.lookup_named_at_pos(name, line, col).is_some() {
             return false;
         }
         self.missing_named.contains(name)
             || self
                 .scoped_missing_named
                 .iter()
-                .any(|&(lo, hi, ref local)| lo <= line && line <= hi && local == name)
+                .any(|(win, local)| win.contains(line, col) && local == name)
     }
 
-    /// Look up namespace target files for `name` at `line`, preferring the tightest enclosing
-    /// scoped binding (minimum `hi`, then maximum `lo`) over file-wide `namespace_bindings`.
-    fn lookup_namespace_at(&self, name: &str, line: u32) -> Option<&[FileId]> {
-        let mut best: Option<(u32, u32, &[FileId])> = None;
-        for (lo, hi, local, fids) in &self.scoped_namespace_bindings {
-            if *lo <= line && line <= *hi && local == name {
-                let better = best.is_none_or(|(bhi, blo, _)| (*hi, std::cmp::Reverse(*lo)) < (bhi, std::cmp::Reverse(blo)));
-                if better {
-                    best = Some((*hi, *lo, fids.as_slice()));
+    /// Look up namespace target files for `name` at `(line, col)`, preferring the tightest
+    /// enclosing scoped binding over file-wide `namespace_bindings`.
+    fn lookup_namespace_at_pos(&self, name: &str, line: u32, col: Option<u16>) -> Option<&[FileId]> {
+        let mut best: Option<(
+            (u32, u16, std::cmp::Reverse<u32>, std::cmp::Reverse<u16>),
+            &[FileId],
+        )> = None;
+        for (win, local, fids) in &self.scoped_namespace_bindings {
+            if win.contains(line, col) && local == name {
+                let key = win.tightness_key();
+                if best.is_none_or(|(bkey, _)| key < bkey) {
+                    best = Some((key, fids.as_slice()));
                 }
             }
         }
-        if let Some((_, _, fids)) = best {
+        if let Some((_, fids)) = best {
             return Some(fids);
         }
         self.namespace_bindings.get(name).map(Vec::as_slice)
     }
 
-    /// Look up named import `NodeId`s for `name` at `line`, preferring the tightest enclosing
-    /// scoped binding (minimum `hi`, then maximum `lo`) over file-wide `named_bindings`.
-    fn lookup_named_at(&self, name: &str, line: u32) -> Option<&[NodeId]> {
-        let mut best: Option<(u32, u32, &[NodeId])> = None;
-        for (lo, hi, local, nids) in &self.scoped_named_bindings {
-            if *lo <= line && line <= *hi && local == name {
-                let better = best.is_none_or(|(bhi, blo, _)| (*hi, std::cmp::Reverse(*lo)) < (bhi, std::cmp::Reverse(blo)));
-                if better {
-                    best = Some((*hi, *lo, nids.as_slice()));
+    /// Look up named import `NodeId`s for `name` at `(line, col)`, preferring the tightest
+    /// enclosing scoped binding over file-wide `named_bindings`.
+    fn lookup_named_at_pos(&self, name: &str, line: u32, col: Option<u16>) -> Option<&[NodeId]> {
+        let mut best: Option<(
+            (u32, u16, std::cmp::Reverse<u32>, std::cmp::Reverse<u16>),
+            &[NodeId],
+        )> = None;
+        for (win, local, nids) in &self.scoped_named_bindings {
+            if win.contains(line, col) && local == name {
+                let key = win.tightness_key();
+                if best.is_none_or(|(bkey, _)| key < bkey) {
+                    best = Some((key, nids.as_slice()));
                 }
             }
         }
-        if let Some((_, _, nids)) = best {
+        if let Some((_, nids)) = best {
             return Some(nids);
         }
         self.named_bindings.get(name).map(Vec::as_slice)
+    }
+
+    fn lookup_named_at(&self, name: &str, line: u32) -> Option<&[NodeId]> {
+        self.lookup_named_at_pos(name, line, None)
     }
 }
 
@@ -3255,12 +3308,13 @@ fn build_import_table(
                                     bindings.symbol_export_edges.push((snid, line));
                                 }
                             }
+                            let scope_win = ScopeWindow::from_binding(b);
                             let syms_empty = syms.is_empty();
                             if !syms_empty {
-                                if let Some((lo, hi)) = b.scope_lines {
+                                if let Some(win) = scope_win {
                                     bindings
                                         .scoped_named_bindings
-                                        .push((lo, hi, b.local.clone(), syms));
+                                        .push((win, b.local.clone(), syms));
                                 } else {
                                     bindings
                                         .named_bindings
@@ -3271,10 +3325,10 @@ fn build_import_table(
                             } else {
                                 let ns_files = export_graph.lookup_namespace(&target_files, orig_name);
                                 if !ns_files.is_empty() {
-                                    if let Some((lo, hi)) = b.scope_lines {
+                                    if let Some(win) = scope_win {
                                         bindings
                                             .scoped_namespace_bindings
-                                            .push((lo, hi, b.local.clone(), ns_files));
+                                            .push((win, b.local.clone(), ns_files));
                                     } else {
                                         bindings
                                             .namespace_bindings
@@ -3301,11 +3355,17 @@ fn build_import_table(
                                     &mut bindings,
                                     &mut seen_files,
                                 );
-                                bindings
-                                    .namespace_bindings
-                                    .entry(b.local.clone())
-                                    .or_default()
-                                    .extend(sub_files);
+                                if let Some(win) = scope_win {
+                                    bindings
+                                        .scoped_namespace_bindings
+                                        .push((win, b.local.clone(), sub_files));
+                                } else {
+                                    bindings
+                                        .namespace_bindings
+                                        .entry(b.local.clone())
+                                        .or_default()
+                                        .extend(sub_files);
+                                }
                             }
                             if syms_empty
                                 && !found_py_sub
@@ -3322,10 +3382,10 @@ fn build_import_table(
                                         })
                                     })
                             {
-                                if let Some((lo, hi)) = b.scope_lines {
+                                if let Some(win) = scope_win {
                                     bindings
                                         .scoped_missing_named
-                                        .push((lo, hi, b.local.clone()));
+                                        .push((win, b.local.clone()));
                                 } else {
                                     bindings.missing_named.insert(b.local.clone());
                                 }
@@ -3335,10 +3395,9 @@ fn build_import_table(
                             // Namespace binding (`import * as ns`, `const m = await import('./h')`,
                             // `import('./h').then(m => ...)`, `(await import('./h')).fn()`):
                             // bind module namespace only, never `"default"`.
-                            if let Some((lo, hi)) = b.scope_lines {
+                            if let Some(win) = ScopeWindow::from_binding(b) {
                                 bindings.scoped_namespace_bindings.push((
-                                    lo,
-                                    hi,
+                                    win,
                                     b.local.clone(),
                                     target_files.clone(),
                                 ));
@@ -3351,10 +3410,10 @@ fn build_import_table(
                             }
                         }
                         None => {
-                            if let Some((lo, hi)) = b.scope_lines {
+                            let scope_win = ScopeWindow::from_binding(b);
+                            if let Some(win) = scope_win {
                                 bindings.scoped_namespace_bindings.push((
-                                    lo,
-                                    hi,
+                                    win,
                                     b.local.clone(),
                                     target_files.clone(),
                                 ));
@@ -3375,10 +3434,10 @@ fn build_import_table(
                                     for &snid in &syms {
                                         bindings.symbol_import_edges.push((snid, line));
                                     }
-                                    if let Some((lo, hi)) = b.scope_lines {
+                                    if let Some(win) = scope_win {
                                         bindings
                                             .scoped_named_bindings
-                                            .push((lo, hi, b.local.clone(), syms));
+                                            .push((win, b.local.clone(), syms));
                                     } else {
                                         bindings
                                             .named_bindings
@@ -3405,10 +3464,10 @@ fn build_import_table(
                                 {
                                     // P2-2: Default import `import ghost from './m0'` when `./m0`
                                     // has no default export must not guess an unrelated `ghost`.
-                                    if let Some((lo, hi)) = b.scope_lines {
+                                    if let Some(win) = scope_win {
                                         bindings
                                             .scoped_missing_named
-                                            .push((lo, hi, b.local.clone()));
+                                            .push((win, b.local.clone()));
                                     } else {
                                         bindings.missing_named.insert(b.local.clone());
                                     }
@@ -3955,9 +4014,9 @@ pub(crate) fn resolve_pass1(
         // 1a. Namespace-qualified call/reference (`auth.verify()` or `auth::verify()`)
         if let Some(recv) = eref.receiver.as_deref().filter(|_| !gate.is_rust_value()) {
             let recv_head = recv.split(['.', ':']).next().unwrap_or(recv);
-            let exact = bindings.lookup_namespace_at(recv, eref.line);
-            if let Some(target_files) =
-                exact.or_else(|| bindings.lookup_namespace_at(recv_head, eref.line))
+            let exact = bindings.lookup_namespace_at_pos(recv, eref.line, Some(eref.col));
+            if let Some(target_files) = exact
+                .or_else(|| bindings.lookup_namespace_at_pos(recv_head, eref.line, Some(eref.col)))
             {
                 let mut cands = if let Some(eg) = export_graph {
                     eg.lookup(idx, target_files, &eref.target_name)
@@ -3988,7 +4047,7 @@ pub(crate) fn resolve_pass1(
             // Receiver itself is an imported class/struct (`AuthService.verify()` or
             // `AuthService::verify()`) or an imported typed/instantiated singleton variable
             // (`export const api = new Api(); api.req()`).
-            if let Some(bound_types) = bindings.lookup_named_at(recv, eref.line) {
+            if let Some(bound_types) = bindings.lookup_named_at_pos(recv, eref.line, Some(eref.col)) {
                 for &type_nid in bound_types {
                     if let Some(member) = lookup_member_direct(idx, type_nid, &eref.target_name)
                         .or_else(|| {
@@ -4031,7 +4090,8 @@ pub(crate) fn resolve_pass1(
         // 1b. Direct named import binding (`import { verify } from './auth'; verify()`)
         if eref.receiver.is_none()
             && file.source.call_shapes.of(&eref.target_name, eref.line) != Some(CallShape::OnSelf)
-            && let Some(bound_nids) = bindings.lookup_named_at(&eref.target_name, eref.line)
+            && let Some(bound_nids) =
+                bindings.lookup_named_at_pos(&eref.target_name, eref.line, Some(eref.col))
         {
             let bound: Vec<NodeId> = bound_nids
                 .iter()
@@ -4048,7 +4108,7 @@ pub(crate) fn resolve_pass1(
         // 1c. Unqualified reference matching a unique exported symbol in an explicitly imported file
         if eref.receiver.is_none()
             && !bindings.imported_files.is_empty()
-            && !bindings.is_missing_named(&eref.target_name, eref.line)
+            && !bindings.is_missing_named_at_pos(&eref.target_name, eref.line, Some(eref.col))
             && implicit_own_member(idx, file, supertypes, eref, from_nid).is_none()
             // A definition of the file itself hides what the imported files export.
             && !idx
@@ -5005,8 +5065,8 @@ fn resolve_value_read(
         if let Some((ns_part, owner_name)) = recv.rsplit_once('.')
             && let Some(ns_files) = bindings.and_then(|b| {
                 let tail = ns_part.rsplit('.').next().unwrap_or(ns_part);
-                b.lookup_namespace_at(ns_part, read.line)
-                    .or_else(|| b.lookup_namespace_at(tail, read.line))
+                b.lookup_namespace_at_pos(ns_part, read.line, Some(read.col))
+                    .or_else(|| b.lookup_namespace_at_pos(tail, read.line, Some(read.col)))
             })
         {
             for &fid in ns_files {
@@ -5029,8 +5089,8 @@ fn resolve_value_read(
         //    `m['foo']()`).
         let tail = recv.rsplit('.').next().unwrap_or(recv);
         if let Some(files) = bindings.and_then(|b| {
-            b.lookup_namespace_at(recv, read.line)
-                .or_else(|| b.lookup_namespace_at(tail, read.line))
+            b.lookup_namespace_at_pos(recv, read.line, Some(read.col))
+                .or_else(|| b.lookup_namespace_at_pos(tail, read.line, Some(read.col)))
         }) {
             let mut cands = export_graph.lookup(idx, files, &read.name);
             if cands.is_empty() {
@@ -5095,7 +5155,7 @@ fn resolve_value_read(
                 }
                 if owner_nids.is_empty()
                     && let Some(bound) =
-                        bindings.and_then(|b| b.lookup_named_at(clean_ty, read.line))
+                        bindings.and_then(|b| b.lookup_named_at_pos(clean_ty, read.line, Some(read.col)))
                 {
                     owner_nids.extend(bound.iter().copied().filter(|n| {
                         idx.node_by_id
@@ -5114,7 +5174,9 @@ fn resolve_value_read(
                     }));
                 }
             }
-        } else if let Some(bound) = bindings.and_then(|b| b.lookup_named_at(recv, read.line)) {
+        } else if let Some(bound) =
+            bindings.and_then(|b| b.lookup_named_at_pos(recv, read.line, Some(read.col)))
+        {
             for &bnid in bound {
                 if let Some(types) = var_type_nids.get(&bnid) {
                     owner_nids.extend(types.iter().copied());
@@ -5134,8 +5196,8 @@ fn resolve_value_read(
     }
     let exported = exported_name(&file.file_facts.import_bindings, &read.name);
     if let Some(bound) = bindings.and_then(|b| {
-        b.lookup_named_at(&read.name, read.line)
-            .or_else(|| b.lookup_named_at(exported, read.line))
+        b.lookup_named_at_pos(&read.name, read.line, Some(read.col))
+            .or_else(|| b.lookup_named_at_pos(exported, read.line, Some(read.col)))
     }) {
         return bound
             .iter()
@@ -5143,7 +5205,7 @@ fn resolve_value_read(
             .find(|&n| is_variable(n))
             .map_or(ValueTarget::NoVariable, |n| ValueTarget::Variable(n, 1));
     }
-    if bindings.is_some_and(|b| b.is_missing_named(&read.name, read.line)) {
+    if bindings.is_some_and(|b| b.is_missing_named_at_pos(&read.name, read.line, Some(read.col))) {
         return ValueTarget::Missing;
     }
     if file.language == "go" {
