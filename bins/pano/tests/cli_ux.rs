@@ -738,16 +738,16 @@ fn a_client_of_unknown_method_breaks_only_when_its_path_has_no_handler_left() {
     repo.ok(&["index"]);
     for (args, client, path_is_served) in [
         // The GET handler stays on the path.
-        (["create_order", "--sim", "remove", "--to", "x"], "sendDynamic", true),
-        (["POST /api/orders", "--sim", "change_route", "--to", "/api/v2/orders"], "sendDynamic", true),
-        (["GET /api/unused", "--sim", "change_route", "--to", "POST /api/unused"], "sendUnused", true),
+        (&["create_order", "--sim", "remove"][..], "sendDynamic", true),
+        (&["POST /api/orders", "--sim", "change_route", "--to", "/api/v2/orders"][..], "sendDynamic", true),
+        (&["GET /api/unused", "--sim", "change_route", "--to", "POST /api/unused"][..], "sendUnused", true),
         // No handler stays on the path.
-        (["/api/orders", "--sim", "change_route", "--to", "/api/v2/orders"], "sendDynamic", false),
-        (["/api/unused", "--sim", "change_route", "--to", "/api/v2/unused"], "sendUnused", false),
-        (["unused_route", "--sim", "remove", "--to", "x"], "sendUnused", false),
+        (&["/api/orders", "--sim", "change_route", "--to", "/api/v2/orders"][..], "sendDynamic", false),
+        (&["/api/unused", "--sim", "change_route", "--to", "/api/v2/unused"][..], "sendUnused", false),
+        (&["unused_route", "--sim", "remove"][..], "sendUnused", false),
     ] {
         let mut command = vec!["simulate"];
-        command.extend(args);
+        command.extend_from_slice(args);
         let sim = repo.json(&command)["data"]["simulation"].clone();
         let mut seen = 0;
         let mut breaks = false;
@@ -6276,6 +6276,387 @@ fn qa_v19_p0_p1_and_p2_regressions() {
         assert!(
             !v_j["warnings"].as_array().unwrap().is_empty(),
             "P2-4 viz --json missing warnings under held lock: {v_j}"
+        );
+    }
+}
+
+#[test]
+fn qa_v20_p0_p1_and_p2_regressions() {
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let run_pano_in = |dir: &Path, args: &[&str]| -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_pano"))
+            .arg("-C")
+            .arg(dir)
+            .arg("--no-daemon")
+            .args(args)
+            .output()
+            .expect("spawn pano");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1. P0-1: 2-level inheritance base-class edit (add and remove `extends`) converges on
+    //    `sync`, `--force-compact`, and linked worktree identically to fresh `index`.
+    let r1 = repo_of(&[
+        ("a.ts", "export class Aa { static make() { return 1; } }\n"),
+        ("b.ts", "export class Bb {}\n"),
+        ("d.ts", "import { Bb } from './b';\nexport class Dd extends Bb {}\n"),
+        (
+            "c.ts",
+            "import { Dd } from './d';\nexport function go() { return Dd.make(); }\n",
+        ),
+    ]);
+    let s1_before = r1.ok(&["simulate", "make", "--sim", "remove"]);
+    assert!(
+        s1_before.contains("breaking=false"),
+        "P0-1 before extends edit should be false:\n{s1_before}"
+    );
+    fs::write(
+        r1.root().join("b.ts"),
+        "import { Aa } from './a';\nexport class Bb extends Aa {}\n",
+    )
+    .unwrap();
+    r1.ok(&["sync"]);
+    let s1_sync = r1.ok(&["simulate", "make", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s1_sync.contains("breaking=true") && s1_sync.contains("go"),
+        "P0-1 after adding extends + sync missed caller go:\n{s1_sync}"
+    );
+    let dead1 = r1.ok(&["check", "--dead", "--no-sync"]);
+    assert!(
+        !dead1.contains("Aa::make"),
+        "P0-1 live inherited Aa::make flagged as dead after sync:\n{dead1}"
+    );
+    // Reverse: removing `extends Aa` must clear the edge on `sync`.
+    fs::write(r1.root().join("b.ts"), "export class Bb {}\n").unwrap();
+    r1.ok(&["sync"]);
+    let s1_rev = r1.ok(&["simulate", "make", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s1_rev.contains("breaking=false"),
+        "P0-1 after removing extends + sync kept stale breaking=true:\n{s1_rev}"
+    );
+
+    // 2. P0-2: JS route `app.put('/users', gamma)` must NOT bind cross-language to `ph.py::gamma`
+    //    on either `sync` or fresh `index`.
+    let r2 = repo_of(&[
+        ("r.js", "const { Router } = require('express');\n"),
+        ("ph.py", "def gamma():\n    return 1\n"),
+    ]);
+    fs::write(
+        r2.root().join("app.js"),
+        "const express = require('express');\nconst app = express();\napp.put('/users', gamma);\n",
+    )
+    .unwrap();
+    r2.ok(&["sync"]);
+    let s2_sync = r2.ok(&["simulate", "gamma", "--sim", "remove", "--no-sync"]);
+    r2.ok(&["index", "--force"]);
+    let s2_fresh = r2.ok(&["simulate", "gamma", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s2_sync.contains("breaking=false") && s2_fresh.contains("breaking=false"),
+        "P0-2 JS route wrongly bound to Python gamma:\nsync={s2_sync}\nfresh={s2_fresh}"
+    );
+
+    // 3. P0-3 + P0-4: Linked worktree `find` scores/matches, `FLOW:` order, and `blast` edge
+    //    kind match fresh `index` 100%.
+    let wt_tmp = TempDir::new().unwrap();
+    let wt_main = wt_tmp.path().join("main");
+    let wt_link = wt_tmp.path().join("wt");
+    let wt_fresh = wt_tmp.path().join("fresh");
+    fs::create_dir_all(&wt_main).unwrap();
+    fs::write(wt_main.join(".gitignore"), ".panograph/\n").unwrap();
+    fs::write(wt_main.join("f2.ts"), "// x\n").unwrap();
+    fs::write(
+        wt_main.join("f4.js"),
+        "function gamma(x, y) { return 1 + 'order user token'; }\nmodule.exports = { gamma, alpha };\n",
+    )
+    .unwrap();
+    run_git(&wt_main, &["init", "-q", "-b", "main"]);
+    run_git(&wt_main, &["add", "-A"]);
+    run_git(&wt_main, &["commit", "-q", "-m", "init"]);
+    assert_eq!(run_pano_in(&wt_main, &["index"]).0, 0);
+    run_git(&wt_main, &["worktree", "add", "-q", wt_link.to_str().unwrap(), "-b", "wt"]);
+    let f2_new = "export { omega as sigmaX } from './f1';\n";
+    let f0_new = "export class Beta extends Sigma { betam() { return 1 + 2; } }\n";
+    let f3_new = "function beta(x) { return delta() + beta(); }\nmodule.exports = { sigma, alpha, gamma: beta };\n";
+    fs::write(wt_link.join("f2.ts"), f2_new).unwrap();
+    fs::write(wt_link.join("f0.ts"), f0_new).unwrap();
+    fs::write(wt_link.join("f3.js"), f3_new).unwrap();
+    assert_eq!(run_pano_in(&wt_link, &["sync"]).0, 0);
+
+    fs::create_dir_all(&wt_fresh).unwrap();
+    fs::write(wt_fresh.join("f2.ts"), f2_new).unwrap();
+    fs::write(wt_fresh.join("f0.ts"), f0_new).unwrap();
+    fs::write(wt_fresh.join("f3.js"), f3_new).unwrap();
+    fs::write(
+        wt_fresh.join("f4.js"),
+        "function gamma(x, y) { return 1 + 'order user token'; }\nmodule.exports = { gamma, alpha };\n",
+    )
+    .unwrap();
+    assert_eq!(run_pano_in(&wt_fresh, &["index"]).0, 0);
+
+    let wt_p03: serde_json::Value =
+        serde_json::from_str(&run_pano_in(&wt_link, &["find", "--no-sync", "--json", "alpha sigma"]).1)
+            .unwrap();
+    let fr_p03: serde_json::Value =
+        serde_json::from_str(&run_pano_in(&wt_fresh, &["find", "--no-sync", "--json", "alpha sigma"]).1)
+            .unwrap();
+    let extract_matches = |v: &serde_json::Value| -> Vec<(i64, String)> {
+        v["data"]["result"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["score"].as_i64().unwrap(),
+                    m["detail"]["qualified_name"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        extract_matches(&wt_p03),
+        extract_matches(&fr_p03),
+        "P0-3 worktree find matches/scores drifted from fresh index"
+    );
+    let wt_p04: serde_json::Value =
+        serde_json::from_str(&run_pano_in(&wt_link, &["find", "--no-sync", "--json", "alpha gamma"]).1)
+            .unwrap();
+    let fr_p04: serde_json::Value =
+        serde_json::from_str(&run_pano_in(&wt_fresh, &["find", "--no-sync", "--json", "alpha gamma"]).1)
+            .unwrap();
+    let extract_flows = |v: &serde_json::Value| -> Vec<Vec<(String, String)>> {
+        v["data"]["result"]["flows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                f["hops"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|h| {
+                        (
+                            h["from_name"].as_str().unwrap().to_owned(),
+                            h["to_name"].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    assert_eq!(
+        extract_flows(&wt_p04),
+        extract_flows(&fr_p04),
+        "P0-4 worktree flow order drifted from fresh index"
+    );
+
+    // 4. P1-1 + P2-2 + P2-4: FastAPI add_api_route/api_route/keyword path=&endpoint= with
+    //    methods=['POST'], Flask add_url_rule(..., methods=['POST']), and root route `GET /`.
+    let r4 = repo_of(&[
+        ("requirements.txt", "fastapi\nflask\nrequests\n"),
+        (
+            "srv.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n\ndef mk():\n    return []\n\ndef kw_ep():\n    return []\n\ndef root_h():\n    return 'ok'\n\napp.add_api_route('/api/items', mk, methods=['POST'])\napp.add_api_route(path='/api/kw', endpoint=kw_ep, methods=['PUT'])\napp.add_api_route('/', root_h, methods=['GET'])\n\n@app.api_route('/api/z', methods=['PATCH'])\ndef z_ep():\n    return 1\n",
+        ),
+        (
+            "fl.py",
+            "from flask import Flask\napp = Flask(__name__)\n\ndef fl_mk():\n    return 1\n\napp.add_url_rule('/flask/items', view_func=fl_mk, methods=['POST'])\n",
+        ),
+        (
+            "cl.py",
+            "import requests\ndef call(method, path):\n    return requests.request(method, 'http://h' + path)\ndef f1():\n    return requests.post('/api/items')\ndef f2():\n    return requests.put('/api/kw')\ndef f3():\n    return requests.patch('/api/z')\ndef f4():\n    return requests.get('/')\ndef f5():\n    return requests.post('/flask/items')\ndef f6():\n    return call('POST', '/api/items')\n",
+        ),
+    ]);
+    for (route, caller) in [
+        ("POST /api/items", "f1"),
+        ("POST /api/items", "f6"),
+        ("PUT /api/kw", "f2"),
+        ("PATCH /api/z", "f3"),
+        ("GET /", "f4"),
+        ("POST /flask/items", "f5"),
+    ] {
+        let out = r4.ok(&["simulate", route, "--sim", "remove"]);
+        assert!(
+            out.contains("breaking=true") && out.contains(caller),
+            "P1-1/P2-2/P2-3/P2-4 failed for {route} expecting {caller}:\n{out}"
+        );
+    }
+    let root_sim = r4.ok(&["simulate", "GET /", "--sim", "remove"]);
+    assert!(
+        !root_sim.contains("call (cl.py"),
+        "P2-3 Python wrapper `call(method, path)` leaked fake ANY / consumer:\n{root_sim}"
+    );
+
+    // 5. P1-2: JS cross-file fixed-verb wrappers (`send(url, body)`, `send({ url, body })`,
+    //    `axios.post(url, body)`) preserve `POST` and do not mis-match `GET`.
+    let r5 = repo_of(&[
+        ("package.json", r#"{"name":"p12","dependencies":{"express":"4.19.0","axios":"1.7.0"}}"#),
+        (
+            "server.js",
+            "const express = require('express');\nconst app = express();\napp.get('/api/items', function list(q,s){ s.json([]) });\napp.post('/api/items', function add(q,s){ s.json([]) });\n",
+        ),
+        (
+            "w1.js",
+            "export function sendPos(url, body) { return fetch(url, { method: 'POST', body }); }\nexport function sendObj({ url, body }) { return fetch(url, { method: 'POST', body }); }\nimport axios from 'axios';\nexport function sendAx(url, body) { return axios.post(url, body); }\n",
+        ),
+        (
+            "use.js",
+            "import { sendPos, sendObj, sendAx } from './w1';\nexport function mkPos() { return sendPos('/api/items', 1); }\nexport function mkObj() { return sendObj({ url: '/api/items' }); }\nexport function mkAx() { return sendAx('/api/items', 1); }\n",
+        ),
+    ]);
+    let s5_post = r5.ok(&["simulate", "POST /api/items", "--sim", "remove"]);
+    assert!(
+        s5_post.contains("breaking=true")
+            && s5_post.contains("mkPos")
+            && s5_post.contains("mkObj")
+            && s5_post.contains("mkAx"),
+        "P1-2 fixed-verb JS wrappers missed POST callers:\n{s5_post}"
+    );
+    let s5_get = r5.ok(&["simulate", "GET /api/items", "--sim", "remove"]);
+    assert!(
+        s5_get.contains("breaking=false"),
+        "P1-2 fixed-verb POST wrappers wrongly broke GET /api/items:\n{s5_get}"
+    );
+
+    // 6. P1-3: Java cross-file inherited instance calls (local, param, field receivers).
+    let r6 = repo_of(&[
+        ("p/A.java", "package p;\npublic class A {\n  int inst() { return 1; }\n}\n"),
+        ("p/D.java", "package p;\npublic class D extends A {\n}\n"),
+        (
+            "p/C.java",
+            "package p;\npublic class C {\n  private D fieldD;\n  int byLocal() { D d = new D(); return d.inst(); }\n  int byParam(D p) { return p.inst(); }\n  int byField() { return fieldD.inst(); }\n}\n",
+        ),
+    ]);
+    let s6 = r6.ok(&["simulate", "inst", "--sim", "remove"]);
+    assert!(
+        s6.contains("breaking=true")
+            && s6.contains("byLocal")
+            && s6.contains("byParam")
+            && s6.contains("byField"),
+        "P1-3 Java inherited instance calls missed:\n{s6}"
+    );
+    let dead6 = r6.ok(&["check", "--dead"]);
+    assert!(
+        !dead6.contains("A::inst"),
+        "P1-3 live Java A::inst flagged dead:\n{dead6}"
+    );
+
+    // 7. P2-1 + P2-7 + P2-10: Static Python `__all__` forms (`+`, `*_x`, `insert`, slice,
+    //    `if` append, `remove`), CLI `--sim remove --to` rejection, TS `implements` of `type` alias.
+    let r7 = repo_of(&[
+        (
+            "pm.py",
+            "def a(): return 1\ndef b(): return 2\ndef c(): return 3\ndef d(): return 4\ndef e(): return 5\ndef drop(): return 6\n_x = ['c']\n__all__ = ['a', 'drop'] + ['b', *_x]\n__all__.insert(0, 'd')\nif True:\n    __all__.append('e')\n__all__.remove('drop')\n",
+        ),
+        (
+            "pu.py",
+            "from pm import *\ndef use_all():\n    return a() + b() + c() + d() + e() + drop()\n",
+        ),
+        (
+            "shapes.ts",
+            "export type Shape = { area(): number };\nexport class Sq implements Shape { area() { return 1; } }\n",
+        ),
+    ]);
+    for exported in ["a", "b", "c", "d", "e"] {
+        let out = r7.ok(&["simulate", &format!("{exported} file:pm.py"), "--sim", "remove"]);
+        assert!(
+            out.contains("breaking=true") && out.contains("use_all"),
+            "P2-1 __all__ static form missed {exported}:\n{out}"
+        );
+    }
+    let s7_drop = r7.ok(&["simulate", "drop file:pm.py", "--sim", "remove"]);
+    assert!(
+        s7_drop.contains("breaking=false"),
+        "P2-1 __all__.remove('drop') still exported drop:\n{s7_drop}"
+    );
+    let (bad_code, _bad_out, bad_err) =
+        run_pano_in(&r7.root(), &["simulate", "a file:pm.py", "--sim", "remove", "--to", "x"]);
+    assert_eq!(
+        bad_code, 1,
+        "P2-7 CLI simulate --sim remove --to x must exit 1, stderr={bad_err}"
+    );
+    let impl7 = r7.ok(&["check", "--impl", "Shape"]);
+    assert!(
+        impl7.contains("Sq"),
+        "P2-10 TS class Sq implements type alias Shape missed:\n{impl7}"
+    );
+
+    // 8. P2-6: Dirty read-only repo `status --json` includes warning and failed `sync --json`
+    //    reports `read_only: true`, `mode: "read_only"`, non-zero epoch.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fn set_tree_ro(p: &Path, ro: bool) {
+            let apply = |path: &Path| {
+                let mode = if path.is_dir() {
+                    if ro { 0o555 } else { 0o755 }
+                } else if ro {
+                    0o444
+                } else {
+                    0o644
+                };
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+            };
+            if !ro {
+                apply(p);
+            }
+            if p.is_dir()
+                && let Ok(rd) = fs::read_dir(p)
+            {
+                for entry in rd.flatten() {
+                    set_tree_ro(&entry.path(), ro);
+                }
+            }
+            if ro {
+                apply(p);
+            }
+        }
+        let r8 = repo_of(&[("a.py", "def alpha():\n    return 1\n")]);
+        fs::write(r8.root().join("a.py"), "def alpha():\n    return 2\n").unwrap();
+        let r8_root = r8.root();
+        let pano_dir = r8_root.join(".panograph");
+        set_tree_ro(&pano_dir, true);
+        let _ = fs::set_permissions(&r8_root, fs::Permissions::from_mode(0o555));
+        let (st_code, st_out, _) = run_pano_in(&r8_root, &["status", "--json"]);
+        let (sy_code, sy_out, _) = run_pano_in(&r8_root, &["sync", "--json"]);
+        // Restore write permissions before assertions so TempDir cleans up cleanly.
+        let _ = fs::set_permissions(&r8_root, fs::Permissions::from_mode(0o755));
+        set_tree_ro(&pano_dir, false);
+        assert_eq!(st_code, 0, "status --json on dirty RO repo failed: {st_out}");
+        let st_j: serde_json::Value = serde_json::from_str(&st_out).unwrap();
+        assert!(
+            !st_j["warnings"].as_array().unwrap().is_empty(),
+            "P2-6 dirty RO status --json missing warning: {st_j}"
+        );
+        assert_eq!(sy_code, 1, "sync --json on RO repo must fail: {sy_out}");
+        let sy_j: serde_json::Value = serde_json::from_str(&sy_out).unwrap();
+        assert_eq!(sy_j["freshness"]["read_only"], serde_json::json!(true), "P2-6: {sy_j}");
+        assert_eq!(sy_j["freshness"]["mode"], "read_only", "P2-6: {sy_j}");
+        assert!(
+            sy_j["snapshot_epoch"].as_u64().unwrap_or(0) >= 1,
+            "P2-6 failed sync --json lost epoch: {sy_j}"
         );
     }
 }

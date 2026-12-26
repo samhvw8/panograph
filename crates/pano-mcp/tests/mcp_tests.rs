@@ -2582,3 +2582,62 @@ fn qa_v19_mcp_health_freshness_read_eof_edit_validation_and_protocol_version() {
         handle.shutdown().await;
     });
 }
+
+#[test]
+fn qa_v20_mcp_read_clamped_range_and_json_errors() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::write(root.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+    let cfg = default_effective_config();
+    index_project(&root, &cfg, &IndexOptions::default()).unwrap();
+
+    let state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: cfg,
+    });
+
+    // 1. P2-9: `mode="read"` on a 2-line file clamps end line to 2 (not 121) in both text and JSON.
+    let read_txt = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "a.py", "mode": "read", "offset": 2 }),
+        "v20",
+    );
+    assert!(!read_txt.is_error, "{}", read_txt.content[0].text);
+    assert!(
+        read_txt.content[0].text.contains("READ: a.py:2-2 "),
+        "P2-9 expected clamped READ: a.py:2-2, got:\n{}",
+        read_txt.content[0].text
+    );
+
+    let read_json = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "a.py", "mode": "read", "offset": 2, "format": "json" }),
+        "v20",
+    );
+    assert!(!read_json.is_error, "{}", read_json.content[0].text);
+    let rj: Value = serde_json::from_str(&read_json.content[0].text).unwrap();
+    assert_eq!(rj["data"]["start_line"], 2, "{rj}");
+    assert_eq!(rj["data"]["end_line"], 2, "{rj}");
+
+    // 2. P2-9: Errors under `format="json"` return valid `pano.v1` JSON envelopes (never plain text).
+    let err_json = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "a.py", "mode": "read", "offset": 999, "format": "json" }),
+        "v20",
+    );
+    let ej: Value = serde_json::from_str(&err_json.content[0].text).unwrap_or_else(|e| {
+        panic!(
+            "P2-9 format=json error was not valid JSON ({e}): {}",
+            err_json.content[0].text
+        )
+    });
+    assert_eq!(ej["schema_version"], "pano.v1", "{ej}");
+    assert!(
+        ej["data"]["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("exceeds file length")),
+        "P2-9 expected error field in JSON envelope: {ej}"
+    );
+}
