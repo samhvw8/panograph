@@ -1,0 +1,30 @@
+{
+  "panograph": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "pano hook session-start --harness agy",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "pano hook prompt --harness agy --deadline-ms 50",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|grep_search",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "pano hook pre-tool --harness agy",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

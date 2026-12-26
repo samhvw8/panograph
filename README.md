@@ -25,10 +25,10 @@ curl -fsSL https://raw.githubusercontent.com/samhvw8/panograph/main/install.sh |
 cargo install --git https://github.com/samhvw8/panograph --locked panograph
 ```
 
-## Configure Agent Harnesses
+## Configure Agent Harnesses (All 8 Harnesses + `hordo`)
 
 ```bash
-# Preview MCP + hook configuration across Claude, agy, codex, omp, opencode, and pi:
+# Preview MCP + hook + plugin setup across claude, agy, codex, omp, opencode, pi, cursor, and gemini:
 pano setup --dry-run
 
 # Apply configuration (also available as `pano install`):
@@ -41,12 +41,19 @@ pano setup --check
 pano setup --replace-codegraph --yes
 ```
 
-With [hordo](https://github.com/samhvw8/harness-ordo):
+Committed first-class plugin bundles embedded directly into `pano setup` (`pano install`):
 
-```bash
-hordo install samhvw8/panograph skills/panograph --link default
-hordo install samhvw8/panograph hooks/panograph --link default
-```
+| Harness | Committed Bundle | Install / Usage |
+| --- | --- | --- |
+| **Claude Code** | `.claude-plugin/`, `.mcp.json`, `hooks/hooks.json`, `skills/panograph/` | `pano install --harness claude --yes` or Claude plugin marketplace |
+| **Antigravity (`agy`)** | `plugins/agy-panograph/` (`plugin.json`, root `hooks.json`, `mcp_config.json`, `rules/AGENTS.md`, `skills/`) | `pano install --harness agy --yes` or `agy plugin install` |
+| **Codex** | `plugins/codex-panograph/` (`hooks.json`, `config.toml`, `AGENTS.md`, `skills/`) | `pano install --harness codex --yes` |
+| **omp** | `plugins/omp-panograph/` (`panograph.ts`, `mcp.json`) | `pano install --harness omp --yes` |
+| **OpenCode 2** | `plugins/opencode-panograph/` (`panograph.ts`, `opencode.json`) | `pano install --harness opencode --yes` |
+| **pi** | `plugins/pi-panograph/` (`panograph.ts`, `mcp.json`) | `pano install --harness pi --yes` |
+| **Cursor** | `.cursor-plugin/`, `.mcp.json`, `rules/panograph.mdc`, `hooks/hooks.json`, `skills/` | `pano install --harness cursor --yes` (`~/.cursor/plugins/local/panograph/`) |
+| **Gemini CLI** | `gemini-extension.json`, `rules/panograph.md`, `hooks/hooks.json`, `skills/` | `gemini extensions install https://github.com/samhvw8/panograph` or `pano install --harness gemini --yes` |
+| **hordo** | `hooks/panograph/`, `skills/panograph/`, `rules/panograph.md` | `hordo install samhvw8/panograph skills/panograph --link default && hordo install samhvw8/panograph hooks/panograph --link default` |
 
 ## Quick Reference
 

@@ -1,0 +1,12 @@
+{
+  "$schema": "https://raw.githubusercontent.com/can1357/oh-my-pi/main/schemas/mcp.schema.json",
+  "mcpServers": {
+    "panograph": {
+      "type": "stdio",
+      "command": "pano",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

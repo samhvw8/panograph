@@ -1,0 +1,16 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "panograph": {
+        "type": "local",
+        "command": [
+          "pano",
+          "mcp"
+        ],
+        "disabled": false,
+        "codemode": false
+      }
+    }
+  }
+}

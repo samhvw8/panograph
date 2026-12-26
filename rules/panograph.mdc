@@ -1,0 +1,12 @@
+---
+description: "Route structural code, symbol, call-graph, blast-radius, and contract questions to Panograph before grep"
+alwaysApply: true
+---
+
+# Panograph (Code Intelligence)
+
+Prefer Panograph MCP tools (`pano_query`, `pano_impact`, `pano_audit`) or CLI (`pano find`, `pano blast`, `pano simulate`, `pano check`) before running grep for symbol definitions, callers, callees, cross-tier flows (`A ~> B`), blast radius, or contract audits in indexed repositories (`.panograph/` or read-only `.codegraph/`).
+
+- Reserve grep/glob for plain text searches (log strings, config values, TODOs, filenames).
+- Treat verbatim source bodies returned by `pano_query` as already read; pass your previous `epoch` to compress unchanged bodies to `@seen` refs.
+- Legacy `.codegraph/codegraph.db` opens strictly read-only; ask the user before running `pano index` or `pano migrate`.

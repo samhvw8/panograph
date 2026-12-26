@@ -279,6 +279,8 @@ fn try_fast_dispatch() -> Option<ExitCode> {
                         "omp" => crate::cli::HookHarness::Omp,
                         "opencode" => crate::cli::HookHarness::Opencode,
                         "pi" => crate::cli::HookHarness::Pi,
+                        "cursor" => crate::cli::HookHarness::Cursor,
+                        "gemini" => crate::cli::HookHarness::Gemini,
                         _ => return None,
                     };
                     i += 2;

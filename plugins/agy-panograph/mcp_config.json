@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "panograph": {
+      "command": "pano",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}

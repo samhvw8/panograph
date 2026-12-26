@@ -520,6 +520,8 @@ pub enum HarnessTarget {
     Omp,
     Opencode,
     Pi,
+    Cursor,
+    Gemini,
     All,
 }
 
@@ -531,7 +533,7 @@ pub enum CliMcpTransport {
 
 #[derive(Debug, Args)]
 pub struct SetupArgs {
-    /// Target agent harness(es), comma-separated (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`, `all`).
+    /// Target agent harness(es), comma-separated (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`, `cursor`, `gemini`, `all`).
     #[arg(long = "harness", value_enum, value_delimiter = ',', default_values_t = vec![HarnessTarget::All])]
     pub harness: Vec<HarnessTarget>,
 
@@ -736,6 +738,8 @@ pub enum HookHarness {
     Omp,
     Opencode,
     Pi,
+    Cursor,
+    Gemini,
 }
 
 impl HookHarness {
@@ -748,6 +752,8 @@ impl HookHarness {
             Self::Omp => "omp",
             Self::Opencode => "opencode",
             Self::Pi => "pi",
+            Self::Cursor => "cursor",
+            Self::Gemini => "gemini",
         }
     }
 }
@@ -770,7 +776,7 @@ pub struct HookArgs {
     #[command(subcommand)]
     pub kind: Option<HookSubcommand>,
 
-    /// Calling agent harness (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`).
+    /// Calling agent harness (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`, `cursor`, `gemini`).
     #[arg(long = "harness", value_enum, default_value_t = HookHarness::Claude, global = true)]
     pub harness: HookHarness,
 

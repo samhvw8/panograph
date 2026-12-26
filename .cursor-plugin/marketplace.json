@@ -1,0 +1,16 @@
+{
+  "name": "panograph",
+  "owner": {
+    "name": "samhvw8"
+  },
+  "metadata": {
+    "description": "Panograph Cursor plugin: MCP server, <2ms hooks, routing rules, and selector algebra skill."
+  },
+  "plugins": [
+    {
+      "name": "panograph",
+      "source": "./",
+      "description": "Single-binary Rust code-intelligence kernel plugin for .panograph/ and legacy .codegraph/ repositories."
+    }
+  ]
+}

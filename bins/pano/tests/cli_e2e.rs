@@ -2984,6 +2984,19 @@ fn cli_install_alias_check_replace_codegraph_and_install_sh_checksum_verified() 
     assert!(fake_home.join(".omp/agent/extensions/panograph.ts").is_file());
     assert!(fake_home.join(".config/opencode/plugins/panograph.ts").is_file());
     assert!(fake_home.join(".pi/agent/extensions/panograph.ts").is_file());
+    assert!(fake_home.join(".gemini/config/plugins/panograph/hooks.json").is_file());
+    assert!(fake_home.join(".gemini/config/plugins/panograph/rules/AGENTS.md").is_file());
+    assert!(fake_home.join(".gemini/config/plugins/panograph/skills/panograph/SKILL.md").is_file());
+    assert!(fake_home.join(".codex/hooks.json").is_file());
+    assert!(fake_home.join(".cursor/mcp.json").is_file());
+    assert!(fake_home.join(".cursor/plugins/local/panograph/.cursor-plugin/plugin.json").is_file());
+    assert!(fake_home.join(".cursor/plugins/local/panograph/rules/panograph.mdc").is_file());
+    assert!(fake_home.join(".cursor/plugins/local/panograph/hooks/hooks.json").is_file());
+    assert!(fake_home.join(".cursor/plugins/local/panograph/skills/panograph/SKILL.md").is_file());
+    assert!(fake_home.join(".gemini/extensions/panograph/gemini-extension.json").is_file());
+    assert!(fake_home.join(".gemini/extensions/panograph/rules/panograph.md").is_file());
+    assert!(fake_home.join(".gemini/extensions/panograph/hooks/hooks.json").is_file());
+    assert!(fake_home.join(".gemini/extensions/panograph/skills/panograph/SKILL.md").is_file());
 
     // 3. Re-running `--check` now exits 0 (zero drift).
     let chk2 = pano_bin()
@@ -3082,5 +3095,185 @@ fn cli_install_alias_check_replace_codegraph_and_install_sh_checksum_verified() 
             assert!(bin_out.join("pano").is_file());
             assert!(skill_out.join("panograph/SKILL.md").is_file());
         }
+    }
+}
+
+#[test]
+fn committed_all_harness_plugin_manifests_are_valid_and_schema_conformant() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    // 1. Every committed JSON manifest parses cleanly.
+    let json_files = [
+        ".mcp.json",
+        "gemini-extension.json",
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        ".cursor-plugin/plugin.json",
+        ".cursor-plugin/marketplace.json",
+        "hooks/hooks.json",
+        "hooks/panograph/hooks.json",
+        "plugins/agy-panograph/plugin.json",
+        "plugins/agy-panograph/mcp_config.json",
+        "plugins/agy-panograph/hooks.json",
+        "plugins/codex-panograph/hooks.json",
+        "plugins/omp-panograph/mcp.json",
+        "plugins/opencode-panograph/opencode.json",
+        "plugins/pi-panograph/mcp.json",
+    ];
+    for rel in json_files {
+        let path = repo_root.join(rel);
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing committed plugin file {rel}: {e}"));
+        let val: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON in {rel}: {e}"));
+        assert!(val.is_object(), "{rel} must be a JSON object");
+    }
+
+    // 2. Codex TOML config parses cleanly with [mcp_servers.panograph].
+    let codex_toml_raw = fs::read_to_string(repo_root.join("plugins/codex-panograph/config.toml"))
+        .unwrap();
+    let codex_toml: toml::Value = toml::from_str(&codex_toml_raw).unwrap();
+    assert_eq!(
+        codex_toml["mcp_servers"]["panograph"]["command"].as_str(),
+        Some("pano")
+    );
+
+    // 3. Antigravity hooks.json MUST live directly at plugin root, never under hooks/.
+    assert!(repo_root.join("plugins/agy-panograph/hooks.json").is_file());
+    assert!(!repo_root.join("plugins/agy-panograph/hooks/hooks.json").exists());
+    assert!(repo_root.join("plugins/agy-panograph/rules/AGENTS.md").is_file());
+
+    // 4. Cursor plugin.json strictly obeys plugin.schema.json (additionalProperties: false).
+    let cursor_plugin: Value = serde_json::from_str(
+        &fs::read_to_string(repo_root.join(".cursor-plugin/plugin.json")).unwrap(),
+    )
+    .unwrap();
+    let allowed_plugin_keys = [
+        "name",
+        "displayName",
+        "description",
+        "version",
+        "minClientVersions",
+        "author",
+        "publisher",
+        "homepage",
+        "repository",
+        "license",
+        "logo",
+        "keywords",
+        "category",
+        "tags",
+        "commands",
+        "agents",
+        "skills",
+        "rules",
+        "hooks",
+        "variables",
+        "mcpServers",
+    ];
+    for k in cursor_plugin.as_object().unwrap().keys() {
+        assert!(
+            allowed_plugin_keys.contains(&k.as_str()),
+            "disallowed key `{k}` in .cursor-plugin/plugin.json"
+        );
+    }
+    if let Some(author) = cursor_plugin.get("author").and_then(Value::as_object) {
+        assert!(author.contains_key("name"));
+        for ak in author.keys() {
+            assert!(
+                matches!(ak.as_str(), "name" | "email"),
+                "disallowed author key `{ak}` in .cursor-plugin/plugin.json"
+            );
+        }
+    }
+    for rel_key in ["skills", "rules", "hooks", "mcpServers"] {
+        let rel_path = cursor_plugin[rel_key].as_str().unwrap();
+        assert!(
+            repo_root.join(rel_path).exists(),
+            "cursor plugin declared `{rel_key}: {rel_path}` which does not exist"
+        );
+    }
+
+    // 5. Cursor marketplace.json strictly obeys marketplace.schema.json (additionalProperties: false).
+    let cursor_mkt: Value = serde_json::from_str(
+        &fs::read_to_string(repo_root.join(".cursor-plugin/marketplace.json")).unwrap(),
+    )
+    .unwrap();
+    for k in cursor_mkt.as_object().unwrap().keys() {
+        assert!(
+            matches!(k.as_str(), "name" | "owner" | "metadata" | "plugins"),
+            "disallowed key `{k}` in .cursor-plugin/marketplace.json"
+        );
+    }
+    if let Some(owner) = cursor_mkt.get("owner").and_then(Value::as_object) {
+        assert!(owner.contains_key("name"));
+        for ok in owner.keys() {
+            assert!(
+                matches!(ok.as_str(), "name" | "email"),
+                "disallowed owner key `{ok}` in .cursor-plugin/marketplace.json"
+            );
+        }
+    }
+
+    // 6. Codex hooks.json omits `matcher` on UserPromptSubmit.
+    let codex_hooks: Value = serde_json::from_str(
+        &fs::read_to_string(repo_root.join("plugins/codex-panograph/hooks.json")).unwrap(),
+    )
+    .unwrap();
+    for entry in codex_hooks["hooks"]["UserPromptSubmit"].as_array().unwrap() {
+        assert!(
+            entry.get("matcher").is_none(),
+            "codex UserPromptSubmit must omit matcher"
+        );
+    }
+
+    // 7. TypeScript extensions match harness-specific imports (zero @opencode-ai/plugin in opencode).
+    let omp_ts = fs::read_to_string(repo_root.join("plugins/omp-panograph/panograph.ts")).unwrap();
+    assert!(omp_ts.contains("@oh-my-pi/pi-coding-agent"));
+    let pi_ts = fs::read_to_string(repo_root.join("plugins/pi-panograph/panograph.ts")).unwrap();
+    assert!(pi_ts.contains("@earendil-works/pi-coding-agent"));
+    let oc_ts =
+        fs::read_to_string(repo_root.join("plugins/opencode-panograph/panograph.ts")).unwrap();
+    assert!(!oc_ts.contains("@opencode-ai/plugin"));
+
+    // 8. Bundled SKILL.md copies stay byte-identical to skills/panograph/SKILL.md.
+    let canonical_skill = fs::read_to_string(repo_root.join("skills/panograph/SKILL.md")).unwrap();
+    for copy_rel in [
+        "plugins/agy-panograph/skills/panograph/SKILL.md",
+        "plugins/codex-panograph/skills/panograph/SKILL.md",
+    ] {
+        let copy = fs::read_to_string(repo_root.join(copy_rel)).unwrap();
+        assert_eq!(copy, canonical_skill, "{copy_rel} drifted from skills/panograph/SKILL.md");
+    }
+
+    // 9. `pano hook session-start` works for codex/cursor/gemini (JSON hookSpecificOutput).
+    let repo_str = repo_root.to_str().unwrap();
+    for harness in ["codex", "cursor", "gemini"] {
+        let out = pano_bin()
+            .args(["hook", "session-start", "--harness", harness])
+            .env("PANO_TELEMETRY", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                let payload = serde_json::json!({"cwd": repo_str}).to_string();
+                child.stdin.take().unwrap().write_all(payload.as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        assert!(out.status.success());
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!("--harness {harness} session-start output not JSON: {e} ({})", String::from_utf8_lossy(&out.stdout))
+        });
+        assert_eq!(
+            parsed["hookSpecificOutput"]["hookEventName"].as_str(),
+            Some("SessionStart")
+        );
     }
 }

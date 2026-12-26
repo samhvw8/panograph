@@ -1,0 +1,3 @@
+[mcp_servers.panograph]
+command = "pano"
+args = ["mcp"]

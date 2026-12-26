@@ -187,20 +187,20 @@ pub fn run_hook_session_start(repo_override: Option<&Path>, harness: HookHarness
         }
     };
     let rendered = match harness {
-        HookHarness::Claude => json!({
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": msg
-            }
-        })
-        .to_string(),
+        HookHarness::Claude | HookHarness::Codex | HookHarness::Cursor | HookHarness::Gemini => {
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "SessionStart",
+                    "additionalContext": msg
+                }
+            })
+            .to_string()
+        }
         HookHarness::Agy => json!({
             "injectSteps": [{ "type": "TEXT", "text": msg }]
         })
         .to_string(),
-        HookHarness::Codex | HookHarness::Omp | HookHarness::Opencode | HookHarness::Pi => {
-            msg.to_string()
-        }
+        HookHarness::Omp | HookHarness::Opencode | HookHarness::Pi => msg.to_string(),
     };
     outln!("{rendered}");
     record_hook_telemetry(
@@ -310,21 +310,21 @@ pub fn run_hook_pre_tool(repo_override: Option<&Path>, harness: HookHarness) -> 
 
     let msg = "Repo is indexed for Panograph — use pano_query (or pano find) for symbol/call-graph questions before grepping.";
     let rendered = match harness {
-        HookHarness::Claude => json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "additionalContext": msg
-            }
-        })
-        .to_string(),
+        HookHarness::Claude | HookHarness::Codex | HookHarness::Cursor | HookHarness::Gemini => {
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "additionalContext": msg
+                }
+            })
+            .to_string()
+        }
         HookHarness::Agy => json!({
             "decision": "allow",
             "reason": msg
         })
         .to_string(),
-        HookHarness::Codex | HookHarness::Omp | HookHarness::Opencode | HookHarness::Pi => {
-            msg.to_string()
-        }
+        HookHarness::Omp | HookHarness::Opencode | HookHarness::Pi => msg.to_string(),
     };
     outln!("{rendered}");
     record_hook_telemetry(
@@ -1301,7 +1301,7 @@ fn format_harness_output(harness: HookHarness, skeleton: &str) -> String {
                 limit = limit.saturating_sub(96);
             }
         }
-        HookHarness::Claude => {
+        HookHarness::Claude | HookHarness::Codex | HookHarness::Cursor | HookHarness::Gemini => {
             let mut limit = MAX_OUTPUT_BYTES.saturating_sub(140);
             loop {
                 let body = truncate_utf8_bytes(skeleton, limit);
@@ -1318,7 +1318,7 @@ fn format_harness_output(harness: HookHarness, skeleton: &str) -> String {
                 limit = limit.saturating_sub(96);
             }
         }
-        HookHarness::Codex | HookHarness::Omp | HookHarness::Opencode | HookHarness::Pi => {
+        HookHarness::Omp | HookHarness::Opencode | HookHarness::Pi => {
             truncate_utf8_bytes(skeleton, MAX_OUTPUT_BYTES).to_string()
         }
     }

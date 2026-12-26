@@ -1,0 +1,30 @@
+{
+  "name": "panograph",
+  "displayName": "Panograph",
+  "version": "0.1.0",
+  "description": "Single-binary Rust code-intelligence kernel with Tree-sitter CST overlays, <2ms hooks, lossless MCP, and worktree parity.",
+  "author": {
+    "name": "sam hoang"
+  },
+  "homepage": "https://github.com/samhvw8/panograph",
+  "repository": "https://github.com/samhvw8/panograph",
+  "license": "MIT",
+  "keywords": [
+    "code-graph",
+    "code-intelligence",
+    "tree-sitter",
+    "mcp",
+    "rust"
+  ],
+  "category": "developer-tools",
+  "tags": [
+    "code-intelligence",
+    "mcp",
+    "navigation",
+    "refactoring"
+  ],
+  "skills": "./skills/",
+  "rules": "./rules/",
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json"
+}

@@ -55,177 +55,74 @@ flush_interval_secs = 60
 record_queries = true
 ";
 
-const AGY_PLUGIN_JSON: &str = r#"{
-  "name": "panograph",
-  "version": "0.1.0",
-  "description": "Panograph <2ms session-start, prompt skeleton, and PreToolUse symbol-search reminder hooks."
-}
-"#;
+const MCP_JSON_TEMPLATE: &str = include_str!("../../../.mcp.json");
+const GEMINI_EXTENSION_JSON: &str = include_str!("../../../gemini-extension.json");
+const CURSOR_PLUGIN_JSON: &str = include_str!("../../../.cursor-plugin/plugin.json");
+const RULE_PANOGRAPH_MD: &str = include_str!("../../../rules/panograph.md");
+const RULE_PANOGRAPH_MDC: &str = include_str!("../../../rules/panograph.mdc");
+const SKILL_PANOGRAPH_MD: &str = include_str!("../../../skills/panograph/SKILL.md");
+const HOOKS_JSON_TEMPLATE: &str = include_str!("../../../hooks/hooks.json");
 
-fn agy_hooks_json(pano_bin: &str) -> String {
-    let payload = json!({
-        "panograph": {
-            "SessionStart": [
-                {
-                    "type": "command",
-                    "command": format!("{pano_bin} hook session-start --harness agy"),
-                    "timeout": 5
+const AGY_PLUGIN_JSON: &str = include_str!("../../../plugins/agy-panograph/plugin.json");
+const AGY_HOOKS_JSON_TEMPLATE: &str = include_str!("../../../plugins/agy-panograph/hooks.json");
+const AGY_RULES_AGENTS_MD: &str = include_str!("../../../plugins/agy-panograph/rules/AGENTS.md");
+const CODEX_HOOKS_JSON_TEMPLATE: &str = include_str!("../../../plugins/codex-panograph/hooks.json");
+
+const OMP_EXTENSION_TS: &str = include_str!("../../../plugins/omp-panograph/panograph.ts");
+const OPENCODE_PLUGIN_TS: &str = include_str!("../../../plugins/opencode-panograph/panograph.ts");
+const PI_EXTENSION_TS: &str = include_str!("../../../plugins/pi-panograph/panograph.ts");
+
+fn rewrite_pano_bin_in_json_value(val: &mut Value, pano_bin: &str) {
+    match val {
+        Value::Object(map) => {
+            if let Some(Value::String(cmd)) = map.get_mut("command") {
+                if cmd == "pano" {
+                    *cmd = pano_bin.to_string();
+                } else if let Some(rest) = cmd.strip_prefix("pano ") {
+                    *cmd = format!("{pano_bin} {rest}");
                 }
-            ],
-            "PreInvocation": [
-                {
-                    "type": "command",
-                    "command": format!("{pano_bin} hook prompt --harness agy --deadline-ms 50"),
-                    "timeout": 5
-                }
-            ],
-            "PreToolUse": [
-                {
-                    "matcher": "run_command|grep_search",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": format!("{pano_bin} hook pre-tool --harness agy"),
-                            "timeout": 5
-                        }
-                    ]
-                }
-            ]
+            }
+            for v in map.values_mut() {
+                rewrite_pano_bin_in_json_value(v, pano_bin);
+            }
         }
-    });
-    format!("{}\n", serde_json::to_string_pretty(&payload).unwrap_or_default())
+        Value::Array(items) => {
+            for item in items {
+                rewrite_pano_bin_in_json_value(item, pano_bin);
+            }
+        }
+        _ => {}
+    }
 }
 
-fn omp_extension_ts(pano_bin: &str, harness: &str) -> String {
-    let bin_lit = serde_json::to_string(pano_bin).unwrap_or_else(|_| "\"pano\"".to_string());
-    let harness_lit = serde_json::to_string(harness).unwrap_or_else(|_| "\"omp\"".to_string());
+fn render_json_template(template: &str, pano_bin: &str) -> String {
+    if pano_bin == "pano" {
+        return template.to_string();
+    }
+    let Ok(mut val) = serde_json::from_str::<Value>(template) else {
+        return template.to_string();
+    };
+    rewrite_pano_bin_in_json_value(&mut val, pano_bin);
     format!(
-        r#"/**
- * panograph — {harness} adapter for Panograph hooks (https://github.com/samhvw8/panograph).
- *
- * Delegates to the native Rust `pano hook` subcommands:
- *   - session start: `pano hook session-start --harness {harness}` (once per session & cwd)
- *   - each prompt:   `pano hook prompt --harness {harness}` (<= 1.5 KB 1-hop skeleton, hidden)
- *   - pre-tool:      `pano hook pre-tool --harness {harness}` on grep/bash symbol searches
- * Non-blocking: missing binary or timeouts never interrupt a turn.
- */
-import {{ spawnSync }} from "node:child_process";
-import {{ randomUUID }} from "node:crypto";
-import type {{ ExtensionAPI }} from "@oh-my-pi/pi-coding-agent";
-
-const PANO_BIN = {bin_lit};
-const HARNESS = {harness_lit};
-const TOOL_MAP: Record<string, string> = {{ grep: "Grep", bash: "Bash" }};
-
-function runPano(sub: string, input: Record<string, unknown>): string | undefined {{
-	const r = spawnSync(PANO_BIN, ["hook", sub, "--harness", HARNESS], {{
-		input: JSON.stringify(input),
-		encoding: "utf8",
-		timeout: 5_000,
-	}});
-	if (r.status !== 0) return undefined;
-	const out = (r.stdout ?? "").trim();
-	return out || undefined;
-}}
-
-export default function panographHooks(pi: ExtensionAPI) {{
-	let session = `${{HARNESS}}-${{randomUUID()}}`;
-	let note: string | null | undefined;
-	let noteCwd: string | undefined;
-
-	pi.on("session_start", () => {{
-		session = `${{HARNESS}}-${{randomUUID()}}`;
-		note = undefined;
-	}});
-
-	pi.on("before_agent_start", async (event, ctx) => {{
-		if (note === undefined || noteCwd !== ctx.cwd) {{
-			note = runPano("session-start", {{ session_id: session, cwd: ctx.cwd, source: "startup" }}) ?? null;
-			noteCwd = ctx.cwd;
-		}}
-		const prompt = (event as {{ prompt?: string }}).prompt ?? "";
-		const hint = prompt.trim()
-			? runPano("prompt", {{ session_id: session, cwd: ctx.cwd, prompt }})
-			: undefined;
-		if (!note && !hint) return;
-		return {{
-			...(note ? {{ systemPrompt: [...event.systemPrompt, note] }} : {{}}),
-			...(hint ? {{ message: {{ customType: "panograph-context", content: hint, display: false }} }} : {{}}),
-		}};
-	}});
-
-	pi.on("tool_execution_start", async (event, ctx) => {{
-		const mapped = TOOL_MAP[event.toolName];
-		if (!mapped) return;
-		const reminder = runPano("pre-tool", {{
-			tool_name: mapped,
-			tool_input: (event.args ?? {{}}) as Record<string, unknown>,
-			cwd: ctx.cwd,
-		}});
-		if (!reminder) return;
-		try {{
-			pi.sendMessage(reminder, {{ deliverAs: "steer" }});
-		}} catch {{
-			/* never block tool execution */
-		}}
-	}});
-}}
-"#
+        "{}\n",
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| template.to_string())
     )
 }
 
-fn opencode_plugin_ts(pano_bin: &str) -> String {
-    let bin_lit = serde_json::to_string(pano_bin).unwrap_or_else(|_| "\"pano\"".to_string());
+fn render_gemini_extension_json(pano_bin: &str, enable_mcp: bool) -> String {
+    let Ok(mut val) = serde_json::from_str::<Value>(GEMINI_EXTENSION_JSON) else {
+        return GEMINI_EXTENSION_JSON.to_string();
+    };
+    if enable_mcp {
+        if pano_bin != "pano" {
+            rewrite_pano_bin_in_json_value(&mut val, pano_bin);
+        }
+    } else if let Some(obj) = val.as_object_mut() {
+        obj.remove("mcpServers");
+    }
     format!(
-        r#"// panograph — opencode 2 adapter for Panograph hooks (https://github.com/samhvw8/panograph).
-//
-// Zero node_modules imports: default-exports {{ id, setup }}.
-//   - first prompt per session: `pano hook session-start --harness opencode`
-//   - each prompt:              `pano hook prompt --harness opencode`
-//   - grep/bash pre-tool:       `pano hook pre-tool --harness opencode`
-// Silent on any failure: a missing binary or timeout never blocks a prompt or tool.
-import {{ spawnSync }} from "node:child_process"
-
-const PANO_BIN = {bin_lit}
-
-function runPano(sub: string, input: Record<string, unknown>): string | undefined {{
-  const r = spawnSync(PANO_BIN, ["hook", sub, "--harness", "opencode"], {{
-    input: JSON.stringify(input),
-    encoding: "utf8",
-    timeout: 5_000,
-  }})
-  if (r.status !== 0) return undefined
-  const out = (r.stdout ?? "").trim()
-  return out || undefined
-}}
-
-export default {{
-  id: "panograph",
-  setup: async (ctx: any) => {{
-    if (typeof ctx?.session?.hook !== "function") return
-    const cwd = (): string => ctx?.location?.directory ?? process.cwd()
-    const started = new Set<string>()
-    await ctx.session.hook("prompt", async (event: any) => {{
-      try {{
-        const sessionID = String(event?.sessionID ?? "")
-        if (sessionID && !started.has(sessionID)) {{
-          started.add(sessionID)
-          const note = runPano("session-start", {{ session_id: sessionID, cwd: cwd(), source: "startup" }})
-          if (note && typeof ctx.session.instructions?.entry?.put === "function") {{
-            await ctx.session.instructions.entry.put({{ sessionID, key: "panograph", value: note }})
-          }}
-        }}
-        const text = event?.prompt?.text
-        if (typeof text !== "string" || !text.trim()) return
-        const hint = runPano("prompt", {{ session_id: sessionID, cwd: cwd(), prompt: text }})
-        if (hint) event.prompt.text = `${{text}}\n\n${{hint}}`
-      }} catch {{
-        /* never block prompt */
-      }}
-    }})
-  }},
-}}
-"#
+        "{}\n",
+        serde_json::to_string_pretty(&val).unwrap_or_else(|_| GEMINI_EXTENSION_JSON.to_string())
     )
 }
 
@@ -404,6 +301,8 @@ fn expand_targets(raw: &[HarnessTarget]) -> Vec<HarnessTarget> {
             HarnessTarget::Omp,
             HarnessTarget::Opencode,
             HarnessTarget::Pi,
+            HarnessTarget::Cursor,
+            HarnessTarget::Gemini,
         ];
     }
     let mut seen = BTreeSet::new();
@@ -826,7 +725,25 @@ fn configure_harness(
                         "agy",
                         "hook",
                         &plugin_dir.join("hooks.json"),
-                        &agy_hooks_json(pano_bin),
+                        &render_json_template(AGY_HOOKS_JSON_TEMPLATE, pano_bin),
+                        force,
+                        dry_run,
+                    )?);
+                    actions.push(sync_adapter_file(
+                        home,
+                        "agy",
+                        "rule",
+                        &plugin_dir.join("rules").join("AGENTS.md"),
+                        AGY_RULES_AGENTS_MD,
+                        force,
+                        dry_run,
+                    )?);
+                    actions.push(sync_adapter_file(
+                        home,
+                        "agy",
+                        "skill",
+                        &plugin_dir.join("skills").join("panograph").join("SKILL.md"),
+                        SKILL_PANOGRAPH_MD,
                         force,
                         dry_run,
                     )?);
@@ -899,7 +816,7 @@ fn configure_harness(
                     "omp",
                     "hook_adapter",
                     &omp_dir.join("extensions").join("panograph.ts"),
-                    &omp_extension_ts(pano_bin, "omp"),
+                    OMP_EXTENSION_TS,
                     force,
                     dry_run,
                 )?);
@@ -956,7 +873,7 @@ fn configure_harness(
                     "opencode",
                     "hook_adapter",
                     &oc_dir.join("plugins").join("panograph.ts"),
-                    &opencode_plugin_ts(pano_bin),
+                    OPENCODE_PLUGIN_TS,
                     force,
                     dry_run,
                 )?);
@@ -985,7 +902,7 @@ fn configure_harness(
                     "pi",
                     "hook_adapter",
                     &pi_dir.join("extensions").join("panograph.ts"),
-                    &omp_extension_ts(pano_bin, "pi"),
+                    PI_EXTENSION_TS,
                     force,
                     dry_run,
                 )?);
@@ -1000,6 +917,113 @@ fn configure_harness(
                 )? {
                     actions.push(act);
                 }
+            }
+        }
+        HarnessTarget::Cursor => {
+            let cursor_dir = home.join(".cursor");
+            if enable_mcp {
+                let entry = match transport {
+                    CliMcpTransport::Stdio => stdio_entry,
+                    CliMcpTransport::Sse => sse_entry,
+                };
+                actions.push(upsert_json_mcp(
+                    home,
+                    "cursor",
+                    &cursor_dir.join("mcp.json"),
+                    &["mcpServers", "panograph"],
+                    entry,
+                    replace_codegraph.then_some(&["mcpServers", "codegraph"][..]),
+                    dry_run,
+                )?);
+            }
+            let plugin_dir = cursor_dir.join("plugins").join("local").join("panograph");
+            actions.push(sync_adapter_file(
+                home,
+                "cursor",
+                "plugin_manifest",
+                &plugin_dir.join(".cursor-plugin").join("plugin.json"),
+                CURSOR_PLUGIN_JSON,
+                force,
+                dry_run,
+            )?);
+            actions.push(sync_adapter_file(
+                home,
+                "cursor",
+                "plugin_mcp",
+                &plugin_dir.join(".mcp.json"),
+                &render_json_template(MCP_JSON_TEMPLATE, pano_bin),
+                force,
+                dry_run,
+            )?);
+            actions.push(sync_adapter_file(
+                home,
+                "cursor",
+                "rule",
+                &plugin_dir.join("rules").join("panograph.mdc"),
+                RULE_PANOGRAPH_MDC,
+                force,
+                dry_run,
+            )?);
+            actions.push(sync_adapter_file(
+                home,
+                "cursor",
+                "skill",
+                &plugin_dir.join("skills").join("panograph").join("SKILL.md"),
+                SKILL_PANOGRAPH_MD,
+                force,
+                dry_run,
+            )?);
+            if enable_hooks {
+                actions.push(sync_adapter_file(
+                    home,
+                    "cursor",
+                    "hook",
+                    &plugin_dir.join("hooks").join("hooks.json"),
+                    &render_json_template(HOOKS_JSON_TEMPLATE, pano_bin),
+                    force,
+                    dry_run,
+                )?);
+            }
+        }
+        HarnessTarget::Gemini => {
+            let ext_dir = home.join(".gemini").join("extensions").join("panograph");
+            actions.push(sync_adapter_file(
+                home,
+                "gemini",
+                "extension_manifest",
+                &ext_dir.join("gemini-extension.json"),
+                &render_gemini_extension_json(pano_bin, enable_mcp),
+                force,
+                dry_run,
+            )?);
+            actions.push(sync_adapter_file(
+                home,
+                "gemini",
+                "rule",
+                &ext_dir.join("rules").join("panograph.md"),
+                RULE_PANOGRAPH_MD,
+                force,
+                dry_run,
+            )?);
+            actions.push(sync_adapter_file(
+                home,
+                "gemini",
+                "skill",
+                &ext_dir.join("skills").join("panograph").join("SKILL.md"),
+                SKILL_PANOGRAPH_MD,
+                force,
+                dry_run,
+            )?);
+            if enable_hooks {
+                actions.push(sync_adapter_file(
+                    home,
+                    "gemini",
+                    "hook",
+                    &ext_dir.join("hooks").join("hooks.json"),
+                    &render_json_template(HOOKS_JSON_TEMPLATE, pano_bin),
+                    force,
+                    dry_run,
+                )?);
             }
         }
         HarnessTarget::All => {}
@@ -1124,34 +1148,35 @@ fn upsert_claude_hooks(
         *hooks_obj = Value::Object(Map::new());
     }
 
-    let desired = [
-        ("SessionStart", None, format!("{pano_bin} hook session-start")),
-        ("UserPromptSubmit", None, format!("{pano_bin} hook prompt")),
-        ("PreToolUse", Some("Grep|Bash"), format!("{pano_bin} hook pre-tool")),
-    ];
-    for (event_name, matcher, cmd) in desired {
-        let event_arr = hooks_obj
-            .as_object_mut()
-            .expect("object")
-            .entry(event_name)
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if !event_arr.is_array() {
-            *event_arr = Value::Array(Vec::new());
-        }
-        let already = event_arr
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|entry| entry.to_string().contains("pano hook")));
-        if !already {
-            let entry = match matcher {
-                Some(m) => json!({
-                    "matcher": m,
-                    "hooks": [{ "type": "command", "command": cmd, "timeout": 5 }]
-                }),
-                None => json!({
-                    "hooks": [{ "type": "command", "command": cmd, "timeout": 5 }]
-                }),
+    let template = if harness == "codex" {
+        CODEX_HOOKS_JSON_TEMPLATE
+    } else {
+        HOOKS_JSON_TEMPLATE
+    };
+    let rendered_tpl = render_json_template(template, pano_bin);
+    if let Ok(Value::Object(tpl_root)) = serde_json::from_str::<Value>(&rendered_tpl)
+        && let Some(Value::Object(tpl_hooks)) = tpl_root.get("hooks")
+    {
+        for (event_name, tpl_entries) in tpl_hooks {
+            let Some(Value::Array(entries)) = Some(tpl_entries) else {
+                continue;
             };
-            event_arr.as_array_mut().expect("array").push(entry);
+            let event_arr = hooks_obj
+                .as_object_mut()
+                .expect("object")
+                .entry(event_name.clone())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if !event_arr.is_array() {
+                *event_arr = Value::Array(Vec::new());
+            }
+            let already = event_arr
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|entry| entry.to_string().contains("pano hook")));
+            if !already {
+                for entry in entries {
+                    event_arr.as_array_mut().expect("array").push(entry.clone());
+                }
+            }
         }
     }
 
