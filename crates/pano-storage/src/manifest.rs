@@ -196,6 +196,7 @@ pub struct WriteLock {
 
 impl WriteLock {
     /// Block until an exclusive OS `flock` is acquired on `<panograph_dir>/write.lock`.
+    /// Prints a one-line notice to stderr if another writer currently holds the lock.
     pub fn acquire(panograph_dir: &Path) -> Result<Self> {
         fs::create_dir_all(panograph_dir)?;
         let path = panograph_dir.join(WRITE_LOCK_FILE);
@@ -205,6 +206,19 @@ impl WriteLock {
             .write(true)
             .truncate(false)
             .open(&path)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => return Ok(Self { file, path }),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == fs4::lock_contended_error().raw_os_error() =>
+            {
+                eprintln!(
+                    "pano: waiting for write lock {} (another writer is active)...",
+                    path.display()
+                );
+            }
+            Err(err) => return Err(StorageError::Io(err)),
+        }
         FileExt::lock_exclusive(&file)?;
         Ok(Self { file, path })
     }

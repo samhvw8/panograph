@@ -481,6 +481,9 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
     }
 
     let report = status_report(&cwd, &loaded.effective).map_err(|e| e.to_string())?;
+    let dirty_ro = report.read_only
+        && !report.legacy_compat
+        && pano_resolve::has_unsynced_changes(&cwd, &loaded.effective).unwrap_or(false);
     let mode = if report.read_only || report.legacy_compat {
         FreshnessMode::ReadOnly
     } else if matches!(report.index, IndexState::NotIndexed)
@@ -507,6 +510,11 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
             freshness,
             report,
         );
+        if dirty_ro {
+            envelope = envelope.with_warning(
+                "repository or index is read-only; working tree has unsynced changes",
+            );
+        }
         if let IndexState::LegacyCodegraph(ref legacy) = envelope.data.index {
             let hint = legacy.hint.clone();
             envelope = envelope.with_warning(hint);
@@ -515,6 +523,9 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
     }
 
     print_status_report(&report, mode);
+    if dirty_ro {
+        outln!("WARN: repository or index is read-only; working tree has unsynced changes");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1082,17 +1093,62 @@ fn run_config_show(cli: &Cli) -> Result<ExitCode, String> {
 
 fn fail(cli: &Cli, command: &str, err: &str) -> ExitCode {
     if wants_json(cli) {
+        let low = err.to_ascii_lowercase();
+        let err_read_only = low.contains("permission denied")
+            || low.contains("read-only")
+            || low.contains("readonly");
+        let (repo_root, epoch, read_only, worktree_overlay) = resolve_cwd(cli)
+            .ok()
+            .and_then(|cwd| discover_repo(&cwd).ok())
+            .map(|disc| {
+                let root_str = disc.root().display().to_string();
+                let is_wt = disc.checkout.is_worktree();
+                let manifest_epoch = pano_storage::manifest::CurrentManifest::read_from(
+                    &disc.root().join(".panograph").join(CURRENT_MANIFEST_FILE),
+                )
+                .ok()
+                .map_or(0, |m| m.epoch);
+                let ro = err_read_only
+                    || fs::metadata(disc.root().join(".panograph"))
+                        .map(|m| m.permissions().readonly())
+                        .unwrap_or(false)
+                    || fs::metadata(disc.root())
+                        .map(|m| m.permissions().readonly())
+                        .unwrap_or(false);
+                (root_str, manifest_epoch, ro, is_wt)
+            })
+            .unwrap_or_else(|| {
+                (
+                    cli.repo
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                    0,
+                    err_read_only,
+                    false,
+                )
+            });
+        let freshness = Freshness {
+            mode: if read_only {
+                FreshnessMode::ReadOnly
+            } else {
+                FreshnessMode::NotSynced
+            },
+            sync_ms: 0.0,
+            dirty_files_synced: 0,
+            read_only,
+            legacy_compat: false,
+            worktree_overlay,
+        };
         let envelope = PanoEnvelope::new(
             command,
             None,
-            cli.repo
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            0,
-            Freshness::default(),
+            repo_root,
+            epoch,
+            freshness,
             serde_json::json!({ "error": err }),
-        );
+        )
+        .with_warning(err);
         let _ = emit_json(&envelope);
     } else {
         eprintln!("error: {err}");

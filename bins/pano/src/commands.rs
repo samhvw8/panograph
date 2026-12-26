@@ -670,9 +670,16 @@ fn parse_virtual_edit(
     let val = explicit_arg.or(inline_arg).filter(|s| !s.is_empty());
 
     match op.as_str() {
-        "remove" | "delete" => Ok(VirtualEdit::Remove {
-            symbol: target.to_string(),
-        }),
+        "remove" | "delete" => {
+            if explicit_arg.is_some() || inline_arg.is_some() {
+                return Err(
+                    "`--sim remove` does not accept `--to` or an inline value".to_string(),
+                );
+            }
+            Ok(VirtualEdit::Remove {
+                symbol: target.to_string(),
+            })
+        }
         "rename" => {
             let new_name = val.ok_or_else(|| {
                 "`--sim rename` requires `--to <NEW_NAME>` or `--sim rename:<NEW_NAME>`".to_string()

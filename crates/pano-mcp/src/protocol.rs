@@ -927,7 +927,11 @@ impl McpServerState {
             .to_ascii_lowercase();
 
         if let Err(err) = validate_pano_query_bounds(&mode, &input) {
-            return map_error_to_tool_result(err);
+            return if format == "json" {
+                map_json_error_to_tool_result("query", err)
+            } else {
+                map_error_to_tool_result(err)
+            };
         }
 
         if format == "json" {
@@ -936,7 +940,7 @@ impl McpServerState {
                 Ok(env) => ToolCallResult::success(
                     serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string()),
                 ),
-                Err(err) => map_error_to_tool_result(err),
+                Err(err) => map_json_error_to_tool_result("query", err),
             };
         }
 
@@ -1199,8 +1203,9 @@ impl McpServerState {
                                 "Invalid offset={start_line}: exceeds file length of '{file_path}'."
                             ));
                         }
+                        let actual_end = lines.last().map_or(start_line, |(ln, _)| *ln);
                         let mut out = format!(
-                            "READ: {file_path}:{start_line}-{end_line} (snapshot={current_epoch})\n"
+                            "READ: {file_path}:{start_line}-{actual_end} (snapshot={current_epoch})\n"
                         );
                         for (idx, (line_no, line)) in lines.iter().enumerate() {
                             let entry = format!("{line_no}\t{line}\n");
@@ -1346,25 +1351,56 @@ impl McpServerState {
                 ("map", serde_json::to_value(res)?, false, Vec::new())
             }
             "read" => {
-                let rel = input.query.trim();
-                if looks_like_unsafe_path(rel) {
-                    validate_repo_rel_path(rel)?;
+                let rel_or_sym = input.query.trim();
+                if rel_or_sym.is_empty() {
+                    return Err(McpError::InvalidParams(
+                        "Empty query for mode=\"read\". Pass a repo-relative file path or symbol name."
+                            .to_string(),
+                    ));
                 }
-                let start = input.offset.unwrap_or(1).max(1) as u32;
-                let end = start.saturating_add(input.limit.unwrap_or(120).clamp(1, 500) as u32);
-                let Some(lines) = engine.read_source_lines(rel, start, end) else {
+                if looks_like_unsafe_path(rel_or_sym) {
+                    validate_repo_rel_path(rel_or_sym)?;
+                }
+                let (file_path, start, end) = if engine.file_by_path(rel_or_sym).is_some() {
+                    let s = input.offset.unwrap_or(1).max(1) as u32;
+                    let c = input.limit.unwrap_or(120).clamp(1, 500) as u32;
+                    (
+                        rel_or_sym.to_string(),
+                        s,
+                        s.saturating_add(c).saturating_sub(1),
+                    )
+                } else {
+                    let nids = engine.lookup_symbol_nodes(rel_or_sym);
+                    let Some(detail) = nids.first().and_then(|&n| engine.get_node_detail(n)) else {
+                        return Err(McpError::InvalidParams(format!(
+                            "File or symbol '{rel_or_sym}' not found in index (snapshot={epoch})."
+                        )));
+                    };
+                    let s = input
+                        .offset
+                        .map(|o| o.max(1) as u32)
+                        .unwrap_or(detail.start_line.max(1));
+                    let e = input
+                        .limit
+                        .map(|l| s.saturating_add(l.clamp(1, 500) as u32).saturating_sub(1))
+                        .unwrap_or(detail.end_line.max(s));
+                    (detail.file_path, s, e)
+                };
+                validate_repo_rel_path(&file_path)?;
+                let Some(lines) = engine.read_source_lines(&file_path, start, end) else {
                     return Err(McpError::InvalidParams(format!(
-                        "Could not read source lines for '{rel}:{start}-{end}' on disk."
+                        "Could not read source lines for '{file_path}:{start}-{end}' on disk."
                     )));
                 };
                 if lines.is_empty() && start > 1 {
                     return Err(McpError::InvalidParams(format!(
-                        "Invalid offset={start}: exceeds file length of '{rel}'."
+                        "Invalid offset={start}: exceeds file length of '{file_path}'."
                     )));
                 }
+                let actual_end = lines.last().map_or(start, |(ln, _)| *ln);
                 (
                     "read",
-                    json!({ "file_path": rel, "start_line": start, "end_line": end, "lines": lines }),
+                    json!({ "file_path": file_path, "start_line": start, "end_line": actual_end, "lines": lines }),
                     false,
                     Vec::new(),
                 )
@@ -1461,7 +1497,7 @@ impl McpServerState {
                 Ok(env) => ToolCallResult::success(
                     serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string()),
                 ),
-                Err(err) => map_error_to_tool_result(err),
+                Err(err) => map_json_error_to_tool_result("impact", err),
             };
         }
 
@@ -1673,7 +1709,7 @@ impl McpServerState {
                 Ok(env) => ToolCallResult::success(
                     serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string()),
                 ),
-                Err(err) => map_error_to_tool_result(err),
+                Err(err) => map_json_error_to_tool_result("audit", err),
             };
         }
 
@@ -2583,6 +2619,33 @@ fn resolve_coverage_path(repo_root: &Path, raw: &str) -> PathBuf {
 /// - `E302` path/security refusals -> `isError: true`.
 /// - Every recoverable condition (not indexed, selector syntax, missing symbol, read-only dir)
 ///   -> `isError: false` with actionable guidance text.
+fn map_json_error_to_tool_result(cmd: &str, err: McpError) -> ToolCallResult {
+    let base = map_error_to_tool_result(err);
+    let msg = base
+        .content
+        .first()
+        .map(|c| c.text.clone())
+        .unwrap_or_else(|| "request failed".to_string());
+    let env = PanoEnvelope::new(
+        cmd,
+        None,
+        String::new(),
+        0,
+        Freshness {
+            mode: FreshnessMode::NotSynced,
+            ..Freshness::default()
+        },
+        json!({ "error": msg }),
+    )
+    .with_warning(msg);
+    let text = serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string());
+    if base.is_error {
+        ToolCallResult::hard_error(text)
+    } else {
+        ToolCallResult::recoverable(text)
+    }
+}
+
 fn map_error_to_tool_result(err: McpError) -> ToolCallResult {
     match err {
         McpError::PathRefusal { .. } | McpError::PathValidation(_) => {
