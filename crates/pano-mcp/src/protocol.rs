@@ -27,7 +27,9 @@ use pano_query::{
 };
 use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
 use pano_query::knapsack::ReadHint;
-use pano_resolve::{SyncMode, SyncOptions, sync_project, sync_worktree_overlay};
+use pano_resolve::{
+    SyncMode, SyncOptions, has_unsynced_changes, sync_project, sync_worktree_overlay_with_options,
+};
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, CurrentManifest, WORKTREE_MANIFEST_FILE, WorktreeManifest};
 use pano_storage::{StorageError, open_db_rw};
 use pano_workspace::{GitCheckout, discover_repo};
@@ -315,7 +317,12 @@ impl RepoPool {
                 )
                 .map(|l| l.effective)
                 .unwrap_or_else(|_| self.default_config.clone());
-                match sync_worktree_overlay(&canonical, main_root, &eff) {
+                match sync_worktree_overlay_with_options(
+                    &canonical,
+                    main_root,
+                    &eff,
+                    Some(std::time::Duration::from_millis(200)),
+                ) {
                     Ok(report) => {
                         let dirty = (report.changed_files + report.deleted_files) as u32;
                         if dirty > 0 {
@@ -331,16 +338,38 @@ impl RepoPool {
                     }
                     Err(pano_resolve::ResolveError::Storage(StorageError::LockHeld { .. })) => {
                         warnings.push(
-                            "writer lock busy; serving latest committed snapshot without blocking"
+                            "write.lock is held by another pano process; serving latest committed snapshot without blocking"
                                 .to_string(),
                         );
                         sync_freshness = Some(Freshness {
-                            mode: FreshnessMode::Stale,
+                            mode: FreshnessMode::NotSynced,
                             worktree_overlay: true,
                             ..Freshness::default()
                         });
                     }
                     Err(pano_resolve::ResolveError::Storage(StorageError::ReadOnly(_))) => {
+                        if has_unsynced_changes(&canonical, &eff).unwrap_or(false) {
+                            warnings.push(
+                                "index is read-only with unsynced workspace changes; serving committed snapshot (read_only)"
+                                    .to_string(),
+                            );
+                        }
+                        sync_freshness = Some(Freshness {
+                            mode: FreshnessMode::ReadOnly,
+                            read_only: true,
+                            worktree_overlay: true,
+                            ..Freshness::default()
+                        });
+                    }
+                    Err(pano_resolve::ResolveError::Io(ref io_err))
+                        if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        if has_unsynced_changes(&canonical, &eff).unwrap_or(false) {
+                            warnings.push(
+                                "index is read-only with unsynced workspace changes; serving committed snapshot (read_only)"
+                                    .to_string(),
+                            );
+                        }
                         sync_freshness = Some(Freshness {
                             mode: FreshnessMode::ReadOnly,
                             read_only: true,
@@ -349,7 +378,14 @@ impl RepoPool {
                         });
                     }
                     Err(err) => {
-                        warnings.push(format!("worktree overlay sync skipped: {err}"));
+                        warnings.push(format!(
+                            "auto-sync failed ({err}); answering from stale index"
+                        ));
+                        sync_freshness = Some(Freshness {
+                            mode: FreshnessMode::NotSynced,
+                            worktree_overlay: true,
+                            ..Freshness::default()
+                        });
                     }
                 }
             } else if manifest_path.is_file() && db_path.is_file() {
@@ -361,7 +397,11 @@ impl RepoPool {
                 .map(|l| l.effective)
                 .unwrap_or_else(|_| self.default_config.clone());
 
-                match sync_project(&canonical, &eff, &SyncOptions::default()) {
+                let sync_opts = SyncOptions {
+                    lock_timeout: Some(std::time::Duration::from_millis(200)),
+                    ..SyncOptions::default()
+                };
+                match sync_project(&canonical, &eff, &sync_opts) {
                     Ok(report) => {
                         if matches!(
                             report.mode,
@@ -384,15 +424,21 @@ impl RepoPool {
                     }
                     Err(pano_resolve::ResolveError::Storage(StorageError::LockHeld { .. })) => {
                         warnings.push(
-                            "writer lock busy; serving latest committed snapshot without blocking"
+                            "write.lock is held by another pano process; serving latest committed snapshot without blocking"
                                 .to_string(),
                         );
                         sync_freshness = Some(Freshness {
-                            mode: FreshnessMode::Stale,
+                            mode: FreshnessMode::NotSynced,
                             ..Freshness::default()
                         });
                     }
                     Err(pano_resolve::ResolveError::Storage(StorageError::ReadOnly(_))) => {
+                        if has_unsynced_changes(&canonical, &eff).unwrap_or(false) {
+                            warnings.push(
+                                "index is read-only with unsynced workspace changes; serving committed snapshot (read_only)"
+                                    .to_string(),
+                            );
+                        }
                         sync_freshness = Some(Freshness {
                             mode: FreshnessMode::ReadOnly,
                             read_only: true,
@@ -402,6 +448,12 @@ impl RepoPool {
                     Err(pano_resolve::ResolveError::Io(ref io_err))
                         if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
                     {
+                        if has_unsynced_changes(&canonical, &eff).unwrap_or(false) {
+                            warnings.push(
+                                "index is read-only with unsynced workspace changes; serving committed snapshot (read_only)"
+                                    .to_string(),
+                            );
+                        }
                         sync_freshness = Some(Freshness {
                             mode: FreshnessMode::ReadOnly,
                             read_only: true,
@@ -409,7 +461,13 @@ impl RepoPool {
                         });
                     }
                     Err(err) => {
-                        warnings.push(format!("auto-sync skipped: {err}"));
+                        warnings.push(format!(
+                            "auto-sync failed ({err}); answering from stale index"
+                        ));
+                        sync_freshness = Some(Freshness {
+                            mode: FreshnessMode::NotSynced,
+                            ..Freshness::default()
+                        });
                     }
                 }
             }
@@ -1197,6 +1255,17 @@ impl McpServerState {
                 "Unknown pano_query mode '{other}'. Valid modes: auto, flow, read, map."
             )),
         };
+        if !warnings.is_empty() {
+            let mut prefix = String::new();
+            for w in &warnings {
+                prefix.push_str(&format!("WARN: {w}\n"));
+            }
+            if let Some(first) = tool_res.content.first_mut() {
+                if !first.text.contains(&prefix) {
+                    first.text = format!("{prefix}{}", first.text);
+                }
+            }
+        }
         if let Some(budget) = input.max_chars {
             for c in &mut tool_res.content {
                 if c.text.len() > budget {
@@ -1400,7 +1469,7 @@ impl McpServerState {
             Err(err) => return map_error_to_tool_result(err),
         };
 
-        let (engine_arc, _freshness, _warnings) = match self.pool.acquire(&repo_root) {
+        let (engine_arc, _freshness, warnings) = match self.pool.acquire(&repo_root) {
             Ok(v) => v,
             Err(err) => return map_error_to_tool_result(err),
         };
@@ -1409,6 +1478,16 @@ impl McpServerState {
         let depth = input.depth.unwrap_or(DEFAULT_IMPACT_DEPTH).clamp(1, 10);
         let row_limit = input.limit.unwrap_or(0).min(MAX_QUERY_LIMIT);
         let action = input.action.trim().to_ascii_lowercase();
+        let with_warnings = |mut text: String| -> String {
+            if !warnings.is_empty() {
+                let mut prefix = String::new();
+                for w in &warnings {
+                    prefix.push_str(&format!("WARN: {w}\n"));
+                }
+                text = format!("{prefix}{text}");
+            }
+            text
+        };
 
         match action.as_str() {
             "blast" => match engine.blast(&input.target, depth) {
@@ -1417,7 +1496,7 @@ impl McpServerState {
                     if engine.is_blast_target_missing(&input.target, &res) {
                         text.push_str(&engine.missing_report(&[input.target.trim().to_string()]));
                     }
-                    ToolCallResult::success(text)
+                    ToolCallResult::success(with_warnings(text))
                 }
                 Err(err) => map_error_to_tool_result(McpError::Query(err)),
             },
@@ -1427,9 +1506,9 @@ impl McpServerState {
                     Err(msg) => return ToolCallResult::recoverable(msg),
                 };
                 match simulate_edit(&engine, vedit) {
-                    Ok(report) => {
-                        ToolCallResult::success(format_simulation_text(&report, epoch, row_limit))
-                    }
+                    Ok(report) => ToolCallResult::success(with_warnings(format_simulation_text(
+                        &report, epoch, row_limit,
+                    ))),
                     Err(err) => map_error_to_tool_result(McpError::Query(err)),
                 }
             }
@@ -1486,13 +1565,13 @@ impl McpServerState {
                 };
 
                 match report {
-                    Ok((tia, missing)) => ToolCallResult::success(format_tia_text(
+                    Ok((tia, missing)) => ToolCallResult::success(with_warnings(format_tia_text(
                         &tia,
                         &input.target,
                         epoch,
                         depth,
                         missing,
-                    )),
+                    ))),
                     Err(err) => map_error_to_tool_result(err),
                 }
             }
@@ -1638,12 +1717,22 @@ impl McpServerState {
             }
         }
 
-        let (engine_arc, _freshness, _warnings) = match self.pool.acquire(&repo_root) {
+        let (engine_arc, _freshness, warnings) = match self.pool.acquire(&repo_root) {
             Ok(v) => v,
             Err(err) => return map_error_to_tool_result(err),
         };
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
+        let with_warnings = |mut text: String| -> String {
+            if !warnings.is_empty() {
+                let mut prefix = String::new();
+                for w in &warnings {
+                    prefix.push_str(&format!("WARN: {w}\n"));
+                }
+                text = format!("{prefix}{text}");
+            }
+            text
+        };
 
         match action.as_str() {
             "dead_code" => {
@@ -1658,7 +1747,7 @@ impl McpServerState {
                     DeadMode::Private
                 };
                 let report = analyze_dead_code(&engine, mode);
-                ToolCallResult::success(format_dead_code_text(&report, epoch, limit))
+                ToolCallResult::success(with_warnings(format_dead_code_text(&report, epoch, limit)))
             }
             "unreachable_files" => {
                 let mode = if input.include_tests.unwrap_or(false)
@@ -1673,7 +1762,9 @@ impl McpServerState {
                     OrphanMode::Src
                 };
                 let report = find_unreachable_files(&engine, mode);
-                ToolCallResult::success(format_unreachable_text(&report, epoch, limit))
+                ToolCallResult::success(with_warnings(format_unreachable_text(
+                    &report, epoch, limit,
+                )))
             }
             "contracts" => {
                 let query = build_contract_query(
@@ -1681,14 +1772,16 @@ impl McpServerState {
                     input.orphans_only.unwrap_or(false),
                 );
                 match engine.contracts(&query) {
-                    Ok(report) => {
-                        ToolCallResult::success(format_contracts_text(&report, epoch, limit))
-                    }
+                    Ok(report) => ToolCallResult::success(with_warnings(format_contracts_text(
+                        &report, epoch, limit,
+                    ))),
                     Err(err) => map_error_to_tool_result(McpError::Query(err)),
                 }
             }
             "cycles" => match engine.map(input.filter.as_deref()) {
-                Ok(map_res) => ToolCallResult::success(format_cycles_text(&map_res, epoch, limit)),
+                Ok(map_res) => ToolCallResult::success(with_warnings(format_cycles_text(
+                    &map_res, epoch, limit,
+                ))),
                 Err(err) => map_error_to_tool_result(McpError::Query(err)),
             },
             other => ToolCallResult::recoverable(format!(

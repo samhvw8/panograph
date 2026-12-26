@@ -27,9 +27,12 @@ use pano_query::{
 };
 use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
 use pano_query::knapsack::MCP_READ_MAX_LINES;
-use pano_resolve::{SyncOptions, sync_project, sync_worktree_overlay};
+use pano_resolve::{
+    ResolveError, SyncOptions, has_unsynced_changes, sync_project,
+    sync_worktree_overlay_with_options,
+};
 use pano_storage::manifest::CURRENT_MANIFEST_FILE;
-use pano_storage::open_db_rw;
+use pano_storage::{StorageError, open_db_rw};
 use pano_workspace::{GitCheckout, discover_repo};
 use serde::Serialize;
 use serde_json::json;
@@ -50,7 +53,10 @@ struct OpenedRepo {
     repo_root: PathBuf,
     engine: QueryEngine,
     freshness: Freshness,
+    warnings: Vec<String>,
 }
+
+const AUTO_SYNC_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
 
 fn open_repo_engine(
     cli: &Cli,
@@ -66,6 +72,9 @@ fn open_repo_engine(
     let mut sync_ms = 0.0f64;
     let mut dirty_synced: u32 = 0;
     let mut did_auto_sync = false;
+    let mut auto_sync_failed = false;
+    let mut read_only_err = false;
+    let mut warnings: Vec<String> = Vec::new();
 
     if allow_auto_sync {
         let panograph_manifest = discovery.root().join(".panograph").join(CURRENT_MANIFEST_FILE);
@@ -77,25 +86,76 @@ fn open_repo_engine(
                     .is_file() =>
             {
                 let t0 = Instant::now();
-                if let Ok(overlay) =
-                    sync_worktree_overlay(discovery.root(), main_root, &loaded.effective)
-                {
-                    sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    dirty_synced = u32::try_from(overlay.changed_files + overlay.deleted_files)
-                        .unwrap_or(u32::MAX);
-                    did_auto_sync = dirty_synced > 0;
+                match sync_worktree_overlay_with_options(
+                    discovery.root(),
+                    main_root,
+                    &loaded.effective,
+                    Some(AUTO_SYNC_LOCK_TIMEOUT),
+                ) {
+                    Ok(overlay) => {
+                        sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        dirty_synced = u32::try_from(overlay.changed_files + overlay.deleted_files)
+                            .unwrap_or(u32::MAX);
+                        did_auto_sync = dirty_synced > 0;
+                    }
+                    Err(ResolveError::Storage(StorageError::LockHeld { .. })) => {
+                        auto_sync_failed = true;
+                        warnings.push(
+                            "write.lock is held by another pano process; answering from last committed snapshot (not_synced)"
+                                .to_string(),
+                        );
+                    }
+                    Err(ResolveError::Storage(StorageError::ReadOnly(_))) => {
+                        read_only_err = true;
+                    }
+                    Err(ResolveError::Io(ref io_err))
+                        if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        read_only_err = true;
+                    }
+                    Err(err) => {
+                        auto_sync_failed = true;
+                        warnings.push(format!(
+                            "auto-sync failed ({err}); answering from stale index"
+                        ));
+                    }
                 }
             }
             _ if panograph_manifest.is_file() => {
                 let t0 = Instant::now();
-                if let Ok(rep) =
-                    sync_project(discovery.root(), &loaded.effective, &SyncOptions::default())
-                {
-                    sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    dirty_synced =
-                        u32::try_from(rep.added_files + rep.modified_files + rep.deleted_files)
-                            .unwrap_or(u32::MAX);
-                    did_auto_sync = !matches!(rep.mode, pano_resolve::SyncMode::NoOp);
+                let sync_opts = SyncOptions {
+                    lock_timeout: Some(AUTO_SYNC_LOCK_TIMEOUT),
+                    ..SyncOptions::default()
+                };
+                match sync_project(discovery.root(), &loaded.effective, &sync_opts) {
+                    Ok(rep) => {
+                        sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        dirty_synced =
+                            u32::try_from(rep.added_files + rep.modified_files + rep.deleted_files)
+                                .unwrap_or(u32::MAX);
+                        did_auto_sync = !matches!(rep.mode, pano_resolve::SyncMode::NoOp);
+                    }
+                    Err(ResolveError::Storage(StorageError::LockHeld { .. })) => {
+                        auto_sync_failed = true;
+                        warnings.push(
+                            "write.lock is held by another pano process; answering from last committed snapshot (not_synced)"
+                                .to_string(),
+                        );
+                    }
+                    Err(ResolveError::Storage(StorageError::ReadOnly(_))) => {
+                        read_only_err = true;
+                    }
+                    Err(ResolveError::Io(ref io_err))
+                        if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        read_only_err = true;
+                    }
+                    Err(err) => {
+                        auto_sync_failed = true;
+                        warnings.push(format!(
+                            "auto-sync failed ({err}); answering from stale index"
+                        ));
+                    }
                 }
             }
             _ => {}
@@ -112,7 +172,11 @@ fn open_repo_engine(
     .map_err(|e| e.to_string())?;
 
     let mut freshness = engine.freshness();
-    if !allow_auto_sync && !freshness.read_only && !freshness.legacy_compat {
+    if read_only_err {
+        freshness.mode = FreshnessMode::ReadOnly;
+        freshness.read_only = true;
+    }
+    if auto_sync_failed || (!allow_auto_sync && !freshness.read_only && !freshness.legacy_compat) {
         freshness.mode = FreshnessMode::NotSynced;
     } else if did_auto_sync {
         freshness.mode = FreshnessMode::Synced;
@@ -122,11 +186,22 @@ fn open_repo_engine(
         freshness.sync_ms = sync_ms;
     }
 
+    if (read_only_err || freshness.read_only)
+        && allow_auto_sync
+        && has_unsynced_changes(discovery.root(), &loaded.effective).unwrap_or(false)
+    {
+        warnings.push(
+            "index is read-only with unsynced workspace changes; answering from committed snapshot (read_only)"
+                .to_string(),
+        );
+    }
+
     Ok((
         OpenedRepo {
             repo_root: discovery.root().to_path_buf(),
             engine,
             freshness,
+            warnings,
         },
         loaded.effective,
     ))
@@ -232,6 +307,7 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
             &opened.repo_root,
             engine,
             opened.freshness,
+            &opened.warnings,
             Some(expr.as_str()),
         );
     }
@@ -245,6 +321,9 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
         ..FindOptions::default()
     };
     let mut res = engine.find(&expr, &find_opts).map_err(|e| e.to_string())?;
+    for w in &opened.warnings {
+        res.warnings.push(w.clone());
+    }
     for w in fallback_warnings {
         res.warnings.push(w);
     }
@@ -538,6 +617,9 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
             opened.freshness,
             &report,
         );
+        for w in &opened.warnings {
+            env = env.with_warning(w.clone());
+        }
         let failed = unresolved.is_some() || missing.is_some();
         if let Some(missing) = missing {
             env = env.with_warning(missing);
@@ -550,6 +632,9 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
         });
     }
 
+    for w in &opened.warnings {
+        outln!("WARN: {w}");
+    }
     let use_tree_paths = !matches!(cli.format, OutputFormat::Raw);
     print_blast_report(&report, missing.as_deref(), args.limit, use_tree_paths);
     match unresolved {
@@ -1079,6 +1164,9 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             opened.freshness,
             report,
         );
+        for w in &opened.warnings {
+            env.warnings.push(w.clone());
+        }
         if let Some(warning) = &missing_impl_warning {
             env.warnings.push(warning.clone());
         }
@@ -1091,6 +1179,10 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
         } else {
             ExitCode::SUCCESS
         });
+    }
+
+    for w in &opened.warnings {
+        outln!("WARN: {w}");
     }
 
     let limit = if args.limit == 0 {
@@ -1253,6 +1345,7 @@ pub fn run_map(cli: &Cli, args: &MapArgs) -> Result<ExitCode, String> {
         &opened.repo_root,
         &opened.engine,
         opened.freshness,
+        &opened.warnings,
         (!expr.is_empty()).then_some(expr.as_str()),
     )
 }
@@ -1262,11 +1355,12 @@ fn emit_map_result(
     repo_root: &Path,
     engine: &QueryEngine,
     freshness: Freshness,
+    warnings: &[String],
     filter: Option<&str>,
 ) -> Result<ExitCode, String> {
     let map: MapResult = engine.map(filter).map_err(|e| e.to_string())?;
     if wants_json(cli) {
-        let env = PanoEnvelope::new(
+        let mut env = PanoEnvelope::new(
             "map",
             filter.map(str::to_string),
             repo_root.display().to_string(),
@@ -1274,7 +1368,14 @@ fn emit_map_result(
             freshness,
             map,
         );
+        for w in warnings {
+            env.warnings.push(w.clone());
+        }
         return Ok(emit_json(&env));
+    }
+
+    for w in warnings {
+        outln!("WARN: {w}");
     }
 
     outln!(

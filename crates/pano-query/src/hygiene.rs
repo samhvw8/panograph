@@ -731,6 +731,37 @@ fn seed_manifest_and_html_entrypoints(
                     roots.insert(fid);
                 }
             }
+            // Also seed local scripts invoked from `package.json` `scripts` (e.g.
+            // `"build": "node scripts/go.js"`, `"gen": "tsx tools/t.ts"`).
+            if let Some(scripts) = val.get("scripts").and_then(serde_json::Value::as_object) {
+                for cmd_val in scripts.values() {
+                    if let Some(cmd) = cmd_val.as_str() {
+                        for raw_tok in cmd.split(|c: char| {
+                            c.is_whitespace() || matches!(c, ';' | '&' | '|' | '"' | '\'' | '(' | ')')
+                        }) {
+                            let tok = raw_tok.trim();
+                            if tok.is_empty() || tok.starts_with('-') {
+                                continue;
+                            }
+                            let looks_like_script = tok.contains('/')
+                                || tok.ends_with(".js")
+                                || tok.ends_with(".mjs")
+                                || tok.ends_with(".cjs")
+                                || tok.ends_with(".ts")
+                                || tok.ends_with(".tsx")
+                                || tok.ends_with(".mts")
+                                || tok.ends_with(".cts")
+                                || tok.ends_with(".py")
+                                || tok.ends_with(".sh");
+                            if looks_like_script
+                                && let Some(fid) = resolve_rel(dir, tok)
+                            {
+                                roots.insert(fid);
+                            }
+                        }
+                    }
+                }
+            }
         }
         for html_name in ["index.html", "public/index.html"] {
             let html_path = if dir.is_empty() {
@@ -759,6 +790,20 @@ fn seed_manifest_and_html_entrypoints(
                     rest = &rest[end..];
                 }
             }
+        }
+    }
+
+    // Also seed runnable Python CLI scripts with `if __name__ == "__main__":`.
+    for fe in engine.all_files() {
+        if fe.language_name != "python" || roots.contains(&fe.file_id) {
+            continue;
+        }
+        let abs = engine.repo_root().join(&fe.path);
+        if let Ok(raw) = std::fs::read_to_string(&abs)
+            && raw.contains("__name__")
+            && (raw.contains("\"__main__\"") || raw.contains("'__main__'"))
+        {
+            roots.insert(fe.file_id);
         }
     }
 }

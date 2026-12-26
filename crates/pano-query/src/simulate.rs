@@ -1890,7 +1890,11 @@ fn resolve_route_groups<'a>(
     if !leaf.is_empty() {
         let near: Vec<String> = groups
             .iter()
-            .filter(|g| g.key.to_ascii_lowercase().contains(&leaf))
+            .filter(|g| {
+                (!g.producers.is_empty() || !g.schemas.is_empty())
+                    && g.status != crate::ContractStatus::Drift
+                    && g.key.to_ascii_lowercase().contains(&leaf)
+            })
             .take(3)
             .map(route_label)
             .collect();

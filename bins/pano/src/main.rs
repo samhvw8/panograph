@@ -867,7 +867,7 @@ fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<ExitCode, String> {
 
     let opts = SyncOptions {
         force_compact: args.force_compact,
-        extra_deps: Vec::new(),
+        ..SyncOptions::default()
     };
     let report = sync_project(discovery.root(), &loaded.effective, &opts)
         .map_err(|e| e.to_string())?;
