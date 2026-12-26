@@ -574,16 +574,6 @@ path_named_arg = "path"
 role = "producer"
 
 [[rules]]
-id = "fastapi-add-api-route"
-primitive = "builder_call_route"
-receivers = []
-methods = ["add_api_route", "add_route"]
-path_arg_index = 0
-handler_arg_index = 1
-http_method_override = "GET"
-role = "producer"
-
-[[rules]]
 id = "fastapi-depends-di"
 primitive = "di_binding"
 consume_calls = ["Depends"]
@@ -593,6 +583,7 @@ key_arg_index = 0
 id = "fastapi-routes"
 primitive = "ts_query"
 emit = "route"
+default_method = "GET"
 requires = ["fastapi","starlette","APIRouter"]
 query = '''
 (decorated_definition
@@ -608,6 +599,45 @@ query = '''
   definition: (function_definition name: (identifier) @route.handler)
   (#any-of? @route.method "get" "post" "put" "patch" "delete" "head" "options")
   (#any-of? @_k "path" "rule"))
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+    arguments: (argument_list . (string) @route.path)))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#any-of? @_r "api_route" "route"))
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+    arguments: (argument_list (keyword_argument name: (identifier) @_k value: (string) @route.path))))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#any-of? @_r "api_route" "route")
+  (#any-of? @_k "path" "rule"))
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list . (string) @route.path . [(identifier) (attribute)] @route.handler)
+  (#any-of? @_r "add_api_route" "add_route"))
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list . (string) @route.path
+    (keyword_argument name: (identifier) @_h value: (_) @route.handler))
+  (#any-of? @_r "add_api_route" "add_route")
+  (#any-of? @_h "endpoint" "route"))
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list
+    (keyword_argument name: (identifier) @_p value: (string) @route.path)
+    (keyword_argument name: (identifier) @_h value: (_) @route.handler))
+  (#any-of? @_r "add_api_route" "add_route")
+  (#any-of? @_p "path" "rule")
+  (#any-of? @_h "endpoint" "route"))
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list
+    (keyword_argument name: (identifier) @_h value: (_) @route.handler)
+    (keyword_argument name: (identifier) @_p value: (string) @route.path))
+  (#any-of? @_r "add_api_route" "add_route")
+  (#any-of? @_p "path" "rule")
+  (#any-of? @_h "endpoint" "route"))
 '''
 
 [[rules]]

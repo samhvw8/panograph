@@ -138,6 +138,7 @@ struct MountGraph<'a> {
     routers: Vec<BTreeSet<String>>,
     clients: Vec<BTreeSet<String>>,
     own_prefix: BTreeMap<RouterNode, String>,
+    own_method: BTreeMap<RouterNode, String>,
     parents: BTreeMap<RouterNode, BTreeSet<(RouterNode, String)>>,
     /// Flask: `register_blueprint(bp, url_prefix=...)` replaces the blueprint's own prefix.
     replaces_own: BTreeSet<RouterNode>,
@@ -163,6 +164,7 @@ impl<'a> MountGraph<'a> {
             routers: vec![BTreeSet::new(); files.len()],
             clients: vec![BTreeSet::new(); files.len()],
             own_prefix: BTreeMap::new(),
+            own_method: BTreeMap::new(),
             parents: BTreeMap::new(),
             replaces_own: BTreeSet::new(),
         }
@@ -178,6 +180,9 @@ impl<'a> MountGraph<'a> {
                     let node = (fi, m.target.clone());
                     if m.pack_id == HTTP_CLIENT_PACK_ID {
                         self.clients[fi].insert(m.target.clone());
+                        if let Some(dm) = &m.default_method {
+                            self.own_method.insert(node.clone(), dm.clone());
+                        }
                     } else {
                         self.routers[fi].insert(m.target.clone());
                     }
@@ -214,6 +219,14 @@ impl<'a> MountGraph<'a> {
                         .get(&target_node)
                         .map_or("", String::as_str);
                     let combined = join_prefix(base, &m.prefix);
+                    if let Some(dm) = m
+                        .default_method
+                        .as_deref()
+                        .or_else(|| self.own_method.get(&target_node).map(String::as_str))
+                    {
+                        self.own_method
+                            .insert((fi, owner_key.clone()), dm.to_owned());
+                    }
                     self.clients[fi].insert(owner_key.clone());
                     self.own_prefix.insert((fi, owner_key), combined);
                     changed = true;
@@ -667,6 +680,7 @@ fn mounts_from_calls(file: &FileFacts) -> Vec<RouterMount> {
                 target_is_module: false,
                 prefix,
                 prefix_symbol,
+                default_method: None,
                 line: call.line,
             });
         };
@@ -1088,10 +1102,15 @@ impl CustomFrameworkPack for RouterMountPack {
                 let deferred_by_prefix = call.prefix_symbol.is_some();
                 let Some(receiver) = &call.receiver else {
                     if deferred_by_prefix {
+                        let eff_method = if call.method.is_empty() {
+                            "GET"
+                        } else {
+                            call.method.as_str()
+                        };
                         from_imported_clients.push(EmittedContract {
                             file_id: file.file_id,
                             contract_type: ContractKind::Http,
-                            key: http_contract_key(&call.method, &resolved_url),
+                            key: http_contract_key(eff_method, &resolved_url),
                             role: ContractRole::Consumer,
                             seq_order: None,
                             line: call.line,
@@ -1105,11 +1124,19 @@ impl CustomFrameworkPack for RouterMountPack {
                     .resolve(fi, receiver, false, &graph.clients, 0)
                     .into_iter()
                     .find(|(f, name)| graph.clients[*f].contains(name));
+                let eff_method: &str = if !call.method.is_empty() {
+                    call.method.as_str()
+                } else {
+                    client
+                        .as_ref()
+                        .and_then(|node| graph.own_method.get(node).map(String::as_str))
+                        .unwrap_or("GET")
+                };
                 let base = client.map(|node| graph.own_prefix.get(&node).cloned().unwrap_or_default());
                 let contract = EmittedContract {
                     file_id: file.file_id,
                     contract_type: ContractKind::Http,
-                    key: http_contract_key(&call.method, &resolved_url),
+                    key: http_contract_key(eff_method, &resolved_url),
                     role: ContractRole::Consumer,
                     seq_order: None,
                     line: call.line,
@@ -1121,7 +1148,7 @@ impl CustomFrameworkPack for RouterMountPack {
                         compose(&contract, vec![base]);
                     }
                     Some(base) => {
-                        let key = http_contract_key(&call.method, &join_prefix(&base, &resolved_url));
+                        let key = http_contract_key(eff_method, &join_prefix(&base, &resolved_url));
                         from_imported_clients.push(EmittedContract { key, ..contract });
                     }
                     None if deferred_by_prefix && call.confirmed => {

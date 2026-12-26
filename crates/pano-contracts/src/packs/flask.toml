@@ -14,16 +14,15 @@ query = '''
 (decorated_definition
   (decorator (call
     function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
-    arguments: (argument_list . (string) @route.path
-      (keyword_argument name: (identifier) @_m value: [(list (string) @route.method) (tuple (string) @route.method) (set (string) @route.method)]))))
-  definition: (function_definition name: (identifier) @route.handler)
-  (#eq? @_r "route") (#eq? @_m "methods"))
-(decorated_definition
-  (decorator (call
-    function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
     arguments: (argument_list . (string) @route.path)))
   definition: (function_definition name: (identifier) @route.handler)
   (#eq? @_r "route"))
+(decorated_definition
+  (decorator (call
+    function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+    arguments: (argument_list (keyword_argument name: (identifier) @_k value: (string) @route.path))))
+  definition: (function_definition name: (identifier) @route.handler)
+  (#eq? @_r "route") (#any-of? @_k "rule" "path"))
 
 (decorated_definition
   (decorator (call
@@ -52,6 +51,22 @@ query = '''
   arguments: (argument_list . (string) @route.path
     (keyword_argument name: (identifier) @_v value: (_) @route.handler))
   (#eq? @_r "add_url_rule") (#eq? @_v "view_func"))
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list . (string) @route.path . (_) . [(identifier) (attribute)] @route.handler)
+  (#eq? @_r "add_url_rule"))
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list
+    (keyword_argument name: (identifier) @_p value: (string) @route.path)
+    (keyword_argument name: (identifier) @_v value: (_) @route.handler))
+  (#eq? @_r "add_url_rule") (#any-of? @_p "rule" "path") (#eq? @_v "view_func"))
+(call
+  function: (attribute object: (_) @route.owner attribute: (identifier) @_r)
+  arguments: (argument_list
+    (keyword_argument name: (identifier) @_v value: (_) @route.handler)
+    (keyword_argument name: (identifier) @_p value: (string) @route.path))
+  (#eq? @_r "add_url_rule") (#any-of? @_p "rule" "path") (#eq? @_v "view_func"))
 '''
 
 [[rules]]

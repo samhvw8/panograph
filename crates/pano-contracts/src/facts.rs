@@ -560,6 +560,10 @@ pub struct RouterMount {
     /// `config.API_PREFIX`). When no imported file defines it either, the mount is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_symbol: Option<String>,
+    /// Fixed HTTP verb declared inside a wrapper (`fetch(url, { method: 'POST' })`,
+    /// `axios.post(url)`), inherited by cross-file wrapper calls that omit an explicit verb.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_method: Option<String>,
     pub line: u32,
 }
 

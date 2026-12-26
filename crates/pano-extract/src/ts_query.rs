@@ -43,6 +43,15 @@ pub struct TsQueryError {
     pub message: String,
 }
 
+struct PyWrapperBody {
+    url_param_idx: usize,
+    method_param_idx: Option<usize>,
+    prefix: String,
+    prefix_sym: Option<String>,
+    method: String,
+    inner_lines: Vec<u32>,
+}
+
 /// One rule, with a compiled query per language it has met.
 #[derive(Debug)]
 struct QueryRule {
@@ -2074,6 +2083,7 @@ impl<'t> Doc<'t> {
                             target_is_module: false,
                             prefix: fixed_prefix.clone(),
                             prefix_symbol: prefix_symbol.clone(),
+                            default_method: Some(default_method.clone()),
                             line: wline,
                         });
                     }
@@ -2168,6 +2178,7 @@ impl<'t> Doc<'t> {
                 target_is_module: false,
                 prefix: prefix.clone(),
                 prefix_symbol: prefix_symbol.clone(),
+                default_method: None,
                 line: *line,
             });
         }
@@ -2184,6 +2195,7 @@ impl<'t> Doc<'t> {
                     target_is_module: false,
                     prefix: String::new(),
                     prefix_symbol: None,
+                    default_method: None,
                     line: *line,
                 });
             }
@@ -2200,6 +2212,7 @@ impl<'t> Doc<'t> {
                         target_is_module: false,
                         prefix: prefix.clone(),
                         prefix_symbol: prefix_symbol.clone(),
+                        default_method: None,
                         line: *line,
                     });
                 } else if imported_fns.contains(cls) || delegated_classes.contains(cls) {
@@ -2212,6 +2225,7 @@ impl<'t> Doc<'t> {
                         target_is_module: false,
                         prefix: String::new(),
                         prefix_symbol: None,
+                        default_method: None,
                         line: *line,
                     });
                 }
@@ -2298,11 +2312,11 @@ impl<'t> Doc<'t> {
                 }
                 let method = obj_method
                     .or_else(|| prop_hint.and_then(http_verb))
-                    .unwrap_or_else(|| {
+                    .or_else(|| {
                         args.named_child(1)
-                            .map(|oa| self.options_method(oa))
-                            .unwrap_or_else(|| "GET".to_owned())
-                    });
+                            .and_then(|oa| self.explicit_options_method(oa))
+                    })
+                    .unwrap_or_default();
                 Some((u, sub_sym, method))
             };
 
@@ -2573,6 +2587,8 @@ impl<'t> Doc<'t> {
             fixed_prefix: String,
             prefix_symbol: Option<String>,
             default_method: String,
+            url_param_idx: usize,
+            method_param_idx: Option<usize>,
         }
 
         // 1. Collect imported identifiers for cross-file wrapper/class calls.
@@ -2714,16 +2730,22 @@ impl<'t> Doc<'t> {
                                 }
                             }
                             let (cls_owner, cls_top) = py_enclosing_class(node);
-                            let param0 = if cls_owner.is_some()
+                            let effective_params: Vec<String> = if cls_owner.is_some()
                                 && pnames.first().is_some_and(|p| p == "self" || p == "cls")
                             {
-                                pnames.get(1)
+                                pnames[1..].to_vec()
                             } else {
-                                pnames.first()
+                                pnames
                             };
-                            if let Some(p0) = param0
-                                && let Some((prefix, prefix_sym, method, inner_lines)) =
-                                    self.inspect_python_wrapper_body(body, p0)
+                            if !effective_params.is_empty()
+                                && let Some(PyWrapperBody {
+                                    url_param_idx,
+                                    method_param_idx,
+                                    prefix,
+                                    prefix_sym,
+                                    method,
+                                    inner_lines,
+                                }) = self.inspect_python_wrapper_body(body, &effective_params)
                             {
                                 suppressed_lines.extend(inner_lines);
                                 let wline = self.line_of(node);
@@ -2741,6 +2763,8 @@ impl<'t> Doc<'t> {
                                             fixed_prefix: prefix.clone(),
                                             prefix_symbol: prefix_sym.clone(),
                                             default_method: method.clone(),
+                                            url_param_idx,
+                                            method_param_idx,
                                         },
                                     );
                                     self_wrappers.insert(
@@ -2749,6 +2773,8 @@ impl<'t> Doc<'t> {
                                             fixed_prefix: prefix,
                                             prefix_symbol: prefix_sym,
                                             default_method: method,
+                                            url_param_idx,
+                                            method_param_idx,
                                         },
                                     );
                                 } else {
@@ -2762,6 +2788,7 @@ impl<'t> Doc<'t> {
                                             target_is_module: false,
                                             prefix: prefix.clone(),
                                             prefix_symbol: prefix_sym.clone(),
+                                            default_method: Some(method.clone()),
                                             line: wline,
                                         });
                                     }
@@ -2771,6 +2798,8 @@ impl<'t> Doc<'t> {
                                             fixed_prefix: prefix,
                                             prefix_symbol: prefix_sym,
                                             default_method: method,
+                                            url_param_idx,
+                                            method_param_idx,
                                         },
                                     );
                                 }
@@ -2816,6 +2845,7 @@ impl<'t> Doc<'t> {
                 target_is_module: false,
                 prefix: prefix.clone(),
                 prefix_symbol: prefix_sym.clone(),
+                default_method: None,
                 line: *line,
             });
         }
@@ -2832,6 +2862,7 @@ impl<'t> Doc<'t> {
                     target_is_module: false,
                     prefix: String::new(),
                     prefix_symbol: None,
+                    default_method: None,
                     line: *line,
                 });
             }
@@ -2848,6 +2879,7 @@ impl<'t> Doc<'t> {
                         target_is_module: false,
                         prefix: prefix.clone(),
                         prefix_symbol: prefix_sym.clone(),
+                        default_method: None,
                         line: *line,
                     });
                 } else if imported_fns.contains(cls) || delegated_classes.contains(cls) {
@@ -2860,15 +2892,17 @@ impl<'t> Doc<'t> {
                         target_is_module: false,
                         prefix: String::new(),
                         prefix_symbol: None,
+                        default_method: None,
                         line: *line,
                     });
                 }
             }
         }
 
+        let suppressed_set: HashSet<u32> = suppressed_lines.iter().copied().collect();
         if !suppressed_lines.is_empty() {
             out.client_calls
-                .retain(|c| !suppressed_lines.contains(&c.line));
+                .retain(|c| !suppressed_set.contains(&c.line));
             out.suppressed_call_lines.extend(suppressed_lines);
         }
 
@@ -2884,6 +2918,7 @@ impl<'t> Doc<'t> {
                 target_is_module: false,
                 prefix: prefix.clone(),
                 prefix_symbol: prefix_sym.clone(),
+                default_method: None,
                 line: *line,
             });
         }
@@ -2908,10 +2943,15 @@ impl<'t> Doc<'t> {
             .collect();
 
         let emit_py_local = |w: &PyHttpWrapper, args: Node<'t>, node: Node<'t>, out: &mut Collected| {
-            let Some(arg0) = args.named_child(0) else {
+            let Some(url_arg) = args
+                .named_child(w.url_param_idx)
+                .filter(|a| a.kind() != "keyword_argument")
+                .or_else(|| self.py_named_arg(args, "path"))
+                .or_else(|| self.py_named_arg(args, "url"))
+            else {
                 return;
             };
-            let (sub_url, sub_sym) = self.client_url(arg0);
+            let (sub_url, sub_sym) = self.client_url(url_arg);
             let Some(su) = sub_url else { return };
             let (url, prefix_symbol) = match (&w.prefix_symbol, sub_sym) {
                 (Some(wsym), None) => (
@@ -2942,10 +2982,20 @@ impl<'t> Doc<'t> {
                 is_http_target(&url)
             };
             if valid {
+                let method = w
+                    .method_param_idx
+                    .and_then(|idx| {
+                        args.named_child(idx)
+                            .filter(|a| a.kind() != "keyword_argument")
+                            .or_else(|| self.py_named_arg(args, "method"))
+                    })
+                    .and_then(|ma| self.literal(ma))
+                    .and_then(|lit| http_verb(&lit))
+                    .unwrap_or_else(|| w.default_method.clone());
                 out.client_calls.push(HttpClientCall {
                     pack_id: "http-clients".to_owned(),
                     rule_id: "http-wrapper".to_owned(),
-                    method: w.default_method.clone(),
+                    method,
                     url,
                     prefix_symbol,
                     receiver: None,
@@ -2971,22 +3021,50 @@ impl<'t> Doc<'t> {
                     } else if imported_fns.contains(fn_name)
                         && let Some(arg0) = args.named_child(0)
                     {
-                        let (sub_url, sub_sym) = self.client_url(arg0);
-                        if let Some(u) = sub_url
-                            && u.starts_with('/')
-                            && is_http_target(&u)
+                        if let Some(lit0) = self.literal(arg0)
+                            && let Some(verb0) = http_verb(&lit0)
+                            && let Some(arg1) = args.named_child(1)
                         {
-                            out.client_calls.push(HttpClientCall {
-                                pack_id: "http-clients".to_owned(),
-                                rule_id: "wrapper-call".to_owned(),
-                                method: "GET".to_owned(),
-                                url: u,
-                                prefix_symbol: sub_sym,
-                                receiver: Some(fn_name.to_owned()),
-                                confirmed: false,
-                                enclosing_symbol: self.enclosing_function(node),
-                                line: self.line_of(node),
-                            });
+                            let (sub_url, sub_sym) = self.client_url(arg1);
+                            if let Some(u) = sub_url
+                                && u.starts_with('/')
+                                && is_http_target(&u)
+                            {
+                                out.client_calls.push(HttpClientCall {
+                                    pack_id: "http-clients".to_owned(),
+                                    rule_id: "wrapper-call".to_owned(),
+                                    method: verb0,
+                                    url: u,
+                                    prefix_symbol: sub_sym,
+                                    receiver: Some(fn_name.to_owned()),
+                                    confirmed: false,
+                                    enclosing_symbol: self.enclosing_function(node),
+                                    line: self.line_of(node),
+                                });
+                            }
+                        } else {
+                            let (sub_url, sub_sym) = self.client_url(arg0);
+                            if let Some(u) = sub_url
+                                && u.starts_with('/')
+                                && is_http_target(&u)
+                            {
+                                let explicit_m = self
+                                    .py_named_arg(args, "method")
+                                    .and_then(|ma| self.literal(ma))
+                                    .and_then(|lit| http_verb(&lit))
+                                    .unwrap_or_default();
+                                out.client_calls.push(HttpClientCall {
+                                    pack_id: "http-clients".to_owned(),
+                                    rule_id: "wrapper-call".to_owned(),
+                                    method: explicit_m,
+                                    url: u,
+                                    prefix_symbol: sub_sym,
+                                    receiver: Some(fn_name.to_owned()),
+                                    confirmed: false,
+                                    enclosing_symbol: self.enclosing_function(node),
+                                    line: self.line_of(node),
+                                });
+                            }
                         }
                     }
                 } else if func.kind() == "attribute"
@@ -3053,10 +3131,11 @@ impl<'t> Doc<'t> {
                             || (obj.kind() == "call" && self.is_py_http_client_ctor(obj)))
                     {
                         let call_line = self.line_of(node);
-                        let already_confirmed = out
-                            .client_calls
-                            .iter()
-                            .any(|c| c.line == call_line && c.confirmed);
+                        let already_confirmed = suppressed_set.contains(&call_line)
+                            || out
+                                .client_calls
+                                .iter()
+                                .any(|c| c.line == call_line && c.confirmed);
                         if !already_confirmed {
                             let (method, url_arg_opt) = if verb_or_req == "REQUEST" {
                                 self.extract_py_request_method_and_url(args)
@@ -3170,8 +3249,8 @@ impl<'t> Doc<'t> {
     fn inspect_python_wrapper_body(
         &self,
         body: Node<'t>,
-        param0: &str,
-    ) -> Option<(String, Option<String>, String, Vec<u32>)> {
+        params: &[String],
+    ) -> Option<PyWrapperBody> {
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
             if node.id() != body.id() && node.kind() == "function_definition" {
@@ -3200,24 +3279,53 @@ impl<'t> Doc<'t> {
                     "requests" | "httpx" | "client" | "session" | "api_client" | "http" | "aiohttp"
                 ) || self.http_client_vars.contains(obj_txt)
                     || (obj.kind() == "call" && self.is_py_http_client_ctor(obj));
-                let (verb, url_arg_opt) = if verb_or_req == "REQUEST" {
-                    self.extract_py_request_method_and_url(args)
+                let (verb, url_arg_opt, method_arg_opt) = if verb_or_req == "REQUEST" {
+                    let (v, u) = self.extract_py_request_method_and_url(args);
+                    let m_arg = self
+                        .py_named_arg(args, "method")
+                        .or_else(|| args.named_child(0).filter(|a| a.kind() != "keyword_argument"));
+                    (v, u, m_arg)
                 } else {
                     (
                         verb_or_req,
                         self.py_named_arg(args, "url")
                             .or_else(|| args.named_child(0)),
+                        None,
                     )
                 };
                 if is_py_http
                     && let Some(url_arg) = url_arg_opt
-                    && let Some((prefix, prefix_sym)) =
-                        self.wrapper_url_prefix(url_arg, param0)
+                    && let Some((url_param_idx, (prefix, prefix_sym))) = params
+                        .iter()
+                        .enumerate()
+                        .find_map(|(idx, p)| self.wrapper_url_prefix(url_arg, p).map(|res| (idx, res)))
                 {
-                    let mut lines = vec![self.line_of(node), self.line_of(func)];
+                    let method_param_idx = method_arg_opt.and_then(|ma| {
+                        let u = unwrap_expression(ma);
+                        if u.kind() == "identifier" {
+                            let mname = self.text(u).trim();
+                            params
+                                .iter()
+                                .position(|p| p == mname)
+                                .filter(|&idx| idx != url_param_idx)
+                        } else {
+                            None
+                        }
+                    });
+                    let start_ln = self.line_of(node);
+                    let end_ln = (node.end_position().row as u32 + 1).max(start_ln);
+                    let mut lines: Vec<u32> = (start_ln..=end_ln).collect();
+                    lines.push(self.line_of(func));
                     lines.sort_unstable();
                     lines.dedup();
-                    return Some((prefix, prefix_sym, verb, lines));
+                    return Some(PyWrapperBody {
+                        url_param_idx,
+                        method_param_idx,
+                        prefix,
+                        prefix_sym,
+                        method: verb,
+                        inner_lines: lines,
+                    });
                 }
             }
             let mut walk = node.walk();
@@ -3510,7 +3618,11 @@ impl<'t> Doc<'t> {
                                 prefix_sym = isym;
                             }
                         }
-                        let opts_arg = args.named_child(target_url_arg_idx + 1);
+                        let opts_arg = if inner_method.is_none() {
+                            args.named_child(target_url_arg_idx + 1)
+                        } else {
+                            None
+                        };
                         let mut opts_param_idx = None;
                         let mut method_param_idx = None;
                         let mut default_method = inner_method.unwrap_or_else(|| "GET".to_owned());
@@ -4884,6 +4996,9 @@ impl<'t> Doc<'t> {
                     http_verb(&self.literal(n).unwrap_or_else(|| self.text(n).to_owned()))
                 })
                 .collect();
+            if verbs.is_empty() && matches!(rule.pack_id.as_str(), "fastapi" | "flask") {
+                verbs.extend(self.python_call_methods_kwarg(at));
+            }
             // Go 1.22 and GoFrame patterns state the verb in the path: `"GET /users/{id}"`,
             // `"POST:/users"`.
             if let Some((verb, rest)) = path.split_once([' ', ':'])
@@ -5022,6 +5137,7 @@ impl<'t> Doc<'t> {
                 target_is_module,
                 prefix: prefix.clone(),
                 prefix_symbol: prefix_symbol.clone(),
+                default_method: None,
                 line: self.call_line(at),
             });
         }
@@ -5221,6 +5337,92 @@ impl<'t> Doc<'t> {
 
     /// Verb of a `fetch` options argument, by the same rule as the text-based matcher. A variable
     /// stands for the object literal that it is initialized with.
+    /// Extract HTTP verbs from a Python `methods=['POST', ...]` / `methods=('PUT',)` /
+    /// `methods={'DELETE'}` keyword argument on the enclosing `call` of `node`.
+    fn python_call_methods_kwarg(&self, node: Node<'t>) -> Vec<String> {
+        let mut cur = Some(node);
+        let mut arg_list = None;
+        while let Some(n) = cur {
+            if n.kind() == "argument_list" {
+                arg_list = Some(n);
+                break;
+            }
+            if n.kind() == "call" {
+                arg_list = n.child_by_field_name("arguments");
+                break;
+            }
+            cur = n.parent();
+        }
+        let Some(args) = arg_list else {
+            return Vec::new();
+        };
+        let Some(val) = self.py_named_arg(args, "methods") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let u = unwrap_expression(val);
+        if matches!(u.kind(), "list" | "tuple" | "set") {
+            let mut w = u.walk();
+            for ch in u.named_children(&mut w) {
+                if let Some(lit) = self.literal(ch)
+                    && let Some(v) = http_verb(&lit)
+                    && !out.contains(&v)
+                {
+                    out.push(v);
+                }
+            }
+        } else if let Some(lit) = self.literal(u)
+            && let Some(v) = http_verb(&lit)
+        {
+            out.push(v);
+        }
+        out
+    }
+
+    /// Extract an explicitly-stated HTTP method from a JS/TS options object (`{ method: 'POST' }`
+    /// -> `Some("POST")`, `{ method: m }` -> `Some("ANY")`), returning `None` when the argument is
+    /// not an options object or omits `method` (so cross-file wrapper calls inherit the wrapper's
+    /// own fixed verb instead of overwriting it with `"ANY"` or `"GET"`).
+    fn explicit_options_method(&self, node: Node<'t>) -> Option<String> {
+        const DYNAMIC: &str = "ANY";
+        let mut node = unwrap_expression(node);
+        for _ in 0..MAX_VARIABLE_HOPS {
+            if node.kind() != "identifier" {
+                break;
+            }
+            match self.sole_initializer(node) {
+                Some(value) => node = unwrap_expression(value),
+                None => break,
+            }
+        }
+        if node.kind() != "object" {
+            return None;
+        }
+        let mut found: Option<String> = None;
+        let mut walk = node.walk();
+        for field in node.named_children(&mut walk) {
+            match field.kind() {
+                "pair" => {
+                    let key = field.child_by_field_name("key").map(|k| self.text(k));
+                    if key.map(|k| unquote(k).unwrap_or(k)) == Some("method") {
+                        found = Some(
+                            field
+                                .child_by_field_name("value")
+                                .and_then(|v| self.literal(v))
+                                .and_then(|v| http_verb(&v))
+                                .unwrap_or_else(|| DYNAMIC.to_owned()),
+                        );
+                    }
+                }
+                "shorthand_property_identifier" if self.text(field) == "method" => {
+                    found = Some(DYNAMIC.to_owned());
+                }
+                _ => {}
+            }
+        }
+        found
+    }
+
     fn options_method(&self, node: Node<'t>) -> String {
         const DYNAMIC: &str = "ANY";
         let mut node = unwrap_expression(node);

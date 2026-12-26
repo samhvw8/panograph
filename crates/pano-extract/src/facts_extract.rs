@@ -216,17 +216,17 @@ static RE_PY_IMPORT_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*import[ \t]+([A-Za-z0-9_.]+)(?:[ \t]+as[ \t]+([A-Za-z_][A-Za-z0-9_]*))?")
         .expect("valid Python import line regex")
 });
-static RE_PY_ALL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?ms)^__all__\s*(?::[^=\n]+)?=\s*[\[\(]([^\]\)]*)[\]\)]"#)
-        .expect("valid Python __all__ regex")
-});
-static RE_PY_ALL_AUG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?ms)^__all__\s*(?:\+=\s*[\[\(]([^\]\)]*)[\]\)]|\.extend\(\s*[\[\(]([^\]\)]*)[\]\)]\s*\)|\.append\(\s*(["'][A-Za-z_][A-Za-z0-9_]*["'])\s*\))"#)
-        .expect("valid Python __all__ augmentation regex")
-});
 static RE_PY_ALL_ITEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["']([A-Za-z_][A-Za-z0-9_]*)["']"#)
         .expect("valid Python __all__ item regex")
+});
+static RE_PY_STR_LIST_VAR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^=]+)?=\s*(.+)$"#)
+        .expect("valid Python list var regex")
+});
+static RE_PY_EXPR_IDENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:\*\s*|\+\s*|^)([A-Za-z_][A-Za-z0-9_]*)\b"#)
+        .expect("valid Python expr ident regex")
 });
 static RE_CJS_OBJECT_EXPORTS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?ms)\bmodule\.exports\s*=\s*\{([^{};]*)\}"#)
@@ -241,34 +241,232 @@ static RE_PY_TOP_ALIAS: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid Python top-level alias regex")
 });
 
-fn extract_py_all(source: &str) -> Option<Vec<String>> {
-    let mut found_primary = false;
-    let mut names = Vec::new();
-    for caps in RE_PY_ALL.captures_iter(source) {
-        found_primary = true;
-        if let Some(body) = caps.get(1) {
-            for item in RE_PY_ALL_ITEM.captures_iter(body.as_str()) {
-                let name = item[1].to_owned();
-                if !names.contains(&name) {
-                    names.push(name);
+/// Split Python source into logical statements (joining balanced `(...)`, `[...]`, `{...}`
+/// continuations), returning `(indent, trimmed_stmt)` while skipping comments and `def`/`class`
+/// bodies so function-local variables cannot spoof module `__all__`.
+fn py_module_statements(source: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut buf_indent = 0usize;
+    let mut depth: i32 = 0;
+    let mut skip_indent: Option<usize> = None;
+
+    for raw_line in source.lines() {
+        let trimmed_start = raw_line.trim_start_matches([' ', '\t']);
+        let indent = raw_line.len() - trimmed_start.len();
+        // Strip inline `#` comment outside quotes.
+        let mut code = String::with_capacity(trimmed_start.len());
+        let mut in_quote: Option<char> = None;
+        let mut escaped = false;
+        for ch in trimmed_start.chars() {
+            if let Some(q) = in_quote {
+                code.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    in_quote = None;
+                }
+            } else if ch == '#' {
+                break;
+            } else {
+                if ch == '\'' || ch == '"' {
+                    in_quote = Some(ch);
+                }
+                code.push(ch);
+            }
+        }
+        let code_trim = code.trim();
+        if code_trim.is_empty() {
+            continue;
+        }
+        if depth == 0 {
+            if let Some(si) = skip_indent {
+                if indent > si {
+                    continue;
+                }
+                skip_indent = None;
+            }
+            if code_trim.starts_with("def ")
+                || code_trim.starts_with("async def ")
+                || code_trim.starts_with("class ")
+            {
+                skip_indent = Some(indent);
+                continue;
+            }
+            buf_indent = indent;
+        }
+        if !buf.is_empty() {
+            buf.push(' ');
+        }
+        buf.push_str(code_trim);
+        let mut q2: Option<char> = None;
+        let mut esc2 = false;
+        for ch in code_trim.chars() {
+            if let Some(q) = q2 {
+                if esc2 {
+                    esc2 = false;
+                } else if ch == '\\' {
+                    esc2 = true;
+                } else if ch == q {
+                    q2 = None;
+                }
+            } else {
+                match ch {
+                    '\'' | '"' => q2 = Some(ch),
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth = (depth - 1).max(0),
+                    _ => {}
                 }
             }
         }
+        if depth == 0 {
+            out.push((buf_indent, std::mem::take(&mut buf)));
+        }
     }
-    if !found_primary {
+    if !buf.is_empty() {
+        out.push((buf_indent, buf));
+    }
+    out
+}
+
+fn eval_py_str_list_expr(expr: &str, list_vars: &HashMap<String, Vec<String>>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    // 1. All quoted identifier literals in the expression (`["a"] + ["b"]`, `("a", "b")`, etc.).
+    for caps in RE_PY_ALL_ITEM.captures_iter(expr) {
+        push_unique(caps[1].to_owned());
+    }
+    // 2. Strip quoted literals, then expand any referenced static list variable (`*_x`, `+ _x`, `_x`).
+    let stripped = RE_PY_ALL_ITEM.replace_all(expr, " ");
+    for caps in RE_PY_EXPR_IDENT.captures_iter(&stripped) {
+        let ident = &caps[1];
+        if let Some(vals) = list_vars.get(ident) {
+            for v in vals {
+                push_unique(v.clone());
+            }
+        }
+    }
+    out
+}
+
+fn extract_py_all(source: &str) -> Option<Vec<String>> {
+    if !source.contains("__all__") {
         return None;
     }
-    for caps in RE_PY_ALL_AUG.captures_iter(source) {
-        if let Some(body) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) {
-            for item in RE_PY_ALL_ITEM.captures_iter(body.as_str()) {
-                let name = item[1].to_owned();
-                if !names.contains(&name) {
-                    names.push(name);
+    let stmts = py_module_statements(source);
+    let mut list_vars: HashMap<String, Vec<String>> = HashMap::new();
+    let mut found_all = false;
+    let mut names: Vec<String> = Vec::new();
+    let push_many = |dst: &mut Vec<String>, items: Vec<String>| {
+        for item in items {
+            if !dst.contains(&item) {
+                dst.push(item);
+            }
+        }
+    };
+
+    for (indent, stmt) in stmts {
+        if let Some(rest) = stmt.strip_prefix("__all__") {
+            let rest = rest.trim_start();
+            if let Some(rhs) = rest.strip_prefix("+=") {
+                found_all = true;
+                push_many(&mut names, eval_py_str_list_expr(rhs.trim(), &list_vars));
+                continue;
+            }
+            if let Some(after_dot) = rest.strip_prefix('.') {
+                if let Some(inner) = after_dot
+                    .strip_prefix("extend(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    found_all = true;
+                    push_many(&mut names, eval_py_str_list_expr(inner.trim(), &list_vars));
+                    continue;
+                }
+                if let Some(inner) = after_dot
+                    .strip_prefix("append(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    found_all = true;
+                    push_many(&mut names, eval_py_str_list_expr(inner.trim(), &list_vars));
+                    continue;
+                }
+                if let Some(inner) = after_dot
+                    .strip_prefix("insert(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    found_all = true;
+                    // `__all__.insert(idx, "b")` — second arg is the exported name.
+                    let arg = inner.split_once(',').map_or(inner, |(_, r)| r);
+                    push_many(&mut names, eval_py_str_list_expr(arg.trim(), &list_vars));
+                    continue;
+                }
+                if let Some(inner) = after_dot
+                    .strip_prefix("remove(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    if indent == 0 {
+                        for rem in eval_py_str_list_expr(inner.trim(), &list_vars) {
+                            names.retain(|n| n != &rem);
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Slice assignment: `__all__[1:1] = ["b"]`, `__all__[:] = [...]`, `__all__[len(__all__):] = [...]`
+            if rest.starts_with('[')
+                && let Some(close_br) = rest.find(']')
+            {
+                let after_br = rest[close_br + 1..].trim_start();
+                if let Some(rhs) = after_br.strip_prefix('=')
+                    && !rhs.starts_with('=')
+                {
+                    found_all = true;
+                    let slice_spec = rest[1..close_br].trim();
+                    let items = eval_py_str_list_expr(rhs.trim(), &list_vars);
+                    if slice_spec == ":" && indent == 0 {
+                        names = items;
+                    } else {
+                        push_many(&mut names, items);
+                    }
+                    continue;
+                }
+            }
+            // Direct or annotated assignment: `__all__ = ...` / `__all__: list[str] = ...`
+            if let Some(eq_idx) = rest.find('=')
+                && !rest[eq_idx + 1..].starts_with('=')
+                && (eq_idx == 0 || rest.starts_with(':'))
+            {
+                let rhs = rest[eq_idx + 1..].trim();
+                found_all = true;
+                let items = eval_py_str_list_expr(rhs, &list_vars);
+                if indent == 0 {
+                    names = items;
+                } else {
+                    push_many(&mut names, items);
+                }
+                continue;
+            }
+        } else if indent == 0
+            && let Some(caps) = RE_PY_STR_LIST_VAR.captures(&stmt)
+        {
+            let var = caps[1].to_owned();
+            let rhs = caps[2].trim();
+            if rhs.starts_with(['[', '(']) || rhs.contains('+') {
+                let vals = eval_py_str_list_expr(rhs, &list_vars);
+                if !vals.is_empty() {
+                    list_vars.insert(var, vals);
                 }
             }
         }
     }
-    Some(names)
+
+    if found_all { Some(names) } else { None }
 }
 
 fn extract_py_top_aliases(source: &str, facts: &mut FileFacts) {
