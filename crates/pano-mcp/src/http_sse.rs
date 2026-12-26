@@ -624,12 +624,47 @@ async fn handle_healthz(State(state): State<Arc<HttpAppState>>) -> impl IntoResp
 
 const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 const HEADER_LAST_EVENT_ID: &str = "last-event-id";
+const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
+const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &[
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2025-11-25",
+];
+
+fn validate_mcp_protocol_version(headers: &HeaderMap) -> Option<Response> {
+    let raw = headers.get(HEADER_MCP_PROTOCOL_VERSION)?;
+    let ver = raw.to_str().ok().map(str::trim).unwrap_or("");
+    if ver.is_empty() || SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(&ver) {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": format!(
+                        "Unsupported MCP-Protocol-Version '{ver}'. Supported versions: {}",
+                        SUPPORTED_MCP_PROTOCOL_VERSIONS.join(", ")
+                    )
+                }
+            })),
+        )
+            .into_response(),
+    )
+}
 
 async fn handle_post_mcp(
     State(state): State<Arc<HttpAppState>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Some(err_resp) = validate_mcp_protocol_version(&headers) {
+        return err_resp;
+    }
     let incoming_sid = headers
         .get(HEADER_MCP_SESSION_ID)
         .and_then(|v| v.to_str().ok())
@@ -731,6 +766,9 @@ async fn handle_get_mcp(
     State(state): State<Arc<HttpAppState>>,
     headers: HeaderMap,
 ) -> Response {
+    if let Some(err_resp) = validate_mcp_protocol_version(&headers) {
+        return err_resp;
+    }
     let incoming_sid = headers
         .get(HEADER_MCP_SESSION_ID)
         .and_then(|v| v.to_str().ok())
@@ -834,7 +872,10 @@ async fn handle_get_mcp(
 async fn handle_delete_mcp(
     State(state): State<Arc<HttpAppState>>,
     headers: HeaderMap,
-) -> impl IntoResponse {
+) -> Response {
+    if let Some(err_resp) = validate_mcp_protocol_version(&headers) {
+        return err_resp;
+    }
     let session_id = headers
         .get(HEADER_MCP_SESSION_ID)
         .and_then(|v| v.to_str().ok())
@@ -865,6 +906,7 @@ async fn handle_delete_mcp(
             "session_id": session_id
         })),
     )
+        .into_response()
 }
 
 // =============================================================================

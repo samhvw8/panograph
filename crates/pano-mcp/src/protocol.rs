@@ -347,23 +347,7 @@ impl RepoPool {
                             ..Freshness::default()
                         });
                     }
-                    Err(pano_resolve::ResolveError::Storage(StorageError::ReadOnly(_))) => {
-                        if has_unsynced_changes(&canonical, &eff).unwrap_or(false) {
-                            warnings.push(
-                                "index is read-only with unsynced workspace changes; serving committed snapshot (read_only)"
-                                    .to_string(),
-                            );
-                        }
-                        sync_freshness = Some(Freshness {
-                            mode: FreshnessMode::ReadOnly,
-                            read_only: true,
-                            worktree_overlay: true,
-                            ..Freshness::default()
-                        });
-                    }
-                    Err(pano_resolve::ResolveError::Io(ref io_err))
-                        if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
+                    Err(ref err) if is_read_only_resolve_err(err) => {
                         if has_unsynced_changes(&canonical, &eff).unwrap_or(false) {
                             warnings.push(
                                 "index is read-only with unsynced workspace changes; serving committed snapshot (read_only)"
@@ -432,22 +416,7 @@ impl RepoPool {
                             ..Freshness::default()
                         });
                     }
-                    Err(pano_resolve::ResolveError::Storage(StorageError::ReadOnly(_))) => {
-                        if has_unsynced_changes(&canonical, &eff).unwrap_or(false) {
-                            warnings.push(
-                                "index is read-only with unsynced workspace changes; serving committed snapshot (read_only)"
-                                    .to_string(),
-                            );
-                        }
-                        sync_freshness = Some(Freshness {
-                            mode: FreshnessMode::ReadOnly,
-                            read_only: true,
-                            ..Freshness::default()
-                        });
-                    }
-                    Err(pano_resolve::ResolveError::Io(ref io_err))
-                        if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
+                    Err(ref err) if is_read_only_resolve_err(err) => {
                         if has_unsynced_changes(&canonical, &eff).unwrap_or(false) {
                             warnings.push(
                                 "index is read-only with unsynced workspace changes; serving committed snapshot (read_only)"
@@ -483,10 +452,19 @@ impl RepoPool {
                 {
                     entry.last_used = now_tick;
                     let engine_arc = Arc::clone(&entry.engine);
-                    let freshness = sync_freshness.unwrap_or_else(|| {
+                    let eng_freshness = {
                         let eng = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
                         eng.freshness()
-                    });
+                    };
+                    let freshness = match sync_freshness {
+                        Some(mut sf) => {
+                            sf.read_only |= eng_freshness.read_only;
+                            sf.legacy_compat |= eng_freshness.legacy_compat;
+                            sf.worktree_overlay |= eng_freshness.worktree_overlay;
+                            sf
+                        }
+                        None => eng_freshness,
+                    };
                     return Ok((engine_arc, freshness, warnings));
                 }
             }
@@ -494,7 +472,16 @@ impl RepoPool {
 
         // Open (or reopen after epoch/delta advance) the QueryEngine.
         let engine = QueryEngine::open(&canonical)?;
-        let freshness = sync_freshness.unwrap_or_else(|| engine.freshness());
+        let eng_freshness = engine.freshness();
+        let freshness = match sync_freshness {
+            Some(mut sf) => {
+                sf.read_only |= eng_freshness.read_only;
+                sf.legacy_compat |= eng_freshness.legacy_compat;
+                sf.worktree_overlay |= eng_freshness.worktree_overlay;
+                sf
+            }
+            None => eng_freshness,
+        };
         let engine_arc = Arc::new(Mutex::new(engine));
 
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -1207,6 +1194,11 @@ impl McpServerState {
 
                 match engine.read_source_lines(&file_path, start_line, end_line) {
                     Some(lines) => {
+                        if lines.is_empty() && start_line > 1 {
+                            return ToolCallResult::recoverable(format!(
+                                "Invalid offset={start_line}: exceeds file length of '{file_path}'."
+                            ));
+                        }
                         let mut out = format!(
                             "READ: {file_path}:{start_line}-{end_line} (snapshot={current_epoch})\n"
                         );
@@ -1360,7 +1352,16 @@ impl McpServerState {
                 }
                 let start = input.offset.unwrap_or(1).max(1) as u32;
                 let end = start.saturating_add(input.limit.unwrap_or(120).clamp(1, 500) as u32);
-                let lines = engine.read_source_lines(rel, start, end).unwrap_or_default();
+                let Some(lines) = engine.read_source_lines(rel, start, end) else {
+                    return Err(McpError::InvalidParams(format!(
+                        "Could not read source lines for '{rel}:{start}-{end}' on disk."
+                    )));
+                };
+                if lines.is_empty() && start > 1 {
+                    return Err(McpError::InvalidParams(format!(
+                        "Invalid offset={start}: exceeds file length of '{rel}'."
+                    )));
+                }
                 (
                     "read",
                     json!({ "file_path": rel, "start_line": start, "end_line": end, "lines": lines }),
@@ -1684,7 +1685,9 @@ impl McpServerState {
         let action = input.action.trim().to_ascii_lowercase();
         let limit = input.limit.unwrap_or(50).clamp(1, 500);
 
-        // `health` works even on unindexed repos (returns structured IndexState::NotIndexed).
+        // `health` works even on unindexed repos (returns structured IndexState::NotIndexed),
+        // while indexed repos run the same non-blocking auto-sync check so stale/locked/broken
+        // states surface explicit `WARN:` banners.
         if action == "health" {
             let eff = load_effective_config(
                 Some(&repo_root),
@@ -1693,8 +1696,35 @@ impl McpServerState {
             )
             .map(|l| l.effective)
             .unwrap_or_else(|_| self.effective_config.clone());
+            let mut warnings = Vec::new();
+            let has_index = repo_root
+                .join(".panograph")
+                .join(CURRENT_MANIFEST_FILE)
+                .is_file()
+                || pano_workspace::discover_repo(&repo_root).ok().is_some_and(|d| {
+                    matches!(
+                        d.checkout,
+                        pano_workspace::GitCheckout::LinkedWorktree { ref main_root, .. }
+                            if main_root.join(".panograph").join(CURRENT_MANIFEST_FILE).is_file()
+                    )
+                });
+            if has_index
+                && let Ok((_, _, acq_warnings)) = self.pool.acquire(&repo_root)
+            {
+                warnings = acq_warnings;
+            }
             return match status_report(&repo_root, &eff) {
-                Ok(report) => ToolCallResult::success(format_health_text(&report)),
+                Ok(report) => {
+                    let mut text = format_health_text(&report);
+                    if !warnings.is_empty() {
+                        let mut prefix = String::new();
+                        for w in &warnings {
+                            prefix.push_str(&format!("WARN: {w}\n"));
+                        }
+                        text = format!("{prefix}{text}");
+                    }
+                    ToolCallResult::success(text)
+                }
                 Err(err) => map_error_to_tool_result(McpError::Query(err)),
             };
         }
@@ -1808,20 +1838,54 @@ impl McpServerState {
             )
             .map(|l| l.effective)
             .unwrap_or_else(|_| self.effective_config.clone());
-            let report: StatusReport = status_report(&repo_root, &eff)?;
             let mut freshness = Freshness::default();
+            let mut warnings = Vec::new();
+            let has_index = repo_root
+                .join(".panograph")
+                .join(CURRENT_MANIFEST_FILE)
+                .is_file()
+                || pano_workspace::discover_repo(&repo_root).ok().is_some_and(|d| {
+                    matches!(
+                        d.checkout,
+                        pano_workspace::GitCheckout::LinkedWorktree { ref main_root, .. }
+                            if main_root.join(".panograph").join(CURRENT_MANIFEST_FILE).is_file()
+                    )
+                });
+            if has_index
+                && let Ok((_, acq_freshness, acq_warnings)) = self.pool.acquire(&repo_root)
+            {
+                freshness = acq_freshness;
+                warnings = acq_warnings;
+            }
+            let report: StatusReport = status_report(&repo_root, &eff)?;
+            if report.read_only {
+                freshness.read_only = true;
+            }
+            if freshness.mode == FreshnessMode::Fresh
+                && has_unsynced_changes(&repo_root, &eff).unwrap_or(false)
+            {
+                freshness.mode = if report.read_only {
+                    FreshnessMode::ReadOnly
+                } else {
+                    FreshnessMode::NotSynced
+                };
+            }
             if remote {
                 freshness.mode = FreshnessMode::Remote;
             }
             let epoch = report.snapshot_epoch;
-            return Ok(PanoEnvelope::new(
+            let mut env = PanoEnvelope::new(
                 "health",
                 input.filter,
                 repo_root.display().to_string(),
                 epoch,
                 freshness,
                 serde_json::to_value(report)?,
-            ));
+            );
+            for w in warnings {
+                env = env.with_warning(w);
+            }
+            return Ok(env);
         }
 
         let (engine_arc, mut freshness, warnings) = self.pool.acquire(&repo_root)?;
@@ -2077,18 +2141,17 @@ impl PanoImpactInput {
             "to",
             "value",
         ];
-        for k in obj.keys() {
+        for (k, v) in obj {
             if !ALLOWED_EDIT_KEYS.contains(&k.as_str()) {
                 return Err(format!(
                     "Unknown field `{k}` in `edit` object. Allowed fields: kind, new_name, new_sig, new_route, column, to."
                 ));
             }
+            if !v.is_string() {
+                return Err(format!("Field `edit.{k}` must be a non-empty string."));
+            }
         }
-        // Fast path: matches VirtualEdit directly.
-        if let Ok(ve) = serde_json::from_value::<VirtualEdit>(edit_val.clone()) {
-            return Ok(ve);
-        }
-        // Ergonomic path: allow camelCase aliases and default target symbol/table/route from `self.target`.
+        // Validate `edit.kind` and enforce per-kind allowed fields + non-empty values.
         let kind = obj
             .get("kind")
             .and_then(Value::as_str)
@@ -2099,57 +2162,109 @@ impl PanoImpactInput {
             .trim()
             .to_ascii_lowercase();
 
-        let str_field = |names: &[&str]| -> Option<String> {
-            names
-                .iter()
-                .find_map(|name| obj.get(*name))
-                .and_then(Value::as_str)
-                .map(str::to_string)
+        let allowed_for_kind: &[&str] = match kind.as_str() {
+            "remove" => &["kind", "symbol", "name", "target"],
+            "rename" => &[
+                "kind", "symbol", "name", "old_name", "target", "new_name", "newName", "to",
+                "value",
+            ],
+            "change_sig" => &[
+                "kind",
+                "symbol",
+                "name",
+                "target",
+                "new_sig",
+                "newSig",
+                "newSignature",
+                "new_signature",
+                "signature",
+                "to",
+                "value",
+            ],
+            "drop_column" => &["kind", "table", "target", "column", "col", "to", "value"],
+            "change_route" => &[
+                "kind",
+                "old_route",
+                "oldRoute",
+                "target",
+                "new_route",
+                "newRoute",
+                "to",
+                "value",
+            ],
+            other => {
+                return Err(format!(
+                    "Unknown `edit.kind` '{other}'. Valid kinds: rename, remove, change_sig, drop_column, change_route."
+                ));
+            }
+        };
+        for k in obj.keys() {
+            if !allowed_for_kind.contains(&k.as_str()) {
+                return Err(format!(
+                    "Field `edit.{k}` is not valid for edit kind `{kind}`."
+                ));
+            }
+        }
+
+        let str_field = |names: &[&str]| -> std::result::Result<Option<String>, String> {
+            for &name in names {
+                if let Some(val) = obj.get(name) {
+                    let s = val
+                        .as_str()
+                        .ok_or_else(|| format!("Field `edit.{name}` must be a string."))?;
+                    if s.trim().is_empty() {
+                        return Err(format!("Field `edit.{name}` must be non-empty."));
+                    }
+                    return Ok(Some(s.to_string()));
+                }
+            }
+            Ok(None)
         };
 
         match kind.as_str() {
             "rename" => {
-                let symbol = str_field(&["symbol", "old_name"]).unwrap_or(self.target);
-                let new_name = str_field(&["new_name", "newName", "to", "value"])
+                let symbol = str_field(&["symbol", "old_name", "name", "target"])?
+                    .unwrap_or(self.target);
+                let new_name = str_field(&["new_name", "newName", "to", "value"])?
                     .ok_or_else(|| "Missing `edit.new_name` for rename simulation.".to_string())?;
                 Ok(VirtualEdit::Rename { symbol, new_name })
             }
             "remove" => {
-                let symbol = str_field(&["symbol", "name"]).unwrap_or(self.target);
+                let symbol = str_field(&["symbol", "name", "target"])?.unwrap_or(self.target);
                 Ok(VirtualEdit::Remove { symbol })
             }
             "change_sig" => {
-                let symbol = str_field(&["symbol", "name"]).unwrap_or(self.target);
+                let symbol = str_field(&["symbol", "name", "target"])?.unwrap_or(self.target);
                 let new_sig = str_field(&[
                     "new_sig",
+                    "newSig",
                     "newSignature",
                     "new_signature",
                     "signature",
                     "to",
                     "value",
-                ])
+                ])?
                 .ok_or_else(|| "Missing `edit.new_sig` for change_sig simulation.".to_string())?;
                 Ok(VirtualEdit::ChangeSig { symbol, new_sig })
             }
             "drop_column" => {
-                let table = str_field(&["table", "target"]).unwrap_or(self.target);
-                let column = str_field(&["column", "col", "to", "value"])
+                let table = str_field(&["table", "target"])?.unwrap_or(self.target);
+                let column = str_field(&["column", "col", "to", "value"])?
                     .ok_or_else(|| "Missing `edit.column` for drop_column simulation.".to_string())?;
                 Ok(VirtualEdit::DropColumn { table, column })
             }
             "change_route" => {
-                let old_route = str_field(&["old_route", "oldRoute"]).unwrap_or(self.target);
-                let new_route = str_field(&["new_route", "newRoute", "to", "value"]).ok_or_else(|| {
-                    "Missing `edit.new_route` for change_route simulation.".to_string()
-                })?;
+                let old_route = str_field(&["old_route", "oldRoute", "target"])?
+                    .unwrap_or(self.target);
+                let new_route = str_field(&["new_route", "newRoute", "to", "value"])?.ok_or_else(
+                    || "Missing `edit.new_route` for change_route simulation.".to_string(),
+                )?;
                 Ok(VirtualEdit::ChangeRoute {
                     old_route,
                     new_route,
                 })
             }
-            other => Err(format!(
-                "Unknown `edit.kind` '{other}'. Valid kinds: rename, remove, change_sig, drop_column, change_route."
-            )),
+            _ => unreachable!(),
         }
     }
 }
@@ -2552,6 +2667,23 @@ fn validate_pano_query_bounds(mode: &str, input: &PanoQueryInput) -> McpResult<(
         }
     }
     Ok(())
+}
+
+fn is_read_only_resolve_err(err: &pano_resolve::ResolveError) -> bool {
+    match err {
+        pano_resolve::ResolveError::Storage(StorageError::ReadOnly(_)) => true,
+        pano_resolve::ResolveError::Io(io_err)
+        | pano_resolve::ResolveError::Storage(StorageError::Io(io_err)) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ),
+        _ => {
+            let msg = err.to_string().to_ascii_lowercase();
+            msg.contains("readonly database")
+                || msg.contains("read-only file system")
+                || msg.contains("permission denied")
+        }
+    }
 }
 
 fn validate_pano_impact_bounds(input: &PanoImpactInput) -> McpResult<()> {

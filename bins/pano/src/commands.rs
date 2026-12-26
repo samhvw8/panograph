@@ -5,7 +5,7 @@
 //! `tui`) execute synchronously with ZERO `tokio` runtime instantiation. ONLY `run_mcp` and
 //! `run_daemon` (`start`/`stop`/`restart`) invoke `pano_mcp::run_current_thread(...)`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -76,6 +76,25 @@ fn open_repo_engine(
     let mut read_only_err = false;
     let mut warnings: Vec<String> = Vec::new();
 
+fn is_read_only_resolve_err(err: &ResolveError) -> bool {
+    match err {
+        ResolveError::Storage(StorageError::ReadOnly(_)) => true,
+        ResolveError::Io(io_err) | ResolveError::Storage(StorageError::Io(io_err)) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ),
+        ResolveError::Storage(StorageError::Sqlite(rusqlite::Error::SqliteFailure(e, _))) => {
+            e.code == rusqlite::ErrorCode::ReadOnly
+        }
+        _ => {
+            let msg = err.to_string().to_ascii_lowercase();
+            msg.contains("readonly database")
+                || msg.contains("read-only file system")
+                || msg.contains("permission denied")
+        }
+    }
+}
+
     if allow_auto_sync {
         let panograph_manifest = discovery.root().join(".panograph").join(CURRENT_MANIFEST_FILE);
         match &discovery.checkout {
@@ -105,12 +124,7 @@ fn open_repo_engine(
                                 .to_string(),
                         );
                     }
-                    Err(ResolveError::Storage(StorageError::ReadOnly(_))) => {
-                        read_only_err = true;
-                    }
-                    Err(ResolveError::Io(ref io_err))
-                        if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
+                    Err(ref err) if is_read_only_resolve_err(err) => {
                         read_only_err = true;
                     }
                     Err(err) => {
@@ -142,12 +156,7 @@ fn open_repo_engine(
                                 .to_string(),
                         );
                     }
-                    Err(ResolveError::Storage(StorageError::ReadOnly(_))) => {
-                        read_only_err = true;
-                    }
-                    Err(ResolveError::Io(ref io_err))
-                        if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
-                    {
+                    Err(ref err) if is_read_only_resolve_err(err) => {
                         read_only_err = true;
                     }
                     Err(err) => {
@@ -172,13 +181,13 @@ fn open_repo_engine(
     .map_err(|e| e.to_string())?;
 
     let mut freshness = engine.freshness();
-    if read_only_err {
+    if read_only_err || freshness.read_only {
         freshness.mode = FreshnessMode::ReadOnly;
         freshness.read_only = true;
     }
     if auto_sync_failed || (!allow_auto_sync && !freshness.read_only && !freshness.legacy_compat) {
         freshness.mode = FreshnessMode::NotSynced;
-    } else if did_auto_sync {
+    } else if did_auto_sync && !freshness.read_only {
         freshness.mode = FreshnessMode::Synced;
         freshness.sync_ms = sync_ms;
         freshness.dirty_files_synced = dirty_synced;
@@ -188,6 +197,7 @@ fn open_repo_engine(
 
     if (read_only_err || freshness.read_only)
         && allow_auto_sync
+        && !auto_sync_failed
         && has_unsynced_changes(discovery.root(), &loaded.effective).unwrap_or(false)
     {
         warnings.push(
@@ -321,9 +331,6 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
         ..FindOptions::default()
     };
     let mut res = engine.find(&expr, &find_opts).map_err(|e| e.to_string())?;
-    for w in &opened.warnings {
-        res.warnings.push(w.clone());
-    }
     for w in fallback_warnings {
         res.warnings.push(w);
     }
@@ -371,6 +378,9 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
             }),
         )
         .with_truncated(packed.truncated);
+        for w in &opened.warnings {
+            envelope = envelope.with_warning(w.clone());
+        }
         for w in &envelope.data["result"]["warnings"]
             .as_array()
             .cloned()
@@ -383,6 +393,9 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
         return Ok(emit_json(&envelope));
     }
 
+    for w in &opened.warnings {
+        crate::write_stdout_line(&format!("WARN: {w}"));
+    }
     let text = append_to_find_header(&packed.text, &tag);
     crate::write_stdout(&text);
     if !text.ends_with('\n') {
@@ -1562,7 +1575,8 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
     };
 
     let mut cards = Vec::new();
-    let mut nid_to_card: HashMap<NodeId, String> = HashMap::new();
+    let mut nid_to_card: std::collections::BTreeMap<NodeId, String> =
+        std::collections::BTreeMap::new();
     for nid in selected_nids.into_iter().take(DEFAULT_VIEWPORT_BUDGET) {
         let Some(d) = engine.get_node_detail(nid) else {
             continue;
@@ -1622,50 +1636,68 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
 
     let mut pills = Vec::new();
     let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut candidate_edges: Vec<(String, String, NodeId, EdgeKind, u32)> = Vec::new();
     for (&src_nid, src_card) in &nid_to_card {
         for edge in engine.forward_neighbors(src_nid) {
             if edge.kind == EdgeKind::Contains {
                 continue;
             }
             if let Some(dst_card) = nid_to_card.get(&edge.peer) {
-                if src_card == dst_card || !seen_pairs.insert((src_card.clone(), dst_card.clone()))
-                {
+                if src_card == dst_card {
                     continue;
                 }
-                let pill_id = format!("pill-{}-{}", pills.len() + 1, edge.kind.as_str());
-                pills.push(BundledCallPill {
-                    id: pill_id,
-                    src_card: src_card.clone(),
-                    dst_card: dst_card.clone(),
-                    src_port: format!("{src_card}-out"),
-                    dst_port: format!("{dst_card}-in"),
-                    port_kind: PortKind::Call,
-                    edge_count: 1,
-                    confidence_min: 1.0,
-                    synthesized_by: None,
-                    observed: false,
-                    guard_summary: None,
-                    diff_status: DiffStatus::Unchanged,
-                    is_back_edge: false,
-                    hidden_transitive: false,
-                    edges: vec![CallEdgeDetail {
-                        file_path: engine
-                            .get_node_detail(src_nid)
-                            .map(|d| d.file_path)
-                            .unwrap_or_default(),
-                        line: edge.callsite_line,
-                        label: edge.kind.as_str().to_string(),
-                        guard: None,
-                        confidence: 1.0,
-                        synthesized_by: None,
-                        registered_at: None,
-                        observed: false,
-                        diff_status: DiffStatus::Unchanged,
-                    }],
-                    route: None,
-                });
+                candidate_edges.push((
+                    src_card.clone(),
+                    dst_card.clone(),
+                    src_nid,
+                    edge.kind,
+                    edge.callsite_line,
+                ));
             }
         }
+    }
+    candidate_edges.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| (a.3 as u8).cmp(&(b.3 as u8)))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+    for (src_card, dst_card, src_nid, edge_kind, callsite_line) in candidate_edges {
+        if !seen_pairs.insert((src_card.clone(), dst_card.clone())) {
+            continue;
+        }
+        let pill_id = format!("pill-{}-{}", pills.len() + 1, edge_kind.as_str());
+        pills.push(BundledCallPill {
+            id: pill_id,
+            src_card: src_card.clone(),
+            dst_card: dst_card.clone(),
+            src_port: format!("{src_card}-out"),
+            dst_port: format!("{dst_card}-in"),
+            port_kind: PortKind::Call,
+            edge_count: 1,
+            confidence_min: 1.0,
+            synthesized_by: None,
+            observed: false,
+            guard_summary: None,
+            diff_status: DiffStatus::Unchanged,
+            is_back_edge: false,
+            hidden_transitive: false,
+            edges: vec![CallEdgeDetail {
+                file_path: engine
+                    .get_node_detail(src_nid)
+                    .map(|d| d.file_path)
+                    .unwrap_or_default(),
+                line: callsite_line,
+                label: edge_kind.as_str().to_string(),
+                guard: None,
+                confidence: 1.0,
+                synthesized_by: None,
+                registered_at: None,
+                observed: false,
+                diff_status: DiffStatus::Unchanged,
+            }],
+            route: None,
+        });
     }
 
     let boundaries: Vec<DynamicBoundaryCap> = boundaries_raw
@@ -1732,7 +1764,7 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
             .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
 
         if wants_json(cli) {
-            let env = PanoEnvelope::new(
+            let mut env = PanoEnvelope::new(
                 "viz",
                 (!expr.is_empty()).then_some(expr),
                 opened.repo_root.display().to_string(),
@@ -1748,9 +1780,15 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
                     "packages": graph.packages.len(),
                 }),
             );
+            for w in &opened.warnings {
+                env = env.with_warning(w.clone());
+            }
             return Ok(emit_json(&env));
         }
 
+        for w in &opened.warnings {
+            outln!("WARN: {w}");
+        }
         outln!(
             "Rendered {} ({} bytes, sha256={}..., {} cards, {} pills) -> {}",
             format_name,
@@ -1786,7 +1824,7 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
             },
         );
         if wants_json(cli) {
-            let env = PanoEnvelope::new(
+            let mut env = PanoEnvelope::new(
                 "viz",
                 (!expr.is_empty()).then_some(expr),
                 opened.repo_root.display().to_string(),
@@ -1800,7 +1838,13 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
                     "preview": preview,
                 }),
             );
+            for w in &opened.warnings {
+                env = env.with_warning(w.clone());
+            }
             return Ok(emit_json(&env));
+        }
+        for w in &opened.warnings {
+            outln!("WARN: {w}");
         }
         out!("{preview}");
         if !preview.ends_with('\n') {
@@ -1811,7 +1855,7 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
 
     // 4. Default: JSON IR when `--json`, inline preview on TTY, raw SVG when piped.
     if wants_json(cli) {
-        let env = PanoEnvelope::new(
+        let mut env = PanoEnvelope::new(
             "viz",
             (!expr.is_empty()).then_some(expr),
             opened.repo_root.display().to_string(),
@@ -1819,9 +1863,15 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
             opened.freshness,
             graph,
         );
+        for w in &opened.warnings {
+            env = env.with_warning(w.clone());
+        }
         return Ok(emit_json(&env));
     }
     if std::io::stdout().is_terminal() {
+        for w in &opened.warnings {
+            outln!("WARN: {w}");
+        }
         let preview = render_terminal_preview(
             &graph,
             TerminalRenderOptions {
@@ -1834,6 +1884,9 @@ pub fn run_viz(cli: &Cli, args: &VizArgs) -> Result<ExitCode, String> {
             outln!();
         }
     } else {
+        for w in &opened.warnings {
+            eprintln!("WARN: {w}");
+        }
         let svg = render_laid_out_svg(&graph, theme);
         out!("{svg}");
     }
