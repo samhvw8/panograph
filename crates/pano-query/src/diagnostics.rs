@@ -383,7 +383,7 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             has_object_members_fts: summary.has_object_members_fts,
             has_file_content_fts: summary.has_file_content_fts,
             open_mode: format_open_mode(&summary.open_mode),
-            hint: "Legacy .codegraph/codegraph.db opened strictly read-only; run `pano migrate` to upgrade into .panograph/.".to_string(),
+            hint: "legacy .codegraph/ index is strictly read-only (edits do not auto-sync); ask the user before running 'pano init' or 'pano migrate' to initialize .panograph/.".to_string(),
         })
     } else {
         IndexState::NotIndexed

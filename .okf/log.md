@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-26
+* 17:16 **Update**: Add pano init alias (-i compat), 4-state session-start hook warnings, legacy .codegraph/ CLI/MCP warnings, and single-runner dual-target macOS CI
 * 16:47 **Update**: Ship committed plugins for all 8 harnesses + hordo embedded via include_str! in pano setup and switch x86_64-apple-darwin CI to macos-latest cross-compile
 * 15:22 **Update**: Ship v0.1.0 SSD-safe local telemetry, <2ms native pano hook (session-start/prompt/pre-tool), plugin bundle, 6-harness pano setup (install alias), and hardened release CI
 * 12:57 **Update**: Closed 16/16 actionable Blind QA v21 findings (P0-1..P0-2, P1-1..P1-8, P2-1..P2-4, P2-6..P2-7; P2-5 fail-closed pack validation kept by design): contract symbol_name slice materialization, worktree contract-owner promotion, CST Python decorator filtering, function-local Python import scoping, wrapper alias & exact client exports, HTML/all-grammar injection, canonical GraphQL keys, Python default-arg calls, inline constructor supertypes, single-contract Remove/Rename scoping, exact-case contract precedence, blast requested_symbols filtering, contracts filter=all, and strict TOML key/inject_language/capture diagnostics

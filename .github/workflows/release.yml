@@ -52,36 +52,38 @@ jobs:
         run: cargo test --workspace --locked
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.label }})
     strategy:
       fail-fast: true
       matrix:
         include:
-          - target: aarch64-apple-darwin
+          - label: apple-darwin (aarch64 + x86_64)
+            target: aarch64-apple-darwin
+            extra_target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
             bin_name: pano
             smoke_test: true
             rustflags: ""
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            bin_name: pano
-            smoke_test: false
-            rustflags: ""
-          - target: x86_64-unknown-linux-musl
+          - label: x86_64-unknown-linux-musl
+            target: x86_64-unknown-linux-musl
+            extra_target: ""
             os: ubuntu-24.04
             archive: tar.gz
             bin_name: pano
             smoke_test: true
             rustflags: "-C target-feature=+crt-static"
-          - target: aarch64-unknown-linux-musl
+          - label: aarch64-unknown-linux-musl
+            target: aarch64-unknown-linux-musl
+            extra_target: ""
             os: ubuntu-24.04-arm
             archive: tar.gz
             bin_name: pano
             smoke_test: true
             rustflags: "-C target-feature=+crt-static"
-          - target: x86_64-pc-windows-msvc
+          - label: x86_64-pc-windows-msvc
+            target: x86_64-pc-windows-msvc
+            extra_target: ""
             os: windows-2022
             archive: zip
             bin_name: pano.exe
@@ -108,7 +110,7 @@ jobs:
       - name: Install Rust toolchain for target
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.extra_target != '' && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
 
       - name: Install musl toolchain on Linux
         if: contains(matrix.target, 'linux-musl')
@@ -129,6 +131,9 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           cargo build --release --locked -p panograph --target "${{ matrix.target }}"
+          if [ -n "${{ matrix.extra_target }}" ]; then
+            cargo build --release --locked -p panograph --target "${{ matrix.extra_target }}"
+          fi
 
       - name: Smoke test compiled binary
         if: matrix.smoke_test
@@ -142,16 +147,18 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          asset="panograph-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz"
-          stage="dist/stage"
-          rm -rf "$stage"
-          mkdir -p "$stage"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/pano"
-          chmod 0755 "$stage/pano"
-          ln -s pano "$stage/panograph"
-          cp LICENSE NOTICE README.md "$stage/"
-          tar -C "$stage" -czf "dist/${asset}" pano panograph LICENSE NOTICE README.md
-          echo "asset=${asset}" >> "$GITHUB_ENV"
+          mkdir -p dist
+          for tgt in ${{ matrix.target }} ${{ matrix.extra_target }}; do
+            asset="panograph-v${{ steps.meta.outputs.version }}-${tgt}.tar.gz"
+            stage="dist/stage-${tgt}"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            cp "target/${tgt}/release/${{ matrix.bin_name }}" "$stage/pano"
+            chmod 0755 "$stage/pano"
+            ln -s pano "$stage/panograph"
+            cp LICENSE NOTICE README.md "$stage/"
+            tar -C "$stage" -czf "dist/${asset}" pano panograph LICENSE NOTICE README.md
+          done
 
       - name: Package release archive (Windows zip)
         if: matrix.archive == 'zip'
@@ -167,13 +174,14 @@ jobs:
           Copy-Item "target/$target/release/${{ matrix.bin_name }}" "$stage/panograph.exe"
           Copy-Item LICENSE, NOTICE, README.md "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$asset" -Force
-          "asset=$asset" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Upload target artifact
         uses: actions/upload-artifact@v4
         with:
           name: panograph-${{ matrix.target }}
-          path: dist/${{ env.asset }}
+          path: |
+            dist/panograph-v*.tar.gz
+            dist/panograph-v*.zip
           if-no-files-found: error
 
   release:

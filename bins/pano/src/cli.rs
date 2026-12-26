@@ -125,6 +125,7 @@ pub enum Command {
     Telemetry(TelemetryArgs),
 
     /// Parse source files and build `.panograph/` (or linked worktree overlay / portable bundle).
+    #[command(visible_alias = "init")]
     Index(IndexArgs),
 
     /// Incrementally sync `.panograph/` with the live working tree (or worktree overlay).
@@ -617,6 +618,10 @@ pub struct IndexArgs {
     /// Explicit commit SHA recorded in `current.manifest` and `graph.cg` header (for CI portable builds).
     #[arg(long = "commit", value_name = "SHA")]
     pub commit: Option<String>,
+
+    /// Legacy compatibility flag (`pano init -i` no-op).
+    #[arg(short = 'i', long = "interactive", hide = true)]
+    pub interactive: bool,
 }
 
 #[derive(Debug, Args)]

@@ -1278,7 +1278,11 @@ fn a_wrong_name_or_value_gets_the_next_step() {
     }
     let empty = TempDir::new().unwrap();
     let out = repo.pano(&["-C", empty.path().to_str().unwrap(), "find", "x"]);
-    assert!(text(&out).contains("run `pano index`"), "{}", text(&out));
+    assert!(
+        text(&out).contains("pano init") && text(&out).contains("pano index"),
+        "{}",
+        text(&out)
+    );
 }
 
 #[test]

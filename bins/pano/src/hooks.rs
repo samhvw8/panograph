@@ -75,6 +75,24 @@ enum IndexKind {
     LegacyCodegraph,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionRepoState {
+    Panograph,
+    LegacyCodegraph,
+    UninitializedCodeRepo,
+}
+
+const CODE_REPO_MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "go.mod",
+    "pom.xml",
+    "composer.json",
+    "Gemfile",
+    "CMakeLists.txt",
+];
+
 fn read_stdin_bounded() -> String {
     if io::stdin().is_terminal() {
         return String::new();
@@ -93,22 +111,102 @@ fn home_dir_opt() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Walk up from `start` (`<= 32` levels, excluding `$HOME`) looking for `.panograph/` or `.codegraph/`.
+fn tmpdir_opt() -> Option<PathBuf> {
+    env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn is_excluded_walk_root(
+    dir: &Path,
+    home: Option<&Path>,
+    home_canon: Option<&Path>,
+    tmp_env: Option<&Path>,
+    tmp_canon: Option<&Path>,
+) -> bool {
+    if dir == Path::new("/") || dir == Path::new("/tmp") || dir == Path::new("/private/tmp") {
+        return true;
+    }
+    if home == Some(dir) || tmp_env == Some(dir) {
+        return true;
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir) {
+        if canon == Path::new("/")
+            || canon == Path::new("/tmp")
+            || canon == Path::new("/private/tmp")
+            || home_canon == Some(canon.as_path())
+            || tmp_canon == Some(canon.as_path())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walk up from `start` (`<= 32` levels, stopping at `$HOME`, `/`, `/tmp`, `$TMPDIR`)
+/// looking for `.panograph/` or `.codegraph/`.
 fn find_any_indexed_repo_root(start: &Path) -> Option<(PathBuf, IndexKind)> {
     let home = home_dir_opt();
     let home_canon = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
+    let tmp_env = tmpdir_opt();
+    let tmp_canon = tmp_env.as_deref().and_then(|t| std::fs::canonicalize(t).ok());
     let mut cur = start.to_path_buf();
     for _ in 0..MAX_WALK_UP_DEPTH {
-        let is_home = home.as_deref() == Some(cur.as_path())
-            || (home_canon.is_some()
-                && std::fs::canonicalize(&cur).ok().as_deref() == home_canon.as_deref());
-        if !is_home {
-            if cur.join(".panograph").is_dir() {
-                return Some((cur, IndexKind::Panograph));
-            }
-            if cur.join(".codegraph").is_dir() {
-                return Some((cur, IndexKind::LegacyCodegraph));
-            }
+        if is_excluded_walk_root(
+            &cur,
+            home.as_deref(),
+            home_canon.as_deref(),
+            tmp_env.as_deref(),
+            tmp_canon.as_deref(),
+        ) {
+            break;
+        }
+        if cur.join(".panograph").is_dir() {
+            return Some((cur, IndexKind::Panograph));
+        }
+        if cur.join(".codegraph").is_dir() {
+            return Some((cur, IndexKind::LegacyCodegraph));
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// `<1 ms` 4-state repo detector for `pano hook session-start`:
+/// 1. `.panograph/` indexed
+/// 2. legacy `.codegraph/` only (read-only)
+/// 3. uninitialized code repository (`.git` or project manifest)
+/// 4. non-repo directory (`None` -> silent, zero disk writes)
+fn detect_session_repo_state(start: &Path) -> Option<(PathBuf, SessionRepoState)> {
+    if let Some((root, kind)) = find_any_indexed_repo_root(start) {
+        let state = match kind {
+            IndexKind::Panograph => SessionRepoState::Panograph,
+            IndexKind::LegacyCodegraph => SessionRepoState::LegacyCodegraph,
+        };
+        return Some((root, state));
+    }
+
+    let home = home_dir_opt();
+    let home_canon = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
+    let tmp_env = tmpdir_opt();
+    let tmp_canon = tmp_env.as_deref().and_then(|t| std::fs::canonicalize(t).ok());
+    let mut cur = start.to_path_buf();
+    for _ in 0..MAX_WALK_UP_DEPTH {
+        if is_excluded_walk_root(
+            &cur,
+            home.as_deref(),
+            home_canon.as_deref(),
+            tmp_env.as_deref(),
+            tmp_canon.as_deref(),
+        ) {
+            break;
+        }
+        if cur.join(".git").exists()
+            || CODE_REPO_MANIFESTS.iter().any(|m| cur.join(m).is_file())
+        {
+            return Some((cur, SessionRepoState::UninitializedCodeRepo));
         }
         if !cur.pop() {
             break;
@@ -175,15 +273,18 @@ pub fn run_hook_session_start(repo_override: Option<&Path>, harness: HookHarness
     let Some(start_dir) = start_dir else {
         return ExitCode::SUCCESS;
     };
-    let Some((repo_root, kind)) = find_any_indexed_repo_root(&start_dir) else {
+    let Some((repo_root, state)) = detect_session_repo_state(&start_dir) else {
         return ExitCode::SUCCESS;
     };
-    let msg = match kind {
-        IndexKind::Panograph => {
+    let msg = match state {
+        SessionRepoState::Panograph => {
             "Repo is indexed for Panograph (.panograph/) — use pano_query / pano_impact (or pano find / blast / simulate) for symbol and call-graph questions before grepping."
         }
-        IndexKind::LegacyCodegraph => {
-            "Repo has legacy .codegraph/ (opened read-only by Panograph) — use pano_query / pano_impact (or pano find / blast / simulate) for symbol and call-graph questions before grepping."
+        SessionRepoState::LegacyCodegraph => {
+            "WARN: Repo uses legacy .codegraph/ (opened strictly read-only by Panograph; new edits do NOT auto-sync and Tree-sitter .scm/worktree overlays are inactive). Use pano_query / pano find now, and tell the user / ask before running 'pano init' (or 'pano migrate') to upgrade to .panograph/."
+        }
+        SessionRepoState::UninitializedCodeRepo => {
+            "NOTICE: Code repository is not initialized for Panograph yet (no .panograph/ index). Tell the user and ask before running 'pano init' ('pano index') to initialize .panograph/."
         }
     };
     let rendered = match harness {

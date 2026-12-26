@@ -3279,3 +3279,117 @@ fn committed_all_harness_plugin_manifests_are_valid_and_schema_conformant() {
         );
     }
 }
+
+#[test]
+fn cli_init_alias_session_start_four_states_and_legacy_status_warnings() {
+    let tmp = TempDir::new().unwrap();
+    let tel_dir = tmp.path().join("telemetry");
+
+    // 1. `pano init` and `pano init -i` alias `pano index`.
+    let init_repo = tmp.path().join("init-repo");
+    fs::create_dir_all(init_repo.join("src")).unwrap();
+    fs::write(init_repo.join("src/app.ts"), "export function greet() { return 1; }\n").unwrap();
+
+    let out_init = pano_bin()
+        .args(["-C", init_repo.to_str().unwrap(), "init", "-i", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(
+        out_init.status.success(),
+        "pano init -i failed: {}",
+        String::from_utf8_lossy(&out_init.stderr)
+    );
+    assert!(init_repo.join(".panograph/panograph.db").is_file());
+
+    // Helper to run `pano hook session-start` with isolated telemetry dir.
+    let run_session_start = |dir: &Path| -> String {
+        let mut child = pano_bin()
+            .args(["hook", "session-start", "--harness", "claude"])
+            .env("PANO_TELEMETRY_DIR", tel_dir.to_str().unwrap())
+            .env("PANO_TELEMETRY", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let payload = serde_json::json!({"cwd": dir.to_str().unwrap()}).to_string();
+            child.stdin.take().unwrap().write_all(payload.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    // 2. State 4 (non-repo plain folder): silent + ZERO telemetry disk writes.
+    let plain_dir = tmp.path().join("plain-folder");
+    fs::create_dir_all(&plain_dir).unwrap();
+    let plain_out = run_session_start(&plain_dir);
+    assert!(plain_out.trim().is_empty(), "non-repo must be silent: {plain_out}");
+    assert!(
+        !tel_dir.join("usage.jsonl").exists(),
+        "non-repo session-start must perform zero telemetry disk writes"
+    );
+
+    // 3. State 3 (uninitialized code repo with Cargo.toml): NOTICE naming `pano init`.
+    let uninit_repo = tmp.path().join("uninit-rust");
+    fs::create_dir_all(&uninit_repo).unwrap();
+    fs::write(uninit_repo.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+    let uninit_out = run_session_start(&uninit_repo);
+    assert!(
+        uninit_out.contains("NOTICE:") && uninit_out.contains("pano init"),
+        "expected NOTICE naming pano init, got: {uninit_out}"
+    );
+
+    // 4. State 2 (legacy .codegraph/ only): WARN naming read-only, no auto-sync, pano init/migrate.
+    let legacy_repo = tmp.path().join("legacy-repo");
+    fs::create_dir_all(legacy_repo.join("src")).unwrap();
+    fs::write(legacy_repo.join("src/main.ts"), "export async function bootstrap() {}\n").unwrap();
+    create_legacy_v18_db(&legacy_repo.join(".codegraph/codegraph.db"));
+    let legacy_out = run_session_start(&legacy_repo);
+    assert!(
+        legacy_out.contains("WARN:")
+            && legacy_out.contains("legacy .codegraph/")
+            && legacy_out.contains("do NOT auto-sync")
+            && legacy_out.contains("pano init"),
+        "expected legacy WARN, got: {legacy_out}"
+    );
+
+    // 5. State 1 (.panograph/ indexed): terse pointer.
+    let pano_out = run_session_start(&init_repo);
+    assert!(
+        pano_out.contains("Repo is indexed for Panograph (.panograph/)") && !pano_out.contains("WARN:"),
+        "expected terse .panograph/ pointer, got: {pano_out}"
+    );
+
+    // 6. `pano status` text & JSON on legacy .codegraph/ emit explicit WARN.
+    let st_txt = pano_bin()
+        .args(["-C", legacy_repo.to_str().unwrap(), "status"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(st_txt.status.success());
+    let st_txt_s = String::from_utf8_lossy(&st_txt.stdout);
+    assert!(
+        st_txt_s.contains("WARN: legacy .codegraph/ index is strictly read-only")
+            && st_txt_s.contains("pano init"),
+        "expected legacy status WARN, got:\n{st_txt_s}"
+    );
+
+    let st_json = pano_bin()
+        .args(["-C", legacy_repo.to_str().unwrap(), "status", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(st_json.status.success());
+    let st_env: Value = serde_json::from_slice(&st_json.stdout).unwrap();
+    let warns = st_env["warnings"].as_array().unwrap();
+    assert!(
+        warns
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("legacy .codegraph/ index is strictly read-only")),
+        "expected legacy warning in status JSON warnings: {warns:?}"
+    );
+}

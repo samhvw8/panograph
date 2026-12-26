@@ -1486,10 +1486,10 @@ fn print_status_report(report: &StatusReport, mode: FreshnessMode) {
                 legacy.edge_count,
                 legacy.open_mode
             );
-            outln!("hint: {}", legacy.hint);
+            outln!("WARN: {}", legacy.hint);
         }
         IndexState::NotIndexed => {
-            outln!("index: not_indexed (run `pano index` to build it)");
+            outln!("index: not_indexed (ask the user before running `pano init` / `pano index` to initialize `.panograph/`)");
         }
     }
 

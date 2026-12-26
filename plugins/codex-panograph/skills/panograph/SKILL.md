@@ -18,11 +18,13 @@ Single-binary Rust code-intelligence kernel for multi-language repositories. Pre
 Notes:
 - Pass `project_path` when querying another indexed repository.
 - OpenCode prefixes tools as `panograph_pano_query`, `panograph_pano_impact`, `panograph_pano_audit`.
-- Legacy `.codegraph/codegraph.db` (`v18`) repositories open strictly read-only without mutating the file. Never run `pano index` or `pano migrate` unless the user asks.
+- Legacy `.codegraph/codegraph.db` (`v18`) repositories open strictly read-only (edits do not auto-sync and `.scm`/worktree overlays are inactive). Tell the user and ask before running `pano init` (`pano index`) or `pano migrate` to upgrade to `.panograph/`.
+- Uninitialized code repositories (no `.panograph/` or `.codegraph/`): tell the user and ask before running `pano init` (`pano index`).
 
 ## CLI Cheat-Sheet (Direct `mmap`, `<7 ms` Cold Boot)
 
 ```bash
+pano init                                           # Initialize .panograph/ (alias of `pano index`; `-i` compat flag accepted)
 pano find 'markRead ~> mark_notification_read'      # Cross-tier flow (HTTP / Topic / SQL / RPC)
 pano find 'file:src/auth/* kind:fn'                 # Scoped symbol search with full Tier-1 SRC
 pano find 'handleOrder <-2'                         # Callers up to 2 hops (`->2` for callees)

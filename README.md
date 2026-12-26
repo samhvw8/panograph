@@ -58,7 +58,8 @@ Committed first-class plugin bundles embedded directly into `pano setup` (`pano 
 ## Quick Reference
 
 ```bash
-# Index and incrementally sync
+# Initialize / index and incrementally sync
+pano init      # alias of `pano index` (`-i` compat flag accepted)
 pano index
 pano sync
 

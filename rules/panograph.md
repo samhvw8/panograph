@@ -12,4 +12,4 @@ Use Panograph first for structural code questions in repositories with `.panogra
   - **CLI (when no MCP tool is active):** `pano find`, `pano blast`, `pano simulate`, `pano check`, `pano status`.
 - **Text questions -> grep/glob:** log strings, config keys, TODOs, and file paths.
 - **Trust the returned bodies:** Panograph returns verbatim line-numbered source; open a file directly only to edit it or when a staleness banner names it.
-- **Index lifecycle:** Legacy `.codegraph/codegraph.db` opens strictly read-only. Never run `pano index` or `pano migrate` unless the user asks.
+- **Index lifecycle:** Legacy `.codegraph/codegraph.db` opens strictly read-only (edits do not auto-sync); tell the user and ask before running `pano init` (`pano index`) or `pano migrate` to upgrade. On uninitialized code repositories (no `.panograph/`), tell the user and ask before running `pano init`.

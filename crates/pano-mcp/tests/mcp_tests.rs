@@ -2889,3 +2889,109 @@ fn mcp_telemetry_ram_batches_and_flushes_on_drop() {
     assert_eq!(summary.mcp_events, 1);
     assert_eq!(summary.seen_bodies_saved, 2);
 }
+
+#[test]
+fn mcp_legacy_codegraph_warns_on_health_and_once_per_session_turn1_only() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("legacy");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("src/main.ts"),
+        "export async function bootstrap() {\n  return load();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/service.ts"),
+        "export function load(id: string) {\n  return id;\n}\n",
+    )
+    .unwrap();
+    let db_path = repo.join(".codegraph/codegraph.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = pano_storage::open_db_rw(&db_path).unwrap();
+    db.conn()
+        .execute_batch(
+            r#"
+        PRAGMA foreign_keys = OFF;
+        DROP TABLE IF EXISTS nodes_fts;
+        DROP TABLE IF EXISTS file_content_fts;
+        DROP TABLE IF EXISTS contract_endpoints;
+        DROP TABLE IF EXISTS contracts;
+        DROP TABLE IF EXISTS unresolved_refs;
+        DROP TABLE IF EXISTS observed_edges;
+        DROP TABLE IF EXISTS literals;
+        DROP TABLE IF EXISTS file_surfaces;
+        DROP TABLE IF EXISTS file_deps;
+        DROP TABLE IF EXISTS edges;
+        DROP TABLE IF EXISTS nodes;
+        DROP TABLE IF EXISTS files;
+        DROP TABLE IF EXISTS packages;
+        DROP TABLE IF EXISTS meta;
+        DROP TABLE IF EXISTS schema_versions;
+        CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL, description TEXT NOT NULL);
+        INSERT INTO schema_versions VALUES (18, 1700000000, 'legacy v18');
+        CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT NOT NULL, language TEXT NOT NULL, size INTEGER NOT NULL, modified_at INTEGER NOT NULL, indexed_at INTEGER NOT NULL);
+        INSERT INTO files VALUES ('src/main.ts', 'abc', 'typescript', 60, 1700000000, 1700000001);
+        INSERT INTO files VALUES ('src/service.ts', 'def', 'typescript', 60, 1700000000, 1700000001);
+        CREATE TABLE nodes (
+            id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, qualified_name TEXT NOT NULL,
+            file_path TEXT NOT NULL, language TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL,
+            start_column INTEGER NOT NULL DEFAULT 0, end_column INTEGER NOT NULL DEFAULT 0,
+            docstring TEXT, signature TEXT, is_exported INTEGER NOT NULL DEFAULT 0,
+            is_async INTEGER NOT NULL DEFAULT 0, is_static INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO nodes VALUES ('fn:main:bootstrap:1', 'function', 'bootstrap', 'main.bootstrap', 'src/main.ts', 'typescript', 1, 3, 0, 1, 'Starts app', 'async function bootstrap()', 1, 1, 0);
+        INSERT INTO nodes VALUES ('fn:service:load:1', 'function', 'load', 'service.load', 'src/service.ts', 'typescript', 1, 3, 0, 1, 'Loads', 'function load(id: string)', 1, 0, 0);
+        CREATE TABLE edges (source TEXT NOT NULL, target TEXT NOT NULL, kind TEXT NOT NULL, line INTEGER, metadata TEXT);
+        INSERT INTO edges VALUES ('fn:main:bootstrap:1', 'fn:service:load:1', 'calls', 2, NULL);
+        "#,
+        )
+        .unwrap();
+    drop(db);
+
+    let state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(repo.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: default_effective_config(),
+    });
+
+    // 1. pano_audit(action="health") warns explicitly in text & JSON.
+    let health = state.dispatch_tool("pano_audit", json!({ "action": "health" }), "s1");
+    assert!(!health.is_error);
+    assert!(
+        health.content[0].text.contains("WARN: legacy .codegraph/ index is strictly read-only"),
+        "health text missing legacy WARN:\n{}",
+        health.content[0].text
+    );
+
+    // 2. pano_query warns on turn 1 for session "s1", does NOT repeat on turn 2 for "s1".
+    let q1 = state.dispatch_tool("pano_query", json!({ "query": "bootstrap" }), "s1");
+    assert!(!q1.is_error);
+    assert!(
+        q1.content[0]
+            .text
+            .contains("WARN: answering from legacy read-only .codegraph/ index"),
+        "turn 1 missing legacy WARN:\n{}",
+        q1.content[0].text
+    );
+    let q2 = state.dispatch_tool("pano_query", json!({ "query": "load" }), "s1");
+    assert!(!q2.is_error);
+    assert!(
+        !q2.content[0]
+            .text
+            .contains("answering from legacy read-only .codegraph/ index"),
+        "turn 2 must not repeat legacy WARN:\n{}",
+        q2.content[0].text
+    );
+
+    // 3. A different session "s2" receives its own turn-1 legacy warning once.
+    let q_other = state.dispatch_tool("pano_query", json!({ "query": "bootstrap" }), "s2");
+    assert!(!q_other.is_error);
+    assert!(
+        q_other.content[0]
+            .text
+            .contains("WARN: answering from legacy read-only .codegraph/ index"),
+        "second session turn 1 missing legacy WARN:\n{}",
+        q_other.content[0].text
+    );
+}

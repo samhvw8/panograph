@@ -6,7 +6,7 @@
 //! actionable guidance; `isError: true` is reserved strictly for `E302` path/security
 //! refusals and unexpected internal panics.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -245,6 +245,8 @@ pub struct RepoPool {
     tick: AtomicU64,
     entries: Mutex<HashMap<PathBuf, CachedRepo>>,
     seen_sessions: Mutex<HashMap<String, TrackedSession>>,
+    /// Sessions already warned once about querying a legacy read-only `.codegraph/` repo.
+    legacy_warned: Mutex<HashSet<String>>,
     /// Last conversation id handed out. One counter for all repos and sessions, so a token never
     /// names a conversation of another repo.
     last_chain_id: AtomicU64,
@@ -260,7 +262,32 @@ impl RepoPool {
             tick: AtomicU64::new(1),
             entries: Mutex::new(HashMap::new()),
             seen_sessions: Mutex::new(HashMap::new()),
+            legacy_warned: Mutex::new(HashSet::new()),
             last_chain_id: AtomicU64::new(0),
+        }
+    }
+
+    fn maybe_push_legacy_turn1_warning(
+        &self,
+        session_id: &str,
+        repo_root: &Path,
+        freshness: &Freshness,
+        warnings: &mut Vec<String>,
+    ) {
+        if !freshness.legacy_compat {
+            return;
+        }
+        let canonical = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let key = format!("{session_id}::{}", canonical.display());
+        let mut guard = self.legacy_warned.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 256 && !guard.contains(&key) {
+            guard.clear();
+        }
+        if guard.insert(key) {
+            warnings.push(
+                "answering from legacy read-only .codegraph/ index (edits do not auto-sync); ask the user before running 'pano init' or 'pano migrate' to upgrade to .panograph/."
+                    .to_string(),
+            );
         }
     }
 
@@ -875,7 +902,7 @@ impl McpServerState {
 
         let res = match normalized {
             "pano_query" => self.exec_pano_query(args, session_id),
-            "pano_impact" => self.exec_pano_impact(args),
+            "pano_impact" => self.exec_pano_impact(args, session_id),
             "pano_audit" => self.exec_pano_audit(args),
             other => ToolCallResult::recoverable(format!(
                 "Unknown tool '{other}'. Available Panograph tools: pano_query, pano_impact, pano_audit."
@@ -983,8 +1010,8 @@ impl McpServerState {
 
         // Strict `pano.v1` JSON envelope mode.
         let envelope = match normalized {
-            "pano_query" => self.exec_pano_query_envelope(args, true)?,
-            "pano_impact" => self.exec_pano_impact_envelope(args, true)?,
+            "pano_query" => self.exec_pano_query_envelope(args, true, session_id)?,
+            "pano_impact" => self.exec_pano_impact_envelope(args, true, session_id)?,
             "pano_audit" => self.exec_pano_audit_envelope(args, true)?,
             _ => unreachable!(),
         };
@@ -1032,7 +1059,7 @@ impl McpServerState {
 
         if format == "json" {
             let val = serde_json::to_value(&input).unwrap_or(Value::Null);
-            return match self.exec_pano_query_envelope(val, false) {
+            return match self.exec_pano_query_envelope(val, false, session_id) {
                 Ok(env) => ToolCallResult::success(
                     serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string()),
                 ),
@@ -1045,10 +1072,12 @@ impl McpServerState {
             Err(err) => return map_error_to_tool_result(err),
         };
 
-        let (engine_arc, _freshness, warnings) = match self.pool.acquire(&repo_root) {
+        let (engine_arc, freshness, mut warnings) = match self.pool.acquire(&repo_root) {
             Ok(v) => v,
             Err(err) => return map_error_to_tool_result(err),
         };
+        self.pool
+            .maybe_push_legacy_turn1_warning(session_id, &repo_root, &freshness, &mut warnings);
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let current_epoch = engine.snapshot_epoch();
         let max_chars = input
@@ -1373,10 +1402,13 @@ impl McpServerState {
         &self,
         args: Value,
         remote: bool,
+        session_id: &str,
     ) -> McpResult<PanoEnvelope<Value>> {
         let input: PanoQueryInput = serde_json::from_value(args)?;
         let repo_root = self.resolve_project_root(input.project_path.as_deref())?;
-        let (engine_arc, mut freshness, warnings) = self.pool.acquire(&repo_root)?;
+        let (engine_arc, mut freshness, mut warnings) = self.pool.acquire(&repo_root)?;
+        self.pool
+            .maybe_push_legacy_turn1_warning(session_id, &repo_root, &freshness, &mut warnings);
         if remote {
             freshness.mode = FreshnessMode::Remote;
         }
@@ -1568,7 +1600,7 @@ impl McpServerState {
     // Tool 2: pano_impact
     // -------------------------------------------------------------------------
 
-    fn exec_pano_impact(&self, args: Value) -> ToolCallResult {
+    fn exec_pano_impact(&self, args: Value, session_id: &str) -> ToolCallResult {
         let input: PanoImpactInput = match serde_json::from_value(args.clone()) {
             Ok(i) => i,
             Err(err) => {
@@ -1589,7 +1621,7 @@ impl McpServerState {
             .trim()
             .to_ascii_lowercase();
         if format == "json" {
-            return match self.exec_pano_impact_envelope(args, false) {
+            return match self.exec_pano_impact_envelope(args, false, session_id) {
                 Ok(env) => ToolCallResult::success(
                     serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_string()),
                 ),
@@ -1602,10 +1634,12 @@ impl McpServerState {
             Err(err) => return map_error_to_tool_result(err),
         };
 
-        let (engine_arc, _freshness, warnings) = match self.pool.acquire(&repo_root) {
+        let (engine_arc, freshness, mut warnings) = match self.pool.acquire(&repo_root) {
             Ok(v) => v,
             Err(err) => return map_error_to_tool_result(err),
         };
+        self.pool
+            .maybe_push_legacy_turn1_warning(session_id, &repo_root, &freshness, &mut warnings);
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
         let depth = input.depth.unwrap_or(DEFAULT_IMPACT_DEPTH).clamp(1, 10);
@@ -1718,11 +1752,14 @@ impl McpServerState {
         &self,
         args: Value,
         remote: bool,
+        session_id: &str,
     ) -> McpResult<PanoEnvelope<Value>> {
         let input: PanoImpactInput = serde_json::from_value(args)?;
         validate_pano_impact_bounds(&input)?;
         let repo_root = self.resolve_project_root(input.project_path.as_deref())?;
         let (engine_arc, mut freshness, mut warnings) = self.pool.acquire(&repo_root)?;
+        self.pool
+            .maybe_push_legacy_turn1_warning(session_id, &repo_root, &freshness, &mut warnings);
         if remote {
             freshness.mode = FreshnessMode::Remote;
         }
@@ -1847,6 +1884,9 @@ impl McpServerState {
             }
             return match status_report(&repo_root, &eff) {
                 Ok(report) => {
+                    if let IndexState::LegacyCodegraph(ref legacy) = report.index {
+                        warnings.push(legacy.hint.clone());
+                    }
                     let mut text = format_health_text(&report);
                     if !warnings.is_empty() {
                         let mut prefix = String::new();
@@ -1992,6 +2032,12 @@ impl McpServerState {
             let report: StatusReport = status_report(&repo_root, &eff)?;
             if report.read_only {
                 freshness.read_only = true;
+            }
+            if report.legacy_compat {
+                freshness.legacy_compat = true;
+            }
+            if let IndexState::LegacyCodegraph(ref legacy) = report.index {
+                warnings.push(legacy.hint.clone());
             }
             if freshness.mode == FreshnessMode::Fresh
                 && has_unsynced_changes(&repo_root, &eff).unwrap_or(false)
@@ -2754,7 +2800,7 @@ fn map_error_to_tool_result(err: McpError) -> ToolCallResult {
         }
         McpError::Query(QueryError::NotIndexed { repo_root }) => ToolCallResult::recoverable(
             format!(
-                "Repository '{repo_root}' is not indexed yet (no `.panograph/` or `.codegraph/codegraph.db` found). Ask the user to run `pano index` in that directory, or pass `project_path` pointing to an indexed repository."
+                "Repository '{repo_root}' is not initialized for Panograph yet (no .panograph/ or .codegraph/ found). Ask the user to run 'pano init' ('pano index') in that directory, or pass `project_path` pointing to an indexed repository."
             ),
         ),
         McpError::Query(QueryError::Selector(sel_err)) => ToolCallResult::recoverable(format!(
@@ -3777,7 +3823,7 @@ fn format_health_text(report: &StatusReport) -> String {
             ));
         }
         IndexState::NotIndexed => {
-            out.push_str("  HINT: Run `pano index` to build `.panograph/`.\n");
+            out.push_str("  HINT: Ask the user before running `pano init` (`pano index`) to build `.panograph/`.\n");
         }
     }
     out.push_str(&format!(
