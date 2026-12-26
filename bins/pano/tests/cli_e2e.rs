@@ -1690,11 +1690,16 @@ fn cli_setup_dry_run_hordo_symlink_protection_and_non_clobber_ignore() {
     }
     // All 6 harnesses configured cleanly in isolated fake_home:
     assert!(fake_home.join(".claude.json").is_file());
-    assert!(fake_home.join(".gemini/antigravity/mcp_config.json").is_file());
+    assert!(fake_home.join(".gemini/config/mcp_config.json").is_file());
+    assert!(fake_home.join(".gemini/config/plugins/panograph/plugin.json").is_file());
+    assert!(fake_home.join(".gemini/config/plugins/panograph/hooks.json").is_file());
     assert!(fake_home.join(".codex/config.toml").is_file());
     assert!(fake_home.join(".omp/agent/mcp.json").is_file());
+    assert!(fake_home.join(".omp/agent/extensions/panograph.ts").is_file());
     assert!(fake_home.join(".config/opencode/opencode.jsonc").is_file());
+    assert!(fake_home.join(".config/opencode/plugins/panograph.ts").is_file());
     assert!(fake_home.join(".pi/agent/mcp.json").is_file());
+    assert!(fake_home.join(".pi/agent/extensions/panograph.ts").is_file());
 }
 
 #[test]
@@ -2677,5 +2682,405 @@ fn p5_e2e_3leg_cross_tier_waypoint_hop_depth_and_literal_enclosing() {
                 && out.contains("DEVICE_SLOT_UNAVAILABLE"),
             "literal query `{q}` must promote enclosing `create_order` into Tier-1 SRC:\n{out}"
         );
+    }
+}
+
+#[test]
+fn cli_hook_pre_tool_session_start_zero_noop_disk_writes_and_telemetry_cli() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    let tel_dir = tmp.path().join("telemetry");
+    let plain = tmp.path().join("plain-repo");
+    let cg_repo = tmp.path().join("legacy-cg-repo");
+    let cg_sub = cg_repo.join("src/pkg");
+    let pano_repo = tmp.path().join("pano-repo");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&plain).unwrap();
+    fs::create_dir_all(cg_repo.join(".codegraph")).unwrap();
+    fs::create_dir_all(&cg_sub).unwrap();
+    fs::create_dir_all(pano_repo.join(".panograph")).unwrap();
+    // $HOME/.codegraph is global state dir, NEVER a project index!
+    fs::create_dir_all(fake_home.join(".codegraph")).unwrap();
+
+    let run_hook = |args: &[&str], stdin_json: &str| {
+        let mut cmd = pano_bin();
+        cmd.env("HOME", &fake_home)
+            .env("PANO_TELEMETRY_DIR", &tel_dir)
+            .env_remove("PANO_TELEMETRY")
+            .env_remove("PANO_NO_HOOK")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_json.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // --- 1. Every silent case from test-codegraph-remind.sh + $HOME + pano bypass ---
+    // MUST exit 0, emit empty stdout, AND write ZERO telemetry bytes!
+    let silent_cases: Vec<(&str, Value)> = vec![
+        (
+            "non-indexed dir with Grep symbol",
+            serde_json::json!({"tool_name":"Grep","cwd":plain,"tool_input":{"pattern":"handleRequest"}}),
+        ),
+        (
+            "$HOME/.codegraph must never trigger",
+            serde_json::json!({"tool_name":"Grep","cwd":fake_home,"tool_input":{"pattern":"handleRequest"}}),
+        ),
+        (
+            "indexed dir + Bash ls",
+            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"ls -la"}}),
+        ),
+        (
+            "indexed dir + Bash git status",
+            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"git status"}}),
+        ),
+        (
+            "indexed dir + Grep log phrase",
+            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"failed to connect to database"}}),
+        ),
+        (
+            "indexed dir + Grep config key server.port",
+            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"server.port"}}),
+        ),
+        (
+            "indexed dir + Grep file path",
+            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"src/auth/login.ts"}}),
+        ),
+        (
+            "indexed dir + Bash rg log phrase",
+            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"rg \"failed to connect to database\""}}),
+        ),
+        (
+            "indexed dir + Bash codegraph explore Foo",
+            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"codegraph explore Foo"}}),
+        ),
+        (
+            "indexed dir + Bash pano find handleRequest",
+            serde_json::json!({"tool_name":"Bash","cwd":pano_repo,"tool_input":{"command":"pano find handleRequest"}}),
+        ),
+        (
+            "indexed dir + Grep plain lowercase word",
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"timeout"}}),
+        ),
+    ];
+    for (name, payload) in silent_cases {
+        let out = run_hook(&["hook", "pre-tool"], &payload.to_string());
+        assert!(out.status.success(), "{name}: non-zero exit");
+        assert!(
+            out.stdout.is_empty(),
+            "{name}: expected silent output, got: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    // Silent session-start in unindexed repo also writes ZERO telemetry bytes!
+    let ss_plain = run_hook(
+        &["hook", "session-start"],
+        &serde_json::json!({"cwd": plain}).to_string(),
+    );
+    assert!(ss_plain.status.success() && ss_plain.stdout.is_empty());
+    assert!(
+        !tel_dir.join("usage.jsonl").exists(),
+        "no-op hooks MUST NOT create or touch usage.jsonl!"
+    );
+
+    // --- 2. Every firing case (legacy .codegraph/ + .panograph/ + agy run_command) ---
+    let firing_cases: Vec<(&str, Value)> = vec![
+        (
+            "legacy .codegraph Grep camelCase",
+            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"handleRequest"}}),
+        ),
+        (
+            "legacy .codegraph Grep class Foo",
+            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"class Foo"}}),
+        ),
+        (
+            "legacy .codegraph subdir Grep snake_case",
+            serde_json::json!({"tool_name":"Grep","cwd":cg_sub,"tool_input":{"pattern":"validate_token"}}),
+        ),
+        (
+            "legacy .codegraph Grep func main",
+            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"func main"}}),
+        ),
+        (
+            "legacy .codegraph Bash rg validateToken",
+            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"rg \"validateToken\""}}),
+        ),
+        (
+            "legacy .codegraph Bash grep -rn handleRequest src/",
+            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"grep -rn handleRequest src/"}}),
+        ),
+        (
+            "legacy .codegraph Bash rg -e class Foo",
+            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"rg -e \"class Foo\" ."}}),
+        ),
+        (
+            ".panograph Grep SCREAMING_SNAKE",
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"MAX_RETRIES"}}),
+        ),
+        (
+            ".panograph Grep scoped Foo::bar",
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"QueryEngine::blast"}}),
+        ),
+        (
+            ".panograph Grep .method(",
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":".handleRequest("}}),
+        ),
+    ];
+    for (name, payload) in firing_cases {
+        let out = run_hook(&["hook", "pre-tool"], &payload.to_string());
+        assert!(out.status.success(), "{name}: non-zero exit");
+        let v: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|e| panic!("{name}: invalid JSON ({e}): {}", String::from_utf8_lossy(&out.stdout)));
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PreToolUse", "{name}");
+        assert!(
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains("pano_query"),
+            "{name}: missing pano_query steer"
+        );
+    }
+
+    // Direct agy `run_command` payload with `--harness agy` emits `{"decision":"allow","reason":...}`
+    let agy_pre = run_hook(
+        &["hook", "pre-tool", "--harness", "agy"],
+        &serde_json::json!({
+            "workspacePaths": [pano_repo],
+            "toolCall": { "name": "run_command", "args": { "CommandLine": "rg handleRequest src/" } }
+        })
+        .to_string(),
+    );
+    assert!(agy_pre.status.success());
+    let agy_v: Value = serde_json::from_slice(&agy_pre.stdout).unwrap();
+    assert_eq!(agy_v["decision"], "allow");
+    assert!(agy_v["reason"].as_str().unwrap().contains("pano_query"));
+
+    // SessionStart fires on both `.panograph/` and legacy `.codegraph/`
+    for (dir, expected_frag) in [(&pano_repo, ".panograph/"), (&cg_repo, "legacy .codegraph/")] {
+        let out = run_hook(
+            &["hook", "session-start"],
+            &serde_json::json!({"cwd": dir}).to_string(),
+        );
+        assert!(out.status.success());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert!(
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+                .contains(expected_frag)
+        );
+    }
+
+    // --- 3. `pano telemetry` CLI summary, status, clear, on/off & PANO_TELEMETRY=0 ---
+    let sum_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env("PANO_TELEMETRY_DIR", &tel_dir)
+        .args(["telemetry", "summary", "--json"])
+        .output()
+        .unwrap();
+    assert!(sum_out.status.success());
+    let sum_v: Value = serde_json::from_slice(&sum_out.stdout).unwrap();
+    assert_eq!(sum_v["data"]["total_events"], 13);
+    assert_eq!(sum_v["data"]["hook_steer_events"], 13);
+
+    let off_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PANO_TELEMETRY_DIR", &tel_dir)
+        .args(["telemetry", "off"])
+        .output()
+        .unwrap();
+    assert!(off_out.status.success());
+    let st_out = pano_bin()
+        .env("HOME", &fake_home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("PANO_TELEMETRY_DIR", &tel_dir)
+        .args(["telemetry", "status", "--json"])
+        .output()
+        .unwrap();
+    let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_v["data"]["enabled"], false);
+
+    let clr = pano_bin()
+        .env("HOME", &fake_home)
+        .env("PANO_TELEMETRY_DIR", &tel_dir)
+        .args(["telemetry", "clear"])
+        .output()
+        .unwrap();
+    assert!(clr.status.success());
+    assert!(!tel_dir.join("usage.jsonl").exists());
+}
+
+#[test]
+fn cli_install_alias_check_replace_codegraph_and_install_sh_checksum_verified() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("home");
+    fs::create_dir_all(fake_home.join(".omp/agent/extensions")).unwrap();
+    fs::create_dir_all(fake_home.join(".gemini/config/hooks")).unwrap();
+    // Seed legacy codegraph MCP & hook adapters to test `--replace-codegraph`
+    fs::write(
+        fake_home.join(".claude.json"),
+        "{\"mcpServers\":{\"codegraph\":{\"command\":\"codegraph\",\"args\":[\"serve\",\"--mcp\"]}}}\n",
+    )
+    .unwrap();
+    fs::write(
+        fake_home.join(".omp/agent/extensions/codegraph-remind.ts"),
+        "// legacy\n",
+    )
+    .unwrap();
+    fs::write(
+        fake_home.join(".gemini/config/hooks/agy-codegraph-remind.sh"),
+        "#!/bin/sh\n",
+    )
+    .unwrap();
+
+    // 1. `pano install --check` exits 1 when drift is detected and writes nothing.
+    let chk1 = pano_bin()
+        .args([
+            "install",
+            "--harness",
+            "opencode,omp,pi",
+            "--no-mcp",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(chk1.status.code(), Some(1));
+    assert!(!fake_home.join(".omp/agent/extensions/panograph.ts").exists());
+
+    // 2. Apply with `--yes --force --replace-codegraph` across all harnesses.
+    let apply = pano_bin()
+        .args([
+            "install",
+            "--harness",
+            "all",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--replace-codegraph",
+            "--yes",
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        apply.status.success(),
+        "install failed: {}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let claude_json = fs::read_to_string(fake_home.join(".claude.json")).unwrap();
+    assert!(claude_json.contains("panograph") && !claude_json.contains("codegraph"));
+    assert!(!fake_home.join(".omp/agent/extensions/codegraph-remind.ts").exists());
+    assert!(!fake_home.join(".gemini/config/hooks/agy-codegraph-remind.sh").exists());
+    assert!(fake_home.join(".omp/agent/extensions/panograph.ts").is_file());
+    assert!(fake_home.join(".config/opencode/plugins/panograph.ts").is_file());
+    assert!(fake_home.join(".pi/agent/extensions/panograph.ts").is_file());
+
+    // 3. Re-running `--check` now exits 0 (zero drift).
+    let chk2 = pano_bin()
+        .args([
+            "install",
+            "--harness",
+            "all",
+            "--home",
+            fake_home.to_str().unwrap(),
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        chk2.status.success(),
+        "second --check still reported drift: {}",
+        String::from_utf8_lossy(&chk2.stdout)
+    );
+
+    // 4. Verify `install.sh` checksum-verified local install via `PANO_BASE_URL=file://...`
+    #[cfg(unix)]
+    {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let install_sh = repo_root.join("install.sh");
+        let arch = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+            ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+            ("linux", "x86_64") => Some("x86_64-unknown-linux-musl"),
+            ("linux", "aarch64") => Some("aarch64-unknown-linux-musl"),
+            _ => None,
+        };
+        if let Some(target) = arch {
+            let mirror = tmp.path().join("mirror/v0.1.0");
+            fs::create_dir_all(&mirror).unwrap();
+            let stage = tmp.path().join("stage");
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage.join("pano"), "#!/bin/sh\necho pano-stub\n").unwrap();
+            let asset = format!("panograph-v0.1.0-{target}.tar.gz");
+            let tar_st = Command::new("tar")
+                .args(["-C", stage.to_str().unwrap(), "-czf", mirror.join(&asset).to_str().unwrap(), "pano"])
+                .status()
+                .unwrap();
+            assert!(tar_st.success());
+
+            let skill_asset = "panograph-skill-v0.1.0.tar.gz";
+            let tar_sk = Command::new("tar")
+                .args(["-C", repo_root.to_str().unwrap(), "-czf", mirror.join(skill_asset).to_str().unwrap(), "skills/panograph"])
+                .status()
+                .unwrap();
+            assert!(tar_sk.success());
+
+            let sha_cmd = if Command::new("shasum").arg("--version").output().is_ok() {
+                Command::new("shasum")
+                    .current_dir(&mirror)
+                    .args(["-a", "256", &asset, skill_asset])
+                    .output()
+                    .unwrap()
+            } else {
+                Command::new("sha256sum")
+                    .current_dir(&mirror)
+                    .args([&asset, skill_asset])
+                    .output()
+                    .unwrap()
+            };
+            assert!(sha_cmd.status.success());
+            fs::write(mirror.join("SHA256SUMS"), &sha_cmd.stdout).unwrap();
+
+            let bin_out = tmp.path().join("installed_bin");
+            let skill_out = tmp.path().join("installed_skills");
+            let sh_out = Command::new("sh")
+                .arg(&install_sh)
+                .env(
+                    "PANO_BASE_URL",
+                    format!("file://{}", tmp.path().join("mirror").display()),
+                )
+                .args([
+                    "--version",
+                    "v0.1.0",
+                    "--bin-dir",
+                    bin_out.to_str().unwrap(),
+                    "--skill",
+                    skill_out.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                sh_out.status.success(),
+                "install.sh failed: {}\n{}",
+                String::from_utf8_lossy(&sh_out.stdout),
+                String::from_utf8_lossy(&sh_out.stderr)
+            );
+            assert!(bin_out.join("pano").is_file());
+            assert!(skill_out.join("panograph/SKILL.md").is_file());
+        }
     }
 }

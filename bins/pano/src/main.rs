@@ -1,7 +1,14 @@
+static STDOUT_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn stdout_bytes_written() -> usize {
+    STDOUT_BYTES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Write `text` to stdout cleanly, exiting with code `0` on `BrokenPipe` (`SIGPIPE`)
 /// instead of panicking with a Rust backtrace when piped to `head` / `sed -q`.
 pub(crate) fn write_stdout(text: &str) {
     use std::io::Write;
+    STDOUT_BYTES.fetch_add(text.len(), std::sync::atomic::Ordering::Relaxed);
     let mut out = std::io::stdout().lock();
     if let Err(err) = out.write_all(text.as_bytes()) {
         if err.kind() == std::io::ErrorKind::BrokenPipe {
@@ -15,6 +22,7 @@ pub(crate) fn write_stdout(text: &str) {
 /// Write a single line (appending `\n`) to stdout cleanly, handling `BrokenPipe`.
 pub(crate) fn write_stdout_line(line: &str) {
     use std::io::Write;
+    STDOUT_BYTES.fetch_add(line.len() + 1, std::sync::atomic::Ordering::Relaxed);
     let mut out = std::io::stdout().lock();
     if let Err(err) = writeln!(out, "{line}") {
         if err.kind() == std::io::ErrorKind::BrokenPipe {
@@ -45,6 +53,7 @@ mod commands;
 mod hooks;
 mod remote;
 mod setup;
+mod telemetry_cmd;
 
 use std::env;
 use std::fs;
@@ -238,9 +247,27 @@ fn try_fast_dispatch() -> Option<ExitCode> {
     }
 
     if args.first().map(String::as_str) == Some("hook") {
+        let mut kind = crate::cli::HookSubcommand::Prompt;
         let mut harness = crate::cli::HookHarness::Claude;
         let mut deadline_ms = 50u64;
         let mut i = 1;
+        if let Some(sub) = args.get(1).map(String::as_str) {
+            match sub {
+                "session-start" => {
+                    kind = crate::cli::HookSubcommand::SessionStart;
+                    i = 2;
+                }
+                "prompt" => {
+                    kind = crate::cli::HookSubcommand::Prompt;
+                    i = 2;
+                }
+                "pre-tool" => {
+                    kind = crate::cli::HookSubcommand::PreTool;
+                    i = 2;
+                }
+                _ => {}
+            }
+        }
         while i < args.len() {
             match args[i].as_str() {
                 "--harness" => {
@@ -260,10 +287,13 @@ fn try_fast_dispatch() -> Option<ExitCode> {
                     deadline_ms = args.get(i + 1)?.parse().ok()?;
                     i += 2;
                 }
+                "--no-daemon" => {
+                    i += 1;
+                }
                 _ => return None,
             }
         }
-        return Some(hooks::run_hook_direct(None, harness, deadline_ms));
+        return Some(hooks::run_hook_dispatch(None, kind, harness, deadline_ms));
     }
 
     None
@@ -280,7 +310,8 @@ fn main() -> ExitCode {
         return run_version(&cli);
     }
 
-    match &cli.command {
+    let started = Instant::now();
+    let code = match &cli.command {
         None => {
             if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
                 match commands::run_bare_tui(&cli) {
@@ -333,6 +364,10 @@ fn main() -> ExitCode {
             Ok(code) => code,
             Err(err) => fail(&cli, "setup", &err),
         },
+        Some(Command::Telemetry(args)) => match telemetry_cmd::run_telemetry(&cli, args) {
+            Ok(code) => code,
+            Err(err) => fail(&cli, "telemetry", &err),
+        },
         Some(Command::Index(args)) => match run_index(&cli, args) {
             Ok(code) => code,
             Err(err) => fail(&cli, "index", &err),
@@ -364,7 +399,70 @@ fn main() -> ExitCode {
             Err(err) => fail(&cli, "daemon", &err),
         },
         Some(Command::Hook(args)) => hooks::run_hook(&cli, args),
+    };
+    record_cli_telemetry(&cli, started);
+    code
+}
+
+fn record_cli_telemetry(cli: &Cli, started: Instant) {
+    let Some(cmd) = &cli.command else {
+        return;
+    };
+    let (op, raw_query): (&str, Option<String>) = match cmd {
+        Command::Find(a) => ("find", Some(a.expr.join(" "))),
+        Command::Blast(a) => ("blast", Some(a.expr.join(" "))),
+        Command::Simulate(a) => ("simulate", Some(a.expr.join(" "))),
+        Command::Check(_) | Command::Status => ("check", None),
+        Command::Map(_) => ("map", None),
+        Command::Viz(a) => ("viz", (!a.expr.is_empty()).then(|| a.expr.join(" "))),
+        Command::Setup(_) => ("setup", None),
+        Command::Index(_) => ("index", None),
+        Command::Sync(_) => ("sync", None),
+        Command::Version
+        | Command::Tui(_)
+        | Command::Migrate(_)
+        | Command::Config(_)
+        | Command::Publish(_)
+        | Command::Mcp(_)
+        | Command::Daemon(_)
+        | Command::Hook(_)
+        | Command::Telemetry(_) => return,
+    };
+    let cfg = telemetry_cmd::load_telemetry_config_fast();
+    if !pano_storage::is_telemetry_enabled(&cfg) {
+        return;
     }
+    let repo_tag = resolve_cwd(cli)
+        .ok()
+        .map(|p| pano_core::repo_telemetry_tag(&p));
+    let preds = raw_query
+        .as_deref()
+        .map(pano_core::extract_query_predicates)
+        .unwrap_or_default();
+    let scrubbed_q = if cfg.record_queries {
+        raw_query
+            .as_deref()
+            .map(pano_core::scrub_telemetry_query)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let ev = pano_core::TelemetryEvent {
+        ts: pano_storage::now_unix_secs(),
+        v: pano_core::TELEMETRY_SCHEMA_VERSION,
+        src: "cli".to_string(),
+        op: op.to_string(),
+        harness: env::var("HORDO_HARNESS").ok().filter(|s| !s.is_empty()),
+        repo: repo_tag,
+        ms: pano_core::TelemetryEvent::round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        fresh: None,
+        hits: None,
+        bytes: stdout_bytes_written(),
+        seen_saved: 0,
+        preds,
+        q: scrubbed_q,
+    };
+    pano_storage::record_event_direct(&cfg, &ev);
 }
 
 pub(crate) fn resolve_remote_token(cli: &Cli, token_env: Option<&str>) -> Option<String> {

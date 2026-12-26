@@ -118,7 +118,11 @@ pub enum Command {
     Tui(TuiArgs),
 
     /// Configure agent harnesses (MCP + prompt hooks) and starter Panograph config/ignore files.
+    #[command(visible_alias = "install")]
     Setup(SetupArgs),
+
+    /// Inspect or toggle SSD-safe local usage telemetry (`~/.local/state/panograph/usage.jsonl`).
+    Telemetry(TelemetryArgs),
 
     /// Parse source files and build `.panograph/` (or linked worktree overlay / portable bundle).
     Index(IndexArgs),
@@ -527,9 +531,9 @@ pub enum CliMcpTransport {
 
 #[derive(Debug, Args)]
 pub struct SetupArgs {
-    /// Target agent harness (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`, `all`).
-    #[arg(long = "harness", value_enum, default_value_t = HarnessTarget::All)]
-    pub harness: HarnessTarget,
+    /// Target agent harness(es), comma-separated (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`, `all`).
+    #[arg(long = "harness", value_enum, value_delimiter = ',', default_values_t = vec![HarnessTarget::All])]
+    pub harness: Vec<HarnessTarget>,
 
     /// MCP transport to configure (`stdio` default or `sse`).
     #[arg(long = "mcp-transport", value_enum, default_value_t = CliMcpTransport::Stdio)]
@@ -539,9 +543,29 @@ pub struct SetupArgs {
     #[arg(long = "sse-url", value_name = "URL")]
     pub sse_url: Option<String>,
 
-    /// Opt out of installing `<5 ms` daemonless prompt hooks.
+    /// Opt out of installing hooks and harness adapters.
     #[arg(long = "no-hooks")]
     pub no_hooks: bool,
+
+    /// Opt out of configuring MCP server entries (install hooks/adapters only).
+    #[arg(long = "no-mcp")]
+    pub no_mcp: bool,
+
+    /// Check whether any target file is missing or drifted (exits 1 on drift without writing).
+    #[arg(long = "check")]
+    pub check: bool,
+
+    /// Remove legacy `codegraph` MCP entries and non-hordo `codegraph-remind` hook adapters.
+    #[arg(long = "replace-codegraph")]
+    pub replace_codegraph: bool,
+
+    /// Apply changes non-interactively (accepted for parity with `okf install --yes`).
+    #[arg(long = "yes", short = 'y')]
+    pub yes: bool,
+
+    /// Overwrite existing adapter files or replace dangling symlinks cleanly.
+    #[arg(long = "force")]
+    pub force: bool,
 
     /// Override home directory (used for isolated testing; never touches real `$HOME`).
     #[arg(long = "home", value_name = "DIR")]
@@ -550,6 +574,28 @@ pub struct SetupArgs {
     /// Print the exact setup plan without modifying any files on disk.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum TelemetryAction {
+    Summary,
+    Status,
+    #[value(name = "zero-hits")]
+    ZeroHits,
+    Clear,
+    On,
+    Off,
+}
+
+#[derive(Debug, Args)]
+pub struct TelemetryArgs {
+    /// Telemetry action (`summary` default, `status`, `zero-hits`, `clear`, `on`, `off`).
+    #[arg(value_enum)]
+    pub action: Option<TelemetryAction>,
+
+    /// Maximum zero-hit queries to display (`summary` / `zero-hits`).
+    #[arg(long = "limit", default_value_t = 15)]
+    pub limit: usize,
 }
 
 #[derive(Debug, Args)]
@@ -692,14 +738,44 @@ pub enum HookHarness {
     Pi,
 }
 
+impl HookHarness {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::Omp => "omp",
+            Self::Opencode => "opencode",
+            Self::Pi => "pi",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
+pub enum HookSubcommand {
+    /// Emit a terse 1-line index pointer when `.panograph/` or `.codegraph/` is found.
+    #[command(name = "session-start")]
+    SessionStart,
+    /// `<5 ms` mmap FST symbol + 1-hop skeleton injector (default when omitted).
+    Prompt,
+    /// Native `<1.5 ms` PreToolUse reminder replacing `codegraph-remind.sh`.
+    #[command(name = "pre-tool")]
+    PreTool,
+}
+
 #[derive(Debug, Args)]
 pub struct HookArgs {
+    /// Hook event mode (`session-start`, `prompt`, or `pre-tool`; defaults to `prompt`).
+    #[command(subcommand)]
+    pub kind: Option<HookSubcommand>,
+
     /// Calling agent harness (`claude`, `agy`, `codex`, `omp`, `opencode`, `pi`).
-    #[arg(long = "harness", value_enum, default_value_t = HookHarness::Claude)]
+    #[arg(long = "harness", value_enum, default_value_t = HookHarness::Claude, global = true)]
     pub harness: HookHarness,
 
     /// Hard latency budget in milliseconds (default `50 ms`).
-    #[arg(long = "deadline-ms", default_value_t = 50)]
+    #[arg(long = "deadline-ms", default_value_t = 50, global = true)]
     pub deadline_ms: u64,
 }
 

@@ -20,13 +20,20 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use pano_core::{EdgeKind, NodeId, NodeKind};
+use pano_core::{
+    EdgeKind, NodeId, NodeKind, TELEMETRY_SCHEMA_VERSION, TelemetryEvent, repo_telemetry_tag,
+    scrub_telemetry_query,
+};
 use pano_storage::cg_format::NODE_FLAG_TEST;
 use pano_storage::manifest::CURRENT_MANIFEST_FILE;
-use pano_storage::{CgSnapshot, CurrentManifest, DeltaGraph, PanoDb, RoOpenOptions, open_db_ro};
+use pano_storage::{
+    CgSnapshot, CurrentManifest, DeltaGraph, PanoDb, RoOpenOptions, is_telemetry_enabled,
+    now_unix_secs, open_db_ro, record_event_direct,
+};
 use serde_json::{Value, json};
 
-use crate::cli::{Cli, HookArgs, HookHarness};
+use crate::cli::{Cli, HookArgs, HookHarness, HookSubcommand};
+use crate::telemetry_cmd::load_telemetry_config_fast;
 
 const MAX_STDIN_BYTES: u64 = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 1536;
@@ -45,7 +52,630 @@ const STOP_WORDS: &[&str] = &[
 ];
 
 pub fn run_hook(cli: &Cli, args: &HookArgs) -> ExitCode {
-    run_hook_direct(cli.repo.as_deref(), args.harness, args.deadline_ms)
+    let kind = args.kind.unwrap_or(HookSubcommand::Prompt);
+    run_hook_dispatch(cli.repo.as_deref(), kind, args.harness, args.deadline_ms)
+}
+
+pub fn run_hook_dispatch(
+    repo_override: Option<&Path>,
+    kind: HookSubcommand,
+    harness: HookHarness,
+    deadline_ms: u64,
+) -> ExitCode {
+    match kind {
+        HookSubcommand::SessionStart => run_hook_session_start(repo_override, harness),
+        HookSubcommand::Prompt => run_hook_direct(repo_override, harness, deadline_ms),
+        HookSubcommand::PreTool => run_hook_pre_tool(repo_override, harness),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexKind {
+    Panograph,
+    LegacyCodegraph,
+}
+
+fn read_stdin_bounded() -> String {
+    if io::stdin().is_terminal() {
+        return String::new();
+    }
+    let mut buf = String::new();
+    let mut limited = io::stdin().take(MAX_STDIN_BYTES);
+    if limited.read_to_string(&mut buf).is_err() {
+        return String::new();
+    }
+    buf
+}
+
+fn home_dir_opt() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Walk up from `start` (`<= 32` levels, excluding `$HOME`) looking for `.panograph/` or `.codegraph/`.
+fn find_any_indexed_repo_root(start: &Path) -> Option<(PathBuf, IndexKind)> {
+    let home = home_dir_opt();
+    let home_canon = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
+    let mut cur = start.to_path_buf();
+    for _ in 0..MAX_WALK_UP_DEPTH {
+        let is_home = home.as_deref() == Some(cur.as_path())
+            || (home_canon.is_some()
+                && std::fs::canonicalize(&cur).ok().as_deref() == home_canon.as_deref());
+        if !is_home {
+            if cur.join(".panograph").is_dir() {
+                return Some((cur, IndexKind::Panograph));
+            }
+            if cur.join(".codegraph").is_dir() {
+                return Some((cur, IndexKind::LegacyCodegraph));
+            }
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn record_hook_telemetry(
+    op: &str,
+    harness: HookHarness,
+    repo_root: &Path,
+    started: Instant,
+    hits: Option<usize>,
+    bytes: usize,
+    query: Option<&str>,
+) {
+    let cfg = load_telemetry_config_fast();
+    if !is_telemetry_enabled(&cfg) {
+        return;
+    }
+    let q = if cfg.record_queries {
+        query
+            .map(scrub_telemetry_query)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let h = env::var("HORDO_HARNESS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| harness.as_str().to_string());
+    let ev = TelemetryEvent {
+        ts: now_unix_secs(),
+        v: TELEMETRY_SCHEMA_VERSION,
+        src: "hook".to_string(),
+        op: op.to_string(),
+        harness: Some(h),
+        repo: Some(repo_telemetry_tag(repo_root)),
+        ms: TelemetryEvent::round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        fresh: Some("fresh".to_string()),
+        hits,
+        bytes,
+        seen_saved: 0,
+        preds: Vec::new(),
+        q,
+    };
+    record_event_direct(&cfg, &ev);
+}
+
+/// `<2 ms` SessionStart hook emitting a terse 1-line index pointer for `.panograph/` or `.codegraph/`.
+pub fn run_hook_session_start(repo_override: Option<&Path>, harness: HookHarness) -> ExitCode {
+    if is_hook_disabled() {
+        return ExitCode::SUCCESS;
+    }
+    let started = Instant::now();
+    let raw = read_stdin_bounded();
+    let payload = serde_json::from_str::<Value>(raw.trim()).ok();
+    let start_dir = payload
+        .as_ref()
+        .and_then(extract_hook_cwd)
+        .or_else(|| repo_override.map(Path::to_path_buf))
+        .or_else(|| env::current_dir().ok());
+    let Some(start_dir) = start_dir else {
+        return ExitCode::SUCCESS;
+    };
+    let Some((repo_root, kind)) = find_any_indexed_repo_root(&start_dir) else {
+        return ExitCode::SUCCESS;
+    };
+    let msg = match kind {
+        IndexKind::Panograph => {
+            "Repo is indexed for Panograph (.panograph/) — use pano_query / pano_impact (or pano find / blast / simulate) for symbol and call-graph questions before grepping."
+        }
+        IndexKind::LegacyCodegraph => {
+            "Repo has legacy .codegraph/ (opened read-only by Panograph) — use pano_query / pano_impact (or pano find / blast / simulate) for symbol and call-graph questions before grepping."
+        }
+    };
+    let rendered = match harness {
+        HookHarness::Claude => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": msg
+            }
+        })
+        .to_string(),
+        HookHarness::Agy => json!({
+            "injectSteps": [{ "type": "TEXT", "text": msg }]
+        })
+        .to_string(),
+        HookHarness::Codex | HookHarness::Omp | HookHarness::Opencode | HookHarness::Pi => {
+            msg.to_string()
+        }
+    };
+    outln!("{rendered}");
+    record_hook_telemetry(
+        "hook_session",
+        harness,
+        &repo_root,
+        started,
+        Some(1),
+        rendered.len() + 1,
+        None,
+    );
+    ExitCode::SUCCESS
+}
+
+/// `<1.5 ms` native Rust PreToolUse reminder replacing `codegraph-remind.sh`.
+///
+/// Strictly non-blocking (always exits 0) and performs zero disk writes when silent.
+pub fn run_hook_pre_tool(repo_override: Option<&Path>, harness: HookHarness) -> ExitCode {
+    if is_hook_disabled() {
+        return ExitCode::SUCCESS;
+    }
+    let started = Instant::now();
+    let raw = read_stdin_bounded();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(trimmed) else {
+        return ExitCode::SUCCESS;
+    };
+
+    let tool_name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("toolName"))
+        .or_else(|| payload.get("toolCall").and_then(|tc| tc.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    let is_grep = matches!(tool_name, "Grep" | "grep" | "grep_search");
+    let is_bash = matches!(tool_name, "Bash" | "bash" | "run_command");
+    if !is_grep && !is_bash {
+        return ExitCode::SUCCESS;
+    }
+
+    let tool_input = payload
+        .get("tool_input")
+        .or_else(|| payload.get("toolCall").and_then(|tc| tc.get("args")));
+
+    let cwd = extract_hook_cwd(&payload)
+        .or_else(|| repo_override.map(Path::to_path_buf))
+        .or_else(|| env::current_dir().ok());
+    let Some(cwd) = cwd else {
+        return ExitCode::SUCCESS;
+    };
+
+    let target_path = tool_input.and_then(|ti| {
+        ti.get("path")
+            .or_else(|| ti.get("Path"))
+            .or_else(|| ti.get("SearchPath"))
+            .and_then(Value::as_str)
+    });
+
+    let mut check_dir = cwd.clone();
+    if let Some(tp) = target_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let cand = {
+            let p = PathBuf::from(tp);
+            if p.is_absolute() { p } else { cwd.join(p) }
+        };
+        if cand.is_dir() {
+            check_dir = cand;
+        } else if cand.exists() {
+            if let Some(parent) = cand.parent() {
+                check_dir = parent.to_path_buf();
+            }
+        }
+    }
+
+    let Some((repo_root, _kind)) = find_any_indexed_repo_root(&check_dir) else {
+        return ExitCode::SUCCESS;
+    };
+
+    let search_pat = if is_grep {
+        tool_input
+            .and_then(|ti| {
+                ti.get("pattern")
+                    .or_else(|| ti.get("Query"))
+                    .and_then(Value::as_str)
+            })
+            .map(ToString::to_string)
+    } else {
+        let cmd_str = tool_input
+            .and_then(|ti| {
+                ti.get("command")
+                    .or_else(|| ti.get("CommandLine"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+        extract_bash_grep_pattern(cmd_str)
+    };
+
+    let Some(pat) = search_pat.filter(|p| !p.is_empty()) else {
+        return ExitCode::SUCCESS;
+    };
+    if !is_symbol_pattern(&pat) {
+        return ExitCode::SUCCESS;
+    }
+
+    let msg = "Repo is indexed for Panograph — use pano_query (or pano find) for symbol/call-graph questions before grepping.";
+    let rendered = match harness {
+        HookHarness::Claude => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": msg
+            }
+        })
+        .to_string(),
+        HookHarness::Agy => json!({
+            "decision": "allow",
+            "reason": msg
+        })
+        .to_string(),
+        HookHarness::Codex | HookHarness::Omp | HookHarness::Opencode | HookHarness::Pi => {
+            msg.to_string()
+        }
+    };
+    outln!("{rendered}");
+    record_hook_telemetry(
+        "hook_pre_tool",
+        harness,
+        &repo_root,
+        started,
+        Some(1),
+        rendered.len() + 1,
+        Some(&pat),
+    );
+    ExitCode::SUCCESS
+}
+
+/// Extract the search pattern from a shell command invoking `rg`, `grep`, `egrep`, or `fgrep`.
+/// Returns `None` when the command invokes `pano` or `codegraph explore`.
+pub(crate) fn extract_bash_grep_pattern(cmd: &str) -> Option<String> {
+    let tokens = tokenize_shell_words(cmd);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    // Never fire on commands invoking `pano` or `codegraph explore`.
+    for (idx, tok) in tokens.iter().enumerate() {
+        let at_cmd_pos = idx == 0 || matches!(tokens[idx - 1].as_str(), ";" | "&" | "&&" | "|" | "||");
+        if at_cmd_pos && tok == "pano" {
+            return None;
+        }
+        if at_cmd_pos
+            && tok == "codegraph"
+            && tokens.get(idx + 1).map(String::as_str) == Some("explore")
+        {
+            return None;
+        }
+    }
+
+    // Locate the first rg / grep / egrep / fgrep invocation in command position.
+    let mut grep_idx = None;
+    for (idx, tok) in tokens.iter().enumerate() {
+        let at_cmd_pos = idx == 0 || matches!(tokens[idx - 1].as_str(), ";" | "&" | "&&" | "|" | "||");
+        if at_cmd_pos && matches!(tok.as_str(), "rg" | "grep" | "egrep" | "fgrep") {
+            grep_idx = Some(idx);
+            break;
+        }
+    }
+    let start = grep_idx? + 1;
+
+    let mut skip_next = false;
+    let mut take_next = false;
+    let mut after_ddash = false;
+
+    for tok in &tokens[start..] {
+        if matches!(tok.as_str(), "&&" | "||" | ";" | "|" | ">" | "<") {
+            break;
+        }
+        if take_next {
+            return Some(tok.clone());
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_ddash {
+            return Some(tok.clone());
+        }
+        if tok == "--" {
+            after_ddash = true;
+            continue;
+        }
+        if tok == "-e" || tok == "--regexp" {
+            take_next = true;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix("--regexp=") {
+            return Some(rest.to_string());
+        }
+        if matches!(
+            tok.as_str(),
+            "-g" | "--glob"
+                | "--iglob"
+                | "-t"
+                | "--type"
+                | "-T"
+                | "--type-not"
+                | "-A"
+                | "-B"
+                | "-C"
+                | "-m"
+                | "--max-count"
+                | "--max-depth"
+                | "-f"
+                | "--file"
+                | "--include"
+                | "--exclude"
+                | "--exclude-dir"
+                | "-j"
+                | "--threads"
+                | "--color"
+                | "--sort"
+                | "-d"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if tok.starts_with('-') {
+            continue;
+        }
+        return Some(tok.clone());
+    }
+    None
+}
+
+fn tokenize_shell_words(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // Two-char shell operators
+        if i + 1 < bytes.len() {
+            let pair = &input[i..i + 2];
+            if matches!(pair, "&&" | "||") {
+                out.push(pair.to_string());
+                i += 2;
+                continue;
+            }
+        }
+        // Single-char shell operators
+        if matches!(bytes[i], b';' | b'|' | b'&' | b'>' | b'<') {
+            out.push((bytes[i] as char).to_string());
+            i += 1;
+            continue;
+        }
+        let mut word = String::new();
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b';' | b'|' | b'&' | b'>' | b'<')
+        {
+            match bytes[i] {
+                b'\'' => {
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                    word.push_str(&input[start..i]);
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                            i += 1;
+                            word.push(bytes[i] as char);
+                            i += 1;
+                        } else {
+                            let ch = input[i..].chars().next().unwrap();
+                            word.push(ch);
+                            i += ch.len_utf8();
+                        }
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                }
+                b'\\' if i + 1 < bytes.len() => {
+                    i += 1;
+                    let ch = input[i..].chars().next().unwrap();
+                    word.push(ch);
+                    i += ch.len_utf8();
+                }
+                _ => {
+                    let ch = input[i..].chars().next().unwrap();
+                    word.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+        }
+        if !word.is_empty() {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// Decide whether a grep pattern looks like a code symbol, declaration, or method call.
+///
+/// Mirrors `codegraph-remind.sh` plus `SCREAMING_SNAKE` and `.method(` patterns while
+/// staying silent on URLs, file paths, config keys (`server.port`), plain lowercase words,
+/// and multi-word log prose.
+pub(crate) fn is_symbol_pattern(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains("://") {
+        return false;
+    }
+
+    // Strip optional leading/trailing regex anchors & word boundaries.
+    let mut s = raw;
+    if let Some(rest) = s.strip_prefix('^') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_prefix(r"\b") {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_prefix(r"\<") {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix('$') {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix(r"\b") {
+        s = rest;
+    }
+    if let Some(rest) = s.strip_suffix(r"\>") {
+        s = rest;
+    }
+    if s.is_empty() {
+        return false;
+    }
+
+    // 1. Code declaration prefixes (`func Foo`, `def bar`, `pub async fn baz`, `class Qux`, ...)
+    let mut rest_decl = s.trim_start();
+    for modifier in ["pub", "export", "async"] {
+        if let Some(after) = rest_decl.strip_prefix(modifier)
+            && after.starts_with(char::is_whitespace)
+        {
+            rest_decl = after.trim_start();
+        }
+    }
+    for kw in [
+        "function",
+        "interface",
+        "struct",
+        "class",
+        "trait",
+        "func",
+        "type",
+        "enum",
+        "impl",
+        "def",
+        "fn",
+    ] {
+        if let Some(after) = rest_decl.strip_prefix(kw)
+            && after.starts_with(char::is_whitespace)
+        {
+            let name = after.trim_start();
+            let first = name.chars().next();
+            if first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+                return true;
+            }
+        }
+    }
+
+    // 2. Method-call patterns like `.handleRequest(` or `\.map\(` (must end with `(` or `\(`
+    //    so config keys like `server.port` remain rejected!).
+    if let Some(after_dot) = s.strip_prefix(r"\.").or_else(|| s.strip_prefix('.')) {
+        if let Some(method_name) = after_dot
+            .strip_suffix(r"\(")
+            .or_else(|| after_dot.strip_suffix('('))
+        {
+            if is_ident_word(method_name) {
+                return true;
+            }
+        }
+    }
+
+    // 3. Reject spaces, paths, dots, dashes, and log/config punctuation.
+    if s.chars().any(|c| {
+        c.is_whitespace() || matches!(c, '/' | '.' | '-' | ';' | '!' | '?' | ',' | '=' | '@' | '#')
+    }) {
+        return false;
+    }
+
+    // Strip optional trailing call paren (`handleRequest(` or `handleRequest\(`).
+    let core = s.strip_suffix(r"\(").or_else(|| s.strip_suffix('(')).unwrap_or(s);
+    if core.is_empty() {
+        return false;
+    }
+
+    // 4. C++/Rust scoped symbols (`Foo::bar`, `crate::mod::fn`).
+    if core.contains(':') {
+        let parts: Vec<&str> = core.split("::").collect();
+        return parts.len() >= 2 && parts.iter().all(|p| is_ident_word(p));
+    }
+
+    if !is_ident_word(core) {
+        return false;
+    }
+
+    // 5. camelCase (starts lowercase, has >= 1 uppercase, only ASCII alnum)
+    let first_b = core.as_bytes()[0];
+    if first_b.is_ascii_lowercase()
+        && core.bytes().all(|b| b.is_ascii_alphanumeric())
+        && core.bytes().any(|b| b.is_ascii_uppercase())
+    {
+        return true;
+    }
+
+    // 6. PascalCase (starts uppercase, has >= 1 lowercase, only ASCII alnum)
+    if first_b.is_ascii_uppercase()
+        && core.bytes().all(|b| b.is_ascii_alphanumeric())
+        && core.bytes().any(|b| b.is_ascii_lowercase())
+    {
+        return true;
+    }
+
+    // 7. snake_case (`_?foo_bar`)
+    let no_lead = core.strip_prefix('_').unwrap_or(core);
+    if no_lead.contains('_') {
+        let segs: Vec<&str> = no_lead.split('_').collect();
+        if segs.len() >= 2
+            && segs[0]
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase())
+            && segs
+                .iter()
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+        {
+            return true;
+        }
+        // 8. SCREAMING_SNAKE (`MAX_RETRIES`, `DB_URL`)
+        if segs.len() >= 2
+            && segs[0]
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_uppercase())
+            && segs
+                .iter()
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_ident_word(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 pub fn run_hook_direct(
@@ -264,6 +894,15 @@ pub fn run_hook_direct(
     let rendered = format_harness_output(harness, &skeleton);
     if !rendered.is_empty() {
         outln!("{rendered}");
+        record_hook_telemetry(
+            "hook_prompt",
+            harness,
+            &repo_root,
+            started,
+            Some(seeds.len()),
+            rendered.len() + 1,
+            Some(&prompt_text),
+        );
     }
 
     ExitCode::SUCCESS
@@ -512,6 +1151,19 @@ fn extract_hook_cwd(payload: &Value) -> Option<PathBuf> {
                 let p = PathBuf::from(trimmed);
                 if p.is_dir() {
                     return Some(p);
+                }
+            }
+        }
+    }
+    if let Some(arr) = payload.get("workspacePaths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    if p.is_dir() {
+                        return Some(p);
+                    }
                 }
             }
         }
