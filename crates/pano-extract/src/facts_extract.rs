@@ -216,6 +216,28 @@ static RE_PY_IMPORT_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^[ \t]*import[ \t]+([A-Za-z0-9_.]+)(?:[ \t]+as[ \t]+([A-Za-z_][A-Za-z0-9_]*))?")
         .expect("valid Python import line regex")
 });
+static RE_PY_ALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?ms)^__all__\s*(?::[^=\n]+)?=\s*[\[\(]([^\]\)]*)[\]\)]"#)
+        .expect("valid Python __all__ regex")
+});
+static RE_PY_ALL_ITEM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"["']([A-Za-z_][A-Za-z0-9_]*)["']"#)
+        .expect("valid Python __all__ item regex")
+});
+
+fn extract_py_all(source: &str) -> Option<Vec<String>> {
+    let caps = RE_PY_ALL.captures(source)?;
+    let body = caps.get(1)?.as_str();
+    let mut names = Vec::new();
+    for item in RE_PY_ALL_ITEM.captures_iter(body) {
+        let name = item[1].to_owned();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Some(names)
+}
+
 static RE_RUST_USE_TREE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);").expect("valid Rust use tree regex")
 });
@@ -845,8 +867,11 @@ pub fn extract_code_facts(
     if is_js_like {
         populate_js_module_surface(source, &mut facts);
         extract_js_dynamic_imports(source, &mut facts, &mut seen_imports);
-    } else if is_py && source.contains("usefixtures") {
-        extract_py_module_usefixtures(source, &mut facts.attrs);
+    } else if is_py {
+        facts.py_all = extract_py_all(source);
+        if source.contains("usefixtures") {
+            extract_py_module_usefixtures(source, &mut facts.attrs);
+        }
     }
 
     facts
@@ -982,6 +1007,9 @@ pub fn populate_js_module_surface(source: &str, facts: &mut FileFacts) {
 /// Populate Python module import bindings, imports (with exact line numbers and `*` wildcards),
 /// and `@pytest.fixture` attributes from raw source text when hydrating untouched files.
 pub fn populate_py_module_surface(source: &str, facts: &mut FileFacts) {
+    if facts.py_all.is_none() {
+        facts.py_all = extract_py_all(source);
+    }
     if facts.import_bindings.is_empty() {
         facts.import_bindings = import_bindings(source, false, true, false);
     }

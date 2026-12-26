@@ -45,6 +45,9 @@ pub(crate) struct Source<'s, 't> {
 
 struct Scope<'s> {
     names: HashSet<&'s str>,
+    /// Function-local Python imports (`from mod import x`): hide module-level variables of the
+    /// same name without marking `x` as a non-import local shadow.
+    local_imports: HashSet<&'s str>,
     /// Python: a class body hides nothing from the methods inside it.
     is_class: bool,
     is_function: bool,
@@ -63,10 +66,17 @@ struct Walk<'s, 't, 'o> {
     scopes: Vec<Scope<'s>>,
     depth: usize,
     out: &'o mut Vec<Read>,
+    shadowed: &'o mut Vec<(u32, String)>,
 }
 
-/// Append the variable uses of one tree to `out`.
-pub(crate) fn collect(src: &Source<'_, '_>, language: &str, out: &mut Vec<Read>) {
+/// Append the variable uses of one tree to `out`, and lexically shadowed identifier uses to
+/// `shadowed`.
+pub(crate) fn collect(
+    src: &Source<'_, '_>,
+    language: &str,
+    out: &mut Vec<Read>,
+    shadowed: &mut Vec<(u32, String)>,
+) {
     let lang = match language {
         "python" => Lang::Python,
         "typescript" | "tsx" | "javascript" | "jsx" => Lang::Js,
@@ -83,6 +93,7 @@ pub(crate) fn collect(src: &Source<'_, '_>, language: &str, out: &mut Vec<Read>)
         scopes: Vec::new(),
         depth: 0,
         out,
+        shadowed,
     };
     walk.declare_module();
     if lang == Lang::Python
@@ -190,7 +201,13 @@ impl<'s, 't> Walk<'s, 't, '_> {
     fn declare_module(&mut self) {
         let mut names = HashSet::new();
         match self.lang {
-            Lang::Python => self.py_bindings(self.src.root, &mut names, &mut HashSet::new(), true),
+            Lang::Python => self.py_bindings(
+                self.src.root,
+                &mut names,
+                &mut HashSet::new(),
+                &mut HashSet::new(),
+                true,
+            ),
             Lang::Js => {
                 for child in named(self.src.root) {
                     let decl = if child.kind() == "export_statement" {
@@ -278,11 +295,25 @@ impl<'s, 't> Walk<'s, 't, '_> {
     // ------------------------------------------------------------------
 
     fn is_hidden(&self, name: &str) -> bool {
-        self.scopes
-            .iter()
-            .rev()
-            .enumerate()
-            .any(|(i, s)| (i == 0 || !s.is_class) && s.names.contains(name))
+        self.scopes.iter().rev().enumerate().any(|(i, s)| {
+            (i == 0 || !s.is_class)
+                && (s.names.contains(name) || s.local_imports.contains(name))
+        })
+    }
+
+    fn is_shadowed_non_import(&self, name: &str) -> bool {
+        for (i, s) in self.scopes.iter().rev().enumerate() {
+            if i != 0 && s.is_class {
+                continue;
+            }
+            if s.names.contains(name) {
+                return true;
+            }
+            if s.local_imports.contains(name) {
+                return false;
+            }
+        }
+        false
     }
 
     fn in_function(&self) -> bool {
@@ -302,11 +333,27 @@ impl<'s, 't> Walk<'s, 't, '_> {
     }
 
     fn block(&mut self, names: HashSet<&'s str>, body: impl FnOnce(&mut Self)) {
-        self.scoped(Scope { names, is_class: false, is_function: false }, body);
+        self.scoped(
+            Scope {
+                names,
+                local_imports: HashSet::new(),
+                is_class: false,
+                is_function: false,
+            },
+            body,
+        );
     }
 
     fn function(&mut self, names: HashSet<&'s str>, body: impl FnOnce(&mut Self)) {
-        self.scoped(Scope { names, is_class: false, is_function: true }, body);
+        self.scoped(
+            Scope {
+                names,
+                local_imports: HashSet::new(),
+                is_class: false,
+                is_function: true,
+            },
+            body,
+        );
     }
 
     // ------------------------------------------------------------------
@@ -316,6 +363,9 @@ impl<'s, 't> Walk<'s, 't, '_> {
     fn use_name(&mut self, node: Node<'t>) {
         let name = self.text(node);
         if self.is_hidden(name) {
+            if self.is_shadowed_non_import(name) {
+                self.shadowed.push(((self.src.line)(node), name.to_owned()));
+            }
             return;
         }
         let is_known = self.module.contains(name)
@@ -469,25 +519,50 @@ impl<'s, 't> Walk<'s, 't, '_> {
             "class_definition" => {
                 self.field(node, "superclasses");
                 let mut names = HashSet::new();
+                let mut local_imports = HashSet::new();
                 if let Some(body) = node.child_by_field_name("body") {
-                    self.py_bindings(body, &mut names, &mut HashSet::new(), false);
+                    self.py_bindings(
+                        body,
+                        &mut names,
+                        &mut local_imports,
+                        &mut HashSet::new(),
+                        false,
+                    );
                 }
-                self.scoped(Scope { names, is_class: true, is_function: false }, |w| {
-                    w.field(node, "body");
-                });
+                self.scoped(
+                    Scope {
+                        names,
+                        local_imports,
+                        is_class: true,
+                        is_function: false,
+                    },
+                    |w| {
+                        w.field(node, "body");
+                    },
+                );
             }
             "function_definition" | "lambda" => {
                 let mut names = HashSet::new();
+                let mut local_imports = HashSet::new();
                 let mut globals = HashSet::new();
                 if let Some(params) = node.child_by_field_name("parameters") {
                     self.py_params(params, &mut names);
                 }
                 self.field(node, "return_type");
                 if let Some(body) = node.child_by_field_name("body") {
-                    self.py_bindings(body, &mut names, &mut globals, false);
+                    self.py_bindings(body, &mut names, &mut local_imports, &mut globals, false);
                 }
                 names.retain(|n| !globals.contains(n));
-                self.function(names, |w| w.field(node, "body"));
+                local_imports.retain(|n| !globals.contains(n));
+                self.scoped(
+                    Scope {
+                        names,
+                        local_imports,
+                        is_class: false,
+                        is_function: true,
+                    },
+                    |w| w.field(node, "body"),
+                );
             }
             kind if is_py_comprehension(kind) => {
                 let mut names = HashSet::new();
@@ -563,6 +638,7 @@ impl<'s, 't> Walk<'s, 't, '_> {
         &mut self,
         body: Node<'t>,
         names: &mut HashSet<&'s str>,
+        local_imports: &mut HashSet<&'s str>,
         globals: &mut HashSet<&'s str>,
         is_module: bool,
     ) {
@@ -592,7 +668,7 @@ impl<'s, 't> Walk<'s, 't, '_> {
                     if is_module {
                         self.imported.extend(found);
                     } else {
-                        names.extend(found);
+                        local_imports.extend(found);
                     }
                     continue;
                 }
@@ -800,6 +876,10 @@ impl<'s, 't> Walk<'s, 't, '_> {
         ) {
             return;
         }
+        self.emit_js_destructured_reads_with_recv(pattern, rhs_text);
+    }
+
+    fn emit_js_destructured_reads_with_recv(&mut self, pattern: Node<'t>, receiver: &str) {
         for child in named(pattern) {
             let (prop_name, at_node) = match child.kind() {
                 "shorthand_property_identifier_pattern" => (self.text(child).trim(), child),
@@ -827,7 +907,7 @@ impl<'s, 't> Walk<'s, 't, '_> {
                 _ => continue,
             };
             if !prop_name.is_empty() {
-                self.push(prop_name, Some(rhs_text.to_owned()), at_node);
+                self.push(prop_name, Some(receiver.to_owned()), at_node);
             }
         }
     }
@@ -860,6 +940,24 @@ impl<'s, 't> Walk<'s, 't, '_> {
             }
             "required_parameter" | "optional_parameter" => {
                 if let Some(p) = node.child_by_field_name("pattern") {
+                    if visit_values
+                        && p.kind() == "object_pattern"
+                        && let Some(ty_n) = node.child_by_field_name("type")
+                    {
+                        let raw = self.text(ty_n).trim().trim_start_matches(':').trim();
+                        let head = raw
+                            .split(['<', '|', '&', '[', '=', ',', ')', ';', ' ', '\t', '\n'])
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let leaf = head.rsplit('.').next().unwrap_or(head).trim();
+                        if !leaf.is_empty()
+                            && leaf.starts_with(|c: char| c.is_ascii_uppercase())
+                            && leaf.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                        {
+                            self.emit_js_destructured_reads_with_recv(p, &format!("__type:{leaf}"));
+                        }
+                    }
                     self.js_pattern(p, names, visit_values);
                 }
                 if visit_values {

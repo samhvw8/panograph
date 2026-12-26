@@ -473,6 +473,8 @@ impl<'t> Walker<'t> {
 
         if kind == "call" {
             self.extract_call(node);
+        } else if kind == "import_statement" || kind == "import_from_statement" {
+            self.extract_import(node);
         }
 
         // Nested NAMED functions become their own nodes.

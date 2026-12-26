@@ -84,6 +84,9 @@ pub struct FrameworkPack {
     /// Ordered declarative rules evaluated when this pack is active.
     #[serde(default)]
     pub rules: Vec<PackRule>,
+    /// True when loaded from a repo-local `.panograph/frameworks/*.toml` file rather than embedded defaults.
+    #[serde(skip)]
+    pub is_custom: bool,
 }
 
 impl FrameworkPack {
@@ -224,10 +227,11 @@ pub fn parse_framework_pack(
         source,
     })?;
 
-    let pack: FrameworkPack = toml::from_str(raw_toml).map_err(|err| ContractError::TomlParse {
+    let mut pack: FrameworkPack = toml::from_str(raw_toml).map_err(|err| ContractError::TomlParse {
         path: source_path.map(Path::to_path_buf),
         message: err.to_string(),
     })?;
+    pack.is_custom = source_path.is_some();
 
     if pack.id.trim().is_empty() {
         return Err(ContractError::InvalidPack {

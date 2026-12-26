@@ -132,8 +132,25 @@ pub fn capture(container: Node, mode: Mode, src: &str) -> Vec<(Candidate, Mode)>
 }
 
 /// normalizeValue for the TS/JS spec: bare identifiers, plus the
-/// `this.<member>` member_expression special form (object EXACTLY `this`).
-fn normalize<'t>(node: Node<'t>, src: &str) -> Vec<(String, Node<'t>)> {
+/// `this.<member>` member_expression special form (object EXACTLY `this`),
+/// unwrapping TypeScript type assertions (`foo as any`, `foo satisfies T`, `foo!`, `(foo)`).
+fn normalize<'t>(mut node: Node<'t>, src: &str) -> Vec<(String, Node<'t>)> {
+    loop {
+        match node.kind() {
+            "as_expression" | "satisfies_expression" | "type_assertion"
+            | "non_null_expression" | "parenthesized_expression" => {
+                if let Some(inner) = node
+                    .child_by_field_name("expression")
+                    .or_else(|| node.named_child(0))
+                {
+                    node = inner;
+                    continue;
+                }
+                return vec![];
+            }
+            _ => break,
+        }
+    }
     match node.kind() {
         "identifier" | "shorthand_property_identifier" => vec![(src[node.byte_range()].to_string(), node)],
         "member_expression" => {

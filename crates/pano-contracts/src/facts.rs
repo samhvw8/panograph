@@ -454,6 +454,13 @@ pub struct FileFacts {
     /// `export { a as b, default as c } from './x'`, and local `export { a as b }`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reexports: Vec<ReexportFact>,
+    /// Static Python `__all__ = [...]` / `(...)` export list, when explicitly declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub py_all: Option<Vec<String>>,
+    /// `(line, name)` pairs where a bare identifier is lexically shadowed by an enclosing local
+    /// parameter, variable, `catch` binding, or local function declaration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed_names: Vec<(u32, String)>,
 }
 
 /// One explicit JS/TS re-export (`export ... from './mod'` or local `export { a as b }`).
@@ -604,6 +611,8 @@ impl Default for FileFacts {
             url_defs: BTreeMap::new(),
             default_export: None,
             reexports: Vec::new(),
+            py_all: None,
+            shadowed_names: Vec::new(),
         }
     }
 }

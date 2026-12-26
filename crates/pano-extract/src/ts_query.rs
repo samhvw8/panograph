@@ -280,6 +280,7 @@ pub(crate) struct Collected {
     /// Inner `fetch(...)` lines inside thin HTTP wrapper bodies suppressed from `builder_call_route`.
     suppressed_call_lines: HashSet<u32>,
     pub(crate) value_reads: Vec<crate::value_reads::Read>,
+    pub(crate) shadowed_names: Vec<(u32, String)>,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -311,6 +312,9 @@ impl Collected {
             .call_hints
             .sort_by(|a, b| (a.line, &a.to, &a.label).cmp(&(b.line, &b.to, &b.label)));
         facts.call_hints.dedup();
+        facts.shadowed_names.extend(self.shadowed_names);
+        facts.shadowed_names.sort();
+        facts.shadowed_names.dedup();
         facts.string_constants.extend(
             self.constants
                 .into_iter()
@@ -403,9 +407,11 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
             url_symbol_aliases: BTreeMap::new(),
             express_routers: HashSet::new(),
             http_client_vars: HashSet::new(),
+            py_client_base_urls: Vec::new(),
         };
         doc.collect_url_defs(language);
         doc.collect_express_routers(language);
+        doc.collect_python_http_clients(language);
         active.out.url_defs.extend(doc.url_defs.clone());
         run_rules(&set, &doc, &active.rel_path, language, &mut active.out);
         doc.expand_http_wrappers(language, &mut active.out);
@@ -417,7 +423,12 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
             // A tree of UTF-16 text counts two bytes per unit; node spans count units.
             col: &|n| n.start_position().column / if doc.map.is_some() { 2 } else { 1 },
         };
-        crate::value_reads::collect(&source, language, &mut active.out.value_reads);
+        crate::value_reads::collect(
+            &source,
+            language,
+            &mut active.out.value_reads,
+            &mut active.out.shadowed_names,
+        );
     });
 }
 
@@ -506,12 +517,17 @@ struct Doc<'t> {
     url_symbol_aliases: BTreeMap<String, String>,
     express_routers: HashSet<String>,
     http_client_vars: HashSet<String>,
+    py_client_base_urls: Vec<(String, String, Option<String>, u32)>,
 }
+
+type KnownWrapperMap = HashMap<String, (String, Option<String>, String, usize, Option<usize>)>;
 
 struct WrapperBodyInfo {
     fixed_prefix: String,
     prefix_symbol: Option<String>,
     default_method: String,
+    url_param_idx: usize,
+    method_param_idx: Option<usize>,
     opts_param_idx: Option<usize>,
     inner_lines: [u32; 2],
 }
@@ -1526,61 +1542,126 @@ impl<'t> Doc<'t> {
         if !matches!(language, "typescript" | "tsx" | "javascript" | "jsx") {
             return;
         }
+        #[derive(Clone)]
         struct HttpWrapper {
             fixed_prefix: String,
             prefix_symbol: Option<String>,
             default_method: String,
+            url_param_idx: usize,
+            method_param_idx: Option<usize>,
             opts_param_idx: Option<usize>,
         }
 
-        // 1. Collect imported plain identifiers for cross-file wrapper calls.
+        // 1. Collect imported plain identifiers, namespace imports, and CJS `require(...)` bindings.
         let mut imported_fns: HashSet<String> = HashSet::new();
+        let mut ns_imports: HashSet<String> = HashSet::new();
         {
             let mut rw = self.root.walk();
             for child in self.root.named_children(&mut rw) {
-                if child.kind() != "import_statement" {
-                    continue;
-                }
-                let mut st = vec![child];
-                while let Some(n) = st.pop() {
-                    match n.kind() {
-                        "import_specifier" => {
-                            let local = n
-                                .child_by_field_name("alias")
-                                .or_else(|| n.child_by_field_name("name"));
-                            if let Some(id) = local {
-                                let t = self.text(id).trim();
-                                if is_plain_name(t) && !is_client_library(t) {
-                                    imported_fns.insert(t.to_owned());
-                                }
-                            }
-                        }
-                        "import_clause" => {
-                            let mut iw = n.walk();
-                            for c in n.named_children(&mut iw) {
-                                if c.kind() == "identifier" {
-                                    let t = self.text(c).trim();
-                                    if is_plain_name(t) && !is_client_library(t) {
-                                        imported_fns.insert(t.to_owned());
+                match child.kind() {
+                    "import_statement" => {
+                        let mut st = vec![child];
+                        while let Some(n) = st.pop() {
+                            match n.kind() {
+                                "import_specifier" => {
+                                    let local = n
+                                        .child_by_field_name("alias")
+                                        .or_else(|| n.child_by_field_name("name"));
+                                    if let Some(id) = local {
+                                        let t = self.text(id).trim();
+                                        if is_plain_name(t) && !is_client_library(t) {
+                                            imported_fns.insert(t.to_owned());
+                                        }
                                     }
-                                } else {
-                                    st.push(c);
+                                }
+                                "namespace_import" => {
+                                    let mut nw = n.walk();
+                                    for c in n.named_children(&mut nw) {
+                                        if c.kind() == "identifier" {
+                                            let t = self.text(c).trim();
+                                            if is_plain_name(t) && !is_client_library(t) {
+                                                ns_imports.insert(t.to_owned());
+                                            }
+                                        }
+                                    }
+                                }
+                                "import_clause" => {
+                                    let mut iw = n.walk();
+                                    for c in n.named_children(&mut iw) {
+                                        if c.kind() == "identifier" {
+                                            let t = self.text(c).trim();
+                                            if is_plain_name(t) && !is_client_library(t) {
+                                                imported_fns.insert(t.to_owned());
+                                            }
+                                        } else {
+                                            st.push(c);
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let mut iw = n.walk();
+                                    st.extend(n.named_children(&mut iw));
                                 }
                             }
-                        }
-                        _ => {
-                            let mut iw = n.walk();
-                            st.extend(n.named_children(&mut iw));
                         }
                     }
+                    "lexical_declaration" | "variable_declaration" => {
+                        let mut vw = child.walk();
+                        for decl in child.named_children(&mut vw) {
+                            if decl.kind() != "variable_declarator" {
+                                continue;
+                            }
+                            let (Some(lhs), Some(val)) = (
+                                decl.child_by_field_name("name"),
+                                decl.child_by_field_name("value"),
+                            ) else {
+                                continue;
+                            };
+                            let val = unwrap_expression(val);
+                            let is_req = val.kind() == "call_expression"
+                                && val
+                                    .child_by_field_name("function")
+                                    .is_some_and(|f| self.text(f).trim() == "require");
+                            if !is_req {
+                                continue;
+                            }
+                            match lhs.kind() {
+                                "identifier" => {
+                                    let t = self.text(lhs).trim();
+                                    if is_plain_name(t) && !is_client_library(t) {
+                                        imported_fns.insert(t.to_owned());
+                                        ns_imports.insert(t.to_owned());
+                                    }
+                                }
+                                "object_pattern" => {
+                                    let mut pw = lhs.walk();
+                                    for p in lhs.named_children(&mut pw) {
+                                        let id = match p.kind() {
+                                            "shorthand_property_identifier_pattern" => Some(p),
+                                            "pair_pattern" => p.child_by_field_name("value"),
+                                            _ => None,
+                                        };
+                                        if let Some(id) = id {
+                                            let t = self.text(id).trim();
+                                            if is_plain_name(t) && !is_client_library(t) {
+                                                imported_fns.insert(t.to_owned());
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
 
         // 2. Discover thin HTTP wrapper definitions in this file (plain functions, `const`
-        //    arrows, class/object methods, and object-literal arrow/function properties) plus
-        //    local `const inst = new ClassName(...)` bindings, class inheritance (`extends Base`),
-        //    and TypeScript injected fields/parameters (`constructor(private http: Client)`).
+        //    arrows, class/object methods, arrow/private fields, anonymous default exports, CJS
+        //    `module.exports` / `exports.*`) in a 2-pass fixpoint so wrappers calling other
+        //    local wrappers inherit their prefix and default method.
         let mut wrappers: HashMap<String, HttpWrapper> = HashMap::new();
         let mut method_wrappers: HashMap<(String, String), HttpWrapper> = HashMap::new();
         let mut this_wrappers: HashMap<String, HttpWrapper> = HashMap::new();
@@ -1590,11 +1671,11 @@ impl<'t> Doc<'t> {
         let mut param_types: HashMap<String, String> = HashMap::new();
         let mut owner_mounts: HashMap<String, (String, Option<String>, u32)> = HashMap::new();
         let mut suppressed_lines: HashSet<u32> = HashSet::new();
+        let mut fn_cands: Vec<(String, Node<'t>, Node<'t>, bool, u32)> = Vec::new();
+        let mut method_cands: Vec<(Option<String>, String, Node<'t>, Node<'t>, bool, u32)> =
+            Vec::new();
         let mut pending = vec![(self.root, true)];
         while let Some((node, top_level)) = pending.pop() {
-            let mut candidate: Option<(String, Node<'t>, Node<'t>, bool, u32)> = None;
-            let mut method_cand: Option<(Option<String>, String, Node<'t>, Node<'t>, bool, u32)> =
-                None;
             match node.kind() {
                 "class_declaration" | "abstract_class_declaration" => {
                     if let Some(cname_n) = node.child_by_field_name("name") {
@@ -1630,16 +1711,41 @@ impl<'t> Doc<'t> {
                     }
                 }
                 "public_field_definition" | "field_definition" => {
-                    if let (Some(name_n), Some(ty_n)) = (
-                        node.child_by_field_name("name"),
-                        node.child_by_field_name("type"),
-                    ) {
+                    if let Some(name_n) = node.child_by_field_name("name") {
                         let fname = self.text(name_n).trim();
-                        if let Some(ty) = extract_simple_ts_type(self.text(ty_n))
-                            && is_plain_name(fname)
+                        let (owner, owner_top) = self.enclosing_object_or_class_owner(node);
+                        if let Some(ty_n) = node.child_by_field_name("type")
+                            && let Some(ty) = extract_simple_ts_type(self.text(ty_n))
+                            && is_member_name(fname)
                         {
-                            let (owner, _) = self.enclosing_object_or_class_owner(node);
-                            field_types.insert((owner, fname.to_owned()), ty);
+                            field_types.insert((owner.clone(), fname.to_owned()), ty);
+                        }
+                        if let Some(val_raw) = node.child_by_field_name("value")
+                            && is_member_name(fname)
+                        {
+                            let val = unwrap_expression(val_raw);
+                            if val.kind() == "new_expression"
+                                && let Some(ctor) = val
+                                    .child_by_field_name("constructor")
+                                    .or_else(|| val.named_child(0))
+                            {
+                                let cname = self.text(unwrap_expression(ctor)).trim();
+                                if is_plain_name(cname) {
+                                    field_types
+                                        .insert((owner.clone(), fname.to_owned()), cname.to_owned());
+                                }
+                            } else if matches!(val.kind(), "arrow_function" | "function_expression")
+                                && let Some(body) = val.child_by_field_name("body")
+                            {
+                                method_cands.push((
+                                    owner,
+                                    fname.to_owned(),
+                                    val,
+                                    body,
+                                    owner_top,
+                                    self.line_of(node),
+                                ));
+                            }
                         }
                     }
                 }
@@ -1664,6 +1770,133 @@ impl<'t> Doc<'t> {
                         }
                     }
                 }
+                "export_statement" => {
+                    if self.text(node).trim_start().starts_with("export default")
+                        && let Some(val_raw) = node
+                            .child_by_field_name("value")
+                            .or_else(|| node.named_child(0))
+                    {
+                        let val = unwrap_expression(val_raw);
+                        if matches!(
+                            val.kind(),
+                            "function_declaration" | "function_expression" | "arrow_function"
+                        ) && let Some(body) = val.child_by_field_name("body")
+                        {
+                            let wname = val
+                                .child_by_field_name("name")
+                                .map(|n| self.text(n).trim().to_owned())
+                                .filter(|n| is_plain_name(n))
+                                .unwrap_or_else(|| "default".to_owned());
+                            if wname == "default" {
+                                fn_cands.push((
+                                    "default".to_owned(),
+                                    val,
+                                    body,
+                                    true,
+                                    self.line_of(node),
+                                ));
+                            }
+                        }
+                    }
+                }
+                "assignment_expression" => {
+                    if let (Some(left), Some(right)) = (
+                        node.child_by_field_name("left"),
+                        node.child_by_field_name("right"),
+                    ) {
+                        let ltxt = self.text(left).trim();
+                        let val = unwrap_expression(right);
+                        if ltxt == "module.exports" {
+                            if matches!(val.kind(), "arrow_function" | "function_expression")
+                                && let Some(body) = val.child_by_field_name("body")
+                            {
+                                fn_cands.push((
+                                    "default".to_owned(),
+                                    val,
+                                    body,
+                                    true,
+                                    self.line_of(node),
+                                ));
+                            } else if val.kind() == "object" {
+                                let mut ow = val.walk();
+                                for prop in val.named_children(&mut ow) {
+                                    match prop.kind() {
+                                        "method_definition" => {
+                                            if let (Some(mn), Some(body)) = (
+                                                prop.child_by_field_name("name"),
+                                                prop.child_by_field_name("body"),
+                                            ) {
+                                                let mname = self.text(mn).trim();
+                                                if is_plain_name(mname) {
+                                                    fn_cands.push((
+                                                        mname.to_owned(),
+                                                        prop,
+                                                        body,
+                                                        true,
+                                                        self.line_of(prop),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        "pair" => {
+                                            if let (Some(kn), Some(pv)) = (
+                                                prop.child_by_field_name("key"),
+                                                prop.child_by_field_name("value"),
+                                            ) {
+                                                let mname = unquote(self.text(kn).trim())
+                                                    .unwrap_or(self.text(kn).trim());
+                                                let pv = unwrap_expression(pv);
+                                                if is_plain_name(mname)
+                                                    && matches!(
+                                                        pv.kind(),
+                                                        "arrow_function" | "function_expression"
+                                                    )
+                                                    && let Some(body) =
+                                                        pv.child_by_field_name("body")
+                                                {
+                                                    fn_cands.push((
+                                                        mname.to_owned(),
+                                                        pv,
+                                                        body,
+                                                        true,
+                                                        self.line_of(prop),
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        } else if let Some(mname) = ltxt
+                            .strip_prefix("module.exports.")
+                            .or_else(|| ltxt.strip_prefix("exports."))
+                            && is_plain_name(mname)
+                            && matches!(val.kind(), "arrow_function" | "function_expression")
+                            && let Some(body) = val.child_by_field_name("body")
+                        {
+                            fn_cands.push((
+                                mname.to_owned(),
+                                val,
+                                body,
+                                true,
+                                self.line_of(node),
+                            ));
+                        } else if let Some(fname) = ltxt.strip_prefix("this.")
+                            && is_member_name(fname)
+                            && val.kind() == "new_expression"
+                            && let Some(ctor) = val
+                                .child_by_field_name("constructor")
+                                .or_else(|| val.named_child(0))
+                        {
+                            let cname = self.text(unwrap_expression(ctor)).trim();
+                            if is_plain_name(cname) {
+                                let (owner, _) = self.enclosing_object_or_class_owner(node);
+                                field_types.insert((owner, fname.to_owned()), cname.to_owned());
+                            }
+                        }
+                    }
+                }
                 "function_declaration" => {
                     if let (Some(name_n), Some(body)) = (
                         node.child_by_field_name("name"),
@@ -1671,7 +1904,7 @@ impl<'t> Doc<'t> {
                     ) {
                         let name = self.text(name_n).trim();
                         if is_plain_name(name) {
-                            candidate = Some((
+                            fn_cands.push((
                                 name.to_owned(),
                                 node,
                                 body,
@@ -1696,7 +1929,7 @@ impl<'t> Doc<'t> {
                             && matches!(val.kind(), "arrow_function" | "function_expression")
                             && let Some(body) = val.child_by_field_name("body")
                         {
-                            candidate = Some((
+                            fn_cands.push((
                                 name.to_owned(),
                                 val,
                                 body,
@@ -1725,9 +1958,9 @@ impl<'t> Doc<'t> {
                         node.child_by_field_name("body"),
                     ) {
                         let mname = self.text(name_n).trim();
-                        if is_plain_name(mname) && mname != "constructor" {
+                        if is_member_name(mname) && mname != "constructor" {
                             let (owner, owner_top) = self.enclosing_object_or_class_owner(node);
-                            method_cand = Some((
+                            method_cands.push((
                                 owner,
                                 mname.to_owned(),
                                 node,
@@ -1751,7 +1984,7 @@ impl<'t> Doc<'t> {
                             && let Some(body) = val.child_by_field_name("body")
                         {
                             let (owner, owner_top) = self.enclosing_object_or_class_owner(node);
-                            method_cand = Some((
+                            method_cands.push((
                                 owner,
                                 mname.to_owned(),
                                 val,
@@ -1765,19 +1998,73 @@ impl<'t> Doc<'t> {
                 _ => {}
             }
 
-            if let Some((wname, fn_node, body, is_top, wline)) = candidate {
+            let next_top = top_level
+                && matches!(
+                    node.kind(),
+                    "program" | "export_statement" | "lexical_declaration"
+                );
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                pending.push((c, next_top));
+            }
+        }
+
+        // 2-pass fixpoint over candidate functions and methods so a wrapper calling another
+        // wrapper (`w2(p) { return w1(p); }` or `this.#req(p)`) inherits its prefix & verb.
+        let mut emitted_fn_mounts: HashSet<String> = HashSet::new();
+        for _ in 0..3 {
+            let mut progressed = false;
+            let known_wrappers: KnownWrapperMap =
+                wrappers
+                    .iter()
+                    .map(|(k, w)| {
+                        (
+                            k.clone(),
+                            (
+                                w.fixed_prefix.clone(),
+                                w.prefix_symbol.clone(),
+                                w.default_method.clone(),
+                                w.url_param_idx,
+                                w.method_param_idx,
+                            ),
+                        )
+                    })
+                    .collect();
+            let known_this: KnownWrapperMap =
+                this_wrappers
+                    .iter()
+                    .map(|(k, w)| {
+                        (
+                            k.clone(),
+                            (
+                                w.fixed_prefix.clone(),
+                                w.prefix_symbol.clone(),
+                                w.default_method.clone(),
+                                w.url_param_idx,
+                                w.method_param_idx,
+                            ),
+                        )
+                    })
+                    .collect();
+
+            for &(ref wname, fn_node, body, is_top, wline) in &fn_cands {
+                if wrappers.contains_key(wname) {
+                    continue;
+                }
                 let params = self.extract_simple_param_names(fn_node);
                 if (1..=3).contains(&params.len())
                     && let Some(WrapperBodyInfo {
                         fixed_prefix,
                         prefix_symbol,
                         default_method,
+                        url_param_idx,
+                        method_param_idx,
                         opts_param_idx,
                         inner_lines,
-                    }) = self.inspect_wrapper_body(body, &params)
+                    }) = self.inspect_wrapper_body(body, &params, &known_wrappers, &known_this)
                 {
                     suppressed_lines.extend(inner_lines);
-                    if is_top {
+                    if is_top && emitted_fn_mounts.insert(wname.clone()) {
                         out.mounts.push(RouterMount {
                             pack_id: "http-clients".to_owned(),
                             rule_id: "http-wrapper".to_owned(),
@@ -1791,63 +2078,64 @@ impl<'t> Doc<'t> {
                         });
                     }
                     wrappers.insert(
-                        wname,
+                        wname.clone(),
                         HttpWrapper {
                             fixed_prefix,
                             prefix_symbol,
                             default_method,
+                            url_param_idx,
+                            method_param_idx,
                             opts_param_idx,
                         },
                     );
+                    progressed = true;
                 }
             }
 
-            if let Some((owner_opt, mname, fn_node, body, owner_top, mline)) = method_cand {
+            for &(ref owner_opt, ref mname, fn_node, body, owner_top, mline) in &method_cands {
+                let already = match owner_opt {
+                    Some(o) => method_wrappers.contains_key(&(o.clone(), mname.clone())),
+                    None => this_wrappers.contains_key(mname),
+                };
+                if already {
+                    continue;
+                }
                 let params = self.extract_simple_param_names(fn_node);
                 if (1..=3).contains(&params.len())
                     && let Some(WrapperBodyInfo {
                         fixed_prefix,
                         prefix_symbol,
                         default_method,
+                        url_param_idx,
+                        method_param_idx,
                         opts_param_idx,
                         inner_lines,
-                    }) = self.inspect_wrapper_body(body, &params)
+                    }) = self.inspect_wrapper_body(body, &params, &known_wrappers, &known_this)
                 {
                     suppressed_lines.extend(inner_lines);
                     let w = HttpWrapper {
                         fixed_prefix: fixed_prefix.clone(),
                         prefix_symbol: prefix_symbol.clone(),
                         default_method,
+                        url_param_idx,
+                        method_param_idx,
                         opts_param_idx,
                     };
-                    if let Some(ref owner) = owner_opt {
+                    if let Some(owner) = owner_opt {
                         if owner_top {
                             owner_mounts
                                 .entry(owner.clone())
                                 .or_insert((fixed_prefix, prefix_symbol, mline));
                         }
-                        method_wrappers.insert(
-                            (owner.clone(), mname.clone()),
-                            HttpWrapper {
-                                fixed_prefix: w.fixed_prefix.clone(),
-                                prefix_symbol: w.prefix_symbol.clone(),
-                                default_method: w.default_method.clone(),
-                                opts_param_idx: w.opts_param_idx,
-                            },
-                        );
+                        method_wrappers.insert((owner.clone(), mname.clone()), w.clone());
                     }
-                    this_wrappers.insert(mname, w);
+                    this_wrappers.insert(mname.clone(), w);
+                    progressed = true;
                 }
             }
 
-            let next_top = top_level
-                && matches!(
-                    node.kind(),
-                    "program" | "export_statement" | "lexical_declaration"
-                );
-            let mut walk = node.walk();
-            for c in node.named_children(&mut walk) {
-                pending.push((c, next_top));
+            if !progressed {
+                break;
             }
         }
 
@@ -1940,11 +2228,83 @@ impl<'t> Doc<'t> {
             && method_wrappers.is_empty()
             && this_wrappers.is_empty()
             && imported_fns.is_empty()
+            && ns_imports.is_empty()
             && class_super.is_empty()
             && field_types.is_empty()
         {
             return;
         }
+
+        // Helper: extract `(url, prefix_sym, opt_method)` from either a direct URL expression or
+        // an options object literal `{ url: '/api/items', method: 'POST' }` / `{ path: '...' }`.
+        let extract_arg_url_and_method =
+            |arg: Node<'t>| -> (Option<String>, Option<String>, Option<String>) {
+                let u = unwrap_expression(arg);
+                if u.kind() == "object" {
+                    let mut found_url = None;
+                    let mut found_sym = None;
+                    let mut found_method = None;
+                    let mut ow = u.walk();
+                    for ch in u.named_children(&mut ow) {
+                        if ch.kind() == "pair"
+                            && let (Some(k), Some(v)) = (
+                                ch.child_by_field_name("key"),
+                                ch.child_by_field_name("value"),
+                            )
+                        {
+                            let key = unquote(self.text(k).trim()).unwrap_or(self.text(k).trim());
+                            if matches!(key, "url" | "path" | "endpoint" | "uri") {
+                                let (su, ss) = self.client_url(v);
+                                if su.is_some() {
+                                    found_url = su;
+                                    found_sym = ss;
+                                }
+                            } else if key == "method" {
+                                if let Some(lit) = self.literal(v) {
+                                    found_method = http_verb(&lit);
+                                }
+                            }
+                        }
+                    }
+                    return (found_url, found_sym, found_method);
+                }
+                let (su, ss) = self.client_url(arg);
+                (su, ss, None)
+            };
+
+        // Helper for cross-file wrapper calls (`req('/api/items')`, `req('POST', '/api/items')`,
+        // `req({ url: '/api/items', method: 'POST' })`).
+        let extract_imported_call =
+            |args: Node<'t>, prop_hint: Option<&str>| -> Option<(String, Option<String>, String)> {
+                let arg0 = args.named_child(0)?;
+                // Case 1: `req('POST', '/api/items')` — first arg is an HTTP verb literal.
+                if let Some(lit0) = self.literal(arg0)
+                    && let Some(verb0) = http_verb(&lit0)
+                    && let Some(arg1) = args.named_child(1)
+                {
+                    let (sub_url, sub_sym, _) = extract_arg_url_and_method(arg1);
+                    if let Some(u) = sub_url
+                        && u.starts_with('/')
+                        && is_http_target(&u)
+                    {
+                        return Some((u, sub_sym, verb0));
+                    }
+                }
+                // Case 2: `req('/api/items', opts?)` or `req({ url: '/api/items', method: 'POST' })`.
+                let (sub_url, sub_sym, obj_method) = extract_arg_url_and_method(arg0);
+                let u = sub_url?;
+                if !u.starts_with('/') || !is_http_target(&u) {
+                    return None;
+                }
+                let method = obj_method
+                    .or_else(|| prop_hint.and_then(http_verb))
+                    .unwrap_or_else(|| {
+                        args.named_child(1)
+                            .map(|oa| self.options_method(oa))
+                            .unwrap_or_else(|| "GET".to_owned())
+                    });
+                Some((u, sub_sym, method))
+            };
 
         // 3. Emit client calls for invocations of local wrappers, method wrappers, and imported
         //    wrapper candidates.
@@ -1953,10 +2313,10 @@ impl<'t> Doc<'t> {
              args: Node<'t>,
              node: Node<'t>,
              out: &mut Collected| {
-                let Some(arg0) = args.named_child(0) else {
+                let Some(target_arg) = args.named_child(w.url_param_idx) else {
                     return;
                 };
-                let (sub_url, sub_sym) = self.client_url(arg0);
+                let (sub_url, sub_sym, obj_method) = extract_arg_url_and_method(target_arg);
                 let Some(su) = sub_url else { return };
                 let (url, prefix_symbol) = match (&w.prefix_symbol, sub_sym) {
                     (Some(wsym), None) => {
@@ -1988,9 +2348,16 @@ impl<'t> Doc<'t> {
                 };
                 if valid {
                     let method = w
-                        .opts_param_idx
+                        .method_param_idx
                         .and_then(|idx| args.named_child(idx))
-                        .map(|oa| self.options_method(oa))
+                        .and_then(|ma| self.literal(ma))
+                        .and_then(|lit| http_verb(&lit))
+                        .or(obj_method)
+                        .or_else(|| {
+                            w.opts_param_idx
+                                .and_then(|idx| args.named_child(idx))
+                                .map(|oa| self.options_method(oa))
+                        })
                         .unwrap_or_else(|| w.default_method.clone());
                     out.client_calls.push(HttpClientCall {
                         pack_id: "http-clients".to_owned(),
@@ -2026,29 +2393,19 @@ impl<'t> Doc<'t> {
                         emit_local_wrapper_call(w, args, node, out);
                     } else if imported_fns.contains(fn_name)
                         && !wrappers.contains_key(fn_name)
-                        && let Some(arg0) = args.named_child(0)
+                        && let Some((u, sub_sym, method)) = extract_imported_call(args, None)
                     {
-                        let (sub_url, sub_sym) = self.client_url(arg0);
-                        if let Some(u) = sub_url
-                            && u.starts_with('/')
-                            && is_http_target(&u)
-                        {
-                            let method = args
-                                .named_child(1)
-                                .map(|oa| self.options_method(oa))
-                                .unwrap_or_else(|| "GET".to_owned());
-                            out.client_calls.push(HttpClientCall {
-                                pack_id: "http-clients".to_owned(),
-                                rule_id: "wrapper-call".to_owned(),
-                                method,
-                                url: u,
-                                prefix_symbol: sub_sym,
-                                receiver: Some(fn_name.to_owned()),
-                                confirmed: false,
-                                enclosing_symbol: self.enclosing_function(node),
-                                line: self.line_of(node),
-                            });
-                        }
+                        out.client_calls.push(HttpClientCall {
+                            pack_id: "http-clients".to_owned(),
+                            rule_id: "wrapper-call".to_owned(),
+                            method,
+                            url: u,
+                            prefix_symbol: sub_sym,
+                            receiver: Some(fn_name.to_owned()),
+                            confirmed: false,
+                            enclosing_symbol: self.enclosing_function(node),
+                            line: self.line_of(node),
+                        });
                     }
                 } else if callee.kind() == "member_expression"
                     && let (Some(obj_raw), Some(prop_raw)) = (
@@ -2112,6 +2469,12 @@ impl<'t> Doc<'t> {
                             .as_deref()
                             .and_then(|o| lookup_class_method(o, prop_name))
                             .or_else(|| this_wrappers.get(prop_name))
+                    } else if obj_name == "super" {
+                        let (owner, _) = self.enclosing_object_or_class_owner(node);
+                        owner
+                            .as_deref()
+                            .and_then(|o| class_super.get(o))
+                            .and_then(|(sup, _, _)| lookup_class_method(sup, prop_name))
                     } else if let Some(ref fcls) = resolved_cls_from_this_field {
                         lookup_class_method(fcls, prop_name)
                     } else {
@@ -2125,12 +2488,20 @@ impl<'t> Doc<'t> {
                     };
                     if let Some(w) = matched_local {
                         emit_local_wrapper_call(w, args, node, out);
-                    } else if let Some(arg0) = args.named_child(0) {
+                    } else {
                         let receiver_target = if obj_name == "this" {
                             let (owner, _) = self.enclosing_object_or_class_owner(node);
                             owner.as_deref().and_then(lookup_imported_ancestor)
+                        } else if obj_name == "super" {
+                            let (owner, _) = self.enclosing_object_or_class_owner(node);
+                            owner
+                                .as_deref()
+                                .and_then(|o| class_super.get(o))
+                                .and_then(|(sup, _, _)| lookup_imported_ancestor(sup))
                         } else if let Some(ref fcls) = resolved_cls_from_this_field {
                             lookup_imported_ancestor(fcls)
+                        } else if ns_imports.contains(obj_name) && is_plain_name(prop_name) {
+                            Some(format!("{obj_name}.{prop_name}"))
                         } else if is_plain_name(obj_name)
                             && !is_client_library(obj_name)
                             && !self.http_client_vars.contains(obj_name)
@@ -2147,29 +2518,21 @@ impl<'t> Doc<'t> {
                         } else {
                             None
                         };
-                        if let Some(recv) = receiver_target {
-                            let (sub_url, sub_sym) = self.client_url(arg0);
-                            if let Some(u) = sub_url
-                                && u.starts_with('/')
-                                && is_http_target(&u)
-                            {
-                                let method = http_verb(prop_name).unwrap_or_else(|| {
-                                    args.named_child(1)
-                                        .map(|oa| self.options_method(oa))
-                                        .unwrap_or_else(|| "GET".to_owned())
-                                });
-                                out.client_calls.push(HttpClientCall {
-                                    pack_id: "http-clients".to_owned(),
-                                    rule_id: "wrapper-call".to_owned(),
-                                    method,
-                                    url: u,
-                                    prefix_symbol: sub_sym,
-                                    receiver: Some(recv),
-                                    confirmed: false,
-                                    enclosing_symbol: self.enclosing_function(node),
-                                    line: self.line_of(node),
-                                });
-                            }
+                        if let Some(recv) = receiver_target
+                            && let Some((u, sub_sym, method)) =
+                                extract_imported_call(args, Some(prop_name))
+                        {
+                            out.client_calls.push(HttpClientCall {
+                                pack_id: "http-clients".to_owned(),
+                                rule_id: "wrapper-call".to_owned(),
+                                method,
+                                url: u,
+                                prefix_symbol: sub_sym,
+                                receiver: Some(recv),
+                                confirmed: false,
+                                enclosing_symbol: self.enclosing_function(node),
+                                line: self.line_of(node),
+                            });
                         }
                     }
                 }
@@ -2488,10 +2851,27 @@ impl<'t> Doc<'t> {
             out.suppressed_call_lines.extend(suppressed_lines);
         }
 
+        // Emit `base_url=` mounts discovered on Python HTTP client objects (`requests.Session`,
+        // `httpx.Client`, `httpx.AsyncClient`, `aiohttp.ClientSession`, `TestClient`).
+        for (target, prefix, prefix_sym, line) in &self.py_client_base_urls {
+            out.mounts.push(RouterMount {
+                pack_id: "http-clients".to_owned(),
+                rule_id: "py-client-base".to_owned(),
+                owner: None,
+                owner_scope: None,
+                target: target.clone(),
+                target_is_module: false,
+                prefix: prefix.clone(),
+                prefix_symbol: prefix_sym.clone(),
+                line: *line,
+            });
+        }
+
         if wrappers.is_empty()
             && method_wrappers.is_empty()
             && self_wrappers.is_empty()
             && imported_fns.is_empty()
+            && self.http_client_vars.is_empty()
         {
             return;
         }
@@ -2631,6 +3011,46 @@ impl<'t> Doc<'t> {
                     };
                     if let Some(w) = matched_local {
                         emit_py_local(w, args, node, out);
+                    } else if self.http_client_vars.contains(obj_name)
+                        && let Some(verb_or_req) = http_verb(attr_name).or_else(|| {
+                            (attr_name == "request").then(|| "REQUEST".to_owned())
+                        })
+                    {
+                        let call_line = self.line_of(node);
+                        let already_confirmed = out
+                            .client_calls
+                            .iter()
+                            .any(|c| c.line == call_line && c.confirmed);
+                        if !already_confirmed {
+                            let (method, url_arg_opt) = if verb_or_req == "REQUEST" {
+                                let m = args
+                                    .named_child(0)
+                                    .and_then(|a| self.literal(a))
+                                    .and_then(|l| http_verb(&l))
+                                    .unwrap_or_else(|| "ANY".to_owned());
+                                (m, args.named_child(1))
+                            } else {
+                                (verb_or_req, args.named_child(0))
+                            };
+                            if let Some(url_arg) = url_arg_opt {
+                                let (sub_url, sub_sym) = self.client_url(url_arg);
+                                if let Some(u) = sub_url
+                                    && (sub_sym.is_some() || is_http_target(&u) || u.starts_with('/'))
+                                {
+                                    out.client_calls.push(HttpClientCall {
+                                        pack_id: "http-clients".to_owned(),
+                                        rule_id: "py-client-object".to_owned(),
+                                        method,
+                                        url: u,
+                                        prefix_symbol: sub_sym,
+                                        receiver: Some(obj_name.to_owned()),
+                                        confirmed: true,
+                                        enclosing_symbol: self.enclosing_function(node),
+                                        line: call_line,
+                                    });
+                                }
+                            }
+                        }
                     } else if let Some(arg0) = args.named_child(0) {
                         let receiver_target = if obj_name == "self" || obj_name == "cls" {
                             let (owner, _) = py_enclosing_class(node);
@@ -2793,13 +3213,16 @@ impl<'t> Doc<'t> {
         out
     }
 
-    /// Inspect a wrapper function body for a thin HTTP call whose URL suffix is `params[0]`.
+    /// Inspect a wrapper function body for a thin HTTP call (or call to another local wrapper)
+    /// whose URL flows from any parameter `params[i]` (directly, via prefix/template, or via
+    /// `params[i].url` / `params[i].path`).
     fn inspect_wrapper_body(
         &self,
         body: Node<'t>,
         params: &[String],
+        known_wrappers: &KnownWrapperMap,
+        known_this: &KnownWrapperMap,
     ) -> Option<WrapperBodyInfo> {
-        let param0 = &params[0];
         let mut stack = vec![body];
         while let Some(node) = stack.pop() {
             if node.id() != body.id() && is_js_function(node.kind()) {
@@ -2819,11 +3242,31 @@ impl<'t> Doc<'t> {
                 }
                 let mut inner_method: Option<String> = None;
                 let mut inline_base: Option<(Option<String>, Option<String>)> = None;
+                let mut target_url_arg_idx: usize = 0;
+                let mut delegated_method_arg_idx: Option<usize> = None;
                 let is_http_call = match func.kind() {
-                    "identifier" => matches!(
-                        self.text(func).trim(),
-                        "fetch" | "$fetch" | "ofetch" | "useFetch" | "axios" | "ky" | "got"
-                    ),
+                    "identifier" => {
+                        let fname = self.text(func).trim();
+                        if matches!(
+                            fname,
+                            "fetch" | "$fetch" | "ofetch" | "useFetch" | "axios" | "ky" | "got"
+                        ) {
+                            true
+                        } else if let Some((fp, ps, dm, u_idx, m_idx)) = known_wrappers.get(fname) {
+                            if !fp.is_empty() || ps.is_some() {
+                                inline_base = Some((
+                                    (!fp.is_empty()).then(|| fp.clone()),
+                                    ps.clone(),
+                                ));
+                            }
+                            inner_method = Some(dm.clone());
+                            target_url_arg_idx = *u_idx;
+                            delegated_method_arg_idx = *m_idx;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     "member_expression" => {
                         let obj = func.child_by_field_name("object");
                         let prop = func
@@ -2836,6 +3279,22 @@ impl<'t> Doc<'t> {
                                     "window" | "globalThis" | "self"
                                 ) =>
                             {
+                                true
+                            }
+                            (Some(o), Some(pname))
+                                if matches!(self.text(unwrap_expression(o)).trim(), "this" | "super")
+                                    && known_this.contains_key(pname) =>
+                            {
+                                let (fp, ps, dm, u_idx, m_idx) = &known_this[pname];
+                                if !fp.is_empty() || ps.is_some() {
+                                    inline_base = Some((
+                                        (!fp.is_empty()).then(|| fp.clone()),
+                                        ps.clone(),
+                                    ));
+                                }
+                                inner_method = Some(dm.clone());
+                                target_url_arg_idx = *u_idx;
+                                delegated_method_arg_idx = *m_idx;
                                 true
                             }
                             (Some(o), Some(verb)) if http_verb(verb).is_some() => {
@@ -2868,47 +3327,167 @@ impl<'t> Doc<'t> {
                 };
 
                 if is_http_call
-                    && let Some(url_arg) = args.named_child(0)
-                    && let Some((mut prefix, mut prefix_sym)) =
-                        self.wrapper_url_prefix(url_arg, param0)
+                    && let Some(raw_url_arg) = args.named_child(target_url_arg_idx)
                 {
-                    if let Some((ibase, isym)) = inline_base {
-                        if let Some(b) = ibase {
-                            if !b.is_empty() && prefix_sym.is_none() {
-                                prefix = if prefix.is_empty() {
-                                    b
-                                } else {
-                                    join_route_path(&b, &prefix)
-                                };
+                    let mut effective_url_arg = raw_url_arg;
+                    let mut obj_method_node: Option<Node<'t>> = None;
+                    let raw_u = unwrap_expression(raw_url_arg);
+                    if raw_u.kind() == "object" {
+                        let mut ow = raw_u.walk();
+                        for ch in raw_u.named_children(&mut ow) {
+                            if ch.kind() == "pair"
+                                && let (Some(k), Some(v)) = (
+                                    ch.child_by_field_name("key"),
+                                    ch.child_by_field_name("value"),
+                                )
+                            {
+                                let key = unquote(self.text(k).trim()).unwrap_or(self.text(k).trim());
+                                if matches!(key, "url" | "path") {
+                                    effective_url_arg = v;
+                                } else if key == "method" {
+                                    obj_method_node = Some(v);
+                                }
+                            } else if ch.kind() == "shorthand_property_identifier" {
+                                let k = self.text(ch).trim();
+                                if matches!(k, "url" | "path") {
+                                    effective_url_arg = ch;
+                                } else if k == "method" {
+                                    obj_method_node = Some(ch);
+                                }
                             }
-                        } else if prefix_sym.is_none() {
-                            prefix_sym = isym;
                         }
                     }
-                    let opts_arg = args.named_child(1);
-                    let mut opts_param_idx = None;
-                    let mut default_method = inner_method.unwrap_or_else(|| "GET".to_owned());
-                    if let Some(oa) = opts_arg {
-                        let oa_u = unwrap_expression(oa);
-                        if oa_u.kind() == "identifier"
-                            && let Some(idx) = params
-                                .iter()
-                                .enumerate()
-                                .skip(1)
-                                .find_map(|(i, p)| (p == self.text(oa_u).trim()).then_some(i))
+
+                    let mut matched_url: Option<(usize, String, Option<String>)> = None;
+                    for (pidx, p) in params.iter().enumerate() {
+                        if let Some((pref, psym)) = self.wrapper_url_prefix(effective_url_arg, p) {
+                            matched_url = Some((pidx, pref, psym));
+                            break;
+                        }
+                        let eu = unwrap_expression(effective_url_arg);
+                        if eu.kind() == "member_expression"
+                            && let (Some(mo), Some(mp)) = (
+                                eu.child_by_field_name("object"),
+                                eu.child_by_field_name("property"),
+                            )
+                            && self.text(unwrap_expression(mo)).trim() == p
+                            && matches!(self.text(mp).trim(), "url" | "path" | "endpoint" | "uri")
                         {
-                            opts_param_idx = Some(idx);
-                        } else {
-                            default_method = self.options_method(oa);
+                            matched_url = Some((pidx, String::new(), None));
+                            break;
                         }
                     }
-                    return Some(WrapperBodyInfo {
-                        fixed_prefix: prefix,
-                        prefix_symbol: prefix_sym,
-                        default_method,
-                        opts_param_idx,
-                        inner_lines: [self.line_of(node), self.call_line(url_arg)],
-                    });
+
+                    if let Some((url_param_idx, mut prefix, mut prefix_sym)) = matched_url {
+                        if let Some((ibase, isym)) = inline_base {
+                            if let Some(b) = ibase {
+                                if !b.is_empty() && prefix_sym.is_none() {
+                                    prefix = if prefix.is_empty() {
+                                        b
+                                    } else {
+                                        join_route_path(&b, &prefix)
+                                    };
+                                }
+                            } else if prefix_sym.is_none() {
+                                prefix_sym = isym;
+                            }
+                        }
+                        let opts_arg = args.named_child(target_url_arg_idx + 1);
+                        let mut opts_param_idx = None;
+                        let mut method_param_idx = None;
+                        let mut default_method = inner_method.unwrap_or_else(|| "GET".to_owned());
+
+                        if let Some(dm_idx) = delegated_method_arg_idx
+                            && let Some(dm_arg) = args.named_child(dm_idx)
+                        {
+                            let dm_u = unwrap_expression(dm_arg);
+                            if dm_u.kind() == "identifier"
+                                && let Some(idx) = params
+                                    .iter()
+                                    .enumerate()
+                                    .find_map(|(i, p)| {
+                                        (i != url_param_idx && p == self.text(dm_u).trim())
+                                            .then_some(i)
+                                    })
+                            {
+                                method_param_idx = Some(idx);
+                            } else if let Some(lit) = self.literal(dm_u)
+                                && let Some(v) = http_verb(&lit)
+                            {
+                                default_method = v;
+                            }
+                        }
+
+                        if let Some(mn) = obj_method_node {
+                            let mn_u = unwrap_expression(mn);
+                            if let Some(idx) = params.iter().enumerate().find_map(|(i, p)| {
+                                (i != url_param_idx && p == self.text(mn_u).trim()).then_some(i)
+                            }) {
+                                method_param_idx = Some(idx);
+                            } else if let Some(lit) = self.literal(mn_u)
+                                && let Some(v) = http_verb(&lit)
+                            {
+                                default_method = v;
+                            }
+                        }
+
+                        if let Some(oa) = opts_arg {
+                            let oa_u = unwrap_expression(oa);
+                            if oa_u.kind() == "identifier"
+                                && let Some(idx) = params.iter().enumerate().find_map(|(i, p)| {
+                                    (i != url_param_idx && p == self.text(oa_u).trim())
+                                        .then_some(i)
+                                })
+                            {
+                                opts_param_idx = Some(idx);
+                            } else if oa_u.kind() == "object" {
+                                let mut ow = oa_u.walk();
+                                let mut bound_mparam = false;
+                                for ch in oa_u.named_children(&mut ow) {
+                                    let val_txt = if ch.kind() == "shorthand_property_identifier"
+                                        && self.text(ch).trim() == "method"
+                                    {
+                                        Some("method".to_owned())
+                                    } else if ch.kind() == "pair"
+                                        && ch
+                                            .child_by_field_name("key")
+                                            .is_some_and(|k| self.text(k).trim() == "method")
+                                    {
+                                        ch.child_by_field_name("value")
+                                            .map(|v| self.text(unwrap_expression(v)).trim().to_owned())
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(vt) = val_txt
+                                        && let Some(idx) = params
+                                            .iter()
+                                            .enumerate()
+                                            .find_map(|(i, p)| {
+                                                (i != url_param_idx && *p == vt).then_some(i)
+                                            })
+                                    {
+                                        method_param_idx = Some(idx);
+                                        bound_mparam = true;
+                                        break;
+                                    }
+                                }
+                                if !bound_mparam {
+                                    default_method = self.options_method(oa);
+                                }
+                            } else {
+                                default_method = self.options_method(oa);
+                            }
+                        }
+                        return Some(WrapperBodyInfo {
+                            fixed_prefix: prefix,
+                            prefix_symbol: prefix_sym,
+                            default_method,
+                            url_param_idx,
+                            method_param_idx,
+                            opts_param_idx,
+                            inner_lines: [self.line_of(node), self.call_line(effective_url_arg)],
+                        });
+                    }
                 }
             }
             let mut walk = node.walk();
@@ -2991,12 +3570,25 @@ impl<'t> Doc<'t> {
                 }
             }
         }
-        if expr.kind() == "template_string" {
+        if matches!(expr.kind(), "template_string" | "string") {
             let mut walk = expr.walk();
-            let children: Vec<Node<'t>> = expr.named_children(&mut walk).collect();
+            let children: Vec<Node<'t>> = expr
+                .named_children(&mut walk)
+                .filter(|c| !matches!(c.kind(), "string_start" | "string_end"))
+                .collect();
             let last = *children.last()?;
-            if last.kind() == "template_substitution"
-                && let Some(inner) = last.named_child(0).map(unwrap_expression)
+            let interp_inner = |n: Node<'t>| -> Option<Node<'t>> {
+                if n.kind() == "template_substitution" {
+                    n.named_child(0).map(unwrap_expression)
+                } else if n.kind() == "interpolation" {
+                    n.child_by_field_name("expression")
+                        .or_else(|| n.named_child(0))
+                        .map(unwrap_expression)
+                } else {
+                    None
+                }
+            };
+            if let Some(inner) = interp_inner(last)
                 && inner.kind() == "identifier"
                 && self.text(inner).trim() == param
             {
@@ -3005,15 +3597,15 @@ impl<'t> Doc<'t> {
                 let mut at_start = true;
                 for &child in &children[..children.len() - 1] {
                     match child.kind() {
-                        "string_fragment" => {
+                        "string_fragment" | "string_content" => {
                             let frag = self.text(child);
                             if !frag.is_empty() {
                                 prefix.push_str(frag);
                                 at_start = false;
                             }
                         }
-                        "template_substitution" => {
-                            let sub = child.named_child(0)?;
+                        "template_substitution" | "interpolation" => {
+                            let sub = interp_inner(child)?;
                             if let Some(val) = self
                                 .eval_url_expr(sub, &self.url_defs)
                                 .or_else(|| self.literal(sub))
@@ -3152,6 +3744,118 @@ impl<'t> Doc<'t> {
     }
 
     /// Collect Express router/app variable names and HTTP client instance variables in JS/TS.
+    /// Pre-scan Python AST for HTTP client objects (`requests.Session()`, `httpx.Client()`,
+    /// `httpx.AsyncClient()`, `aiohttp.ClientSession()`, `TestClient()`) in assignments and
+    /// `with`/`async with ... as c:` blocks, recording their variable/attribute names and any
+    /// `base_url=` keyword argument.
+    fn collect_python_http_clients(&mut self, language: &str) {
+        if language != "python" {
+            return;
+        }
+        let is_py_http_client_ctor = |call_node: Node<'t>| -> bool {
+            let Some(fn_n) = call_node.child_by_field_name("function") else {
+                return false;
+            };
+            let ftext = self.text(fn_n).trim();
+            matches!(
+                ftext,
+                "requests.Session"
+                    | "Session"
+                    | "httpx.Client"
+                    | "httpx.AsyncClient"
+                    | "AsyncClient"
+                    | "aiohttp.ClientSession"
+                    | "ClientSession"
+                    | "TestClient"
+                    | "AsyncTestClient"
+                    | "fastapi.testclient.TestClient"
+                    | "starlette.testclient.TestClient"
+            ) || (ftext == "Client"
+                && (self.source.contains("httpx") || self.source.contains("testclient")))
+        };
+        let extract_base_url = |call_node: Node<'t>| -> Option<(String, Option<String>)> {
+            let args = call_node.child_by_field_name("arguments")?;
+            let mut aw = args.walk();
+            for ch in args.named_children(&mut aw) {
+                if ch.kind() == "keyword_argument"
+                    && ch
+                        .child_by_field_name("name")
+                        .is_some_and(|k| self.text(k).trim() == "base_url")
+                    && let Some(val) = ch.child_by_field_name("value")
+                {
+                    let (u, s) = self.client_url(val);
+                    if let Some(u) = u {
+                        return Some((u, s));
+                    }
+                }
+            }
+            None
+        };
+        let mut found_vars: Vec<String> = Vec::new();
+        let mut found_bases: Vec<(String, String, Option<String>, u32)> = Vec::new();
+        let mut stack = vec![self.root];
+        while let Some(node) = stack.pop() {
+            match node.kind() {
+                "assignment" => {
+                    if let (Some(left), Some(right_raw)) = (
+                        node.child_by_field_name("left"),
+                        node.child_by_field_name("right"),
+                    ) {
+                        let right = if right_raw.kind() == "await" {
+                            right_raw.named_child(0).unwrap_or(right_raw)
+                        } else {
+                            right_raw
+                        };
+                        if right.kind() == "call" && is_py_http_client_ctor(right) {
+                            let target = self.text(left).trim().to_owned();
+                            if !target.is_empty() {
+                                found_vars.push(target.clone());
+                                if let Some((pref, sym)) = extract_base_url(right) {
+                                    found_bases.push((target, pref, sym, self.line_of(node)));
+                                }
+                            }
+                        }
+                    }
+                }
+                "as_pattern" => {
+                    let mut expr_node = None;
+                    let mut alias_node = None;
+                    let mut aw = node.walk();
+                    for ch in node.named_children(&mut aw) {
+                        if ch.kind() == "as_pattern_target" {
+                            alias_node = ch.named_child(0).or(Some(ch));
+                        } else if expr_node.is_none() {
+                            expr_node = Some(ch);
+                        }
+                    }
+                    if let (Some(expr_raw), Some(alias)) = (expr_node, alias_node) {
+                        let expr = if expr_raw.kind() == "await" {
+                            expr_raw.named_child(0).unwrap_or(expr_raw)
+                        } else {
+                            expr_raw
+                        };
+                        if expr.kind() == "call" && is_py_http_client_ctor(expr) {
+                            let target = self.text(alias).trim().to_owned();
+                            if !target.is_empty() {
+                                found_vars.push(target.clone());
+                                if let Some((pref, sym)) = extract_base_url(expr) {
+                                    found_bases.push((target, pref, sym, self.line_of(node)));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut walk = node.walk();
+            for c in node.named_children(&mut walk) {
+                stack.push(c);
+            }
+        }
+        self.http_client_vars.extend(found_vars);
+        self.py_client_base_urls.extend(found_bases);
+    }
+
     fn collect_express_routers(&mut self, language: &str) {
         if !matches!(language, "typescript" | "tsx" | "javascript" | "jsx") {
             return;
@@ -3685,7 +4389,15 @@ impl<'t> Doc<'t> {
                     return;
                 };
                 let mut receiver = m.first("client.receiver").and_then(|n| self.name(n));
-                let mut confirmed = receiver.as_deref().is_none_or(is_client_library);
+                let raw_receiver = m
+                    .first("client.receiver")
+                    .map(|n| self.text(n).trim().to_owned());
+                let mut confirmed = receiver
+                    .as_deref()
+                    .is_none_or(|r| is_client_library(r) || self.http_client_vars.contains(r))
+                    || raw_receiver
+                        .as_deref()
+                        .is_some_and(|r| self.http_client_vars.contains(r));
                 let mut inline_override: Option<(Option<String>, Option<String>)> = None;
                 if let Some(recv_node) = m.first("client.receiver")
                     && unwrap_expression(recv_node).kind() == "call_expression"
@@ -4741,6 +5453,10 @@ fn is_plain_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
         && s.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+}
+
+fn is_member_name(s: &str) -> bool {
+    is_plain_name(s) || s.strip_prefix('#').is_some_and(is_plain_name)
 }
 
 fn extract_simple_ts_type(raw: &str) -> Option<String> {

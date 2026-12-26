@@ -845,7 +845,10 @@ fn eval_builder_call_route(
     out: &mut Vec<EmittedContract>,
 ) {
     for call in &file.calls {
-        if role == ContractRole::Consumer && file.client_calls.iter().any(|c| c.line == call.line) {
+        if role == ContractRole::Consumer
+            && !pack.is_custom
+            && file.client_calls.iter().any(|c| c.line == call.line)
+        {
             continue;
         }
         if !matches_receiver(call.receiver.as_deref(), receivers) {
