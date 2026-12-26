@@ -1,0 +1,14 @@
+{
+  "name": "panograph",
+  "owner": {
+    "name": "samhvw8",
+    "url": "https://github.com/samhvw8"
+  },
+  "plugins": [
+    {
+      "name": "panograph",
+      "source": "./",
+      "description": "The panograph skill and <2ms hooks for Panograph (.panograph/ and read-only .codegraph/) repositories. Needs the pano binary on PATH."
+    }
+  ]
+}

@@ -1,0 +1,5 @@
+name: panograph
+type: PreToolUse
+matcher: "Grep|Bash"
+timeout: 5
+command: pano hook pre-tool

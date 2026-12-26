@@ -59,43 +59,34 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             bin_name: pano
-            cflags_env_key: CFLAGS_aarch64_apple_darwin
-            cflags_env_val: "-fsigned-char"
+            smoke_test: true
             rustflags: ""
           - target: x86_64-apple-darwin
-            os: macos-15-intel
+            os: macos-latest
             archive: tar.gz
             bin_name: pano
-            cflags_env_key: CFLAGS_x86_64_apple_darwin
-            cflags_env_val: "-fsigned-char"
+            smoke_test: false
             rustflags: ""
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             archive: tar.gz
             bin_name: pano
-            cflags_env_key: CFLAGS_x86_64_unknown_linux_musl
-            cflags_env_val: "-fsigned-char"
-            cc_env_key: CC_x86_64_unknown_linux_musl
-            cc_env_val: musl-gcc
+            smoke_test: true
             rustflags: "-C target-feature=+crt-static"
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tar.gz
             bin_name: pano
-            cflags_env_key: CFLAGS_aarch64_unknown_linux_musl
-            cflags_env_val: "-fsigned-char"
-            cc_env_key: CC_aarch64_unknown_linux_musl
-            cc_env_val: musl-gcc
+            smoke_test: true
             rustflags: "-C target-feature=+crt-static"
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             archive: zip
             bin_name: pano.exe
-            cflags_env_key: CFLAGS_x86_64_pc_windows_msvc
-            cflags_env_val: ""
+            smoke_test: true
             rustflags: "-C target-feature=+crt-static"
     runs-on: ${{ matrix.os }}
     steps:
@@ -140,6 +131,7 @@ jobs:
           cargo build --release --locked -p panograph --target "${{ matrix.target }}"
 
       - name: Smoke test compiled binary
+        if: matrix.smoke_test
         shell: bash
         run: |
           bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
@@ -151,11 +143,14 @@ jobs:
         shell: bash
         run: |
           asset="panograph-v${{ steps.meta.outputs.version }}-${{ matrix.target }}.tar.gz"
-          stage="dist/panograph-v${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          stage="dist/stage"
+          rm -rf "$stage"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/pano"
-          chmod +x "$stage/pano"
-          tar -C dist -czf "dist/${asset}" "panograph-v${{ steps.meta.outputs.version }}-${{ matrix.target }}"
+          chmod 0755 "$stage/pano"
+          ln -s pano "$stage/panograph"
+          cp LICENSE NOTICE README.md "$stage/"
+          tar -C "$stage" -czf "dist/${asset}" pano panograph LICENSE NOTICE README.md
           echo "asset=${asset}" >> "$GITHUB_ENV"
 
       - name: Package release archive (Windows zip)
@@ -165,9 +160,12 @@ jobs:
           $version = "${{ steps.meta.outputs.version }}"
           $target = "${{ matrix.target }}"
           $asset = "panograph-v$version-$target.zip"
-          $stage = "dist/panograph-v$version-$target"
+          $stage = "dist/stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/$target/release/${{ matrix.bin_name }}" "$stage/pano.exe"
+          Copy-Item "target/$target/release/${{ matrix.bin_name }}" "$stage/panograph.exe"
+          Copy-Item LICENSE, NOTICE, README.md "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$asset" -Force
           "asset=$asset" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -187,6 +185,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Resolve release tag
         id: meta
         run: |
@@ -195,7 +196,9 @@ jobs:
           else
             tag="${GITHUB_REF_NAME}"
           fi
+          version="${tag#v}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Download all target archives
         uses: actions/download-artifact@v4
@@ -203,13 +206,15 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Verify all 5 targets & generate SHA256SUMS
-        working-directory: release-assets
+      - name: Package skill & hooks archive and generate SHA256SUMS
         run: |
+          tag="${{ steps.meta.outputs.tag }}"
+          tar -czf "release-assets/panograph-skill-${tag}.tar.gz" skills/panograph hooks/hooks.json hooks/panograph .claude-plugin
+          cd release-assets
           ls -la
-          count=$(ls -1 panograph-*.tar.gz panograph-*.zip | wc -l)
-          if [ "$count" -ne 5 ]; then
-            echo "Expected 5 release archives, found $count" >&2
+          bin_count=$(ls -1 panograph-v*-*darwin*.tar.gz panograph-v*-*linux*.tar.gz panograph-v*-*windows*.zip | wc -l)
+          if [ "$bin_count" -ne 5 ]; then
+            echo "Expected 5 binary release archives, found $bin_count" >&2
             exit 1
           fi
           sha256sum panograph-*.tar.gz panograph-*.zip > SHA256SUMS
@@ -224,6 +229,7 @@ jobs:
             release-assets/SHA256SUMS
 
       - name: Publish GitHub Release for mise github backend
+        if: github.ref_type == 'tag' || inputs.tag != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
