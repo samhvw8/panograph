@@ -220,22 +220,82 @@ static RE_PY_ALL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?ms)^__all__\s*(?::[^=\n]+)?=\s*[\[\(]([^\]\)]*)[\]\)]"#)
         .expect("valid Python __all__ regex")
 });
+static RE_PY_ALL_AUG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?ms)^__all__\s*(?:\+=\s*[\[\(]([^\]\)]*)[\]\)]|\.extend\(\s*[\[\(]([^\]\)]*)[\]\)]\s*\)|\.append\(\s*(["'][A-Za-z_][A-Za-z0-9_]*["'])\s*\))"#)
+        .expect("valid Python __all__ augmentation regex")
+});
 static RE_PY_ALL_ITEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["']([A-Za-z_][A-Za-z0-9_]*)["']"#)
         .expect("valid Python __all__ item regex")
 });
+static RE_CJS_OBJECT_EXPORTS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?ms)\bmodule\.exports\s*=\s*\{([^{};]*)\}"#)
+        .expect("valid CJS object exports regex")
+});
+static RE_CJS_PROP_EXPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^\s*(?:module\.)?exports\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:;|$|//)"#)
+        .expect("valid CJS property export regex")
+});
+static RE_PY_TOP_ALIAS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:#.*)?$"#)
+        .expect("valid Python top-level alias regex")
+});
 
 fn extract_py_all(source: &str) -> Option<Vec<String>> {
-    let caps = RE_PY_ALL.captures(source)?;
-    let body = caps.get(1)?.as_str();
+    let mut found_primary = false;
     let mut names = Vec::new();
-    for item in RE_PY_ALL_ITEM.captures_iter(body) {
-        let name = item[1].to_owned();
-        if !names.contains(&name) {
-            names.push(name);
+    for caps in RE_PY_ALL.captures_iter(source) {
+        found_primary = true;
+        if let Some(body) = caps.get(1) {
+            for item in RE_PY_ALL_ITEM.captures_iter(body.as_str()) {
+                let name = item[1].to_owned();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    if !found_primary {
+        return None;
+    }
+    for caps in RE_PY_ALL_AUG.captures_iter(source) {
+        if let Some(body) = caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)) {
+            for item in RE_PY_ALL_ITEM.captures_iter(body.as_str()) {
+                let name = item[1].to_owned();
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
         }
     }
     Some(names)
+}
+
+fn extract_py_top_aliases(source: &str, facts: &mut FileFacts) {
+    for caps in RE_PY_TOP_ALIAS.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let lhs = caps[1].trim();
+        let rhs = caps[2].trim();
+        if lhs == rhs
+            || lhs == "__all__"
+            || matches!(rhs, "True" | "False" | "None" | "Ellipsis" | "NotImplemented")
+        {
+            continue;
+        }
+        let line = line_number_at_byte(source, full.start());
+        if !facts
+            .reexports
+            .iter()
+            .any(|rx| rx.module.is_none() && rx.exported == lhs && rx.imported == rhs)
+        {
+            facts.reexports.push(ReexportFact {
+                module: None,
+                imported: rhs.to_owned(),
+                exported: lhs.to_owned(),
+                line,
+            });
+        }
+    }
 }
 
 static RE_RUST_USE_TREE: LazyLock<Regex> = LazyLock::new(|| {
@@ -869,6 +929,7 @@ pub fn extract_code_facts(
         extract_js_dynamic_imports(source, &mut facts, &mut seen_imports);
     } else if is_py {
         facts.py_all = extract_py_all(source);
+        extract_py_top_aliases(source, &mut facts);
         if source.contains("usefixtures") {
             extract_py_module_usefixtures(source, &mut facts.attrs);
         }
@@ -999,6 +1060,69 @@ pub fn populate_js_module_surface(source: &str, facts: &mut FileFacts) {
         }
     }
 
+    for caps in RE_CJS_OBJECT_EXPORTS.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let line = line_number_at_byte(source, full.start());
+        for raw_item in caps[1].split(',') {
+            let item = raw_item.trim();
+            if item.is_empty() || item.starts_with("//") || item.starts_with("...") {
+                continue;
+            }
+            let (exp, orig) = if let Some((k, v)) = item.split_once(':') {
+                (k.trim(), v.trim())
+            } else {
+                (item, item)
+            };
+            let valid_id = |s: &str| {
+                !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                    && s.chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+            };
+            if valid_id(exp)
+                && valid_id(orig)
+                && !matches!(
+                    orig,
+                    "true" | "false" | "null" | "undefined" | "function" | "class" | "async"
+                )
+                && !facts
+                    .reexports
+                    .iter()
+                    .any(|rx| rx.module.is_none() && rx.exported == exp && rx.imported == orig)
+            {
+                facts.reexports.push(ReexportFact {
+                    module: None,
+                    imported: orig.to_owned(),
+                    exported: exp.to_owned(),
+                    line,
+                });
+            }
+        }
+    }
+
+    for caps in RE_CJS_PROP_EXPORT.captures_iter(source) {
+        let Some(full) = caps.get(0) else { continue };
+        let exp = caps[1].trim();
+        let orig = caps[2].trim();
+        if !matches!(
+            orig,
+            "true" | "false" | "null" | "undefined" | "function" | "class" | "async"
+        ) && !facts
+            .reexports
+            .iter()
+            .any(|rx| rx.module.is_none() && rx.exported == exp && rx.imported == orig)
+        {
+            facts.reexports.push(ReexportFact {
+                module: None,
+                imported: orig.to_owned(),
+                exported: exp.to_owned(),
+                line: line_number_at_byte(source, full.start()),
+            });
+        }
+    }
+
     if hydrated_from_raw {
         extract_js_dynamic_imports(source, facts, &mut seen_imports);
     }
@@ -1007,9 +1131,8 @@ pub fn populate_js_module_surface(source: &str, facts: &mut FileFacts) {
 /// Populate Python module import bindings, imports (with exact line numbers and `*` wildcards),
 /// and `@pytest.fixture` attributes from raw source text when hydrating untouched files.
 pub fn populate_py_module_surface(source: &str, facts: &mut FileFacts) {
-    if facts.py_all.is_none() {
-        facts.py_all = extract_py_all(source);
-    }
+    facts.py_all = extract_py_all(source);
+    extract_py_top_aliases(source, facts);
     if facts.import_bindings.is_empty() {
         facts.import_bindings = import_bindings(source, false, true, false);
     }

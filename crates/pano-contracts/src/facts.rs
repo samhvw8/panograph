@@ -457,10 +457,10 @@ pub struct FileFacts {
     /// Static Python `__all__ = [...]` / `(...)` export list, when explicitly declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub py_all: Option<Vec<String>>,
-    /// `(line, name)` pairs where a bare identifier is lexically shadowed by an enclosing local
-    /// parameter, variable, `catch` binding, or local function declaration.
+    /// `(line, col, name)` tuples where a bare identifier is lexically shadowed by an enclosing
+    /// local parameter, variable, `catch` binding, or local function declaration.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub shadowed_names: Vec<(u32, String)>,
+    pub shadowed_names: Vec<(u32, u16, String)>,
 }
 
 /// One explicit JS/TS re-export (`export ... from './mod'` or local `export { a as b }`).

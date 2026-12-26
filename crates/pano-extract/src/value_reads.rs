@@ -66,7 +66,7 @@ struct Walk<'s, 't, 'o> {
     scopes: Vec<Scope<'s>>,
     depth: usize,
     out: &'o mut Vec<Read>,
-    shadowed: &'o mut Vec<(u32, String)>,
+    shadowed: &'o mut Vec<(u32, u16, String)>,
 }
 
 /// Append the variable uses of one tree to `out`, and lexically shadowed identifier uses to
@@ -75,7 +75,7 @@ pub(crate) fn collect(
     src: &Source<'_, '_>,
     language: &str,
     out: &mut Vec<Read>,
-    shadowed: &mut Vec<(u32, String)>,
+    shadowed: &mut Vec<(u32, u16, String)>,
 ) {
     let lang = match language {
         "python" => Lang::Python,
@@ -364,7 +364,11 @@ impl<'s, 't> Walk<'s, 't, '_> {
         let name = self.text(node);
         if self.is_hidden(name) {
             if self.is_shadowed_non_import(name) {
-                self.shadowed.push(((self.src.line)(node), name.to_owned()));
+                self.shadowed.push((
+                    (self.src.line)(node),
+                    u16::try_from((self.src.col)(node)).unwrap_or(u16::MAX),
+                    name.to_owned(),
+                ));
             }
             return;
         }

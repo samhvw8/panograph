@@ -574,6 +574,16 @@ path_named_arg = "path"
 role = "producer"
 
 [[rules]]
+id = "fastapi-add-api-route"
+primitive = "builder_call_route"
+receivers = []
+methods = ["add_api_route", "add_route"]
+path_arg_index = 0
+handler_arg_index = 1
+http_method_override = "GET"
+role = "producer"
+
+[[rules]]
 id = "fastapi-depends-di"
 primitive = "di_binding"
 consume_calls = ["Depends"]

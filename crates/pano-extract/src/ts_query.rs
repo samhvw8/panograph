@@ -280,7 +280,7 @@ pub(crate) struct Collected {
     /// Inner `fetch(...)` lines inside thin HTTP wrapper bodies suppressed from `builder_call_route`.
     suppressed_call_lines: HashSet<u32>,
     pub(crate) value_reads: Vec<crate::value_reads::Read>,
-    pub(crate) shadowed_names: Vec<(u32, String)>,
+    pub(crate) shadowed_names: Vec<(u32, u16, String)>,
     pub(crate) warnings: Vec<String>,
 }
 
@@ -2391,6 +2391,27 @@ impl<'t> Doc<'t> {
                     let fn_name = self.text(callee).trim();
                     if let Some(w) = wrappers.get(fn_name) {
                         emit_local_wrapper_call(w, args, node, out);
+                    } else if fn_name == "axios"
+                        && let Some(arg0) = args.named_child(0)
+                        && unwrap_expression(arg0).kind() == "object"
+                    {
+                        let call_line = self.line_of(node);
+                        if !out.client_calls.iter().any(|c| c.line == call_line && c.confirmed)
+                            && let (Some(u), sub_sym, obj_method) = extract_arg_url_and_method(arg0)
+                            && (sub_sym.is_some() || is_http_target(&u))
+                        {
+                            out.client_calls.push(HttpClientCall {
+                                pack_id: "http-clients".to_owned(),
+                                rule_id: "axios-config".to_owned(),
+                                method: obj_method.unwrap_or_else(|| "GET".to_owned()),
+                                url: u,
+                                prefix_symbol: sub_sym,
+                                receiver: None,
+                                confirmed: true,
+                                enclosing_symbol: self.enclosing_function(node),
+                                line: call_line,
+                            });
+                        }
                     } else if imported_fns.contains(fn_name)
                         && !wrappers.contains_key(fn_name)
                         && let Some((u, sub_sym, method)) = extract_imported_call(args, None)
@@ -2872,9 +2893,19 @@ impl<'t> Doc<'t> {
             && self_wrappers.is_empty()
             && imported_fns.is_empty()
             && self.http_client_vars.is_empty()
+            && !self.source.contains(".request(")
+            && !self.source.contains("Session(")
+            && !self.source.contains("Client(")
+            && !self.source.contains("ClientSession(")
+            && !self.source.contains("AsyncClient(")
         {
             return;
         }
+        let py_vars_with_base: HashSet<&str> = self
+            .py_client_base_urls
+            .iter()
+            .map(|(target, _, _, _)| target.as_str())
+            .collect();
 
         let emit_py_local = |w: &PyHttpWrapper, args: Node<'t>, node: Node<'t>, out: &mut Collected| {
             let Some(arg0) = args.named_child(0) else {
@@ -3011,10 +3042,15 @@ impl<'t> Doc<'t> {
                     };
                     if let Some(w) = matched_local {
                         emit_py_local(w, args, node, out);
-                    } else if self.http_client_vars.contains(obj_name)
-                        && let Some(verb_or_req) = http_verb(attr_name).or_else(|| {
-                            (attr_name == "request").then(|| "REQUEST".to_owned())
-                        })
+                    } else if let Some(verb_or_req) = if attr_name == "request" {
+                        Some("REQUEST".to_owned())
+                    } else {
+                        http_verb(attr_name)
+                    }
+                        && (self.http_client_vars.contains(obj_name)
+                            || (verb_or_req == "REQUEST"
+                                && matches!(obj_name, "requests" | "httpx" | "aiohttp"))
+                            || (obj.kind() == "call" && self.is_py_http_client_ctor(obj)))
                     {
                         let call_line = self.line_of(node);
                         let already_confirmed = out
@@ -3023,31 +3059,65 @@ impl<'t> Doc<'t> {
                             .any(|c| c.line == call_line && c.confirmed);
                         if !already_confirmed {
                             let (method, url_arg_opt) = if verb_or_req == "REQUEST" {
-                                let m = args
-                                    .named_child(0)
-                                    .and_then(|a| self.literal(a))
-                                    .and_then(|l| http_verb(&l))
-                                    .unwrap_or_else(|| "ANY".to_owned());
-                                (m, args.named_child(1))
+                                self.extract_py_request_method_and_url(args)
                             } else {
-                                (verb_or_req, args.named_child(0))
+                                let url_a = self.py_named_arg(args, "url").or_else(|| args.named_child(0));
+                                (verb_or_req, url_a)
                             };
                             if let Some(url_arg) = url_arg_opt {
                                 let (sub_url, sub_sym) = self.client_url(url_arg);
-                                if let Some(u) = sub_url
-                                    && (sub_sym.is_some() || is_http_target(&u) || u.starts_with('/'))
-                                {
-                                    out.client_calls.push(HttpClientCall {
-                                        pack_id: "http-clients".to_owned(),
-                                        rule_id: "py-client-object".to_owned(),
-                                        method,
-                                        url: u,
-                                        prefix_symbol: sub_sym,
-                                        receiver: Some(obj_name.to_owned()),
-                                        confirmed: true,
-                                        enclosing_symbol: self.enclosing_function(node),
-                                        line: call_line,
-                                    });
+                                if let Some(raw_u) = sub_url {
+                                    let inline_base = if obj.kind() == "call"
+                                        && self.is_py_http_client_ctor(obj)
+                                    {
+                                        self.extract_py_base_url(obj)
+                                    } else {
+                                        None
+                                    };
+                                    let has_base = inline_base.is_some()
+                                        || py_vars_with_base.contains(obj_name);
+                                    let norm_u = if has_base
+                                        && !raw_u.is_empty()
+                                        && !raw_u.starts_with('/')
+                                        && !raw_u.starts_with("http")
+                                    {
+                                        format!("/{raw_u}")
+                                    } else {
+                                        raw_u
+                                    };
+                                    let (final_url, final_sym, receiver) =
+                                        if let Some((ibase, isym)) = inline_base {
+                                            let joined = if ibase.is_empty() {
+                                                norm_u
+                                            } else {
+                                                join_route_path(&ibase, &norm_u)
+                                            };
+                                            let sym = isym.or(sub_sym);
+                                            (joined, sym, None)
+                                        } else {
+                                            let recv = if self.http_client_vars.contains(obj_name) {
+                                                Some(obj_name.to_owned())
+                                            } else {
+                                                None
+                                            };
+                                            (norm_u, sub_sym, recv)
+                                        };
+                                    if final_sym.is_some()
+                                        || is_http_target(&final_url)
+                                        || final_url.starts_with('/')
+                                    {
+                                        out.client_calls.push(HttpClientCall {
+                                            pack_id: "http-clients".to_owned(),
+                                            rule_id: "py-client-object".to_owned(),
+                                            method,
+                                            url: final_url,
+                                            prefix_symbol: final_sym,
+                                            receiver,
+                                            confirmed: true,
+                                            enclosing_symbol: self.enclosing_function(node),
+                                            line: call_line,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -3117,16 +3187,30 @@ impl<'t> Doc<'t> {
                     func.child_by_field_name("object"),
                     func.child_by_field_name("attribute"),
                 )
-                && let Some(verb) = http_verb(self.text(attr).trim())
+                && let Some(verb_or_req) = if self.text(attr).trim() == "request" {
+                    Some("REQUEST".to_owned())
+                } else {
+                    http_verb(self.text(attr).trim())
+                }
             {
                 let obj_txt = self.text(obj).trim();
                 let obj_tail = obj_txt.rsplit('.').next().unwrap_or(obj_txt);
                 let is_py_http = matches!(
                     obj_tail,
                     "requests" | "httpx" | "client" | "session" | "api_client" | "http" | "aiohttp"
-                ) || self.http_client_vars.contains(obj_txt);
+                ) || self.http_client_vars.contains(obj_txt)
+                    || (obj.kind() == "call" && self.is_py_http_client_ctor(obj));
+                let (verb, url_arg_opt) = if verb_or_req == "REQUEST" {
+                    self.extract_py_request_method_and_url(args)
+                } else {
+                    (
+                        verb_or_req,
+                        self.py_named_arg(args, "url")
+                            .or_else(|| args.named_child(0)),
+                    )
+                };
                 if is_py_http
-                    && let Some(url_arg) = args.named_child(0)
+                    && let Some(url_arg) = url_arg_opt
                     && let Some((prefix, prefix_sym)) =
                         self.wrapper_url_prefix(url_arg, param0)
                 {
@@ -3179,13 +3263,46 @@ impl<'t> Doc<'t> {
         (None, false)
     }
 
-    fn extract_simple_param_names(&self, fn_node: Node<'t>) -> Vec<String> {
+    fn collect_param_pattern_names(&self, pat: Node<'t>, out: &mut Vec<String>) {
+        match pat.kind() {
+            "identifier" | "shorthand_property_identifier_pattern" => {
+                let t = self.text(pat).trim();
+                if is_plain_name(t) && !out.iter().any(|x| x == t) {
+                    out.push(t.to_owned());
+                }
+            }
+            "assignment_pattern" | "object_assignment_pattern" => {
+                if let Some(left) = pat.child_by_field_name("left") {
+                    self.collect_param_pattern_names(left, out);
+                }
+            }
+            "pair_pattern" => {
+                if let Some(val) = pat.child_by_field_name("value") {
+                    self.collect_param_pattern_names(val, out);
+                }
+            }
+            "required_parameter" | "optional_parameter" => {
+                if let Some(inner) = pat.child_by_field_name("pattern").or_else(|| pat.named_child(0))
+                {
+                    self.collect_param_pattern_names(inner, out);
+                }
+            }
+            "object_pattern" | "rest_pattern" => {
+                let mut w = pat.walk();
+                for ch in pat.named_children(&mut w) {
+                    self.collect_param_pattern_names(ch, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_simple_param_names(&self, fn_node: Node<'t>) -> Vec<Vec<String>> {
         let mut out = Vec::new();
         if let Some(single) = fn_node.child_by_field_name("parameter") {
-            let t = self.text(single).trim();
-            if is_plain_name(t) {
-                out.push(t.to_owned());
-            }
+            let mut slot = Vec::new();
+            self.collect_param_pattern_names(single, &mut slot);
+            out.push(slot);
             return out;
         }
         let Some(params) = fn_node.child_by_field_name("parameters") else {
@@ -3193,33 +3310,20 @@ impl<'t> Doc<'t> {
         };
         let mut walk = params.walk();
         for p in params.named_children(&mut walk) {
-            let id = match p.kind() {
-                "identifier" => Some(p),
-                "required_parameter" | "optional_parameter" => p
-                    .child_by_field_name("pattern")
-                    .or_else(|| p.named_child(0)),
-                "assignment_pattern" => p.child_by_field_name("left"),
-                _ => None,
-            };
-            if let Some(id) = id
-                && id.kind() == "identifier"
-            {
-                let t = self.text(id).trim();
-                if is_plain_name(t) {
-                    out.push(t.to_owned());
-                }
-            }
+            let mut slot = Vec::new();
+            self.collect_param_pattern_names(p, &mut slot);
+            out.push(slot);
         }
         out
     }
 
     /// Inspect a wrapper function body for a thin HTTP call (or call to another local wrapper)
-    /// whose URL flows from any parameter `params[i]` (directly, via prefix/template, or via
-    /// `params[i].url` / `params[i].path`).
+    /// whose URL flows from any parameter slot `params[i]` (directly, via destructuring
+    /// `{ url, method }`, via prefix/template, or via `params[i].url` / `params[i].path`).
     fn inspect_wrapper_body(
         &self,
         body: Node<'t>,
-        params: &[String],
+        params: &[Vec<String>],
         known_wrappers: &KnownWrapperMap,
         known_this: &KnownWrapperMap,
     ) -> Option<WrapperBodyInfo> {
@@ -3359,24 +3463,38 @@ impl<'t> Doc<'t> {
                     }
 
                     let mut matched_url: Option<(usize, String, Option<String>)> = None;
-                    for (pidx, p) in params.iter().enumerate() {
-                        if let Some((pref, psym)) = self.wrapper_url_prefix(effective_url_arg, p) {
-                            matched_url = Some((pidx, pref, psym));
-                            break;
-                        }
-                        let eu = unwrap_expression(effective_url_arg);
-                        if eu.kind() == "member_expression"
-                            && let (Some(mo), Some(mp)) = (
-                                eu.child_by_field_name("object"),
-                                eu.child_by_field_name("property"),
-                            )
-                            && self.text(unwrap_expression(mo)).trim() == p
-                            && matches!(self.text(mp).trim(), "url" | "path" | "endpoint" | "uri")
-                        {
-                            matched_url = Some((pidx, String::new(), None));
-                            break;
+                    'url_slots: for (pidx, slot_names) in params.iter().enumerate() {
+                        for p in slot_names {
+                            if let Some((pref, psym)) = self.wrapper_url_prefix(effective_url_arg, p)
+                            {
+                                matched_url = Some((pidx, pref, psym));
+                                break 'url_slots;
+                            }
                         }
                     }
+
+                    let find_param_slot = |ident: &str| -> Option<usize> {
+                        params
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, slot)| slot.iter().any(|p| p == ident).then_some(i))
+                    };
+                    let method_ident_of = |n: Node<'t>| -> Option<String> {
+                        let u = unwrap_expression(n);
+                        if u.kind() == "identifier" {
+                            Some(self.text(u).trim().to_owned())
+                        } else if u.kind() == "member_expression"
+                            && let (Some(mo), Some(mp)) = (
+                                u.child_by_field_name("object"),
+                                u.child_by_field_name("property"),
+                            )
+                            && self.text(mp).trim() == "method"
+                        {
+                            Some(self.text(unwrap_expression(mo)).trim().to_owned())
+                        } else {
+                            None
+                        }
+                    };
 
                     if let Some((url_param_idx, mut prefix, mut prefix_sym)) = matched_url {
                         if let Some((ibase, isym)) = inline_base {
@@ -3400,18 +3518,13 @@ impl<'t> Doc<'t> {
                         if let Some(dm_idx) = delegated_method_arg_idx
                             && let Some(dm_arg) = args.named_child(dm_idx)
                         {
-                            let dm_u = unwrap_expression(dm_arg);
-                            if dm_u.kind() == "identifier"
-                                && let Some(idx) = params
-                                    .iter()
-                                    .enumerate()
-                                    .find_map(|(i, p)| {
-                                        (i != url_param_idx && p == self.text(dm_u).trim())
-                                            .then_some(i)
-                                    })
+                            if let Some(ident) = method_ident_of(dm_arg)
+                                && let Some(idx) = find_param_slot(&ident)
                             {
-                                method_param_idx = Some(idx);
-                            } else if let Some(lit) = self.literal(dm_u)
+                                if idx != url_param_idx {
+                                    method_param_idx = Some(idx);
+                                }
+                            } else if let Some(lit) = self.literal(unwrap_expression(dm_arg))
                                 && let Some(v) = http_verb(&lit)
                             {
                                 default_method = v;
@@ -3419,12 +3532,13 @@ impl<'t> Doc<'t> {
                         }
 
                         if let Some(mn) = obj_method_node {
-                            let mn_u = unwrap_expression(mn);
-                            if let Some(idx) = params.iter().enumerate().find_map(|(i, p)| {
-                                (i != url_param_idx && p == self.text(mn_u).trim()).then_some(i)
-                            }) {
-                                method_param_idx = Some(idx);
-                            } else if let Some(lit) = self.literal(mn_u)
+                            if let Some(ident) = method_ident_of(mn)
+                                && let Some(idx) = find_param_slot(&ident)
+                            {
+                                if idx != url_param_idx {
+                                    method_param_idx = Some(idx);
+                                }
+                            } else if let Some(lit) = self.literal(unwrap_expression(mn))
                                 && let Some(v) = http_verb(&lit)
                             {
                                 default_method = v;
@@ -3434,17 +3548,15 @@ impl<'t> Doc<'t> {
                         if let Some(oa) = opts_arg {
                             let oa_u = unwrap_expression(oa);
                             if oa_u.kind() == "identifier"
-                                && let Some(idx) = params.iter().enumerate().find_map(|(i, p)| {
-                                    (i != url_param_idx && p == self.text(oa_u).trim())
-                                        .then_some(i)
-                                })
+                                && let Some(idx) = find_param_slot(self.text(oa_u).trim())
+                                && idx != url_param_idx
                             {
                                 opts_param_idx = Some(idx);
                             } else if oa_u.kind() == "object" {
                                 let mut ow = oa_u.walk();
                                 let mut bound_mparam = false;
                                 for ch in oa_u.named_children(&mut ow) {
-                                    let val_txt = if ch.kind() == "shorthand_property_identifier"
+                                    let val_ident = if ch.kind() == "shorthand_property_identifier"
                                         && self.text(ch).trim() == "method"
                                     {
                                         Some("method".to_owned())
@@ -3453,20 +3565,16 @@ impl<'t> Doc<'t> {
                                             .child_by_field_name("key")
                                             .is_some_and(|k| self.text(k).trim() == "method")
                                     {
-                                        ch.child_by_field_name("value")
-                                            .map(|v| self.text(unwrap_expression(v)).trim().to_owned())
+                                        ch.child_by_field_name("value").and_then(&method_ident_of)
                                     } else {
                                         None
                                     };
-                                    if let Some(vt) = val_txt
-                                        && let Some(idx) = params
-                                            .iter()
-                                            .enumerate()
-                                            .find_map(|(i, p)| {
-                                                (i != url_param_idx && *p == vt).then_some(i)
-                                            })
+                                    if let Some(vt) = val_ident
+                                        && let Some(idx) = find_param_slot(&vt)
                                     {
-                                        method_param_idx = Some(idx);
+                                        if idx != url_param_idx {
+                                            method_param_idx = Some(idx);
+                                        }
                                         bound_mparam = true;
                                         break;
                                     }
@@ -3498,12 +3606,26 @@ impl<'t> Doc<'t> {
         None
     }
 
+    /// True when `node` directly names URL parameter `param` or its URL property
+    /// (`param.url`, `param.path`, `param.endpoint`, `param.uri`).
+    fn matches_url_param(&self, node: Node<'t>, param: &str) -> bool {
+        let u = unwrap_expression(node);
+        if u.kind() == "identifier" && self.text(u).trim() == param {
+            return true;
+        }
+        u.kind() == "member_expression"
+            && u.child_by_field_name("object")
+                .is_some_and(|mo| self.text(unwrap_expression(mo)).trim() == param)
+            && u.child_by_field_name("property")
+                .is_some_and(|mp| matches!(self.text(mp).trim(), "url" | "path" | "endpoint" | "uri"))
+    }
+
     /// Match a URL expression inside a wrapper function whose trailing suffix is `param`:
-    /// `param`, `'/api' + param`, `API_BASE + param`, `` `/api${param}` ``, `` `${API_BASE}${param}` ``,
-    /// or `new URL(<inner>, ...)`.
+    /// `param`, `param.url`, `'/api' + param`, `API_BASE + param`, `` `/api${param}` ``,
+    /// `` `${API_BASE}${param}` ``, or `new URL(<inner>, ...)`.
     fn wrapper_url_prefix(&self, expr: Node<'t>, param: &str) -> Option<(String, Option<String>)> {
         let expr = unwrap_expression(expr);
-        if expr.kind() == "identifier" && self.text(expr).trim() == param {
+        if self.matches_url_param(expr, param) {
             return Some((String::new(), None));
         }
         if expr.kind() == "new_expression"
@@ -3536,7 +3658,7 @@ impl<'t> Doc<'t> {
                     expr.child_by_field_name("right")
                         .or_else(|| expr.named_child(1))?,
                 );
-                if right.kind() == "identifier" && self.text(right).trim() == param {
+                if self.matches_url_param(right, param) {
                     if let Some(p) = self
                         .eval_url_expr(left, &self.url_defs)
                         .or_else(|| self.literal(left))
@@ -3589,8 +3711,7 @@ impl<'t> Doc<'t> {
                 }
             };
             if let Some(inner) = interp_inner(last)
-                && inner.kind() == "identifier"
-                && self.text(inner).trim() == param
+                && self.matches_url_param(inner, param)
             {
                 let mut prefix = String::new();
                 let mut prefix_sym: Option<String> = None;
@@ -3744,6 +3865,101 @@ impl<'t> Doc<'t> {
     }
 
     /// Collect Express router/app variable names and HTTP client instance variables in JS/TS.
+    fn is_py_http_client_ctor(&self, call_node: Node<'t>) -> bool {
+        let Some(fn_n) = call_node.child_by_field_name("function") else {
+            return false;
+        };
+        let ftext = self.text(fn_n).trim();
+        matches!(
+            ftext,
+            "requests.Session"
+                | "Session"
+                | "httpx.Client"
+                | "httpx.AsyncClient"
+                | "AsyncClient"
+                | "aiohttp.ClientSession"
+                | "ClientSession"
+                | "TestClient"
+                | "AsyncTestClient"
+                | "fastapi.testclient.TestClient"
+                | "starlette.testclient.TestClient"
+        ) || (ftext == "Client"
+            && (self.source.contains("httpx") || self.source.contains("testclient")))
+    }
+
+    fn py_named_arg(&self, args: Node<'t>, key: &str) -> Option<Node<'t>> {
+        let mut aw = args.walk();
+        for ch in args.named_children(&mut aw) {
+            if ch.kind() == "keyword_argument"
+                && ch
+                    .child_by_field_name("name")
+                    .is_some_and(|k| self.text(k).trim() == key)
+            {
+                return ch.child_by_field_name("value");
+            }
+        }
+        None
+    }
+
+    fn extract_py_request_method_and_url(&self, args: Node<'t>) -> (String, Option<Node<'t>>) {
+        let mut pos_args = Vec::new();
+        let mut kw_method = None;
+        let mut kw_url = None;
+        let mut aw = args.walk();
+        for ch in args.named_children(&mut aw) {
+            if ch.kind() == "keyword_argument" {
+                let k = ch
+                    .child_by_field_name("name")
+                    .map(|n| self.text(n).trim())
+                    .unwrap_or("");
+                if k == "method" {
+                    kw_method = ch.child_by_field_name("value");
+                } else if k == "url" {
+                    kw_url = ch.child_by_field_name("value");
+                }
+            } else {
+                pos_args.push(ch);
+            }
+        }
+        let m_node = kw_method.or_else(|| pos_args.first().copied());
+        let u_node = kw_url.or_else(|| {
+            if kw_method.is_some() {
+                pos_args.first().copied()
+            } else {
+                pos_args.get(1).copied()
+            }
+        });
+        let method = m_node
+            .and_then(|a| self.literal(a))
+            .and_then(|l| http_verb(&l))
+            .unwrap_or_else(|| "ANY".to_owned());
+        (method, u_node)
+    }
+
+    fn extract_py_base_url(&self, call_node: Node<'t>) -> Option<(String, Option<String>)> {
+        let args = call_node.child_by_field_name("arguments")?;
+        let val = self.py_named_arg(args, "base_url").or_else(|| {
+            let ftext = call_node
+                .child_by_field_name("function")
+                .map(|f| self.text(f).trim())
+                .unwrap_or("");
+            if ftext.ends_with("ClientSession") {
+                args.named_child(0)
+                    .filter(|n| n.kind() != "keyword_argument")
+            } else {
+                None
+            }
+        })?;
+        let (u, s) = self.client_url(val);
+        let u = u?;
+        let norm = if u != "/" {
+            u.trim_end_matches('/').to_owned()
+        } else {
+            u
+        };
+        Some((norm, s))
+    }
+
     /// Pre-scan Python AST for HTTP client objects (`requests.Session()`, `httpx.Client()`,
     /// `httpx.AsyncClient()`, `aiohttp.ClientSession()`, `TestClient()`) in assignments and
     /// `with`/`async with ... as c:` blocks, recording their variable/attribute names and any
@@ -3752,45 +3968,6 @@ impl<'t> Doc<'t> {
         if language != "python" {
             return;
         }
-        let is_py_http_client_ctor = |call_node: Node<'t>| -> bool {
-            let Some(fn_n) = call_node.child_by_field_name("function") else {
-                return false;
-            };
-            let ftext = self.text(fn_n).trim();
-            matches!(
-                ftext,
-                "requests.Session"
-                    | "Session"
-                    | "httpx.Client"
-                    | "httpx.AsyncClient"
-                    | "AsyncClient"
-                    | "aiohttp.ClientSession"
-                    | "ClientSession"
-                    | "TestClient"
-                    | "AsyncTestClient"
-                    | "fastapi.testclient.TestClient"
-                    | "starlette.testclient.TestClient"
-            ) || (ftext == "Client"
-                && (self.source.contains("httpx") || self.source.contains("testclient")))
-        };
-        let extract_base_url = |call_node: Node<'t>| -> Option<(String, Option<String>)> {
-            let args = call_node.child_by_field_name("arguments")?;
-            let mut aw = args.walk();
-            for ch in args.named_children(&mut aw) {
-                if ch.kind() == "keyword_argument"
-                    && ch
-                        .child_by_field_name("name")
-                        .is_some_and(|k| self.text(k).trim() == "base_url")
-                    && let Some(val) = ch.child_by_field_name("value")
-                {
-                    let (u, s) = self.client_url(val);
-                    if let Some(u) = u {
-                        return Some((u, s));
-                    }
-                }
-            }
-            None
-        };
         let mut found_vars: Vec<String> = Vec::new();
         let mut found_bases: Vec<(String, String, Option<String>, u32)> = Vec::new();
         let mut stack = vec![self.root];
@@ -3806,11 +3983,11 @@ impl<'t> Doc<'t> {
                         } else {
                             right_raw
                         };
-                        if right.kind() == "call" && is_py_http_client_ctor(right) {
+                        if right.kind() == "call" && self.is_py_http_client_ctor(right) {
                             let target = self.text(left).trim().to_owned();
                             if !target.is_empty() {
                                 found_vars.push(target.clone());
-                                if let Some((pref, sym)) = extract_base_url(right) {
+                                if let Some((pref, sym)) = self.extract_py_base_url(right) {
                                     found_bases.push((target, pref, sym, self.line_of(node)));
                                 }
                             }
@@ -3834,11 +4011,11 @@ impl<'t> Doc<'t> {
                         } else {
                             expr_raw
                         };
-                        if expr.kind() == "call" && is_py_http_client_ctor(expr) {
+                        if expr.kind() == "call" && self.is_py_http_client_ctor(expr) {
                             let target = self.text(alias).trim().to_owned();
                             if !target.is_empty() {
                                 found_vars.push(target.clone());
-                                if let Some((pref, sym)) = extract_base_url(expr) {
+                                if let Some((pref, sym)) = self.extract_py_base_url(expr) {
                                     found_bases.push((target, pref, sym, self.line_of(node)));
                                 }
                             }
