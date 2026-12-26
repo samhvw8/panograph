@@ -193,3 +193,191 @@ fn a_repo_local_query_that_does_not_compile_stops_the_index() {
         "{err}"
     );
 }
+
+#[test]
+fn team_overlay_toml_flow_guard_orm_env_inject_parity_across_all_sync_modes() {
+    const OVERLAY_PACK: &str = r##"
+schema_version = 1
+id = "team-overlay"
+name = "Team Overlay Pack"
+languages = ["typescript"]
+
+[[rules]]
+id = "team-flow"
+primitive = "ts_query"
+emit = "flow"
+query = '''(call_expression
+  function: (identifier) @_f
+  arguments: (arguments . (string) @flow.to)
+  (#eq? @_f "teamRpc"))'''
+
+[[rules]]
+id = "team-guard"
+primitive = "ts_query"
+emit = "guard"
+query = '''(call_expression
+  function: (identifier) @_g
+  arguments: (arguments . (identifier) @guard.middleware . (identifier) @guard.target)
+  (#eq? @_g "guardWith"))'''
+
+[[rules]]
+id = "team-orm"
+primitive = "ts_query"
+emit = "orm"
+role = "schema"
+query = '''(call_expression
+  function: (identifier) @schema.op
+  arguments: (arguments . (string) @schema.table)
+  (#eq? @schema.op "defineTable"))'''
+
+[[rules]]
+id = "team-env"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+query = '''(call_expression
+  function: (identifier) @_e
+  arguments: (arguments . (string) @env.key)
+  (#eq? @_e "readSecretKey"))'''
+
+[[rules]]
+id = "team-sql"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "sql"
+query = '''(call_expression
+  function: (identifier) @_q
+  arguments: (template_string) @inject.content
+  (#eq? @_q "rawSql"))'''
+
+[[rules]]
+id = "team-gql"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "graphql"
+query = '''(call_expression
+  function: (identifier) @_g
+  arguments: (template_string) @inject.content
+  (#eq? @_g "teamGql"))'''
+"##;
+
+    fn snapshot_edges_and_contracts(root: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+        let graph = open_stacked_graph(root).expect("open graph");
+        let mut edges = BTreeSet::new();
+        for nid in graph.all_live_node_ids() {
+            let Some(src) = graph.get_node(nid) else { continue };
+            for e in graph.forward_neighbors(nid) {
+                if let Some(dst) = graph.get_node(e.peer) {
+                    edges.insert(format!("{} -{:?}-> {}", src.name, e.kind, dst.name));
+                }
+            }
+        }
+        let db_path = if root.join(".panograph/overlay.db").exists() {
+            root.join(".panograph/overlay.db")
+        } else {
+            root.join(".panograph/panograph.db")
+        };
+        let db = open_db_ro(&db_path, &RoOpenOptions::default()).expect("open db");
+        let mut stmt = db
+            .conn()
+            .prepare("SELECT contract_type, key, role, line FROM contracts ORDER BY contract_type, key, role, line")
+            .expect("prep contracts");
+        let contracts: BTreeSet<String> = stmt
+            .query_map([], |r| {
+                Ok(format!(
+                    "{}|{}|{}|{}",
+                    r.get::<_, u8>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, u8>(2)?,
+                    r.get::<_, u32>(3)?
+                ))
+            })
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect();
+        (edges, contracts)
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let main = dir.path().join("main");
+    let wt = dir.path().join("wt");
+    let fresh = dir.path().join("fresh");
+
+    let write_base = |root: &Path, include_v2: bool| {
+        write_file(root, ".panograph/frameworks/team-overlay.toml", OVERLAY_PACK);
+        write_file(root, ".env", "BILLING_KEY=topsecret_must_never_appear\n");
+        write_file(
+            root,
+            "src/auth.ts",
+            "export function requireAuth() { return true; }\nexport function chargeCard() { return 1; }\n",
+        );
+        let extra = if include_v2 {
+            "\n  teamRpc('chargeCard');\n  const q2 = rawSql`\n    SELECT id FROM ledger_entries WHERE id = ${id}\n  `;\n  const g2 = teamGql`\n    mutation PostLedger { postLedger { id } }\n  `;\n  return [k, q, g, q2, g2];\n"
+        } else {
+            "\n  return [k, q, g];\n"
+        };
+        write_file(
+            root,
+            "src/orders.ts",
+            &format!(
+                "import {{ requireAuth, chargeCard }} from './auth';\n// teamRpc('chargeCard');\n/* rawSql`SELECT * FROM decoy_table` */\nexport function handleOrder(id: string) {{\n  const k = readSecretKey('BILLING_KEY');\n  const q = rawSql`\n    SELECT id\n    FROM billing_orders\n    WHERE id = ${{id}}\n  `;\n  const g = teamGql`\n    query GetOrder {{ orderById {{ id }} }}\n  `;{extra}}}\ndefineTable('billing_orders');\nguardWith(requireAuth, handleOrder);\n"
+            ),
+        );
+    };
+
+    write_base(&main, false);
+    let git = |args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(&main).args(args).output().expect("git");
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "test@panograph.dev"]);
+    git(&["config", "user.name", "Panograph Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    index_project(&main, &test_config(), &IndexOptions::default()).expect("index main");
+    git(&["worktree", "add", "-q", "-b", "feat/overlay-v2", wt.to_str().expect("utf-8")]);
+
+    // Apply v2 edit in linked worktree, then in main (incremental sync), then --force-compact,
+    // and compare every single one against a completely fresh index!
+    write_base(&wt, true);
+    sync_worktree_overlay(&wt, &main, &test_config()).expect("wt overlay");
+    let wt_snap = snapshot_edges_and_contracts(&wt);
+
+    write_base(&main, true);
+    let inc_rep = sync_project(&main, &test_config(), &SyncOptions::default()).expect("inc sync");
+    assert_eq!(inc_rep.mode, SyncMode::IncrementalDelta);
+    let inc_snap = snapshot_edges_and_contracts(&main);
+
+    sync_project(
+        &main,
+        &test_config(),
+        &SyncOptions {
+            force_compact: true,
+            ..SyncOptions::default()
+        },
+    )
+    .expect("compact sync");
+    let compact_snap = snapshot_edges_and_contracts(&main);
+
+    write_base(&fresh, true);
+    index_project(&fresh, &test_config(), &IndexOptions::default()).expect("fresh index");
+    let fresh_snap = snapshot_edges_and_contracts(&fresh);
+
+    assert_eq!(inc_snap, fresh_snap, "incremental sync must match fresh index");
+    assert_eq!(compact_snap, fresh_snap, "force-compact sync must match fresh index");
+    assert_eq!(wt_snap, fresh_snap, "worktree overlay must match fresh index");
+
+    // Verify exact overlay semantics + zero comment false positives + zero secrets.
+    let (edges, contracts) = fresh_snap;
+    assert!(edges.contains("handleOrder -Calls-> requireAuth"), "{edges:?}");
+    assert!(edges.contains("handleOrder -Calls-> chargeCard"), "{edges:?}");
+    assert!(contracts.iter().any(|c| c.contains("table::billing_orders")), "{contracts:?}");
+    assert!(contracts.iter().any(|c| c.contains("table::ledger_entries")), "{contracts:?}");
+    assert!(contracts.iter().any(|c| c.contains("graphql::query.orderById")), "{contracts:?}");
+    assert!(contracts.iter().any(|c| c.contains("graphql::mutation.postLedger")), "{contracts:?}");
+    assert!(contracts.iter().any(|c| c.contains("env::BILLING_KEY")), "{contracts:?}");
+    assert!(!contracts.iter().any(|c| c.contains("decoy_table")), "{contracts:?}");
+    assert!(!contracts.iter().any(|c| c.contains("topsecret")), "{contracts:?}");
+}

@@ -125,6 +125,21 @@ pub enum TsQueryEmitKind {
     Di,
     /// `@table.name` becomes a `TopicEvent` keyed `table::<name>`.
     Table,
+    /// Declarative wrapper, internal RPC, or HTTP helper flow (`@flow.from`, `@flow.to`,
+    /// `@flow.sink`, `@flow.method`, `@flow.prefix`).
+    Flow,
+    /// Declarative middleware / auth / guard attachment (`@guard.middleware`, `@guard.target`).
+    Guard,
+    /// Declarative ORM / schema table & model overlays (`@schema.table`, `@schema.model`,
+    /// `@schema.column`, `@schema.relation`, `@schema.op`).
+    #[serde(alias = "schema")]
+    Orm,
+    /// Declarative key-only environment variable reads/definitions (`@env.key`, strictly via
+    /// [`crate::EnvKeyOnly`] — never captures or stores secret values).
+    Env,
+    /// Native `injections.scm`-style host->guest sub-range parsing (`@inject.content`, optional
+    /// `@inject.language` or rule `inject_language`).
+    Inject,
 }
 
 impl TsQueryEmitKind {
@@ -140,6 +155,11 @@ impl TsQueryEmitKind {
             Self::Edge => &["edge.to"],
             Self::Di => &["di.target"],
             Self::Table => &["table.name"],
+            Self::Flow => &["flow.to", "flow.sink", "flow.prefix", "flow.method"],
+            Self::Guard => &["guard.middleware"],
+            Self::Orm => &["schema.table", "schema.model"],
+            Self::Env => &["env.key"],
+            Self::Inject => &["inject.content"],
         }
     }
 }
@@ -154,6 +174,11 @@ pub const TS_QUERY_CAPTURES: &[&str] = &[
     "mount.target", "mount.module", "mount.prefix", "mount.owner", "mount.handlers",
     "client.url", "client.method", "client.options", "client.receiver",
     "topic.name", "edge.from", "edge.to", "edge.label", "di.target", "table.name",
+    "flow.from", "flow.to", "flow.sink", "flow.method", "flow.prefix",
+    "guard.middleware", "guard.target",
+    "schema.table", "schema.model", "schema.column", "schema.relation", "schema.op",
+    "env.key",
+    "inject.content", "inject.language",
 ];
 
 /// The 7 declarative rule primitives supported by `.panograph/frameworks/*.toml`.
@@ -343,6 +368,10 @@ pub enum RulePrimitive {
         /// Run only on files whose path contains one of these strings; empty means every path.
         #[serde(default)]
         paths: Vec<String>,
+        /// Target guest language for `emit = "inject"` rules when `@inject.language` is omitted
+        /// (e.g. `"sql"`, `"graphql"`, `"javascript"`, `"typescript"`, `"yaml"`).
+        #[serde(default)]
+        inject_language: Option<String>,
     },
 }
 

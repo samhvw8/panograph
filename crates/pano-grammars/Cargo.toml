@@ -29,5 +29,10 @@ tree-sitter-arkts = "=0.2.0"
 tree-sitter-erlang = "=0.19.0"
 tree-sitter-pascal = "=0.10.2"
 
+# Lean ABI-clean (`tree-sitter-language = "0.1"`) guest/document grammars for Overlay Engine v2
+tree-sitter-html = "0.23.2"
+tree-sitter-graphql = "0.3.0"
+tree-sitter-yaml = "0.7.2"
+
 [build-dependencies]
 cc = "1"

@@ -1,0 +1,94 @@
+schema_version = 1
+id = "injections"
+name = "Native Host-to-Guest Tree-sitter Injections"
+languages = ["typescript", "tsx", "javascript", "jsx", "python", "go", "rust", "html"]
+detect_deps = []
+
+[[rules]]
+id = "js-ts-sql-tagged-templates"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "sql"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["sql`", "SQL`"]
+query = '''
+(call_expression
+  function: (identifier) @_t
+  arguments: (template_string) @inject.content
+  (#any-of? @_t "sql" "SQL"))
+'''
+
+[[rules]]
+id = "js-ts-graphql-tagged-templates"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "graphql"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["gql`", "graphql`"]
+query = '''
+(call_expression
+  function: (identifier) @_t
+  arguments: (template_string) @inject.content
+  (#any-of? @_t "gql" "graphql"))
+'''
+
+[[rules]]
+id = "python-sql-execute"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "sql"
+languages = ["python"]
+requires = ["execute(", "text("]
+query = '''
+(call
+  function: (attribute attribute: (identifier) @_m)
+  arguments: (argument_list . (string) @inject.content)
+  (#any-of? @_m "execute" "executemany" "fetch" "fetchrow" "fetchval"))
+(call
+  function: (identifier) @_f
+  arguments: (argument_list . (string) @inject.content)
+  (#eq? @_f "text"))
+'''
+
+[[rules]]
+id = "go-sql-queries"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "sql"
+languages = ["go"]
+requires = ["Query", "Exec"]
+query = '''
+(call_expression
+  function: (selector_expression field: (field_identifier) @_m)
+  arguments: (argument_list . [(raw_string_literal) (interpreted_string_literal)] @inject.content)
+  (#any-of? @_m "Query" "QueryRow" "Exec"))
+'''
+
+[[rules]]
+id = "rust-sqlx-queries"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "sql"
+languages = ["rust"]
+requires = ["query"]
+query = '''
+(macro_invocation
+  macro: (scoped_identifier name: (identifier) @_m)
+  (token_tree . [(string_literal) (raw_string_literal)] @inject.content)
+  (#any-of? @_m "query" "query_as" "query_scalar"))
+(call_expression
+  function: (scoped_identifier name: (identifier) @_m)
+  arguments: (arguments . [(string_literal) (raw_string_literal)] @inject.content)
+  (#any-of? @_m "query" "query_as" "query_scalar"))
+'''
+
+[[rules]]
+id = "html-script-tags"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "javascript"
+languages = ["html"]
+requires = ["<script"]
+query = '''
+(script_element (raw_text) @inject.content)
+'''

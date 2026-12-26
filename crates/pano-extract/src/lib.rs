@@ -21,6 +21,7 @@ macro_rules! stack_guard {
 // --- Clean native Rust glue modules (0 warnings allowed) ---
 mod cst_facts;
 mod facts_extract;
+mod injection;
 mod langs;
 mod routes;
 mod scope_tree;
@@ -1063,27 +1064,58 @@ fn append_synthesized_refs(facts: &FileFacts, nodes: &[ExtractedNode], refs: &mu
     if facts.call_hints.is_empty() {
         return;
     }
-    let mut seen: HashSet<(u32, String)> =
-        refs.iter().map(|r| (r.line, r.target_name.clone())).collect();
+    let mut seen: HashSet<(String, u32, String, EdgeKind)> = refs
+        .iter()
+        .map(|r| (r.from_key.clone(), r.line, r.target_name.clone(), r.edge_kind))
+        .collect();
     for hint in &facts.call_hints {
-        let holder = nodes
-            .iter()
-            .filter(|n| {
-                n.span.start_line <= hint.line
-                    && hint.line <= n.span.end_line
-                    && !matches!(n.kind, NodeKind::Import | NodeKind::Route)
+        let holder = hint
+            .from
+            .as_deref()
+            .and_then(|from_name| {
+                nodes
+                    .iter()
+                    .filter(|n| {
+                        n.name == from_name
+                            && !matches!(n.kind, NodeKind::File | NodeKind::Import | NodeKind::Route)
+                    })
+                    .max_by_key(|n| {
+                        let encloses = n.span.start_line <= hint.line && hint.line <= n.span.end_line;
+                        (encloses, n.span.start_line, std::cmp::Reverse(n.span.end_line))
+                    })
             })
-            .filter(|n| hint.from.as_ref().is_none_or(|f| *f == n.name) || n.kind == NodeKind::File)
-            // The innermost symbol: the latest start, then the earliest end.
-            .max_by_key(|n| (n.kind != NodeKind::File, n.span.start_line, std::cmp::Reverse(n.span.end_line)));
+            .or_else(|| {
+                nodes
+                    .iter()
+                    .filter(|n| {
+                        n.span.start_line <= hint.line
+                            && hint.line <= n.span.end_line
+                            && !matches!(n.kind, NodeKind::Import | NodeKind::Route)
+                    })
+                    // The innermost symbol: the latest start, then the earliest end.
+                    .max_by_key(|n| {
+                        (
+                            n.kind != NodeKind::File,
+                            n.span.start_line,
+                            std::cmp::Reverse(n.span.end_line),
+                        )
+                    })
+            });
         let Some(holder) = holder else { continue };
-        let edge_kind = if matches!(hint.label.as_str(), "render" | "call") {
+        let edge_kind = if matches!(hint.label.as_str(), "render" | "call" | "flow" | "guard") {
             EdgeKind::Calls
         } else {
             EdgeKind::References
         };
         let (receiver, target_name) = split_receiver(edge_kind, &hint.to);
-        if holder.name == target_name || !seen.insert((hint.line, target_name.clone())) {
+        if holder.name == target_name
+            || !seen.insert((
+                holder.local_key.clone(),
+                hint.line,
+                target_name.clone(),
+                edge_kind,
+            ))
+        {
             continue;
         }
         refs.push(ExtractedRef {

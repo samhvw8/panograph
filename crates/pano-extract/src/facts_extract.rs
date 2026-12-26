@@ -75,14 +75,6 @@ static RE_PROTO_RPC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*rpc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*returns\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)")
         .expect("valid proto rpc regex")
 });
-static RE_GQL_TYPE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:extend\s+)?type\s+(Query|Mutation|Subscription)\s*\{")
-        .expect("valid graphql root type regex")
-});
-static RE_GQL_FIELD: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:")
-        .expect("valid graphql field regex")
-});
 static RE_MIGRATION_SEQ: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:[vV])?(\d+)[_-]").expect("valid migration seq regex")
 });
@@ -176,57 +168,10 @@ pub fn extract_proto_facts(rel_path: &str, content: &str) -> FileFacts {
     facts
 }
 
-/// Populate [`FileFacts`] for a `.graphql` / `.gql` schema file.
+/// Populate [`FileFacts`] for a `.graphql` / `.gql` schema file via the `tree-sitter-graphql` CST.
 #[must_use]
 pub fn extract_graphql_facts(rel_path: &str, content: &str) -> FileFacts {
-    let mut facts = FileFacts::new(FileId::INVALID, rel_path, "graphql");
-    let mut current_root: Option<(&'static str, SchemaFactKind)> = None;
-    let mut brace_depth: i32 = 0;
-
-    for (idx, line) in content.lines().enumerate() {
-        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        let trimmed = line.split('#').next().unwrap_or(line).trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        if let Some(caps) = RE_GQL_TYPE.captures(trimmed) {
-            current_root = match &caps[1] {
-                "Query" => Some(("Query", SchemaFactKind::GraphQlQuery)),
-                "Mutation" => Some(("Mutation", SchemaFactKind::GraphQlMutation)),
-                "Subscription" => Some(("Subscription", SchemaFactKind::GraphQlSubscription)),
-                _ => None,
-            };
-        } else if let Some((parent, kind)) = current_root
-            && brace_depth > 0
-            && let Some(caps) = RE_GQL_FIELD.captures(trimmed)
-        {
-            facts.schemas.push(SchemaFact {
-                kind,
-                name: caps[1].to_owned(),
-                parent: Some(parent.to_owned()),
-                detail: None,
-                seq_order: None,
-                line: line_no,
-            });
-        }
-
-        for b in trimmed.bytes() {
-            match b {
-                b'{' => brace_depth += 1,
-                b'}' => {
-                    brace_depth -= 1;
-                    if brace_depth <= 0 {
-                        brace_depth = 0;
-                        current_root = None;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    facts
+    crate::injection::extract_graphql_cst_facts(rel_path, content)
 }
 
 /// Populate non-CST metadata into [`FileFacts`] (exported HTTP method literals, walker-attached

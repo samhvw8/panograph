@@ -2641,3 +2641,137 @@ fn qa_v20_mcp_read_clamped_range_and_json_errors() {
         "P2-9 expected error field in JSON envelope: {ej}"
     );
 }
+
+#[test]
+fn pillar5_mcp_live_custom_overlay_pack_flow_guard_orm_env_and_inject() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    fs::create_dir_all(root.join(".panograph/frameworks")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join(".panograph/frameworks/team-overlay.toml"),
+        r##"
+schema_version = 1
+id = "team-overlay"
+name = "Team Overlay Pack"
+languages = ["typescript"]
+
+[[rules]]
+id = "team-flow"
+primitive = "ts_query"
+emit = "flow"
+query = '''(call_expression
+  function: (identifier) @_f
+  arguments: (arguments . (string) @flow.to)
+  (#eq? @_f "teamRpc"))'''
+
+[[rules]]
+id = "team-guard"
+primitive = "ts_query"
+emit = "guard"
+query = '''(call_expression
+  function: (identifier) @_g
+  arguments: (arguments . (identifier) @guard.middleware . (identifier) @guard.target)
+  (#eq? @_g "guardWith"))'''
+
+[[rules]]
+id = "team-env"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+query = '''(call_expression
+  function: (identifier) @_e
+  arguments: (arguments . (string) @env.key)
+  (#eq? @_e "readSecretKey"))'''
+
+[[rules]]
+id = "team-sql"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "sql"
+query = '''(call_expression
+  function: (identifier) @_q
+  arguments: (template_string) @inject.content
+  (#eq? @_q "rawSql"))'''
+
+[[rules]]
+id = "team-gql"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "graphql"
+query = '''(call_expression
+  function: (identifier) @_g
+  arguments: (template_string) @inject.content
+  (#eq? @_g "teamGql"))'''
+"##,
+    )
+    .unwrap();
+    fs::write(root.join(".env"), "STRIPE_KEY=sk_live_never_stored\n").unwrap();
+    fs::write(
+        root.join("src/auth.ts"),
+        "export function requireAuth() { return true; }\nexport function chargeCard() { return 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/orders.ts"),
+        "import { requireAuth, chargeCard } from './auth';\nexport function handleOrder(id: string) {\n  const k = readSecretKey('STRIPE_KEY');\n  const q = rawSql`SELECT id FROM billing_orders WHERE id = ${id}`;\n  const g = teamGql`query GetOrder { orderById { id } }`;\n  return [k, q, g];\n}\nguardWith(requireAuth, handleOrder);\n",
+    )
+    .unwrap();
+
+    let cfg = default_effective_config();
+    index_project(&root, &cfg, &IndexOptions::default()).unwrap();
+
+    let state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: cfg,
+    });
+
+    // Cold MCP blast sees guard edge + contracts sees SQL/GraphQL/Env overlay facts.
+    let blast_guard = state.dispatch_tool(
+        "pano_impact",
+        json!({ "target": "requireAuth", "action": "blast" }),
+        "p5",
+    );
+    assert!(!blast_guard.is_error, "{}", blast_guard.content[0].text);
+    assert!(
+        blast_guard.content[0].text.contains("handleOrder"),
+        "MCP blast must traverse guard overlay edge: {}",
+        blast_guard.content[0].text
+    );
+
+    let contracts = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "contracts" }),
+        "p5",
+    );
+    assert!(!contracts.is_error, "{}", contracts.content[0].text);
+    let ctxt = &contracts.content[0].text;
+    assert!(
+        ctxt.contains("billing_orders")
+            && ctxt.contains("orderById")
+            && ctxt.contains("STRIPE_KEY")
+            && !ctxt.contains("sk_live_never_stored"),
+        "MCP contracts must surface injected SQL, GraphQL, and key-only Env:\n{ctxt}"
+    );
+
+    // Live edit adding a `flow` call auto-syncs inside MCP with zero restart or Rust rebuild.
+    fs::write(
+        root.join("src/orders.ts"),
+        "import { requireAuth, chargeCard } from './auth';\nexport function handleOrder(id: string) {\n  teamRpc('chargeCard');\n  const k = readSecretKey('STRIPE_KEY');\n  const q = rawSql`SELECT id FROM billing_orders WHERE id = ${id}`;\n  const g = teamGql`query GetOrder { orderById { id } }`;\n  return [k, q, g];\n}\nguardWith(requireAuth, handleOrder);\n",
+    )
+    .unwrap();
+
+    let blast_flow = state.dispatch_tool(
+        "pano_impact",
+        json!({ "target": "chargeCard", "action": "blast" }),
+        "p5",
+    );
+    assert!(!blast_flow.is_error, "{}", blast_flow.content[0].text);
+    assert!(
+        blast_flow.content[0].text.contains("handleOrder"),
+        "MCP auto-sync must surface newly added flow edge: {}",
+        blast_flow.content[0].text
+    );
+}

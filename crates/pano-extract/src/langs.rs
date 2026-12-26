@@ -42,11 +42,9 @@ pub const LANGUAGES: [&str; 31] = [
 ];
 
 /// Resolves a canonical language name (all 31 [`pano_grammars::LanguageId`] names
-/// plus `"cfml"` for the CFML tag grammar) to its compiled tree-sitter [`Language`].
+/// plus `"cfml"`, `"html"`, `"graphql"`/`"gql"`, and `"yaml"`/`"yml"`) to its compiled
+/// tree-sitter [`Language`].
 #[must_use]
 pub fn grammar_for(language: &str) -> Option<Language> {
-    if language == "cfml" {
-        return Some(pano_grammars::cfml_tag_language());
-    }
-    pano_grammars::LanguageId::from_name(language).map(pano_grammars::language_for)
+    pano_grammars::grammar_for_name(language)
 }

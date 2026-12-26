@@ -11,11 +11,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use pano_contracts::{
-    ContractRole, DependencySet, ExtractedRoute, FileFacts, HttpClientCall, PackRegistry,
-    RouterMount, RulePrimitive, SynthesizedCallHint, TS_QUERY_CAPTURES, TopicEvent,
-    TsQueryEmitKind, di_contract_key, join_route_path, table_contract_key, topic_contract_key,
+    ContractRole, DependencySet, EnvAccessRole, EnvKeyOnly, ExtractedRoute, FileFacts,
+    HttpClientCall, LiteralFact, PackRegistry, RouterMount, RulePrimitive, SchemaFact,
+    SchemaFactKind, SynthesizedCallHint, TS_QUERY_CAPTURES, TopicEvent, TsQueryEmitKind,
+    di_contract_key, env_contract_key, join_route_path, table_contract_key, topic_contract_key,
 };
-use pano_core::ContractKind;
+use pano_core::{ContractKind, FileId};
 use thiserror::Error;
 use tree_sitter::{
     Node, Query, QueryCursor, QueryCursorOptions, QueryCursorState, StreamingIterator,
@@ -74,6 +75,7 @@ struct Spec {
     capture_map: BTreeMap<String, String>,
     requires: Vec<String>,
     paths: Vec<String>,
+    inject_language: Option<String>,
 }
 
 #[derive(Debug)]
@@ -174,6 +176,7 @@ impl TsQuerySet {
                     capture_map,
                     requires,
                     paths,
+                    inject_language,
                 } = &rule.primitive
                 else {
                     continue;
@@ -198,6 +201,7 @@ impl TsQuerySet {
                         capture_map: capture_map.clone(),
                         requires: requires.clone(),
                         paths: paths.clone(),
+                        inject_language: inject_language.clone(),
                     },
                     compiled: Mutex::default(),
                 });
@@ -280,7 +284,7 @@ pub(crate) struct Collected {
     routes: Vec<ExtractedRoute>,
     client_calls: Vec<HttpClientCall>,
     mounts: Vec<RouterMount>,
-    topic_events: Vec<TopicEvent>,
+    pub(crate) topic_events: Vec<TopicEvent>,
     call_hints: Vec<SynthesizedCallHint>,
     /// Top-level names of the file. `None` marks a name with no single string value.
     constants: BTreeMap<String, Option<String>>,
@@ -438,7 +442,7 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
             language,
             &mut active.out.cst,
         );
-        run_rules(&set, &doc, &active.rel_path, language, &mut active.out);
+        run_rules(&set, &doc, &active.rel_path, language, 0, &mut active.out);
         doc.expand_http_wrappers(language, &mut active.out);
         let wf = crate::wrapper_flow::summarize_and_expand(doc.root, pos, language, &doc.url_defs);
         active.out.suppressed_call_lines.extend(wf.suppressed_lines);
@@ -479,7 +483,56 @@ pub(crate) fn observe(tree: &Tree, source: &str, language: &str) {
     });
 }
 
-fn run_rules(set: &TsQuerySet, doc: &Doc<'_>, rel_path: &str, language: &str, out: &mut Collected) {
+/// Run CST facts and applicable `ts_query` rules on an injected guest syntax tree without
+/// touching the thread-local `ACTIVE` collector (safe inside nested host->guest injections).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn observe_guest_tree(
+    tree: &Tree,
+    source: &str,
+    line_offset: u32,
+    rel_path: &str,
+    language: &str,
+    set: &Arc<TsQuerySet>,
+    depth: u8,
+    out: &mut Collected,
+) {
+    if depth >= crate::injection::MAX_INJECTION_DEPTH || crate::stack::exhausted() {
+        return;
+    }
+    let (raw, map) = tree.raw();
+    let mut doc = Doc {
+        root: raw.root_node(),
+        map,
+        source,
+        line_offset,
+        url_defs: BTreeMap::new(),
+        url_symbol_aliases: BTreeMap::new(),
+        express_routers: HashSet::new(),
+        http_client_vars: HashSet::new(),
+        py_client_base_urls: Vec::new(),
+    };
+    if matches!(language, "javascript" | "typescript" | "tsx" | "jsx") {
+        doc.collect_url_defs(language);
+        doc.collect_express_routers(language);
+        let pos = crate::scope_tree::CstPos {
+            source,
+            map,
+            line_offset,
+        };
+        let scopes = crate::scope_tree::ScopeTree::build(doc.root, pos, language);
+        crate::cst_facts::collect(doc.root, pos, &scopes, rel_path, language, &mut out.cst);
+    }
+    run_rules(set, &doc, rel_path, language, depth, out);
+}
+
+fn run_rules(
+    set: &Arc<TsQuerySet>,
+    doc: &Doc<'_>,
+    rel_path: &str,
+    language: &str,
+    depth: u8,
+    out: &mut Collected,
+) {
     let mut scopes: Vec<ScopeRange<'_>> = Vec::new();
     let mut found: Vec<(&QueryRule, Vec<Bound<'_>>)> = Vec::new();
     for rule in &set.rules {
@@ -513,9 +566,23 @@ fn run_rules(set: &TsQuerySet, doc: &Doc<'_>, rel_path: &str, language: &str, ou
     }
     // Outermost scope first, so prefixes join in reading order.
     scopes.sort_by_key(|s| (s.body.start, std::cmp::Reverse(s.body.end)));
+    let mut pending_injections: Vec<crate::injection::InjectionJob> = Vec::new();
     for (rule, matches) in found {
         for m in &matches {
-            doc.emit(rule, m, &scopes, out);
+            doc.emit(rule, m, &scopes, rel_path, out, &mut pending_injections);
+        }
+    }
+    if depth < crate::injection::MAX_INJECTION_DEPTH {
+        for job in &pending_injections {
+            crate::injection::run_injection_job(
+                job,
+                doc.source,
+                doc.line_offset,
+                rel_path,
+                set,
+                depth,
+                out,
+            );
         }
     }
 }
@@ -4704,7 +4771,9 @@ impl<'t> Doc<'t> {
         rule: &QueryRule,
         m: &Bound<'t>,
         scopes: &[ScopeRange<'_>],
+        rel_path: &str,
         out: &mut Collected,
+        pending_injections: &mut Vec<crate::injection::InjectionJob>,
     ) {
         let ids = || (rule.pack_id.clone(), rule.rule_id.clone());
         let spec = &rule.spec;
@@ -4882,6 +4951,306 @@ impl<'t> Doc<'t> {
                             .or_else(|| spec.label.clone())
                             .unwrap_or_else(|| "reference".to_owned()),
                         line: self.line_of(to),
+                    });
+                }
+            }
+            TsQueryEmitKind::Flow => {
+                let anchor = m
+                    .first("flow.to")
+                    .or_else(|| m.first("flow.sink"))
+                    .or_else(|| m.first("flow.prefix"))
+                    .or_else(|| m.first("flow.method"));
+                let Some(at) = anchor else { return };
+                let from_sym = m
+                    .first("flow.from")
+                    .and_then(|n| self.literal(n).or_else(|| self.name(n)))
+                    .or_else(|| self.enclosing_function(at));
+                let flow_method = m
+                    .first("flow.method")
+                    .and_then(|n| {
+                        http_verb(&self.literal(n).unwrap_or_else(|| self.text(n).to_owned()))
+                    })
+                    .or_else(|| spec.default_method.clone());
+
+                // 1. Wrapper/helper flow definition (`@flow.prefix` / `@flow.method` / `@flow.sink`)
+                if (m.first("flow.prefix").is_some()
+                    || m.first("flow.sink").is_some()
+                    || (m.first("flow.method").is_some() && m.first("flow.to").is_none()))
+                    && let Some(target_wrapper) = from_sym.clone()
+                {
+                    let (prefix, prefix_symbol) = match m.first("flow.prefix") {
+                        Some(pnode) => match self.literal(pnode) {
+                            Some(lit) => (clean_route_path(&rule.pack_id, &lit), None),
+                            None => (String::new(), self.constant_name(pnode)),
+                        },
+                        None => (String::new(), None),
+                    };
+                    let (pack_id, rule_id) = ids();
+                    out.mounts.push(RouterMount {
+                        pack_id,
+                        rule_id,
+                        owner: None,
+                        owner_scope: None,
+                        target: target_wrapper,
+                        target_is_module: false,
+                        prefix,
+                        prefix_symbol,
+                        default_method: flow_method.clone(),
+                        line: self.call_line(at),
+                    });
+                }
+
+                // 2. Direct call/RPC flow (`@flow.to`)
+                for to_node in m.all("flow.to") {
+                    let Some(to_name) = self.literal(to_node).or_else(|| self.name(to_node)) else {
+                        continue;
+                    };
+                    let to_trimmed = to_name.trim();
+                    if to_trimmed.is_empty() {
+                        continue;
+                    }
+                    let line = self.call_line(to_node);
+                    let (pack_id, rule_id) = ids();
+                    out.call_hints.push(SynthesizedCallHint {
+                        pack_id: pack_id.clone(),
+                        rule_id: rule_id.clone(),
+                        from: from_sym.clone(),
+                        to: to_trimmed.to_owned(),
+                        label: spec.label.clone().unwrap_or_else(|| "flow".to_owned()),
+                        line,
+                    });
+                    if let Some(ckind) = spec.contract_kind {
+                        let named = format!("{}{to_trimmed}", spec.key_prefix);
+                        let key = match ckind {
+                            ContractKind::Http => pano_contracts::http_contract_key(
+                                flow_method.as_deref().unwrap_or("ANY"),
+                                &named,
+                            ),
+                            ContractKind::Topic => topic_contract_key(&named),
+                            ContractKind::Table => table_contract_key(&named),
+                            _ => named,
+                        };
+                        out.topic_events.push(TopicEvent {
+                            pack_id,
+                            rule_id,
+                            contract_kind: ckind,
+                            key,
+                            role: spec.role.unwrap_or(ContractRole::Consumer),
+                            symbol: from_sym.clone(),
+                            line,
+                        });
+                    }
+                }
+            }
+            TsQueryEmitKind::Guard => {
+                for mw_node in m.all("guard.middleware") {
+                    let Some(mw) = self.literal(mw_node).or_else(|| self.name(mw_node)) else {
+                        continue;
+                    };
+                    let mw = mw.trim().to_owned();
+                    if mw.is_empty() {
+                        continue;
+                    }
+                    let target = m
+                        .first("guard.target")
+                        .and_then(|n| self.literal(n).or_else(|| self.name(n)))
+                        .or_else(|| self.enclosing_function(mw_node));
+                    let line = self.call_line(mw_node);
+                    let (pack_id, rule_id) = ids();
+                    out.call_hints.push(SynthesizedCallHint {
+                        pack_id: pack_id.clone(),
+                        rule_id: rule_id.clone(),
+                        from: target.clone(),
+                        to: mw.clone(),
+                        label: spec.label.clone().unwrap_or_else(|| "guard".to_owned()),
+                        line,
+                    });
+                    if let Some(ckind) = spec.contract_kind {
+                        let key = di_contract_key(&format!("{}guard:{mw}", spec.key_prefix));
+                        out.topic_events.push(TopicEvent {
+                            pack_id,
+                            rule_id,
+                            contract_kind: ckind,
+                            key,
+                            role: spec.role.unwrap_or(ContractRole::Consumer),
+                            symbol: target,
+                            line,
+                        });
+                    }
+                }
+            }
+            TsQueryEmitKind::Orm => {
+                let anchor = m
+                    .first("schema.table")
+                    .or_else(|| m.first("schema.model"));
+                let Some(at) = anchor else { return };
+                let model_name = m
+                    .first("schema.model")
+                    .and_then(|n| self.literal(n).or_else(|| self.name(n)));
+                let raw_table = m
+                    .first("schema.table")
+                    .and_then(|n| self.literal(n).or_else(|| self.name(n)))
+                    .or_else(|| model_name.as_deref().map(camel_to_snake));
+                let Some(table) = raw_table
+                    .map(|t| t.trim().trim_matches(['"', '\'', '`']).to_owned())
+                    .filter(|t| !t.is_empty() && t.len() <= MAX_NAME_LEN)
+                else {
+                    return;
+                };
+                let cols: Vec<String> = m
+                    .all("schema.column")
+                    .filter_map(|n| self.literal(n).or_else(|| self.name(n)))
+                    .collect();
+                let rels: Vec<String> = m
+                    .all("schema.relation")
+                    .filter_map(|n| self.literal(n).or_else(|| self.name(n)))
+                    .collect();
+                let detail = match (cols.is_empty(), rels.is_empty()) {
+                    (true, true) => None,
+                    (false, true) => Some(format!("columns={}", cols.join(","))),
+                    (true, false) => Some(format!("relations={}", rels.join(","))),
+                    (false, false) => Some(format!(
+                        "columns={};relations={}",
+                        cols.join(","),
+                        rels.join(",")
+                    )),
+                };
+                let op_raw = m
+                    .first("schema.op")
+                    .and_then(|n| self.literal(n).or_else(|| self.name(n)))
+                    .unwrap_or_default();
+                let op_low = op_raw.to_ascii_lowercase();
+                let line = self.call_line(at);
+                let seq_order = crate::facts_extract::migration_seq_from_path(rel_path);
+
+                let (schema_kind, inferred_role) = if op_low.contains("droptable")
+                    || op_low.contains("drop_table")
+                {
+                    (Some(SchemaFactKind::SqlDropTable), ContractRole::Migration)
+                } else if op_low.contains("altertable")
+                    || op_low.contains("alter_table")
+                    || op_low.contains("addcolumn")
+                    || op_low.contains("dropcolumn")
+                {
+                    (Some(SchemaFactKind::SqlAlterTable), ContractRole::Migration)
+                } else if op_low.contains("createtable") || op_low.contains("create_table") {
+                    (
+                        Some(SchemaFactKind::SqlCreateTable),
+                        if seq_order.is_some() {
+                            ContractRole::Migration
+                        } else {
+                            ContractRole::Schema
+                        },
+                    )
+                } else if matches!(
+                    op_low.as_str(),
+                    "pgtable"
+                        | "mysqltable"
+                        | "sqlitetable"
+                        | "entity"
+                        | "table"
+                        | "model"
+                        | "define"
+                ) || spec.role == Some(ContractRole::Schema)
+                {
+                    (Some(SchemaFactKind::OrmModel), ContractRole::Schema)
+                } else if matches!(
+                    op_low.as_str(),
+                    "insert" | "create" | "save" | "upsert" | "bulkcreate"
+                ) {
+                    (None, ContractRole::Producer)
+                } else {
+                    (None, ContractRole::Consumer)
+                };
+
+                let role = spec.role.unwrap_or(inferred_role);
+                if let Some(sk) = schema_kind {
+                    out.cst.schemas.push(SchemaFact {
+                        kind: sk,
+                        name: table.clone(),
+                        parent: model_name.clone(),
+                        detail,
+                        seq_order: (role == ContractRole::Migration).then_some(seq_order).flatten(),
+                        line,
+                    });
+                }
+                let (pack_id, rule_id) = ids();
+                let named = format!("{}{table}", spec.key_prefix);
+                out.topic_events.push(TopicEvent {
+                    pack_id,
+                    rule_id,
+                    contract_kind: spec.contract_kind.unwrap_or(if role == ContractRole::Migration {
+                        ContractKind::Migration
+                    } else {
+                        ContractKind::Table
+                    }),
+                    key: table_contract_key(&named),
+                    role,
+                    symbol: model_name.or_else(|| self.enclosing_function(at)),
+                    line,
+                });
+            }
+            TsQueryEmitKind::Env => {
+                let role = spec.role.unwrap_or(ContractRole::Consumer);
+                let access_role = if role == ContractRole::Producer {
+                    EnvAccessRole::Define
+                } else {
+                    EnvAccessRole::Read
+                };
+                for at in m.all("env.key") {
+                    let Some(raw_key) = self.literal(at).or_else(|| self.name(at)) else {
+                        continue;
+                    };
+                    let line = self.call_line(at);
+                    // SECURITY INVARIANT: strictly validate key-only via `EnvKeyOnly::strict_key`
+                    // (any `=value` is structurally rejected; secret values never enter IR).
+                    let Ok(sanitized) =
+                        EnvKeyOnly::strict_key(raw_key.trim(), access_role, FileId::INVALID, line)
+                    else {
+                        continue;
+                    };
+                    let enc = self.enclosing_function(at);
+                    out.cst
+                        .literals
+                        .push(LiteralFact::from_env_key(&sanitized, enc.clone()));
+                    if rule.pack_id != "env-overlays" {
+                        let (pack_id, rule_id) = ids();
+                        out.topic_events.push(TopicEvent {
+                            pack_id,
+                            rule_id,
+                            contract_kind: ContractKind::Env,
+                            key: env_contract_key(&sanitized),
+                            role,
+                            symbol: enc,
+                            line,
+                        });
+                    }
+                }
+            }
+            TsQueryEmitKind::Inject => {
+                let guest_lang = m
+                    .first("inject.language")
+                    .and_then(|n| self.literal(n).or_else(|| self.name(n)))
+                    .or_else(|| spec.inject_language.clone());
+                let Some(guest_lang) = guest_lang.filter(|g| !g.trim().is_empty()) else {
+                    return;
+                };
+                for content_node in m.all("inject.content") {
+                    let ranges = crate::injection::extract_content_ranges(
+                        content_node,
+                        self.source,
+                        self.map,
+                    );
+                    if ranges.is_empty() {
+                        continue;
+                    }
+                    let (pack_id, rule_id) = ids();
+                    pending_injections.push(crate::injection::InjectionJob {
+                        pack_id,
+                        rule_id,
+                        guest_lang: guest_lang.clone(),
+                        ranges,
+                        enclosing_symbol: self.enclosing_function(content_node),
                     });
                 }
             }
@@ -5971,6 +6340,21 @@ fn is_go_declaration(before: &str) -> bool {
             .is_some_and(|l| matches!(l.trim_end_matches('(').trim(), "const" | "var")),
         _ => false,
     }
+}
+
+fn camel_to_snake(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 4);
+    for (idx, ch) in name.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if idx > 0 {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

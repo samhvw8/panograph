@@ -1,0 +1,185 @@
+schema_version = 1
+id = "env-overlays"
+name = "Tree-sitter Key-Only Environment Overlays"
+languages = ["typescript", "tsx", "javascript", "jsx", "python", "rust", "go", "java", "csharp", "ruby", "php", "terraform"]
+detect_deps = []
+
+[[rules]]
+id = "js-ts-env-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["env"]
+query = '''
+(member_expression
+  object: (member_expression object: (identifier) @_o property: (property_identifier) @_e)
+  property: (property_identifier) @env.key
+  (#any-of? @_o "process" "Bun") (#eq? @_e "env"))
+(subscript_expression
+  object: (member_expression object: (identifier) @_o property: (property_identifier) @_e)
+  index: (string) @env.key
+  (#any-of? @_o "process" "Bun") (#eq? @_e "env"))
+(member_expression
+  object: (member_expression
+    object: (meta_property) @_m
+    property: (property_identifier) @_e)
+  property: (property_identifier) @env.key
+  (#eq? @_e "env"))
+(call_expression
+  function: (member_expression
+    object: (member_expression object: (identifier) @_d property: (property_identifier) @_e)
+    property: (property_identifier) @_g)
+  arguments: (arguments . (string) @env.key)
+  (#any-of? @_d "Deno" "Bun") (#eq? @_e "env") (#eq? @_g "get"))
+'''
+
+[[rules]]
+id = "python-env-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["python"]
+requires = ["getenv", "environ"]
+query = '''
+(call
+  function: (attribute object: (identifier) @_o attribute: (identifier) @_f)
+  arguments: (argument_list . (string) @env.key)
+  (#eq? @_o "os") (#eq? @_f "getenv"))
+(call
+  function: (attribute
+    object: (attribute object: (identifier) @_o attribute: (identifier) @_e)
+    attribute: (identifier) @_g)
+  arguments: (argument_list . (string) @env.key)
+  (#eq? @_o "os") (#eq? @_e "environ") (#eq? @_g "get"))
+(subscript
+  value: (attribute object: (identifier) @_o attribute: (identifier) @_e)
+  subscript: (string) @env.key
+  (#eq? @_o "os") (#eq? @_e "environ"))
+'''
+
+[[rules]]
+id = "rust-env-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["rust"]
+requires = ["env"]
+query = '''
+(call_expression
+  function: (scoped_identifier name: (identifier) @_f)
+  arguments: (arguments . (string_literal) @env.key)
+  (#any-of? @_f "var" "var_os"))
+(macro_invocation
+  macro: (identifier) @_m
+  (token_tree (string_literal) @env.key)
+  (#any-of? @_m "env" "option_env"))
+'''
+
+[[rules]]
+id = "go-env-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["go"]
+requires = ["Getenv", "LookupEnv"]
+query = '''
+(call_expression
+  function: (selector_expression operand: (identifier) @_o field: (field_identifier) @_f)
+  arguments: (argument_list . (interpreted_string_literal) @env.key)
+  (#eq? @_o "os") (#any-of? @_f "Getenv" "LookupEnv"))
+'''
+
+[[rules]]
+id = "java-env-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["java"]
+requires = ["getenv"]
+query = '''
+(method_invocation
+  object: (identifier) @_o
+  name: (identifier) @_f
+  arguments: (argument_list . (string_literal) @env.key)
+  (#eq? @_o "System") (#eq? @_f "getenv"))
+'''
+
+[[rules]]
+id = "csharp-env-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["csharp"]
+requires = ["GetEnvironmentVariable"]
+query = '''
+(invocation_expression
+  function: (member_access_expression expression: (identifier) @_o name: (identifier) @_f)
+  arguments: (argument_list . (argument (string_literal) @env.key))
+  (#eq? @_o "Environment") (#eq? @_f "GetEnvironmentVariable"))
+'''
+
+[[rules]]
+id = "ruby-env-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["ruby"]
+requires = ["ENV"]
+query = '''
+(element_reference
+  object: (constant) @_o
+  (string) @env.key
+  (#eq? @_o "ENV"))
+(call
+  receiver: (constant) @_o
+  method: (identifier) @_f
+  arguments: (argument_list . (string) @env.key)
+  (#eq? @_o "ENV") (#eq? @_f "fetch"))
+'''
+
+[[rules]]
+id = "php-env-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["php"]
+requires = ["getenv", "_ENV"]
+query = '''
+(function_call_expression
+  function: (name) @_f
+  arguments: (arguments . (argument (string) @env.key))
+  (#eq? @_f "getenv"))
+(subscript_expression
+  (variable_name) @_v
+  (string) @env.key
+  (#any-of? @_v "$_ENV" "$_SERVER"))
+'''
+
+[[rules]]
+id = "terraform-var-defs"
+primitive = "ts_query"
+emit = "env"
+role = "producer"
+languages = ["terraform"]
+requires = ["variable"]
+query = '''
+(block
+  (identifier) @_b
+  . (string_lit (template_literal) @env.key)
+  (#eq? @_b "variable"))
+'''
+
+[[rules]]
+id = "terraform-var-reads"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+languages = ["terraform"]
+requires = ["var."]
+query = '''
+(expression
+  (variable_expr (identifier) @_v)
+  . (get_attr (identifier) @env.key)
+  (#eq? @_v "var"))
+'''

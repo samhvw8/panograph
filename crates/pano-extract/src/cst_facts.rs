@@ -2226,8 +2226,24 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
         let kind = node.kind();
         let line = self.line(node);
 
-        // 1. Env var reads (`process.env.KEY`, `import.meta.env.KEY`, `os.environ["KEY"]`,
-        //    `os.getenv("KEY")`, `std::env::var("KEY")`, `os.Getenv("KEY")`, `ENV["KEY"]`, etc.)
+        // 1. Fallback env var reads for languages not yet covered by built-in `env-overlays.toml`.
+        //    JS/TS/Python/Rust/Go/Java/C#/Ruby/PHP/Terraform are handled declaratively via `.scm`.
+        let handled_by_env_overlay = matches!(
+            self.language,
+            "typescript"
+                | "tsx"
+                | "javascript"
+                | "jsx"
+                | "python"
+                | "rust"
+                | "go"
+                | "java"
+                | "csharp"
+                | "ruby"
+                | "php"
+                | "terraform"
+        );
+        if !handled_by_env_overlay {
         match kind {
             "member_expression" | "attribute" => {
                 if let (Some(obj), Some(prop)) = (
@@ -2313,6 +2329,7 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
                 }
             }
             _ => {}
+        }
         }
 
         // 2. String-literal-only SQL / URL / route extraction (NEVER inside comments!).

@@ -2383,8 +2383,12 @@ pub fn sync_worktree_overlay_with_options(
                 let mut del_files = ov_db
                     .conn()
                     .prepare_cached("DELETE FROM files WHERE file_id = ?1")?;
+                let mut del_contracts = ov_db
+                    .conn()
+                    .prepare_cached("DELETE FROM contracts WHERE file_id = ?1")?;
                 for &fid in &hide_fids {
                     let raw = i64::from(fid.raw());
+                    del_contracts.execute(params![raw])?;
                     del_nodes.execute(params![raw])?;
                     del_files.execute(params![raw])?;
                     ov_db.delete_file_content_fts_by_id(fid)?;
@@ -2437,6 +2441,11 @@ pub fn sync_worktree_overlay_with_options(
                 "INSERT INTO nodes_fts(nodes_fts) VALUES('rebuild');
                  INSERT INTO file_content_fts(file_content_fts) VALUES('optimize');",
             )?;
+            for c in &resolution.contracts {
+                if overlay_fids.contains(&c.file_id) {
+                    ov_db.insert_contract(c)?;
+                }
+            }
             for (&fid, dep_hashes) in &resolution.file_deps {
                 if overlay_fids.contains(&fid) {
                     ov_db.replace_file_deps(fid, dep_hashes)?;

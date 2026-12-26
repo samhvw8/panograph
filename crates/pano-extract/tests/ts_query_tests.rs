@@ -231,3 +231,225 @@ fn a_batch_gives_the_results_of_single_files_in_input_order() {
         assert_eq!(result.file_facts, single.file_facts);
     }
 }
+
+#[test]
+fn overlay_engine_v2_flow_guard_orm_env_and_inject_preserve_lines_and_ignore_comments() {
+    use pano_contracts::{EnvAccessRole, LiteralKind, SchemaFactKind};
+
+    let toml = r##"
+schema_version = 1
+id = "team-v2"
+name = "Team Overlay v2"
+languages = ["typescript"]
+
+[[rules]]
+id = "rpc-flow"
+primitive = "ts_query"
+emit = "flow"
+query = '''(call_expression
+  function: (identifier) @_f
+  arguments: (arguments . (string) @flow.to)
+  (#eq? @_f "teamRpc"))'''
+
+[[rules]]
+id = "auth-guard"
+primitive = "ts_query"
+emit = "guard"
+contract_kind = "topic"
+query = '''(call_expression
+  function: (identifier) @_g
+  arguments: (arguments . (identifier) @guard.middleware . (identifier) @guard.target)
+  (#eq? @_g "protect"))'''
+
+[[rules]]
+id = "orm-schema"
+primitive = "ts_query"
+emit = "orm"
+role = "schema"
+query = '''(call_expression
+  function: (identifier) @schema.op
+  arguments: (arguments . (string) @schema.table)
+  (#eq? @schema.op "defineTable"))'''
+
+[[rules]]
+id = "env-read"
+primitive = "ts_query"
+emit = "env"
+role = "consumer"
+query = '''(call_expression
+  function: (identifier) @_e
+  arguments: (arguments . (string) @env.key)
+  (#eq? @_e "readConfig"))'''
+
+[[rules]]
+id = "sql-inject"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "sql"
+query = '''(call_expression
+  function: (identifier) @_q
+  arguments: (template_string) @inject.content
+  (#eq? @_q "rawSql"))'''
+
+[[rules]]
+id = "gql-inject"
+primitive = "ts_query"
+emit = "inject"
+inject_language = "graphql"
+query = '''(call_expression
+  function: (identifier) @_g
+  arguments: (template_string) @inject.content
+  (#eq? @_g "teamGql"))'''
+"##;
+
+    let mut registry = PackRegistry::empty();
+    registry.register(parse_framework_pack(toml, None).expect("pack parses"));
+    let set = Arc::new(
+        TsQuerySet::from_registry(&registry, &DependencySet::new()).expect("overlay compiles"),
+    );
+
+    let src = "\
+// teamRpc('ghostHandler');
+// protect(ghostGuard, ghostRoute);
+// defineTable('ghost_table');
+// readConfig('GHOST_ENV');
+/* rawSql`SELECT * FROM ghost_sql_table` */
+/* teamGql`query Ghost { ghostField }` */
+export function runOrder(id: string) {
+  teamRpc('billingCharge');
+  const key = readConfig('BILLING_API_KEY');
+  const bad = readConfig('LEAKED=secret_value_never_kept');
+  const q = rawSql`
+    /* SELECT * FROM commented_sql_table */
+    SELECT id, total
+    FROM billing_invoices
+    WHERE owner_id = ${id}
+  `;
+  const g = teamGql`
+    # query Ignored { ignoredField }
+    query FetchInvoice {
+      invoiceById {
+        id
+      }
+    }
+  `;
+  return { key, bad, q, g };
+}
+defineTable('billing_invoices');
+protect(requireAuth, runOrder);
+";
+
+    let extracted =
+        extract_file_with_queries("src/orders.ts", src.as_bytes(), &set).expect("extracts");
+    let facts = &extracted.file_facts;
+
+    // 1. Flow & Guard produce Calls refs and zero comment false positives.
+    assert!(
+        extracted
+            .refs
+            .iter()
+            .any(|r| r.target_name == "billingCharge" && r.edge_kind == EdgeKind::Calls),
+        "flow edge missing: {:?}",
+        extracted.refs
+    );
+    assert!(
+        extracted
+            .refs
+            .iter()
+            .any(|r| r.target_name == "requireAuth" && r.edge_kind == EdgeKind::Calls),
+        "guard edge missing: {:?}",
+        extracted.refs
+    );
+    assert!(
+        !extracted
+            .refs
+            .iter()
+            .any(|r| r.target_name == "ghostHandler" || r.target_name == "ghostGuard"),
+        "commented-out flow/guard leaked into refs: {:?}",
+        extracted.refs
+    );
+
+    // 2. ORM schema emits OrmModel + table contract; comment decoy ignored.
+    assert!(
+        facts
+            .schemas
+            .iter()
+            .any(|s| s.kind == SchemaFactKind::OrmModel && s.name == "billing_invoices"),
+        "orm schema missing: {:?}",
+        facts.schemas
+    );
+    assert!(
+        !facts.schemas.iter().any(|s| s.name == "ghost_table"),
+        "commented-out ORM table leaked"
+    );
+
+    // 3. EnvKeyOnly captures BILLING_API_KEY and structurally rejects `=secret` and comments.
+    let env_keys: Vec<&str> = facts
+        .literals
+        .iter()
+        .filter(|l| matches!(l.kind, LiteralKind::EnvKey(EnvAccessRole::Read)))
+        .map(|l| l.value.as_str())
+        .collect();
+    assert_eq!(env_keys, vec!["BILLING_API_KEY"]);
+    assert!(
+        !facts
+            .topic_events
+            .iter()
+            .any(|t| t.key.contains("LEAKED") || t.key.contains("secret_value")),
+        "secret assignment leaked into topic_events: {:?}",
+        facts.topic_events
+    );
+
+    // 4. Native SQL range injection keeps exact host line (line 14: `FROM billing_invoices`)
+    //    and skips both outer comments and inner `/* ... */` SQL block comments.
+    let sql_tables: Vec<(&str, u32)> = facts
+        .literals
+        .iter()
+        .filter(|l| l.kind == LiteralKind::TableName)
+        .map(|l| (l.value.as_str(), l.line))
+        .collect();
+    assert_eq!(sql_tables, vec![("billing_invoices", 14)]);
+
+    // 5. Native GraphQL `set_included_ranges` injection keeps exact host line (line 20: `invoiceById`)
+    //    and ignores `#` comments inside the template string.
+    let gql_events: Vec<(&str, u32)> = facts
+        .topic_events
+        .iter()
+        .filter(|t| t.key.starts_with("graphql::"))
+        .map(|t| (t.key.as_str(), t.line))
+        .collect();
+    assert_eq!(gql_events, vec![("graphql::query.invoiceById", 20)]);
+
+    // 6. Built-in env-overlays pack extracts JS/TS, Python, Rust, Go, and Terraform env keys.
+    let py = extract_file("app.py", b"import os\nx = os.getenv('PY_TOKEN')\ny = os.environ['PY_HOST']\n").expect("py");
+    let py_envs: Vec<&str> = py
+        .file_facts
+        .literals
+        .iter()
+        .filter(|l| matches!(l.kind, LiteralKind::EnvKey(EnvAccessRole::Read)))
+        .map(|l| l.value.as_str())
+        .collect();
+    assert!(py_envs.contains(&"PY_TOKEN") && py_envs.contains(&"PY_HOST"), "{py_envs:?}");
+
+    let tf = extract_file(
+        "main.tf",
+        b"variable \"TF_DB_URL\" {}\nlocals { u = var.TF_DB_URL }\n",
+    )
+    .expect("tf");
+    assert!(
+        tf.file_facts
+            .literals
+            .iter()
+            .any(|l| l.kind == LiteralKind::EnvKey(EnvAccessRole::Define) && l.value == "TF_DB_URL"),
+        "terraform variable define missing: {:?}",
+        tf.file_facts.literals
+    );
+    assert!(
+        tf.file_facts
+            .literals
+            .iter()
+            .any(|l| l.kind == LiteralKind::EnvKey(EnvAccessRole::Read) && l.value == "TF_DB_URL"),
+        "terraform var.X read missing: {:?}",
+        tf.file_facts.literals
+    );
+}

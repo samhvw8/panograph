@@ -372,14 +372,106 @@ pub fn cfml_tag_language() -> Language {
     unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_cfml) }.into()
 }
 
-/// Resolves a canonical grammar name (all 31 [`LanguageId`] names plus `"cfml"`)
-/// directly to its compiled tree-sitter [`Language`].
+/// Resolves a canonical grammar name (all 31 [`LanguageId`] names plus `"cfml"`, `"html"`,
+/// `"graphql"` / `"gql"`, and `"yaml"` / `"yml"`) directly to its compiled tree-sitter [`Language`].
 #[must_use]
 pub fn grammar_for_name(name: &str) -> Option<Language> {
-    if name == "cfml" {
-        return Some(cfml_tag_language());
+    match name {
+        "cfml" => return Some(cfml_tag_language()),
+        "html" => return Some(tree_sitter_html::LANGUAGE.into()),
+        "graphql" | "gql" => return Some(tree_sitter_graphql::LANGUAGE.into()),
+        "yaml" | "yml" => return Some(tree_sitter_yaml::LANGUAGE.into()),
+        _ => {}
     }
     LanguageId::from_name(name).map(language_for)
+}
+
+/// Bundled upstream `.scm` query patterns shipped by locked `tree-sitter-*` grammar crates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UpstreamQueries {
+    pub locals: Option<&'static str>,
+    pub tags: Option<&'static str>,
+    pub injections: Option<&'static str>,
+}
+
+/// Returns the bundled upstream `locals.scm`, `tags.scm`, and `injections.scm` query strings
+/// for `language` when shipped by its pinned `tree-sitter-*` crate.
+#[must_use]
+pub fn upstream_queries_for(language: &str) -> UpstreamQueries {
+    let non_empty = |s: &'static str| (!s.trim().is_empty()).then_some(s);
+    match language {
+        "javascript" | "jsx" => UpstreamQueries {
+            locals: non_empty(tree_sitter_javascript::LOCALS_QUERY),
+            tags: non_empty(tree_sitter_javascript::TAGS_QUERY),
+            injections: non_empty(tree_sitter_javascript::INJECTIONS_QUERY),
+        },
+        "typescript" | "tsx" => UpstreamQueries {
+            locals: non_empty(tree_sitter_typescript::LOCALS_QUERY),
+            tags: non_empty(tree_sitter_typescript::TAGS_QUERY),
+            injections: None,
+        },
+        "python" => UpstreamQueries {
+            locals: None,
+            tags: non_empty(tree_sitter_python::TAGS_QUERY),
+            injections: None,
+        },
+        "rust" => UpstreamQueries {
+            locals: None,
+            tags: non_empty(tree_sitter_rust::TAGS_QUERY),
+            injections: non_empty(tree_sitter_rust::INJECTIONS_QUERY),
+        },
+        "go" => UpstreamQueries {
+            locals: None,
+            tags: non_empty(tree_sitter_go::TAGS_QUERY),
+            injections: None,
+        },
+        "java" => UpstreamQueries {
+            locals: None,
+            tags: non_empty(tree_sitter_java::TAGS_QUERY),
+            injections: None,
+        },
+        "php" => UpstreamQueries {
+            locals: None,
+            tags: non_empty(tree_sitter_php::TAGS_QUERY),
+            injections: non_empty(tree_sitter_php::INJECTIONS_QUERY),
+        },
+        "c" => UpstreamQueries {
+            locals: None,
+            tags: non_empty(tree_sitter_c::TAGS_QUERY),
+            injections: None,
+        },
+        "cpp" => UpstreamQueries {
+            locals: None,
+            tags: non_empty(tree_sitter_cpp::TAGS_QUERY),
+            injections: None,
+        },
+        "csharp" => UpstreamQueries {
+            locals: None,
+            tags: non_empty(tree_sitter_c_sharp::TAGS_QUERY),
+            injections: None,
+        },
+        "arkts" => UpstreamQueries {
+            locals: non_empty(tree_sitter_arkts::LOCALS_QUERY),
+            tags: non_empty(tree_sitter_arkts::TAGS_QUERY),
+            injections: None,
+        },
+        "luau" => UpstreamQueries {
+            locals: non_empty(tree_sitter_luau::LOCALS_QUERY),
+            tags: None,
+            injections: non_empty(tree_sitter_luau::INJECTIONS_QUERY),
+        },
+        "r" => UpstreamQueries {
+            locals: non_empty(tree_sitter_r::LOCALS_QUERY),
+            tags: non_empty(tree_sitter_r::TAGS_QUERY),
+            injections: None,
+        },
+        "html" => UpstreamQueries {
+            locals: None,
+            tags: None,
+            injections: non_empty(tree_sitter_html::INJECTIONS_QUERY),
+        },
+        _ => UpstreamQueries::default(),
+    }
 }
 
 fn normalized_extension(path: &str) -> Option<String> {
@@ -693,5 +785,54 @@ mod tests {
         assert_eq!(detect_doc_format("Pages/Home.cshtml"), Some(DocFormat::Razor));
         assert_eq!(detect_doc_format("Bridge.mm"), Some(DocFormat::ObjCpp));
         assert_eq!(detect_doc_format("src/lib.rs"), None);
+    }
+
+    #[test]
+    fn guest_grammars_html_graphql_yaml_parse_cleanly() {
+        let cases: &[(&str, &str)] = &[
+            ("html", "<!doctype html><html><body><script>fetch('/api/orders')</script></body></html>"),
+            ("graphql", "type Query { orders(limit: Int): [Order!]! }\nquery GetOrders { orders { id } }"),
+            ("yaml", "services:\n  api:\n    image: node:22\n    ports:\n      - \"8080:8080\"\n"),
+        ];
+        for &(name, src) in cases {
+            let lang = grammar_for_name(name).expect("guest grammar registered");
+            let mut parser = Parser::new();
+            parser.set_language(&lang).expect("set_language ABI match");
+            let tree = parser.parse(src, None).expect("parse guest source");
+            assert!(
+                !tree.root_node().has_error(),
+                "{name} parse error: {}",
+                tree.root_node().to_sexp()
+            );
+            assert!(count_tree_nodes(&tree) > 3, "{name} too few nodes");
+        }
+        assert!(grammar_for_name("gql").is_some());
+        assert!(grammar_for_name("yml").is_some());
+    }
+
+    #[test]
+    fn bundled_upstream_queries_compile_against_their_grammars() {
+        let langs = [
+            "javascript", "typescript", "tsx", "python", "rust", "go", "java", "php",
+            "c", "cpp", "csharp", "arkts", "luau", "r", "html", "graphql",
+        ];
+        let mut compiled = 0usize;
+        for lang_name in langs {
+            let lang = grammar_for_name(lang_name).expect("grammar exists");
+            let q = upstream_queries_for(lang_name);
+            for (kind, src) in [
+                ("locals", q.locals),
+                ("tags", q.tags),
+                ("injections", q.injections),
+            ] {
+                if let Some(scm) = src {
+                    tree_sitter::Query::new(&lang, scm).unwrap_or_else(|e| {
+                        panic!("upstream {lang_name}/{kind} query failed to compile: {e}")
+                    });
+                    compiled += 1;
+                }
+            }
+        }
+        assert!(compiled >= 20, "expected >= 20 compiled upstream queries, got {compiled}");
     }
 }

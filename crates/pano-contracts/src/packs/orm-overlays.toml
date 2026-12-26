@@ -1,0 +1,79 @@
+schema_version = 1
+id = "orm-overlays"
+name = "Tree-sitter ORM & Schema Table Overlays"
+languages = ["typescript", "tsx", "javascript", "jsx", "python", "go"]
+detect_deps = []
+
+[[rules]]
+id = "drizzle-table-defs"
+primitive = "ts_query"
+emit = "orm"
+role = "schema"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["pgTable", "mysqlTable", "sqliteTable"]
+query = '''
+(call_expression
+  function: (identifier) @schema.op
+  arguments: (arguments . (string) @schema.table)
+  (#any-of? @schema.op "pgTable" "mysqlTable" "sqliteTable"))
+'''
+
+[[rules]]
+id = "prisma-client-queries"
+primitive = "ts_query"
+emit = "orm"
+languages = ["typescript", "tsx", "javascript", "jsx"]
+requires = ["prisma"]
+query = '''
+(call_expression
+  function: (member_expression
+    object: (member_expression
+      object: (identifier) @_p
+      property: (property_identifier) @schema.model)
+    property: (property_identifier) @schema.op)
+  (#eq? @_p "prisma")
+  (#any-of? @schema.op "findMany" "findFirst" "findUnique" "create" "update" "upsert" "delete" "deleteMany" "count"))
+'''
+
+[[rules]]
+id = "typeorm-entity-decorators"
+primitive = "ts_query"
+emit = "orm"
+role = "schema"
+languages = ["typescript", "tsx"]
+requires = ["@Entity"]
+query = '''
+(decorator
+  (call_expression
+    function: (identifier) @schema.op
+    arguments: (arguments . (string) @schema.table))
+  (#eq? @schema.op "Entity"))
+'''
+
+[[rules]]
+id = "python-orm-tablename"
+primitive = "ts_query"
+emit = "orm"
+role = "schema"
+languages = ["python"]
+requires = ["__tablename__", "db_table"]
+query = '''
+(assignment
+  left: (identifier) @_k
+  right: (string) @schema.table
+  (#any-of? @_k "__tablename__" "db_table"))
+'''
+
+[[rules]]
+id = "gorm-table-queries"
+primitive = "ts_query"
+emit = "orm"
+role = "consumer"
+languages = ["go"]
+requires = [".Table("]
+query = '''
+(call_expression
+  function: (selector_expression field: (field_identifier) @schema.op)
+  arguments: (argument_list . (interpreted_string_literal) @schema.table)
+  (#eq? @schema.op "Table"))
+'''

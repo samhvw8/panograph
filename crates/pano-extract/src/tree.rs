@@ -279,9 +279,9 @@ pub fn parse(parser: &mut Parser, source: &str, language: &str) -> Result<Tree, 
 }
 
 /// Parse only the specified `ranges` of a host document using Tree-sitter's
-/// `Parser::set_included_ranges`, preserving exact host byte, line, and column offsets.
-/// Always resets `parser.set_included_ranges(&[])` on exit.
-pub fn parse_included_ranges(
+/// `Parser::set_included_ranges`, preserving exact host byte, line, and column offsets,
+/// without invoking `ts_query::observe` (safe inside nested guest injection passes).
+pub fn parse_included_ranges_no_observe(
     parser: &mut Parser,
     host_source: &str,
     ranges: &[ts::Range],
@@ -298,13 +298,26 @@ pub fn parse_included_ranges(
         .0
         .set_included_ranges(ranges)
         .map_err(|e| format!("set_included_ranges failed for {language}: {e}"))?;
-    let tree = parse_with(
+    parse_with(
         guard.0,
         host_source,
         policy_for(language),
         first_parse_for(language),
         None,
-    )?;
+    )
+}
+
+/// Parse only the specified `ranges` of a host document using Tree-sitter's
+/// `Parser::set_included_ranges`, preserving exact host byte, line, and column offsets.
+/// Always resets `parser.set_included_ranges(&[])` on exit.
+#[allow(dead_code)]
+pub fn parse_included_ranges(
+    parser: &mut Parser,
+    host_source: &str,
+    ranges: &[ts::Range],
+    language: &str,
+) -> Result<Tree, String> {
+    let tree = parse_included_ranges_no_observe(parser, host_source, ranges, language)?;
     crate::ts_query::observe(&tree, host_source, language);
     Ok(tree)
 }
