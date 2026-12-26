@@ -418,7 +418,7 @@ protect(requireAuth, runOrder);
         .filter(|t| t.key.starts_with("graphql::"))
         .map(|t| (t.key.as_str(), t.line))
         .collect();
-    assert_eq!(gql_events, vec![("graphql::query.invoiceById", 20)]);
+    assert_eq!(gql_events, vec![("graphql::Query::invoiceById", 20)]);
 
     // 6. Built-in env-overlays pack extracts JS/TS, Python, Rust, Go, and Terraform env keys.
     let py = extract_file("app.py", b"import os\nx = os.getenv('PY_TOKEN')\ny = os.environ['PY_HOST']\n").expect("py");

@@ -169,6 +169,117 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
             if !is_valid_rename_identifier(trimmed_new) {
                 warnings.push(format!("`{trimmed_new}` is not a valid identifier"));
             }
+            let target_groups = engine.contract_target_groups(symbol);
+            let target_is_contract = !target_groups.is_empty();
+            if target_is_contract {
+                let target_keys: HashSet<&str> =
+                    target_groups.iter().map(|g| g.key.as_str()).collect();
+                let all_same_name = target_groups.iter().all(|g| {
+                    let tail = g.key.rsplit("::").next().unwrap_or(&g.key);
+                    tail == trimmed_new || g.key == trimmed_new
+                });
+                let seed_set: HashSet<NodeId> = seed_nids.iter().copied().collect();
+                if !all_same_name {
+                    let mut target_consumer_nids: HashSet<NodeId> = HashSet::new();
+                    for g in &target_groups {
+                        for cons in &g.consumers {
+                            if let Some(n) = cons.nid {
+                                target_consumer_nids.insert(n);
+                            }
+                            if let Some(rec) = engine.resolve_contract_endpoint_node(cons) {
+                                target_consumer_nids.insert(rec.nid);
+                            }
+                        }
+                    }
+                    let mut reported_consumers: HashSet<(NodeId, u32)> = HashSet::new();
+                    for &tid in &seed_nids {
+                        for edge in engine.reverse_neighbors(tid) {
+                            if edge.kind == EdgeKind::Contains || seed_set.contains(&edge.peer) {
+                                continue;
+                            }
+                            if let Some(caller) = engine.get_node_detail(edge.peer) {
+                                if caller.kind == NodeKind::Route
+                                    || !edge.flags.contains(EdgeFlags::CROSS_TIER)
+                                    || !target_consumer_nids.contains(&caller.nid)
+                                {
+                                    unaffected.insert((tid, caller.nid));
+                                    continue;
+                                }
+                                let call_line = if edge.callsite_line > 0 {
+                                    edge.callsite_line
+                                } else {
+                                    caller.start_line
+                                };
+                                reported_consumers.insert((caller.nid, call_line));
+                                broken_callers.push(BrokenCaller {
+                                    nid: caller.nid,
+                                    name: caller.name,
+                                    qualified_name: caller.qualified_name,
+                                    file_path: caller.file_path,
+                                    line: call_line,
+                                    edge_kind: edge.kind,
+                                    severity: BreakSeverity::Breaking,
+                                    reason: format!(
+                                        "{} references `{symbol}` which would be renamed to `{new_name}`",
+                                        edge.kind.as_str()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    for g in &target_groups {
+                        let edge_kind = match g.contract_type {
+                            ContractKind::Table
+                            | ContractKind::Migration
+                            | ContractKind::Env => EdgeKind::References,
+                            _ => EdgeKind::Calls,
+                        };
+                        for cons in &g.consumers {
+                            if let Some(rec) = engine.resolve_contract_endpoint_node(cons)
+                                && !seed_set.contains(&rec.nid)
+                                && !reported_consumers.iter().any(|(nid, _)| *nid == rec.nid)
+                                && let Some(caller) = engine.get_node_detail(rec.nid)
+                            {
+                                let call_line = if cons.line > 0 {
+                                    cons.line
+                                } else {
+                                    caller.start_line
+                                };
+                                reported_consumers.insert((caller.nid, call_line));
+                                broken_callers.push(BrokenCaller {
+                                    nid: caller.nid,
+                                    name: caller.name,
+                                    qualified_name: caller.qualified_name,
+                                    file_path: caller.file_path,
+                                    line: call_line,
+                                    edge_kind,
+                                    severity: BreakSeverity::Breaking,
+                                    reason: format!(
+                                        "{} references `{symbol}` which would be renamed to `{new_name}`",
+                                        edge_kind.as_str()
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    collect_bound_contract_drift(
+                        engine,
+                        &seed_set,
+                        &format!("contract `{symbol}` renamed to `{new_name}`"),
+                        BreakSeverity::Breaking,
+                        |group| target_keys.contains(group.key.as_str()),
+                        |_| true,
+                        &mut drifted_contracts,
+                    )?;
+                } else {
+                    for &tid in &seed_nids {
+                        for edge in engine.reverse_neighbors(tid) {
+                            unaffected.insert((tid, edge.peer));
+                        }
+                    }
+                }
+                custom_prop_seeds = Some(Vec::new());
+            } else {
             for target in &resolved_targets {
                 if target.name == trimmed_new {
                     for edge in engine.reverse_neighbors(target.nid) {
@@ -303,6 +414,7 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 )?;
             }
             custom_prop_seeds = Some(changed_nids);
+            }
         }
 
         VirtualEdit::Remove { symbol } => {
@@ -321,12 +433,8 @@ pub fn simulate_edit(engine: &QueryEngine, edit: VirtualEdit) -> Result<Simulati
                 p.nid.is_some_and(|n| seed_set.contains(&n))
             });
             let dynamic = dynamic_method_callers(&report.groups, &seed_set, &served);
-            let target_is_contract = crate::engine::is_contract_shaped(symbol.trim());
-            let target_groups = if target_is_contract {
-                engine.contract_target_groups(symbol)
-            } else {
-                Vec::new()
-            };
+            let target_groups = engine.contract_target_groups(symbol);
+            let target_is_contract = !target_groups.is_empty();
             let target_keys: HashSet<&str> =
                 target_groups.iter().map(|g| g.key.as_str()).collect();
             let mut target_consumer_nids: HashSet<NodeId> = HashSet::new();
@@ -1796,7 +1904,11 @@ fn resolve_symbol_targets(
             near.push(rec.qualified_name);
         }
     }
-    if !exact.is_empty() {
+    if !exact.is_empty()
+        && (is_glob
+            || engine.has_exact_case_symbol(trimmed)
+            || engine.contract_target_groups(trimmed).is_empty())
+    {
         return Ok(engine.prefer_exact_case(symbol, exact));
     }
     let groups = engine.contract_target_groups(symbol);

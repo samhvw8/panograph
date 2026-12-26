@@ -1058,12 +1058,24 @@ impl<'t> Walker<'t> {
         }
     }
 
-    /// Functions that a signature names as values: `user = Depends(current_user)`,
-    /// `Annotated[User, Depends(current_user)]`, `key = normalize`. The signature runs them or
-    /// hands them to the framework, so the function depends on them.
+    /// Functions that a signature names as values or default-argument calls:
+    /// `user = Depends(current_user)`, `Annotated[User, Depends(current_user)]`, `key = normalize`,
+    /// `x = f()`. The signature runs them or hands them to the framework, so the function depends
+    /// on them.
     fn scan_parameters(&mut self, function: Node<'t>) {
         if let Some(params) = function.child_by_field_name("parameters") {
+            self.visit_param_calls(params);
             self.scan_fn_ref_subtree(params, 0, &HashSet::new());
+        }
+    }
+
+    fn visit_param_calls(&mut self, node: Node<'t>) {
+        stack_guard!();
+        if node.kind() == "call" {
+            self.extract_call(node);
+        }
+        for c in node.named_children(&mut node.walk()) {
+            self.visit_param_calls(c);
         }
     }
 

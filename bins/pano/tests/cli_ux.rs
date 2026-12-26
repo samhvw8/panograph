@@ -6660,3 +6660,264 @@ fn qa_v20_p0_p1_and_p2_regressions() {
         );
     }
 }
+
+#[test]
+fn qa_v21_p0_p1_and_p2_regressions() {
+    let run_pano_in = |dir: &Path, args: &[&str]| -> (i32, String, String) {
+        let out = Command::new(env!("CARGO_BIN_EXE_pano"))
+            .arg("--no-daemon")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn pano");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // 1. P0-1: Unimported Express route handler + comment-only edit of route file keeps
+    //    `POST /a -> createItem` across `sync` and a subsequent `sync --force-compact`.
+    let r1 = repo_of(&[
+        (
+            "routes.ts",
+            "import express from 'express';\nconst app = express();\napp.post('/a', createItem);\n",
+        ),
+        (
+            "create.ts",
+            "export function createItem(req, res) { return { ok: true }; }\n",
+        ),
+    ]);
+    let s1_before = r1.ok(&["simulate", "createItem", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s1_before.contains("breaking=true") && s1_before.contains("POST /a"),
+        "P0-1 before:\n{s1_before}"
+    );
+    fs::write(
+        r1.root().join("routes.ts"),
+        "import express from 'express';\nconst app = express();\napp.post('/a', createItem);\n// comment only\n",
+    )
+    .unwrap();
+    r1.ok(&["sync"]);
+    let s1_after = r1.ok(&["simulate", "createItem", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s1_after.contains("breaking=true") && s1_after.contains("POST /a"),
+        "P0-1 after incremental sync lost route->handler edge:\n{s1_after}"
+    );
+    r1.ok(&["sync", "--force-compact"]);
+    let s1_compact = r1.ok(&["simulate", "createItem", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s1_compact.contains("breaking=true") && s1_compact.contains("POST /a"),
+        "P0-1 after later --force-compact lost route->handler edge:\n{s1_compact}"
+    );
+
+    // 2. P0-2: Linked worktree handler edit preserves HTTP frontend caller, contract drift,
+    //    and producer `symbol_name` across both `sync` and worktree `index`.
+    let r2 = repo_of(&[
+        (
+            "srv.py",
+            "from fastapi import FastAPI\nfrom hp import pf\napp = FastAPI()\napp.add_api_route('/c', pf, methods=['GET'])\n",
+        ),
+        ("hp.py", "def pf():\n    return 1\n"),
+        ("cl.ts", "export const k = () => fetch('/c');\n"),
+    ]);
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&r2.root(), &["init", "-q", "-b", "main"]);
+    git(&r2.root(), &["config", "user.email", "t@example.com"]);
+    git(&r2.root(), &["config", "user.name", "Test"]);
+    git(&r2.root(), &["add", "srv.py", "hp.py", "cl.ts"]);
+    git(&r2.root(), &["commit", "-q", "-m", "init"]);
+    r2.ok(&["index"]);
+    let wt_dir = r2.root().parent().unwrap().join("qa21-wt");
+    let _ = fs::remove_dir_all(&wt_dir);
+    git(&r2.root(), &["worktree", "add", "-q", wt_dir.to_str().unwrap(), "-b", "w21"]);
+    fs::write(wt_dir.join("hp.py"), "def pf():\n    return 2\n").unwrap();
+    let (sc, so, se) = run_pano_in(&wt_dir, &["sync"]);
+    assert_eq!(sc, 0, "worktree sync failed: {so}\n{se}");
+    let (simc, sim_wt, sime) = run_pano_in(&wt_dir, &["simulate", "pf", "--sim", "remove", "--no-sync"]);
+    assert_eq!(simc, 0, "worktree simulate failed: {sim_wt}\n{sime}");
+    assert!(
+        sim_wt.contains("cl.ts") && sim_wt.contains("DRIFT"),
+        "P0-2 linked worktree lost HTTP consumer/drift after handler edit:\n{sim_wt}"
+    );
+    let (ic, io, ie) = run_pano_in(&wt_dir, &["index"]);
+    assert_eq!(ic, 0, "worktree index failed: {io}\n{ie}");
+    let (_, sim_wti, _) = run_pano_in(&wt_dir, &["simulate", "pf", "--sim", "remove", "--no-sync"]);
+    assert!(
+        sim_wti.contains("cl.ts") && sim_wti.contains("DRIFT"),
+        "P0-2 linked worktree `pano index` lost HTTP consumer/drift:\n{sim_wti}"
+    );
+    let _ = fs::remove_dir_all(&wt_dir);
+
+    // 3. P1-1 + P1-2 + P1-3 + P2-3 + P2-4: Python docstring route decoy, function-local import
+    //    isolation, Python wrapper alias `pubp = yp` beside `aiohttp.ClientSession`, exact
+    //    `blast 'order file:m.py'`, and default-argument call `def u(x=f()):`.
+    let r3 = repo_of(&[
+        ("doc.py", "\"\"\"\n@app.get(\"/api/doc-route\")\n\"\"\"\ndef live():\n    return 1\n"),
+        (
+            "m.py",
+            "def f():\n    return 1\ndef uses_module_f():\n    return f()\ndef local_import():\n    from other import f\n    return f()\ndef order():\n    return 1\ndef create_order():\n    return 2\ndef caller():\n    return create_order()\n",
+        ),
+        ("other.py", "def f():\n    return 9\n"),
+        ("n.py", "def g():\n    return 1\ndef u(x=g()):\n    return x\n"),
+        (
+            "srv.py",
+            "from fastapi import FastAPI\napp = FastAPI()\n@app.post('/w/pubp')\ndef h():\n    return 1\n",
+        ),
+        (
+            "cl.py",
+            "import requests, aiohttp\nasync def p4():\n    async with aiohttp.ClientSession('http://h/api/') as s:\n        return await s.get('items')\ndef yp(url):\n    return requests.post(url)\npubp = yp\n",
+        ),
+        (
+            "u.py",
+            "from cl import pubp\ndef p5():\n    return pubp('http://h/w/pubp')\n",
+        ),
+    ]);
+    let s3_live = r3.ok(&["simulate", "live", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s3_live.contains("breaking=false"),
+        "P1-1 docstring @app.get leaked fake caller on live():\n{s3_live}"
+    );
+    let s3_mf = r3.ok(&["simulate", "f file:m.py", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s3_mf.contains("breaking=true") && s3_mf.contains("uses_module_f") && !s3_mf.contains("local_import"),
+        "P1-2 function-local import hijacked uses_module_f:\n{s3_mf}"
+    );
+    let s3_of = r3.ok(&["simulate", "f file:other.py", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s3_of.contains("breaking=true") && s3_of.contains("local_import") && !s3_of.contains("uses_module_f"),
+        "P1-2 other.py::f should break local_import only, not uses_module_f:\n{s3_of}"
+    );
+    let c3 = r3.ok(&["check", "--contracts", "all", "--no-sync"]);
+    assert!(
+        c3.contains("[Matched] http http::POST::/w/pubp"),
+        "P1-3 + P2-2 pubp alias or `check --contracts all` failed:\n{c3}"
+    );
+    let b3_ord = r3.ok(&["blast", "order file:m.py", "--no-sync"]);
+    assert!(
+        b3_ord.contains("1 seed(s)") && !b3_ord.contains("create_order"),
+        "P2-3 `blast 'order file:m.py'` pulled in create_order:\n{b3_ord}"
+    );
+    let s3_defarg = r3.ok(&["simulate", "g file:n.py", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s3_defarg.contains("breaking=true") && s3_defarg.contains("u (n.py"),
+        "P2-4 default-argument call def u(x=g()) missed:\n{s3_defarg}"
+    );
+
+    // 4. P1-4 + P1-5 + P1-8: Table rename breaking, bare table/env remove isolation, and
+    //    exact-case `DB_URL` env key beating case-folded Terraform `variable "db_url"`.
+    let r4 = repo_of(&[
+        (
+            "schema.sql",
+            "CREATE TABLE invoices (id INT);\nCREATE TABLE orders (id INT);\n",
+        ),
+        (
+            "a.py",
+            "def qi(db): return db.execute('SELECT id FROM invoices')\ndef qo(db): return db.execute('SELECT id FROM orders')\n",
+        ),
+        ("main.tf", "variable \"db_url\" {\n  type = string\n}\n"),
+        (".env", "DB_URL=1\nOTHER_KEY=2\n"),
+        (
+            "env_use.ts",
+            "export const a = () => process.env.DB_URL;\nexport const b = () => process.env.OTHER_KEY;\n",
+        ),
+    ]);
+    let s4_ren = r4.ok(&["simulate", "table::invoices", "--sim", "rename", "--to", "bills", "--no-sync"]);
+    assert!(
+        s4_ren.contains("breaking=true") && s4_ren.contains("qi") && !s4_ren.contains("qo"),
+        "P1-4 rename table::invoices must break qi only:\n{s4_ren}"
+    );
+    let s4_bare = r4.ok(&["simulate", "invoices", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s4_bare.contains("breaking=true") && s4_bare.contains("qi") && !s4_bare.contains("qo") && !s4_bare.contains("table::orders"),
+        "P1-5 bare `invoices` remove leaked sibling table `orders`:\n{s4_bare}"
+    );
+    let s4_env = r4.ok(&["simulate", "DB_URL", "--sim", "remove", "--no-sync"]);
+    assert!(
+        s4_env.contains("breaking=true") && s4_env.contains("env_use.ts") && !s4_env.contains("OTHER_KEY"),
+        "P1-8 bare `DB_URL` hidden by Terraform `db_url` or leaked OTHER_KEY:\n{s4_env}"
+    );
+
+    // 5. P1-6: Inline constructor inherited method calls across files (Python, Java, 3-hop TS).
+    let r5 = repo_of(&[
+        ("a.py", "class Root:\n    def stop(self):\n        return 1\n"),
+        ("b.py", "from a import Root\nclass Leaf(Root):\n    pass\n"),
+        ("d.py", "from b import Leaf\ndef g1():\n    return Leaf().stop()\n"),
+        ("Base.java", "public class Base { public int ping() { return 1; } }\n"),
+        ("Sub.java", "public class Sub extends Base {}\n"),
+        ("Use.java", "public class Use { int run() { return new Sub().ping(); } }\n"),
+        ("t0.ts", "export class T0 { fire() { return 1; } }\n"),
+        ("t1.ts", "import { T0 } from './t0';\nexport class T1 extends T0 {}\n"),
+        ("t2.ts", "import { T1 } from './t1';\nexport class T2 extends T1 {}\n"),
+        ("t3.ts", "import { T2 } from './t2';\nexport function go() { return new T2().fire(); }\n"),
+    ]);
+    let s5_py = r5.ok(&["simulate", "stop", "--sim", "remove", "--no-sync"]);
+    assert!(s5_py.contains("breaking=true") && s5_py.contains("g1"), "P1-6 Python Leaf().stop():\n{s5_py}");
+    let s5_java = r5.ok(&["simulate", "ping", "--sim", "remove", "--no-sync"]);
+    assert!(s5_java.contains("breaking=true") && s5_java.contains("run"), "P1-6 Java new Sub().ping():\n{s5_java}");
+    let s5_ts = r5.ok(&["simulate", "fire", "--sim", "remove", "--no-sync"]);
+    assert!(s5_ts.contains("breaking=true") && s5_ts.contains("go"), "P1-6 TS new T2().fire():\n{s5_ts}");
+
+    // 6. P1-7 + P2-1 + P2-6 + P2-7: HTML injection, single canonical GraphQL group (0 false orphan),
+    //    strict unknown-key / invalid `inject_language` rejection, and capture list in error.
+    let r6 = repo_of(&[
+        (".env", "HK=1\n"),
+        (
+            ".panograph/frameworks/inject.toml",
+            "schema_version = 1\nid = \"t\"\nname = \"t\"\nlanguages = [\"typescript\"]\n[[rules]]\nid = \"h\"\nprimitive = \"ts_query\"\nemit = \"inject\"\ninject_language = \"html\"\nquery = \"\"\"((call_expression function: (identifier) @_f arguments: (arguments (template_string) @inject.content)) (#eq? @_f \"rawHtml\"))\"\"\"\n",
+        ),
+        (
+            ".panograph/frameworks/attr.toml",
+            "schema_version = 1\nid = \"a\"\nname = \"a\"\nlanguages = [\"html\"]\n[[rules]]\nid = \"e\"\nprimitive = \"ts_query\"\nemit = \"env\"\nquery = \"\"\"(attribute_value) @env.key\"\"\"\n",
+        ),
+        ("h.ts", "export function h1() { return rawHtml(`<div data-env=\"HK\"></div>`); }\n"),
+        ("s.graphql", "type Query { invoice: Int }\n"),
+        ("g.ts", "import gql from 'graphql-tag';\nexport const Q = gql`query GetInvoice { invoice }`;\n"),
+    ]);
+    let c6 = r6.ok(&["check", "--contracts", "all", "--no-sync"]);
+    assert!(
+        c6.contains("[Matched] env env::HK"),
+        "P1-7 HTML injection failed to match env::HK:\n{c6}"
+    );
+    assert!(
+        c6.contains("[Matched] graphql graphql::Query::invoice") && !c6.contains("graphql::query.invoice"),
+        "P2-1 GraphQL false orphan emitted:\n{c6}"
+    );
+
+    // P2-6: unknown top-level key, unknown rule key, and invalid `inject_language` rejected.
+    fs::write(
+        r6.root().join(".panograph/frameworks/bad_top.toml"),
+        "schema_version = 1\nid = \"bt\"\nname = \"bt\"\ntypo_top = 1\n",
+    )
+    .unwrap();
+    let (ec1, _, err1) = run_pano_in(&r6.root(), &["sync"]);
+    assert_eq!(ec1, 1, "P2-6 unknown top-level key must fail sync");
+    assert!(err1.contains("typo_top"), "P2-6 error missing key name: {err1}");
+    let _ = fs::remove_file(r6.root().join(".panograph/frameworks/bad_top.toml"));
+
+    fs::write(
+        r6.root().join(".panograph/frameworks/bad_lang.toml"),
+        "schema_version = 1\nid = \"bl\"\nname = \"bl\"\nlanguages = [\"typescript\"]\n[[rules]]\nid = \"r\"\nprimitive = \"ts_query\"\nemit = \"inject\"\ninject_language = \"zzz\"\nquery = \"(template_string) @inject.content\"\n",
+    )
+    .unwrap();
+    let (ec2, _, err2) = run_pano_in(&r6.root(), &["sync"]);
+    assert_eq!(ec2, 1, "P2-6 unknown inject_language must fail sync");
+    assert!(err2.contains("zzz"), "P2-6 error missing bad inject_language: {err2}");
+    let _ = fs::remove_file(r6.root().join(".panograph/frameworks/bad_lang.toml"));
+
+    // P2-7: unknown capture error names optional captures (`@guard.target`).
+    fs::write(
+        r6.root().join(".panograph/frameworks/bad_cap.toml"),
+        "schema_version = 1\nid = \"bc\"\nname = \"bc\"\nlanguages = [\"typescript\"]\n[[rules]]\nid = \"r\"\nprimitive = \"ts_query\"\nemit = \"guard\"\nquery = \"(call_expression function: (identifier) @guard.middleware arguments: (arguments (identifier) @guard.handler))\"\n",
+    )
+    .unwrap();
+    let (ec3, _, err3) = run_pano_in(&r6.root(), &["sync"]);
+    assert_eq!(ec3, 1, "P2-7 unknown capture must fail sync");
+    assert!(
+        err3.contains("@guard.target"),
+        "P2-7 unknown capture error must list optional @guard.target: {err3}"
+    );
+}

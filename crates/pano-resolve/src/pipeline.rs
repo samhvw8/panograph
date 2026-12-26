@@ -2007,8 +2007,12 @@ pub fn sync_worktree_overlay_with_options(
             &deleted_vec,
         )?;
         let already_in_wt: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
+        let tombstone_seed: HashSet<FileId> =
+            wt_modified_fids.union(&wt_deleted_fids).copied().collect();
+        let contract_owners = worktree_contract_owner_files(&main_db, &tombstone_seed)?;
         let mut extra_affected: Vec<FileId> = affected
             .into_iter()
+            .chain(contract_owners)
             .filter(|f| live_files.contains_key(f) && !already_in_wt.contains(f))
             .collect();
         extra_affected.sort_unstable();
@@ -2097,6 +2101,13 @@ pub fn sync_worktree_overlay_with_options(
                         .copied()
                         .filter(|f| live_files.contains_key(f) && !already.contains(f)),
                 );
+                let tombstone_now: HashSet<FileId> =
+                    wt_modified_fids.union(&wt_deleted_fids).copied().collect();
+                for owner_fid in worktree_contract_owner_files(&main_db, &tombstone_now)? {
+                    if live_files.contains_key(&owner_fid) && !already.contains(&owner_fid) {
+                        extra_dirty.push(owner_fid);
+                    }
+                }
             }
             extra_dirty.sort_unstable();
             extra_dirty.dedup();
@@ -2538,6 +2549,53 @@ pub fn sync_worktree_overlay_with_options(
         overlay_path,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Find untouched base files that own a contract or `NodeKind::Route` whose target handler node
+/// lives inside `tombstoned_fids`. Because a linked worktree tombstones base `NodeId`s for every
+/// modified/deleted file into Bit-31 overlay IDs, these contract-owning files must re-resolve
+/// alongside the modified handler so `overlay.db::contracts` and `CROSS_TIER` consumer edges
+/// re-bind cleanly to the new overlay handler `NodeId`.
+fn worktree_contract_owner_files(
+    main_db: &PanoDb,
+    tombstoned_fids: &HashSet<FileId>,
+) -> Result<Vec<FileId>> {
+    if tombstoned_fids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut owners: HashSet<FileId> = HashSet::new();
+    let mut cstmt = main_db.conn().prepare_cached(
+        "SELECT DISTINCT c.file_id
+         FROM contracts c
+         JOIN nodes n ON n.nid = c.nid
+         WHERE n.file_id = ?1",
+    )?;
+    let mut rstmt = main_db.conn().prepare_cached(
+        "SELECT DISTINCT rn.file_id
+         FROM edges e
+         JOIN nodes rn ON rn.nid = e.src
+         JOIN nodes hn ON hn.nid = e.dst
+         WHERE rn.kind = ?1 AND hn.file_id = ?2",
+    )?;
+    let route_kind = i64::from(NodeKind::Route as u8);
+    for &tfid in tombstoned_fids {
+        let raw = i64::from(tfid.raw());
+        for row in cstmt.query_map(params![raw], |r| Ok(FileId(r.get::<_, u32>(0)?)))? {
+            let cfid = row?;
+            if !tombstoned_fids.contains(&cfid) {
+                owners.insert(cfid);
+            }
+        }
+        for row in rstmt.query_map(params![route_kind, raw], |r| Ok(FileId(r.get::<_, u32>(0)?)))? {
+            let rfid = row?;
+            if !tombstoned_fids.contains(&rfid) {
+                owners.insert(rfid);
+            }
+        }
+    }
+    let mut out: Vec<FileId> = owners.into_iter().collect();
+    out.sort_unstable();
+    Ok(out)
 }
 
 /// Read-only check reporting whether the working tree (main checkout or linked worktree) has
@@ -3891,6 +3949,16 @@ fn load_snapshot_slice_for_dirty_files(
             }
             if let Some(recv) = eref.receiver.as_deref() {
                 type_query_names.insert(recv.to_owned());
+                if let Some(ctor_ty) = crate::passes::extract_inline_ctor_type_name(recv) {
+                    type_query_names.insert(ctor_ty.to_owned());
+                    receiver_names.insert(ctor_ty.to_owned());
+                    if let Some(ctail) = ctor_ty.rsplit(['.', ':']).next()
+                        && !ctail.is_empty()
+                    {
+                        type_query_names.insert(ctail.to_owned());
+                        receiver_names.insert(ctail.to_owned());
+                    }
+                }
                 let clean = recv
                     .strip_prefix("this.")
                     .or_else(|| recv.strip_prefix("self."))
@@ -4251,6 +4319,68 @@ fn load_snapshot_slice_for_dirty_files(
                     }
                 }
                 targeted_contracts.push(contract);
+            }
+            // Materialize handler symbols named by contracts in `dirty_eval` (e.g. unimported
+            // Express route handlers `app.post('/a', createItem)` whose defining file is not
+            // imported and has no synthesizer facts) so Pass 4 keeps `Route -> Calls -> Handler`.
+            let mut contract_sym_names: HashSet<String> = HashSet::new();
+            for c in dirty_eval.contracts.iter().chain(&targeted_contracts) {
+                if let Some(sym_name) = c.symbol_name.as_deref() {
+                    let trimmed = sym_name.trim();
+                    if !trimmed.is_empty() {
+                        contract_sym_names.insert(trimmed.to_owned());
+                        if let Some(leaf) = trimmed.rsplit(['.', ':']).next()
+                            && !leaf.is_empty()
+                        {
+                            contract_sym_names.insert(leaf.to_owned());
+                        }
+                    }
+                }
+            }
+            for sym_name in &contract_sym_names {
+                for nid in base_snap.lookup_exact(sym_name) {
+                    if materialized_nodes.contains_key(&nid) {
+                        continue;
+                    }
+                    if let Some(rec) = get_live_node(nid) {
+                        if rec.kind == NodeKind::Class {
+                            for (peer, kind, _) in forward_neighbors_live(nid) {
+                                if kind == EdgeKind::Contains
+                                    && let Some(member) = get_live_node(peer)
+                                {
+                                    materialized_nodes.entry(peer).or_insert((member, Some(nid)));
+                                }
+                            }
+                        }
+                        let parent = if rec.kind == NodeKind::File {
+                            None
+                        } else {
+                            reverse_contains_parent(nid)
+                        };
+                        materialized_nodes.insert(nid, (rec, parent));
+                    }
+                }
+            }
+            if let Some(d) = prior_delta
+                && !contract_sym_names.is_empty()
+            {
+                let lower_syms: HashSet<String> = contract_sym_names
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                for rec in d.added_nodes.values() {
+                    if !excluded_fids.contains(&rec.file_id)
+                        && !materialized_nodes.contains_key(&rec.nid)
+                        && lower_syms.contains(&rec.name.to_ascii_lowercase())
+                    {
+                        let parent = if rec.kind == NodeKind::File {
+                            None
+                        } else {
+                            reverse_contains_parent(rec.nid)
+                        };
+                        materialized_nodes.insert(rec.nid, (rec.clone(), parent));
+                    }
+                }
             }
             // Ensure each peer contract file has its `NodeKind::File` node materialized for
             // `resolve_contract_node` fallback.

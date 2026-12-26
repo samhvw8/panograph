@@ -355,6 +355,7 @@ pub(crate) fn append_framework_routes(
     language: &str,
     content: &str,
     file_is_test: bool,
+    py_decorator_lines: Option<&HashSet<u32>>,
     nodes: &mut Vec<ExtractedNode>,
     refs: &mut Vec<ExtractedRef>,
 ) {
@@ -374,6 +375,7 @@ pub(crate) fn append_framework_routes(
                 content,
                 file_is_test,
                 &file_key,
+                py_decorator_lines,
                 nodes,
                 refs,
             );
@@ -685,11 +687,15 @@ fn extract_python_decorator_routes(
     content: &str,
     file_is_test: bool,
     file_key: &str,
+    py_decorator_lines: Option<&HashSet<u32>>,
     nodes: &mut Vec<ExtractedNode>,
     refs: &mut Vec<ExtractedRef>,
 ) {
     // Fast bailout if the file has no `@...(` decorator at all.
     if !content.contains('@') {
+        return;
+    }
+    if py_decorator_lines.is_some_and(HashSet::is_empty) {
         return;
     }
 
@@ -735,6 +741,9 @@ fn extract_python_decorator_routes(
         let receiver = &caps[1];
         let verb_raw = &caps[2];
         let dec_line = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        if py_decorator_lines.is_some_and(|valid| !valid.contains(&dec_line)) {
+            continue;
+        }
 
         // Gather balanced argument text across up to 16 lines.
         let open_pos = caps.get(0).map_or(raw_line.len(), |m| m.end());

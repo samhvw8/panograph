@@ -404,6 +404,9 @@ impl<'a> MountGraph<'a> {
             if hops < MAX_MOUNT_DEPTH && self.binding(m, head_of(name)).is_some() {
                 return self.resolve(m, name, false, known, hops + 1);
             }
+            if !matches!(name, "default" | "*") && std::ptr::eq(known.as_ptr(), self.clients.as_ptr()) {
+                return Vec::new();
+            }
         }
         known[m]
             .iter()

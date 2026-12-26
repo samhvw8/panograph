@@ -254,7 +254,14 @@ impl QueryRule {
                 .iter()
                 .copied()
                 .find(|c| *c == mapped)
-                .ok_or_else(|| format!("unknown capture '@{name}'"))?;
+                .ok_or_else(|| {
+                    let allowed = self.spec.emit.allowed_captures();
+                    format!(
+                        "unknown capture '@{name}' (valid captures for emit = \"{}\": @{}; predicate-only captures start with '@_')",
+                        self.spec.emit.as_str(),
+                        allowed.join(", @")
+                    )
+                })?;
             captures.push(Some(standard));
         }
         let required = self.spec.emit.required_captures();
@@ -631,7 +638,7 @@ struct Doc<'t> {
     url_symbol_aliases: BTreeMap<String, String>,
     express_routers: HashSet<String>,
     http_client_vars: HashSet<String>,
-    py_client_base_urls: Vec<(String, String, Option<String>, u32)>,
+    py_client_base_urls: Vec<(String, String, Option<String>, u32, bool)>,
 }
 
 type KnownWrapperMap = HashMap<String, (String, Option<String>, String, usize, Option<usize>)>;
@@ -3011,9 +3018,12 @@ impl<'t> Doc<'t> {
             out.suppressed_call_lines.extend(suppressed_lines);
         }
 
-        // Emit `base_url=` mounts discovered on Python HTTP client objects (`requests.Session`,
-        // `httpx.Client`, `httpx.AsyncClient`, `aiohttp.ClientSession`, `TestClient`).
-        for (target, prefix, prefix_sym, line) in &self.py_client_base_urls {
+        // Emit `base_url=` mounts discovered on Python HTTP client objects
+        // (`requests.Session`, `httpx.Client`, `httpx.AsyncClient`, `aiohttp.ClientSession`,
+        // `TestClient`). Cross-file lookup in `MountGraph::exported` requires an explicit name
+        // match on client maps, so intra-file `with ... as s:` sessions stay scoped while
+        // still joining `base_url` onto relative calls like `s.get("orders")`.
+        for (target, prefix, prefix_sym, line, _is_module_level) in &self.py_client_base_urls {
             out.mounts.push(RouterMount {
                 pack_id: "http-clients".to_owned(),
                 rule_id: "py-client-base".to_owned(),
@@ -3044,7 +3054,7 @@ impl<'t> Doc<'t> {
         let py_vars_with_base: HashSet<&str> = self
             .py_client_base_urls
             .iter()
-            .map(|(target, _, _, _)| target.as_str())
+            .map(|(target, _, _, _, _)| target.as_str())
             .collect();
 
         let emit_py_local = |w: &PyHttpWrapper, args: Node<'t>, node: Node<'t>, out: &mut Collected| {
@@ -4186,9 +4196,9 @@ impl<'t> Doc<'t> {
             return;
         }
         let mut found_vars: Vec<String> = Vec::new();
-        let mut found_bases: Vec<(String, String, Option<String>, u32)> = Vec::new();
-        let mut stack = vec![self.root];
-        while let Some(node) = stack.pop() {
+        let mut found_bases: Vec<(String, String, Option<String>, u32, bool)> = Vec::new();
+        let mut stack = vec![(self.root, false)];
+        while let Some((node, in_fn)) = stack.pop() {
             match node.kind() {
                 "assignment" => {
                     if let (Some(left), Some(right_raw)) = (
@@ -4205,7 +4215,13 @@ impl<'t> Doc<'t> {
                             if !target.is_empty() {
                                 found_vars.push(target.clone());
                                 if let Some((pref, sym)) = self.extract_py_base_url(right) {
-                                    found_bases.push((target, pref, sym, self.line_of(node)));
+                                    found_bases.push((
+                                        target,
+                                        pref,
+                                        sym,
+                                        self.line_of(node),
+                                        !in_fn,
+                                    ));
                                 }
                             }
                         }
@@ -4233,7 +4249,13 @@ impl<'t> Doc<'t> {
                             if !target.is_empty() {
                                 found_vars.push(target.clone());
                                 if let Some((pref, sym)) = self.extract_py_base_url(expr) {
-                                    found_bases.push((target, pref, sym, self.line_of(node)));
+                                    found_bases.push((
+                                        target,
+                                        pref,
+                                        sym,
+                                        self.line_of(node),
+                                        !in_fn,
+                                    ));
                                 }
                             }
                         }
@@ -4241,9 +4263,10 @@ impl<'t> Doc<'t> {
                 }
                 _ => {}
             }
+            let next_in_fn = in_fn || matches!(node.kind(), "function_definition" | "lambda");
             let mut walk = node.walk();
             for c in node.named_children(&mut walk) {
-                stack.push(c);
+                stack.push((c, next_in_fn));
             }
         }
         self.http_client_vars.extend(found_vars);

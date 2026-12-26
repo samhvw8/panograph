@@ -108,7 +108,16 @@ impl CstCollected {
                 facts.literals.push(lit);
             }
         }
-        facts.schemas.extend(self.schemas);
+        let mut seen_schemas: HashSet<(u32, pano_contracts::SchemaFactKind, String)> = facts
+            .schemas
+            .iter()
+            .map(|s| (s.line, s.kind, s.name.clone()))
+            .collect();
+        for schema in self.schemas {
+            if seen_schemas.insert((schema.line, schema.kind, schema.name.clone())) {
+                facts.schemas.push(schema);
+            }
+        }
     }
 }
 
@@ -1314,7 +1323,7 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
                 "dotted_name" => {
                     let mod_path = self.text(child).trim().to_owned();
                     let head = mod_path.split('.').next().unwrap_or(&mod_path).to_owned();
-                    self.push_import(mod_path.clone(), Vec::new(), None, true, line);
+                    self.push_import(mod_path.clone(), Vec::new(), None, scope_win.is_none(), line);
                     self.push_binding(head, mod_path.clone(), None, scope_win);
                     if mod_path.contains('.') {
                         self.push_binding(mod_path.clone(), mod_path, None, scope_win);
@@ -1327,7 +1336,13 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
                     ) {
                         let mod_path = self.text(name_n).trim().to_owned();
                         let alias = self.text(alias_n).trim().to_owned();
-                        self.push_import(mod_path.clone(), Vec::new(), Some(alias.clone()), true, line);
+                        self.push_import(
+                            mod_path.clone(),
+                            Vec::new(),
+                            scope_win.is_none().then(|| alias.clone()),
+                            scope_win.is_none(),
+                            line,
+                        );
                         self.push_binding(alias, mod_path, None, scope_win);
                     }
                 }
@@ -1387,7 +1402,12 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
                 _ => {}
             }
         }
-        self.push_import(module_path, imported_names, None, false, line);
+        let top_imported = if scope_win.is_some() {
+            Vec::new()
+        } else {
+            imported_names
+        };
+        self.push_import(module_path, top_imported, None, false, line);
     }
 
     fn extract_py_decorated_definition(&mut self, node: Node<'t>) {
@@ -2353,7 +2373,7 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
                 self.push_literal(LiteralKind::RoutePath, trimmed.to_owned(), enc, line);
             } else if is_sql_statement_or_subquery(trimmed) {
                 scan_sql_text_into(
-                    trimmed,
+                    &val,
                     self.seq_order,
                     line.saturating_sub(1),
                     enc.as_deref(),

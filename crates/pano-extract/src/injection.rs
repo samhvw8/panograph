@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use pano_contracts::{
     ContractRole, FileFacts, LiteralFact, LiteralKind, SchemaFact, SchemaFactKind, TopicEvent,
-    table_contract_key,
+    graphql_contract_key, table_contract_key,
 };
 use pano_core::{ContractKind, FileId};
 use tree_sitter::{Node, Parser, Point, Range};
@@ -200,13 +200,23 @@ pub(crate) fn run_injection_job(
                 &mut out.topic_events,
             );
         }
-        "javascript" | "js" | "typescript" | "ts" | "tsx" | "jsx" => {
-            let norm = match guest.as_str() {
+        other => {
+            let norm = match other {
                 "js" | "javascript" => "javascript",
                 "ts" | "typescript" => "typescript",
                 "tsx" => "tsx",
                 "jsx" => "jsx",
-                _ => return,
+                "html" | "htm" => "html",
+                "yaml" | "yml" => "yaml",
+                "py" | "python" => "python",
+                "rs" | "rust" => "rust",
+                "rb" | "ruby" => "ruby",
+                "cs" | "c#" | "c_sharp" | "csharp" => "csharp",
+                "sh" | "zsh" | "bash" => "bash",
+                "tf" | "hcl" | "terraform" => "terraform",
+                "kt" | "kotlin" => "kotlin",
+                "cc" | "cxx" | "cpp" => "cpp",
+                raw => raw,
             };
             let Some(grammar) = grammar_for(norm) else {
                 return;
@@ -215,37 +225,21 @@ pub(crate) fn run_injection_job(
             if parser.set_language(&grammar).is_err() {
                 return;
             }
-            let Ok(tree) =
-                parse_included_ranges_no_observe(&mut parser, host_source, &job.ranges, norm)
-            else {
-                return;
-            };
-            observe_guest_tree(&tree, host_source, line_offset, rel_path, norm, set, depth + 1, out);
-        }
-        "yaml" | "yml" => {
-            let Some(grammar) = grammar_for("yaml") else {
-                return;
-            };
-            let mut parser = Parser::new();
-            if parser.set_language(&grammar).is_err() {
-                return;
-            }
             if let Ok(tree) =
-                parse_included_ranges_no_observe(&mut parser, host_source, &job.ranges, "yaml")
+                parse_included_ranges_no_observe(&mut parser, host_source, &job.ranges, norm)
             {
                 observe_guest_tree(
                     &tree,
                     host_source,
                     line_offset,
                     rel_path,
-                    "yaml",
+                    norm,
                     set,
                     depth + 1,
                     out,
                 );
             }
         }
-        _ => {}
     }
 }
 
@@ -320,7 +314,7 @@ fn collect_graphql_cst(
                     }
                     _ => None,
                 };
-                if let (Some((parent, kind, op_prefix)), Some(fdef)) = (root_kind, fields_def) {
+                if let (Some((parent, kind, _op_prefix)), Some(fdef)) = (root_kind, fields_def) {
                     let mut fc = fdef.walk();
                     for fd in fdef.named_children(&mut fc) {
                         if fd.kind() == "field_definition" {
@@ -345,7 +339,7 @@ fn collect_graphql_cst(
                                             pack_id: pack_id.to_owned(),
                                             rule_id: rule_id.to_owned(),
                                             contract_kind: ContractKind::GraphQl,
-                                            key: format!("graphql::{op_prefix}.{field_name}"),
+                                            key: graphql_contract_key(parent, &field_name),
                                             role: ContractRole::Schema,
                                             symbol: enclosing_symbol.map(str::to_owned),
                                             line,
@@ -392,21 +386,28 @@ fn collect_graphql_cst(
                                 let field_name = text_of(name_node).to_owned();
                                 if !field_name.is_empty() && !field_name.starts_with("__") {
                                     let line = line_of(name_node);
+                                    let op_title = match op_type {
+                                        "mutation" => "Mutation",
+                                        "subscription" => "Subscription",
+                                        _ => "Query",
+                                    };
                                     literals.push(LiteralFact {
                                         kind: LiteralKind::GraphQlField,
-                                        value: field_name.clone(),
+                                        value: format!("{op_title}.{field_name}"),
                                         enclosing_symbol: enclosing_symbol.map(str::to_owned),
                                         line,
                                     });
-                                    topic_events.push(TopicEvent {
-                                        pack_id: pack_id.to_owned(),
-                                        rule_id: rule_id.to_owned(),
-                                        contract_kind: ContractKind::GraphQl,
-                                        key: format!("graphql::{op_type}.{field_name}"),
-                                        role: ContractRole::Consumer,
-                                        symbol: enclosing_symbol.map(str::to_owned),
-                                        line,
-                                    });
+                                    if pack_id != "grpc-async" && pack_id != "injections" {
+                                        topic_events.push(TopicEvent {
+                                            pack_id: pack_id.to_owned(),
+                                            rule_id: rule_id.to_owned(),
+                                            contract_kind: ContractKind::GraphQl,
+                                            key: graphql_contract_key(op_title, &field_name),
+                                            role: ContractRole::Consumer,
+                                            symbol: enclosing_symbol.map(str::to_owned),
+                                            line,
+                                        });
+                                    }
                                 }
                             }
                         }

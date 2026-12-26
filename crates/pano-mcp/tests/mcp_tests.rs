@@ -2775,3 +2775,75 @@ query = '''(call_expression
         blast_flow.content[0].text
     );
 }
+
+#[test]
+fn qa_v21_mcp_contracts_filter_all_and_worktree_handler_edit() {
+    use std::process::Command;
+
+    let tmp = TempDir::new().unwrap();
+    let main = tmp.path().join("main");
+    let wt = tmp.path().join("wt");
+    fs::create_dir_all(&main).unwrap();
+
+    fs::write(
+        main.join("srv.py"),
+        "from fastapi import FastAPI\nfrom hp import pf\napp = FastAPI()\napp.add_api_route('/c', pf, methods=['GET'])\n",
+    )
+    .unwrap();
+    fs::write(main.join("hp.py"), "def pf():\n    return 1\n").unwrap();
+    fs::write(main.join("cl.ts"), "export const k = () => fetch('/c');\n").unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(&main).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let cfg = default_effective_config();
+    index_project(&main, &cfg, &IndexOptions::default()).unwrap();
+
+    // P2-2: `pano_audit(action="contracts", filter="all")` lists all contracts.
+    let main_state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(main.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: cfg.clone(),
+    });
+    let all_contracts = main_state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "contracts", "filter": "all" }),
+        "v21-main",
+    );
+    assert!(!all_contracts.is_error, "{}", all_contracts.content[0].text);
+    assert!(
+        all_contracts.content[0].text.contains("http::GET::/c")
+            && all_contracts.content[0].text.contains("[Matched]"),
+        "P2-2 MCP filter='all' must return all groups:\n{}",
+        all_contracts.content[0].text
+    );
+
+    // P0-2: Linked worktree handler edit preserves HTTP consumer and drift in live MCP.
+    git(&["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "wt-v21"]);
+    fs::write(wt.join("hp.py"), "def pf():\n    return 2\n").unwrap();
+    let wt_state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(wt.clone()),
+        max_repos: 8,
+        auto_sync: true,
+        effective_config: cfg,
+    });
+    let sim_wt = wt_state.dispatch_tool(
+        "pano_impact",
+        json!({ "action": "simulate", "target": "pf", "edit": { "kind": "remove" } }),
+        "v21-wt",
+    );
+    assert!(!sim_wt.is_error, "{}", sim_wt.content[0].text);
+    assert!(
+        sim_wt.content[0].text.contains("cl.ts") && sim_wt.content[0].text.contains("DRIFT"),
+        "P0-2 MCP linked worktree lost HTTP consumer/drift after handler edit:\n{}",
+        sim_wt.content[0].text
+    );
+}

@@ -3219,6 +3219,7 @@ fn build_contract_query(filter: Option<&str>, orphans_only: bool) -> ContractQue
             q.types.push(ck);
         } else {
             match raw.to_ascii_lowercase().as_str() {
+                "all" | "*" => {}
                 "matched" => q.statuses.push(ContractStatus::Matched),
                 "orphan" | "orphans" => q.statuses.push(ContractStatus::Orphan),
                 "drift" => q.statuses.push(ContractStatus::Drift),

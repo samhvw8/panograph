@@ -60,6 +60,7 @@ impl ContractRole {
 
 /// Optional explicit attribute/callee -> HTTP verb mapping inside TOML rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MethodMapping {
     pub name: String,
     pub http_method: String,
@@ -67,6 +68,7 @@ pub struct MethodMapping {
 
 /// Optional JSX / template tag route consumer pattern (e.g. `<Link href="/users/1">`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TagRoutePattern {
     pub tag_name: String,
     pub attr_name: String,
@@ -143,6 +145,26 @@ pub enum TsQueryEmitKind {
 }
 
 impl TsQueryEmitKind {
+    /// Canonical lowercase name of this emit kind.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::Scope => "scope",
+            Self::Client => "client",
+            Self::Mount => "mount",
+            Self::Topic => "topic",
+            Self::Edge => "edge",
+            Self::Di => "di",
+            Self::Table => "table",
+            Self::Flow => "flow",
+            Self::Guard => "guard",
+            Self::Orm => "orm",
+            Self::Env => "env",
+            Self::Inject => "inject",
+        }
+    }
+
     /// Captures of which a query must bind at least one for this emit kind.
     #[must_use]
     pub const fn required_captures(self) -> &'static [&'static str] {
@@ -160,6 +182,65 @@ impl TsQueryEmitKind {
             Self::Orm => &["schema.table", "schema.model"],
             Self::Env => &["env.key"],
             Self::Inject => &["inject.content"],
+        }
+    }
+
+    /// All standard captures (required and optional) associated with this emit kind.
+    #[must_use]
+    pub const fn allowed_captures(self) -> &'static [&'static str] {
+        match self {
+            Self::Route => &[
+                "route.path",
+                "route.method",
+                "route.handler",
+                "route.prefix",
+                "route.owner",
+                "route.chain",
+                "route.resource",
+                "route.only",
+                "route.except",
+            ],
+            Self::Scope => &[
+                "scope.body",
+                "scope.prefix",
+                "scope.name",
+                "scope.resource",
+                "scope.collection",
+            ],
+            Self::Client => &[
+                "client.url",
+                "client.method",
+                "client.options",
+                "client.receiver",
+            ],
+            Self::Mount => &[
+                "mount.prefix",
+                "mount.target",
+                "mount.module",
+                "mount.owner",
+                "mount.handlers",
+            ],
+            Self::Topic => &["topic.name"],
+            Self::Edge => &["edge.to", "edge.from", "edge.label"],
+            Self::Di => &["di.target"],
+            Self::Table => &["table.name"],
+            Self::Flow => &[
+                "flow.to",
+                "flow.from",
+                "flow.sink",
+                "flow.method",
+                "flow.prefix",
+            ],
+            Self::Guard => &["guard.middleware", "guard.target"],
+            Self::Orm => &[
+                "schema.table",
+                "schema.model",
+                "schema.column",
+                "schema.relation",
+                "schema.op",
+            ],
+            Self::Env => &["env.key"],
+            Self::Inject => &["inject.content", "inject.language"],
         }
     }
 }

@@ -1330,6 +1330,7 @@ fn parse_contract_query(filter: &str) -> ContractQuery {
             continue;
         }
         match t.to_ascii_lowercase().as_str() {
+            "all" | "*" => {}
             "http" | "route" | "api" => cq.types.push(ContractKind::Http),
             "sql" | "table" | "db" => {
                 cq.types.push(ContractKind::Table);

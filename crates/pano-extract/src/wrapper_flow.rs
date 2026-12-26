@@ -435,6 +435,122 @@ pub(crate) fn summarize_and_expand(
         }
     }
 
+    // Propagate top-level alias assignments (`pubp = yp` in Python; `const pub = yp`,
+    // `module.exports = { pub: yp }`, `module.exports.pub = yp`, `exports.pub = yp` in JS/TS)
+    // so cross-file callers of the alias inherit the wrapper's exact prefix and HTTP verb.
+    if !by_key.is_empty() {
+        let mut alias_pairs: Vec<(String, String, u32)> = Vec::new();
+        let mut c = root.walk();
+        for top in root.named_children(&mut c) {
+            let stmt = if top.kind() == "expression_statement" {
+                top.named_child(0).unwrap_or(top)
+            } else {
+                top
+            };
+            if is_py && stmt.kind() == "assignment" {
+                if let (Some(lhs), Some(rhs)) = (
+                    stmt.child_by_field_name("left"),
+                    stmt.child_by_field_name("right"),
+                ) && lhs.kind() == "identifier"
+                    && rhs.kind() == "identifier"
+                {
+                    let l = pos.text(lhs).trim().to_owned();
+                    let r = pos.text(rhs).trim().to_owned();
+                    if l != r && !l.is_empty() {
+                        alias_pairs.push((l, r, pos.start_line(stmt)));
+                    }
+                }
+            } else if is_js {
+                let inner = if stmt.kind() == "export_statement" {
+                    stmt.child_by_field_name("declaration")
+                        .or_else(|| stmt.named_child(0))
+                        .unwrap_or(stmt)
+                } else {
+                    stmt
+                };
+                if matches!(inner.kind(), "lexical_declaration" | "variable_declaration") {
+                    let mut dc = inner.walk();
+                    for ch in inner.named_children(&mut dc) {
+                        if ch.kind() == "variable_declarator"
+                            && let (Some(lhs), Some(rhs)) = (
+                                ch.child_by_field_name("name"),
+                                ch.child_by_field_name("value"),
+                            )
+                            && lhs.kind() == "identifier"
+                            && rhs.kind() == "identifier"
+                        {
+                            let l = pos.text(lhs).trim().to_owned();
+                            let r = pos.text(rhs).trim().to_owned();
+                            if l != r && !l.is_empty() {
+                                alias_pairs.push((l, r, pos.start_line(ch)));
+                            }
+                        }
+                    }
+                } else if inner.kind() == "assignment_expression"
+                    && let (Some(lhs), Some(rhs)) = (
+                        inner.child_by_field_name("left"),
+                        inner.child_by_field_name("right"),
+                    )
+                {
+                    let ltxt = pos.text(lhs).trim();
+                    if ltxt == "module.exports" && rhs.kind() == "object" {
+                        let mut oc = rhs.walk();
+                        for pair in rhs.named_children(&mut oc) {
+                            if pair.kind() == "pair"
+                                && let (Some(k), Some(v)) = (
+                                    pair.child_by_field_name("key"),
+                                    pair.child_by_field_name("value"),
+                                )
+                                && v.kind() == "identifier"
+                            {
+                                let l = pos.text(k).trim().trim_matches(['\'', '"']).to_owned();
+                                let r = pos.text(v).trim().to_owned();
+                                if l != r && !l.is_empty() {
+                                    alias_pairs.push((l, r, pos.start_line(pair)));
+                                }
+                            }
+                        }
+                    } else if let Some(prop) = ltxt
+                        .strip_prefix("module.exports.")
+                        .or_else(|| ltxt.strip_prefix("exports."))
+                        && rhs.kind() == "identifier"
+                    {
+                        let l = prop.trim().to_owned();
+                        let r = pos.text(rhs).trim().to_owned();
+                        if l != r && !l.is_empty() {
+                            alias_pairs.push((l, r, pos.start_line(inner)));
+                        }
+                    }
+                }
+            }
+        }
+        for (alias_name, target_name, alias_line) in alias_pairs {
+            if by_key.contains_key(&(None, alias_name.clone())) {
+                continue;
+            }
+            if let Some(orig) = by_key.get(&(None, target_name)).cloned() {
+                let mut aliased = orig;
+                aliased.name = alias_name.clone();
+                aliased.line = alias_line;
+                if let Some((prefix, sym, _, _)) = aliased.url_flow.static_prefix_and_param() {
+                    out.mounts.push(RouterMount {
+                        pack_id: "http-clients".to_owned(),
+                        rule_id: "wrapper-flow".to_owned(),
+                        owner: None,
+                        owner_scope: None,
+                        target: alias_name.clone(),
+                        target_is_module: false,
+                        prefix,
+                        prefix_symbol: sym,
+                        default_method: Some(aliased.method_flow.default_method_str()),
+                        line: alias_line,
+                    });
+                }
+                by_key.insert((None, alias_name), aliased);
+            }
+        }
+    }
+
     // Evaluate all intra-file call sites to summarized wrappers with `this.baseUrl` / `self.base_url`.
     if !by_key.is_empty() {
         let mut call_stack = vec![root];

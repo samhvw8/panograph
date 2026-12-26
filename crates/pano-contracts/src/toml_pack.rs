@@ -216,8 +216,8 @@ impl DependencySet {
 
 /// Parse and validate a [`FrameworkPack`] TOML document.
 ///
-/// Enforces top-level `schema_version = 1` via [`pano_core::config::validate_toml_schema_version`]
-/// before deserializing rules.
+/// Enforces top-level `schema_version = 1` via [`pano_core::config::validate_toml_schema_version`],
+/// rejects unknown top-level and rule keys, and validates `ts_query` captures and `inject_language`.
 pub fn parse_framework_pack(
     raw_toml: &str,
     source_path: Option<&Path>,
@@ -226,6 +226,13 @@ pub fn parse_framework_pack(
         path: source_path.map(Path::to_path_buf),
         source,
     })?;
+
+    let raw_value: toml::Value =
+        toml::from_str(raw_toml).map_err(|err| ContractError::TomlParse {
+            path: source_path.map(Path::to_path_buf),
+            message: err.to_string(),
+        })?;
+    validate_unknown_pack_keys(&raw_value, source_path)?;
 
     let mut pack: FrameworkPack = toml::from_str(raw_toml).map_err(|err| ContractError::TomlParse {
         path: source_path.map(Path::to_path_buf),
@@ -252,22 +259,257 @@ pub fn parse_framework_pack(
                 reason: "every rule in `[[rules]]` must have a non-empty `id`".to_owned(),
             });
         }
-        if let RulePrimitive::TsQuery { query, emit, capture_map, .. } = &rule.primitive {
-            validate_ts_query(&pack, rule, query, *emit, capture_map)?;
+        if let RulePrimitive::TsQuery {
+            query,
+            emit,
+            capture_map,
+            inject_language,
+            ..
+        } = &rule.primitive
+        {
+            validate_ts_query(
+                &pack,
+                rule,
+                query,
+                *emit,
+                capture_map,
+                inject_language.as_deref(),
+            )?;
         }
     }
 
     Ok(pack)
 }
 
-/// Checks that need no grammar: languages to run on, a capture the emit kind can use, and capture
-/// names that exist. The query itself is compiled by `pano-extract`.
+const VALID_PACK_KEYS: &[&str] = &[
+    "schema_version",
+    "id",
+    "name",
+    "languages",
+    "detect_deps",
+    "rules",
+];
+
+const VALID_RULE_COMMON_KEYS: &[&str] = &["id", "description", "languages", "primitive"];
+
+fn allowed_primitive_keys(primitive: &str) -> Option<&'static [&'static str]> {
+    match primitive {
+        "attribute_route" => Some(&[
+            "attributes",
+            "method_map",
+            "default_method",
+            "class_prefix_attrs",
+            "path_arg_index",
+            "path_named_arg",
+            "role",
+        ]),
+        "builder_call_route" => Some(&[
+            "receivers",
+            "methods",
+            "case_insensitive_method",
+            "path_arg_index",
+            "handler_arg_index",
+            "http_method_override",
+            "tag_patterns",
+            "role",
+        ]),
+        "filesystem_convention_router" => Some(&[
+            "root_dirs",
+            "file_names",
+            "strip_route_groups",
+            "url_prefix",
+            "export_http_methods",
+            "default_method",
+            "role",
+        ]),
+        "di_binding" => Some(&[
+            "provide_attrs",
+            "consume_attrs",
+            "provide_calls",
+            "consume_calls",
+            "key_arg_index",
+        ]),
+        "orm_and_sql_table" => Some(&[
+            "schema_kinds",
+            "model_attrs",
+            "define_calls",
+            "query_calls",
+            "table_arg_index",
+            "emit_migrations",
+            "role",
+        ]),
+        "async_topic_and_rpc" => Some(&[
+            "channel",
+            "produce_calls",
+            "consume_calls",
+            "receivers",
+            "key_arg_index",
+            "schema_kinds",
+            "match_literals",
+        ]),
+        "ts_query" => Some(&[
+            "query",
+            "emit",
+            "contract_kind",
+            "role",
+            "default_method",
+            "key_prefix",
+            "label",
+            "capture_map",
+            "requires",
+            "paths",
+            "inject_language",
+        ]),
+        _ => None,
+    }
+}
+
+fn validate_unknown_pack_keys(
+    raw_value: &toml::Value,
+    source_path: Option<&Path>,
+) -> Result<(), ContractError> {
+    let Some(table) = raw_value.as_table() else {
+        return Ok(());
+    };
+    let pack_id = table
+        .get("id")
+        .and_then(toml::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            source_path
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("<pack>")
+                .to_owned()
+        });
+    for key in table.keys() {
+        if !VALID_PACK_KEYS.contains(&key.as_str()) {
+            return Err(ContractError::InvalidPack {
+                pack_id,
+                reason: format!(
+                    "unknown top-level key `{key}` (valid keys: {})",
+                    VALID_PACK_KEYS.join(", ")
+                ),
+            });
+        }
+    }
+    if let Some(rules) = table.get("rules").and_then(toml::Value::as_array) {
+        for (idx, item) in rules.iter().enumerate() {
+            let Some(rt) = item.as_table() else {
+                continue;
+            };
+            let rule_id = rt
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("#{idx}"));
+            let Some(prim) = rt.get("primitive").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let Some(prim_keys) = allowed_primitive_keys(prim) else {
+                continue;
+            };
+            for key in rt.keys() {
+                let k = key.as_str();
+                if !VALID_RULE_COMMON_KEYS.contains(&k) && !prim_keys.contains(&k) {
+                    let mut valid: Vec<&str> = VALID_RULE_COMMON_KEYS.to_vec();
+                    valid.extend_from_slice(prim_keys);
+                    return Err(ContractError::InvalidPack {
+                        pack_id,
+                        reason: format!(
+                            "rule `{rule_id}` ({prim}): unknown key `{key}` (valid keys: {})",
+                            valid.join(", ")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Languages accepted by `inject_language` on `ts_query` rules (`emit = "inject"`).
+#[must_use]
+pub fn is_supported_inject_language(lang: &str) -> bool {
+    matches!(
+        lang.trim().to_ascii_lowercase().as_str(),
+        "sql"
+            | "postgres"
+            | "postgresql"
+            | "mysql"
+            | "sqlite"
+            | "graphql"
+            | "gql"
+            | "html"
+            | "htm"
+            | "yaml"
+            | "yml"
+            | "javascript"
+            | "js"
+            | "typescript"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "arkts"
+            | "python"
+            | "py"
+            | "rust"
+            | "rs"
+            | "go"
+            | "java"
+            | "kotlin"
+            | "kt"
+            | "csharp"
+            | "cs"
+            | "c_sharp"
+            | "c"
+            | "cpp"
+            | "cc"
+            | "cxx"
+            | "objc"
+            | "ruby"
+            | "rb"
+            | "php"
+            | "swift"
+            | "scala"
+            | "dart"
+            | "lua"
+            | "luau"
+            | "zig"
+            | "elixir"
+            | "erlang"
+            | "haskell"
+            | "ocaml"
+            | "julia"
+            | "r"
+            | "perl"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "nix"
+            | "solidity"
+            | "terraform"
+            | "hcl"
+            | "tf"
+            | "cobol"
+            | "pascal"
+            | "vbnet"
+            | "json"
+            | "css"
+            | "toml"
+    )
+}
+
+/// Checks that need no grammar: languages to run on, a capture the emit kind can use, capture
+/// names that exist, and valid `inject_language`. The query itself is compiled by `pano-extract`.
 fn validate_ts_query(
     pack: &FrameworkPack,
     rule: &PackRule,
     query: &str,
     emit: TsQueryEmitKind,
     capture_map: &BTreeMap<String, String>,
+    inject_language: Option<&str>,
 ) -> Result<(), ContractError> {
     let invalid = |reason: String| ContractError::InvalidPack {
         pack_id: pack.id.clone(),
@@ -276,11 +518,23 @@ fn validate_ts_query(
     if pack.languages.is_empty() && rule.languages.is_empty() {
         return Err(invalid("needs `languages` on the rule or the pack".to_owned()));
     }
+    if let Some(lang) = inject_language
+        && !is_supported_inject_language(lang)
+    {
+        return Err(invalid(format!(
+            "unsupported `inject_language` `{lang}` (supported include: sql, graphql, html, yaml, javascript, typescript, python, rust, go, java, terraform)"
+        )));
+    }
     if let Some(unknown) = capture_map
         .values()
         .find(|name| !TS_QUERY_CAPTURES.contains(&name.as_str()))
     {
-        return Err(invalid(format!("`capture_map` names an unknown capture `{unknown}`")));
+        let allowed = emit.allowed_captures();
+        return Err(invalid(format!(
+            "`capture_map` names an unknown capture `{unknown}` (valid captures for emit = \"{}\": @{}; predicate-only captures start with '@_')",
+            emit.as_str(),
+            allowed.join(", @")
+        )));
     }
     let required = emit.required_captures();
     let binds = |standard: &str| {
@@ -292,7 +546,13 @@ fn validate_ts_query(
     if required.iter().any(|c| binds(c)) {
         Ok(())
     } else {
-        Err(invalid(format!("the query binds none of @{}", required.join(", @"))))
+        let allowed = emit.allowed_captures();
+        Err(invalid(format!(
+            "the query binds none of @{} (valid captures for emit = \"{}\": @{})",
+            required.join(", @"),
+            emit.as_str(),
+            allowed.join(", @")
+        )))
     }
 }
 

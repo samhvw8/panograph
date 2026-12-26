@@ -226,13 +226,52 @@ const POLYGLOT_SLOTS: Slots = &[
             "package q;\nimport p.Base;\npublic class Sub extends Base { public int run() { return this.val() + this.extra(); } }\n",
         ],
     ),
+    // 18: QA v21 P0-1 unimported Express route + pure handler (zero unresolved refs)
+    (
+        "web/src/unimp_routes.ts",
+        &[
+            "import express from 'express';\nconst app = express();\napp.post('/unimp', unimpCreate);\n",
+            "import express from 'express';\nconst app = express();\napp.post('/unimp', unimpCreate);\n// comment only\n",
+        ],
+    ),
+    (
+        "web/src/unimp_create.ts",
+        &[
+            "export function unimpCreate(req, res) { return { ok: true }; }\n",
+            "export function unimpCreate(req, res) { return { ok: false }; }\n",
+        ],
+    ),
+    // 20: QA v21 P0-2 FastAPI `add_api_route` + handler edit in linked worktree + TS client
+    (
+        "py/app/wt_hp.py",
+        &[
+            "def wt_handler():\n    return 1\n",
+            "def wt_handler():\n    return 2\n",
+        ],
+    ),
+    (
+        "py/app/wt_srv.py",
+        &[
+            "from fastapi import FastAPI\nfrom app.wt_hp import wt_handler\napp = FastAPI()\napp.add_api_route('/wtc', wt_handler, methods=['GET'])\n",
+            "from fastapi import FastAPI\nfrom app.wt_hp import wt_handler\napp = FastAPI()\napp.add_api_route('/wtc', wt_handler, methods=['GET'])\n# comment only\n",
+        ],
+    ),
+    (
+        "web/src/wt_client.ts",
+        &[
+            "export const callWt = () => fetch('/wtc');\n",
+            "export const callWt = () => fetch('/wtc');\n// client comment\n",
+        ],
+    ),
 ];
+
+type ContractRecord = (u8, String, u8, String, u32, String, Option<(String, String)>);
 
 #[derive(Debug, PartialEq, Eq)]
 struct CanonicalSnapshot {
     nodes: BTreeSet<(String, u8, String, String, u32, u8)>,
     edges: BTreeSet<(String, String, String, String, u8, u16)>,
-    contracts: BTreeSet<(u8, String, u8, String, u32)>,
+    contracts: BTreeSet<ContractRecord>,
 }
 
 fn write_scaffold(root: &Path) {
@@ -342,7 +381,7 @@ fn snapshot(root: &Path, fallback_db_root: Option<&Path>) -> CanonicalSnapshot {
     {
         let mut stmt = db
             .conn()
-            .prepare("SELECT contract_type, key, role, file_id, line FROM contracts")
+            .prepare("SELECT contract_type, key, role, file_id, line, COALESCE(meta_json, ''), nid FROM contracts")
             .expect("prep contracts");
         let rows = stmt
             .query_map([], |r| {
@@ -352,16 +391,19 @@ fn snapshot(root: &Path, fallback_db_root: Option<&Path>) -> CanonicalSnapshot {
                     r.get::<_, u8>(2)?,
                     FileId(r.get(3)?),
                     r.get::<_, u32>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<u32>>(6)?,
                 ))
             })
             .expect("query contracts");
         for row in rows {
-            let (ct, key, role, fid, line) = row.expect("contract row");
+            let (ct, key, role, fid, line, meta_json, opt_nid) = row.expect("contract row");
             let rel = path_by_fid
                 .get(&fid)
                 .cloned()
                 .unwrap_or_else(|| format!("fid:{}", fid.raw()));
-            contracts.insert((ct, key, role, rel, line));
+            let endpoint = opt_nid.and_then(|raw| node_meta.get(&pano_core::NodeId(raw)).cloned());
+            contracts.insert((ct, key, role, rel, line, meta_json, endpoint));
         }
     }
 

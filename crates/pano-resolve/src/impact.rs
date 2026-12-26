@@ -505,7 +505,11 @@ fn emit_path_and_dir_keys(
             }
         }
     }
-    if rel_path == "conftest.py" || rel_path.ends_with("/conftest.py") {
+    if rel_path == "conftest.py"
+        || rel_path.ends_with("/conftest.py")
+        || rel_path == "__init__.py"
+        || rel_path.ends_with("/__init__.py")
+    {
         hashes.insert(ReadDep::AncestorConfig { rel_path }.hash_i64());
     }
 }

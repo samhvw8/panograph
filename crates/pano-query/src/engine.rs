@@ -8661,25 +8661,44 @@ impl QueryEngine {
             });
         }
         let eval = self.eval_selector(&expr)?;
-        let mut seeds = self.prefer_exact_case(target, eval.node_ids);
-        if let Some([only]) = expr.as_bare_symbol_bag().as_deref()
-            && !only.contains('*')
-            && !only.contains('?')
+        let mut requested = Vec::new();
+        expr.requested_symbols(&mut requested);
+        let mut seeds = eval.node_ids;
+        if !requested.is_empty()
+            && !requested.iter().any(|r| r.contains('*') || r.contains('?'))
             && self.file_by_path(target.trim()).is_none()
         {
-            let want = crate::simulate::fold_symbol(only);
-            let suffix = format!(".{want}");
+            let wanted: Vec<(String, String, String, String)> = requested
+                .iter()
+                .map(|r| {
+                    let w = crate::simulate::fold_symbol(r);
+                    let suf = format!(".{w}");
+                    let pref = format!("{w}.");
+                    let mid = format!(".{w}.");
+                    (w, suf, pref, mid)
+                })
+                .collect();
             seeds.retain(|&nid| {
                 self.get_node(nid).is_some_and(|rec| {
                     !matches!(rec.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
                         && ({
-                            let qualified = crate::simulate::fold_symbol(&rec.qualified_name);
-                            crate::simulate::fold_symbol(&rec.name) == want
-                                || qualified == want
-                                || qualified.ends_with(&suffix)
+                            let rn = crate::simulate::fold_symbol(&rec.name);
+                            let rq = crate::simulate::fold_symbol(&rec.qualified_name);
+                            wanted.iter().any(|(w, suf, pref, mid)| {
+                                rn == *w
+                                    || rq == *w
+                                    || rq.ends_with(suf)
+                                    || rq.starts_with(pref)
+                                    || rq.contains(mid)
+                            })
                         })
                 })
             });
+            if requested.len() == 1 {
+                seeds = self.prefer_exact_case(requested[0], seeds);
+            }
+        } else {
+            seeds = self.prefer_exact_case(target, seeds);
         }
         let mut res = self.blast_nodes(&seeds, depth);
         res.warnings.extend(eval.warnings);
@@ -8694,15 +8713,20 @@ impl QueryEngine {
     pub(crate) fn prefer_exact_case(&self, target: &str, nids: Vec<NodeId>) -> Vec<NodeId> {
         let target = target.trim();
         let qualified = target.replace('.', "::");
+        let exact_pref = format!("{qualified}::");
+        let exact_mid = format!("::{qualified}::");
         let file = self.file_by_path(target).map(|f| f.file_id);
         let exact: Vec<NodeId> = nids
             .iter()
             .copied()
             .filter(|&n| {
                 self.get_node(n).is_some_and(|r| {
+                    let q = r.qualified_name.replace('.', "::");
                     file == Some(r.file_id)
                         || r.name == target
-                        || r.qualified_name.replace('.', "::") == qualified
+                        || q == qualified
+                        || q.starts_with(&exact_pref)
+                        || q.contains(&exact_mid)
                 })
             })
             .collect();
@@ -8718,14 +8742,45 @@ impl QueryEngine {
             .collect()
     }
 
-    /// Contract groups that a blast of `target` starts from. A bare word names a contract only
-    /// when it matches no symbol.
+    /// True when the index holds a non-plumbing symbol matching `target` with exact case.
+    pub(crate) fn has_exact_case_symbol(&self, target: &str) -> bool {
+        let trimmed = target.trim();
+        let qualified = trimmed.replace('.', "::");
+        let suffix_colon = format!("::{trimmed}");
+        let suffix_dot = format!(".{trimmed}");
+        self.lookup_symbol_nodes(trimmed).into_iter().any(|nid| {
+            self.get_node(nid).is_some_and(|r| {
+                !matches!(r.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
+                    && (r.name == trimmed
+                        || r.qualified_name == trimmed
+                        || r.qualified_name.replace('.', "::") == qualified
+                        || r.qualified_name.ends_with(&suffix_colon)
+                        || r.qualified_name.ends_with(&suffix_dot))
+            })
+        })
+    }
+
+    /// Contract groups that a blast of `target` starts from. A bare word names a contract when
+    /// it matches no symbol, or when it matches a contract key with exact case while every symbol
+    /// match is only case-insensitive (e.g. `env::DB_URL` vs Terraform `variable "db_url"`).
     pub(crate) fn contract_target_groups(&self, target: &str) -> Vec<&ContractGroup> {
-        let groups = self.contract_groups_named(target);
-        if groups.is_empty()
-            || is_contract_shaped(target)
-            || self.lookup_symbol_nodes(target.trim()).is_empty()
-        {
+        let trimmed = target.trim();
+        let groups = self.contract_groups_named(trimmed);
+        if groups.is_empty() || is_contract_shaped(trimmed) {
+            return groups;
+        }
+        let has_non_plumbing_symbol = self.lookup_symbol_nodes(trimmed).into_iter().any(|nid| {
+            self.get_node(nid).is_some_and(|r| {
+                !matches!(r.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
+            })
+        });
+        if !has_non_plumbing_symbol {
+            return groups;
+        }
+        let exact_case_contract = groups.iter().any(|g| {
+            g.key == trimmed || g.key.rsplit("::").next() == Some(trimmed)
+        });
+        if exact_case_contract && !self.has_exact_case_symbol(trimmed) {
             groups
         } else {
             Vec::new()

@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-26
+* 12:57 **Update**: Closed 16/16 actionable Blind QA v21 findings (P0-1..P0-2, P1-1..P1-8, P2-1..P2-4, P2-6..P2-7; P2-5 fail-closed pack validation kept by design): contract symbol_name slice materialization, worktree contract-owner promotion, CST Python decorator filtering, function-local Python import scoping, wrapper alias & exact client exports, HTML/all-grammar injection, canonical GraphQL keys, Python default-arg calls, inline constructor supertypes, single-contract Remove/Rename scoping, exact-case contract precedence, blast requested_symbols filtering, contracts filter=all, and strict TOML key/inject_language/capture diagnostics
 * 11:47 **Update**: Implement Pillars 1-5: Tree-sitter 0.25 CST facts/ScopeTree/WrapperFlowSummary, Schema v2 PersistedFileSurface, Pass 1-5 file_deps fixpoint, .scm Overlay Engine v2 with native range injection, and 220-seed differential sync proptest
 * 10:09 **Update**: Close QA v20 P0/P1/P2 findings
 * 08:51 **Update**: Close all 23 Blind QA v19 findings: __all__ sync/+=, late handler HTTP sync, worktree BM25 parity, Go first non-test sync, JS/Py HTTP wrappers, read-only/health/viz warnings, deterministic viz SVG, MCP read/edit/protocol validation

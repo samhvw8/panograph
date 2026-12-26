@@ -1038,11 +1038,14 @@ fn decode_emit_out(
     append_synthesized_refs(&file_facts, &nodes, &mut refs);
     file_facts.value_reads = value_reads::attribute(reads, &nodes);
     drop_repeated_value_refs(&file_facts, &mut refs);
+    let py_decorator_lines: Option<HashSet<u32>> = (language == "python")
+        .then(|| file_facts.attrs.iter().map(|a| a.line).collect());
     routes::append_framework_routes(
         rel_path,
         language,
         content,
         file_is_test,
+        py_decorator_lines.as_ref(),
         &mut nodes,
         &mut refs,
     );

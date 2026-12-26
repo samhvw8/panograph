@@ -375,8 +375,8 @@ query = '''(call_expression
     assert!(edges.contains("handleOrder -Calls-> chargeCard"), "{edges:?}");
     assert!(contracts.iter().any(|c| c.contains("table::billing_orders")), "{contracts:?}");
     assert!(contracts.iter().any(|c| c.contains("table::ledger_entries")), "{contracts:?}");
-    assert!(contracts.iter().any(|c| c.contains("graphql::query.orderById")), "{contracts:?}");
-    assert!(contracts.iter().any(|c| c.contains("graphql::mutation.postLedger")), "{contracts:?}");
+    assert!(contracts.iter().any(|c| c.contains("graphql::Query::orderById")), "{contracts:?}");
+    assert!(contracts.iter().any(|c| c.contains("graphql::Mutation::postLedger")), "{contracts:?}");
     assert!(contracts.iter().any(|c| c.contains("env::BILLING_KEY")), "{contracts:?}");
     assert!(!contracts.iter().any(|c| c.contains("decoy_table")), "{contracts:?}");
     assert!(!contracts.iter().any(|c| c.contains("topsecret")), "{contracts:?}");
