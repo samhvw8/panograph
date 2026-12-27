@@ -28,7 +28,7 @@ pub const CURRENT_CLI_JSON_VER: &str = "pano.v1";
 pub const CURRENT_MCP_SCHEMA_VER: &str = "pano-mcp.v1";
 
 /// Minimum `pano` binary semver required to read current snapshots.
-pub const CURRENT_MIN_READER_VER: &str = "0.1.0";
+pub const CURRENT_MIN_READER_VER: &str = "0.2.0";
 
 /// Errors arising from version parsing or migration planning.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

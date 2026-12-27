@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-28
+* 00:35 **Update**: Release v0.2.0: bump workspace version, min_reader_ver, plugin manifests, and panograph skill
+
 ## 2026-12-27
 * 23:52 **Update**: Implement v0.2 Wave 1 non-embedding semantic upgrades (W1.1-W1.5) and pass K1-K5 kill-tests
 

@@ -13,7 +13,7 @@ Single-binary Rust code-intelligence kernel for multi-language repositories. Pre
 | --- | --- | --- |
 | `pano_query` | `mode: "auto" \| "flow" \| "read" \| "map"`, `epoch` | Find symbols, trace `A ~> B` call/HTTP/topic/SQL flows, read exact line-numbered bodies, or map repo topology. Pass your previous `epoch=N` to compress unchanged bodies to 1-line `@seen` refs. |
 | `pano_impact` | `action: "blast" \| "simulate" \| "tests" \| "contracts"` | Compute un-truncated blast radius (`limit=0`), run `<1 ms` pre-edit simulation (`remove`, `rename`, `change_sig`, `change_route`, `drop_column`), list affected tests, or inspect contracts. |
-| `pano_audit` | `check: "health" \| "contracts" \| "dead_code" \| "unreachable_files" \| "cycles"` | Check index freshness, cross-tier contract drift/orphans, 18-bucket dead code, or Tarjan SCC cycles. |
+| `pano_audit` | `action: "health" \| "contracts" \| "dead_code" \| "unreachable_files" \| "cycles" \| "communities" \| "chokepoints" \| "bridges"`, `gamma` | Check index freshness, cross-tier contract drift/orphans, 18-bucket dead code, Tarjan SCC cycles, seeded Leiden module clusters, Lengauer-Tarjan dominators, or Tarjan articulation points & bridges. |
 
 Notes:
 - Pass `project_path` when querying another indexed repository.
@@ -35,6 +35,9 @@ pano simulate table::orders --sim drop_column --to legacy_col
 pano check --contracts all                          # HTTP, Table, Topic, Env, GraphQL, DI contracts
 pano check --dead                                   # 18-bucket dead-code audit
 pano check --cycles                                 # Tarjan SCC module cycles
+pano check --communities                            # Seeded 3-phase CSR Leiden module clusters (--gamma 0.25)
+pano check --chokepoints                            # Lengauer-Tarjan architectural dominators
+pano check --bridges                                # Iterative Tarjan articulation points & bridges
 pano check --why-ignored path/to/file               # Explain 5-layer ignore decision
 pano status                                         # Freshness, epoch, worktree overlay state
 pano viz 'QueryEngine::blast' --out graph.svg       # Pure-Rust Sugiyama SVG/HTML/terminal preview
