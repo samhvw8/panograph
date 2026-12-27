@@ -814,13 +814,36 @@ pub fn pack_find_result(
                 .min(opts.slice_threshold_lines);
             est_total_bytes += est_lines * 44 + 72;
         }
-        let bounded_sainte_lague = distinct_files.len() >= 2
+        let bounded_sainte_lague = opts.max_chars < DEFAULT_MAX_CHARS
+            && distinct_files.len() >= 2
             && est_total_bytes > effective_t1_budget
-            && effective_t1_budget >= 650;
+            && effective_t1_budget >= 400;
 
         if bounded_sainte_lague {
+            let compact_decl_line = |raw: &str| -> String {
+                let mut collapsed = String::with_capacity(raw.len().min(168));
+                let mut prev_ws = false;
+                for ch in raw.trim().chars() {
+                    if ch.is_whitespace() {
+                        if !prev_ws {
+                            collapsed.push(' ');
+                            prev_ws = true;
+                        }
+                    } else {
+                        collapsed.push(ch);
+                        prev_ws = false;
+                    }
+                }
+                const MAX_DECL_LINE_CHARS: usize = 160;
+                if collapsed.chars().count() > MAX_DECL_LINE_CHARS {
+                    let cut: String = collapsed.chars().take(MAX_DECL_LINE_CHARS - 3).collect();
+                    format!("  {cut}...\n")
+                } else {
+                    format!("  {collapsed}\n")
+                }
+            };
             spine_order = order_sainte_lague(spine_order);
-            let decl_cap = (effective_t1_budget / 3).min(950);
+            let decl_cap = (effective_t1_budget / 2).min(950);
             let decl_header = match opts.format {
                 WireFormat::Tree => "DECL:\n",
                 WireFormat::Raw => "## Declarations\n\n",
@@ -833,17 +856,36 @@ pub fn pack_find_result(
                 }
             };
             let mut decl_buf = String::from(decl_header);
-            let mut decl_files_seen: HashSet<FileId> = HashSet::new();
+            let mut decl_nids_seen: HashSet<NodeId> = HashSet::new();
+            let mut decl_file_counts: HashMap<FileId, usize> = HashMap::new();
+            // Pass 1: 1 leading declaration per distinct file (up to 6 distinct files).
             for (det, _, _) in &spine_order {
-                if decl_files_seen.len() >= 8 {
+                if decl_file_counts.len() >= 6 {
                     break;
                 }
-                if !decl_files_seen.insert(det.file_id) {
+                if decl_file_counts.contains_key(&det.file_id) {
                     continue;
                 }
-                let line = render_outline_detail_line(engine, det, &legend, opts);
-                if decl_buf.len() + line.len() <= decl_cap || decl_files_seen.len() <= 5 {
+                let line = compact_decl_line(&render_outline_detail_line(engine, det, &legend, opts));
+                if decl_buf.len() + line.len() <= decl_cap || decl_nids_seen.len() < 5 {
                     decl_buf.push_str(&line);
+                    decl_nids_seen.insert(det.nid);
+                    *decl_file_counts.entry(det.file_id).or_insert(0) += 1;
+                }
+            }
+            // Pass 2: include explicitly requested co-located declarations (up to 2 per file) while budget remains.
+            for (det, _, requested) in &spine_order {
+                if !*requested || decl_nids_seen.contains(&det.nid) {
+                    continue;
+                }
+                if *decl_file_counts.get(&det.file_id).unwrap_or(&0) >= 2 {
+                    continue;
+                }
+                let line = compact_decl_line(&render_outline_detail_line(engine, det, &legend, opts));
+                if decl_buf.len() + line.len() <= decl_cap {
+                    decl_buf.push_str(&line);
+                    decl_nids_seen.insert(det.nid);
+                    *decl_file_counts.entry(det.file_id).or_insert(0) += 1;
                 }
             }
             if decl_buf.len() > decl_header.len() {

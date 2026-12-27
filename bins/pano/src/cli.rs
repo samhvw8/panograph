@@ -403,7 +403,7 @@ pub struct CheckArgs {
     #[arg(long = "bridges")]
     pub bridges: bool,
 
-    /// Leiden resolution parameter for `--communities` (`0.05..=2.0`, default `0.50`).
+    /// Leiden resolution parameter for `--communities` (`0.05..=2.0`, default `0.25`).
     #[arg(
         long = "gamma",
         value_name = "FLOAT",

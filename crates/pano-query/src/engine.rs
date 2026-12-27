@@ -53,12 +53,9 @@ use crate::{QueryError, Result};
 /// Evidence summary collected during bare-bag ranking for the minimum-evidence abstention gate (`K3`).
 #[derive(Debug, Default, Clone)]
 struct BagEvidence {
-    has_exact_or_prefix_sym: bool,
-    has_path_or_contract: bool,
-    top_bm25f_score: f64,
-    content_term_count: usize,
-    total_distinctive: usize,
-    matched_distinctive: usize,
+    has_compound_code_match: bool,
+    total_words: usize,
+    matched_words: usize,
 }
 
 /// Apply caller-count truncation (`limit > 0`) to a [`BlastResult`] and populate
@@ -4465,30 +4462,35 @@ impl QueryEngine {
             flows.clear();
         }
 
-        // Minimum-evidence abstention gate (`K3`): on non-selector bare queries, abstain cleanly
-        // when there are 0 exact/prefix symbol matches, 0 path/contract/literal matches, AND
-        // distinctive-term lexical evidence is below threshold.
+        // Minimum-evidence abstention gate (`K3`): wordlist-free corpus-coverage gate on bare
+        // non-selector queries. Abstains when no compound code identifier/path matched and either
+        // zero content words exist in the repository OR a multi-word NL capability query (>= 5
+        // content words) has >= 4 absent words and <= 35% vocabulary overlap.
         if is_bare_bag_query
-            && !bag_evidence.has_exact_or_prefix_sym
-            && !bag_evidence.has_path_or_contract
+            && !bag_evidence.has_compound_code_match
             && literal_hits.is_empty()
             && flow_scope.groups.is_empty()
         {
-            let zero_distinctive =
-                bag_evidence.total_distinctive > 0 && bag_evidence.matched_distinctive == 0;
-            let low_nl_coverage = bag_evidence.content_term_count >= 3
-                && bag_evidence.total_distinctive > 0
-                && ((bag_evidence.matched_distinctive as f64)
-                    / (bag_evidence.total_distinctive as f64))
-                    < 0.25
-                && bag_evidence.top_bm25f_score < 2.0;
-            if zero_distinctive || low_nl_coverage {
+            let unmatched = bag_evidence
+                .total_words
+                .saturating_sub(bag_evidence.matched_words);
+            let ratio = if bag_evidence.total_words > 0 {
+                (bag_evidence.matched_words as f64) / (bag_evidence.total_words as f64)
+            } else {
+                1.0
+            };
+            let zero_overlap = bag_evidence.total_words > 0 && bag_evidence.matched_words == 0;
+            let low_nl_overlap =
+                bag_evidence.total_words >= 5 && unmatched >= 4 && ratio <= 0.35;
+            if zero_overlap || low_nl_overlap {
                 ranked.clear();
                 literal_hits.clear();
                 flows.clear();
                 warnings.push(format!(
-                    "No confident matches in index for \"{}\" (0 exact symbols; lexical evidence below threshold).",
-                    query.trim()
+                    "No confident matches in index for \"{}\" (0 compound symbols; lexical coverage {}/{} below threshold).",
+                    query.trim(),
+                    bag_evidence.matched_words,
+                    bag_evidence.total_words
                 ));
             }
         }
@@ -7329,7 +7331,6 @@ impl QueryEngine {
         let single_exact_hit = tokens.len() == 1
             && direct_hit_tokens.contains(&0)
             && !cand_map.is_empty();
-        let mut bm25f_top_score = 0.0f64;
         let mut bm25f_pq_terms: Vec<String> = Vec::new();
         let mut bm25f_matched_terms: BTreeSet<String> = BTreeSet::new();
         if !single_exact_hit && !raw_query.trim().is_empty() {
@@ -7358,7 +7359,6 @@ impl QueryEngine {
             );
             bm25f_pq_terms = pq.all_sorted_terms.clone();
             if let Some(top_f) = s1_files.first().map(|s| s.score).filter(|&v| v > 0.0) {
-                bm25f_top_score = bm25f_top_score.max(top_f);
                 for hit in &s1_files {
                     let norm = (hit.score / top_f).clamp(0.0, 1.0);
                     let bonus = (norm * 22.0).round() as i32;
@@ -7369,7 +7369,6 @@ impl QueryEngine {
                 }
             }
             if let Some(top_s) = s2_syms.first().map(|s| s.score).filter(|&v| v > 0.0) {
-                bm25f_top_score = bm25f_top_score.max(top_s);
                 for hit in s2_syms.iter().take(24) {
                     if scope.is_some_and(|bm| !bm.contains(hit.node_id.raw())) {
                         continue;
@@ -8702,61 +8701,78 @@ impl QueryEngine {
             }
         }
 
-        // Populate `BagEvidence` for K3 minimum-evidence abstention gate.
+        // Populate `BagEvidence` for K3 wordlist-free corpus-coverage abstention gate.
         {
-            let has_exact_or_prefix = pre_scored.iter().any(|item| {
-                !(has_prod && item.is_test)
-                    && item.reasons.iter().any(|r| {
-                        r.starts_with("exact:")
-                            || r.starts_with("stem-exact:")
-                            || r.starts_with("qualified:")
-                            || r.starts_with("cross-case:")
-                            || r.starts_with("compound-subword:")
-                            || r.starts_with("ronin-exact:")
-                            || r.starts_with("ronin-split:")
-                            || r.starts_with("segment:")
-                            || r.starts_with("segment-all:")
-                            || r.starts_with("stem-segment:")
-                            || r.starts_with("phrase:")
-                            || r.starts_with("route:")
-                    })
-            });
-            let content_terms: Vec<String> = tokens
-                .iter()
-                .map(|t| t.to_ascii_lowercase())
-                .filter(|t| {
-                    t.len() >= 2
-                        && !crate::selector::is_nl_stopword(t)
-                        && !NL_FRAMING_WORDS.contains(&t.as_str())
-                })
-                .collect();
-            let df_map = self.query_terms_df_sorted(&content_terms);
-            let n_docs = self.files.len().max(1) as f64;
-            let mut total_distinctive = 0usize;
-            let mut matched_distinctive = 0usize;
-            for ct in &content_terms {
-                let df = df_map.get(ct).copied().unwrap_or(0);
-                let idf = (1.0 + (n_docs - (df as f64).min(n_docs) + 0.5) / ((df as f64) + 0.5))
-                    .ln()
-                    .max(0.0);
-                if idf > 1.2 {
-                    total_distinctive += 1;
-                    let matched_in_corpus = df > 0
-                        || bm25f_matched_terms.contains(ct)
-                        || self.lookup_exact_only(ct).into_iter().any(is_in_scope)
-                        || self.lookup_segment_only(ct).into_iter().any(is_in_scope);
-                    if matched_in_corpus {
-                        matched_distinctive += 1;
+            let is_compound_code_token = |t: &str| -> bool {
+                if t.contains('_')
+                    || t.contains('/')
+                    || t.contains("::")
+                    || t.contains('.')
+                    || t.contains('@')
+                {
+                    return true;
+                }
+                let mut chars = t.chars();
+                let first = chars.next();
+                let has_upper_after_first = chars.any(char::is_uppercase);
+                let has_lower = t.chars().any(char::is_lowercase);
+                first.is_some() && has_upper_after_first && has_lower
+            };
+            let has_compound_code_match = wants_route
+                || tokens.iter().enumerate().any(|(idx, tok)| {
+                    if !is_compound_code_token(tok) {
+                        return false;
                     }
+                    if direct_hit_tokens.contains(&idx) {
+                        return true;
+                    }
+                    let tl = tok.to_ascii_lowercase();
+                    self.files
+                        .values()
+                        .any(|f| f.path.to_ascii_lowercase().contains(&tl))
+                });
+
+            let mut content_words: Vec<String> = Vec::new();
+            let mut seen_words: HashSet<String> = HashSet::new();
+            for part in raw_query.split(|c: char| !c.is_ascii_alphanumeric()) {
+                let w = part.to_ascii_lowercase();
+                if w.len() >= 2
+                    && !crate::selector::is_nl_stopword(&w)
+                    && seen_words.insert(w.clone())
+                {
+                    content_words.push(w);
                 }
             }
-            evidence_out.has_exact_or_prefix_sym = has_exact_or_prefix;
-            evidence_out.has_path_or_contract =
-                !path_hits.is_empty() || !file_token_matches.is_empty() || wants_route;
-            evidence_out.top_bm25f_score = bm25f_top_score;
-            evidence_out.content_term_count = content_terms.len();
-            evidence_out.total_distinctive = total_distinctive;
-            evidence_out.matched_distinctive = matched_distinctive;
+            let direct_hit_words: HashSet<String> = direct_hit_tokens
+                .iter()
+                .filter_map(|&idx| tokens.get(idx))
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+            let df_map = self.query_terms_df_sorted(&content_words);
+            let mut matched_words = 0usize;
+            for w in &content_words {
+                let stem = light_stem(w);
+                let stem_hit = stem != *w
+                    && (bm25f_matched_terms.contains(&stem)
+                        || self.lookup_exact_only(&stem).into_iter().any(is_in_scope)
+                        || self.lookup_segment_only(&stem).into_iter().any(is_in_scope));
+                let in_corpus = direct_hit_words.contains(w)
+                    || df_map.get(w).copied().unwrap_or(0) > 0
+                    || bm25f_matched_terms.contains(w)
+                    || self.lookup_exact_only(w).into_iter().any(is_in_scope)
+                    || self.lookup_segment_only(w).into_iter().any(is_in_scope)
+                    || stem_hit
+                    || self
+                        .files
+                        .values()
+                        .any(|f| f.path.to_ascii_lowercase().contains(w));
+                if in_corpus {
+                    matched_words += 1;
+                }
+            }
+            evidence_out.has_compound_code_match = has_compound_code_match;
+            evidence_out.total_words = content_words.len();
+            evidence_out.matched_words = matched_words;
         }
 
         pre_scored.sort_by(|a, b| {

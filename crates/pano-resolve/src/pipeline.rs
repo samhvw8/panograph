@@ -395,6 +395,14 @@ pub fn index_project(
     add_uses_to_files(&mut resolved_inputs, &anchors, |f| {
         source_by_fid.get(&f.file_id).copied()
     });
+    // Free duplicate extracted AST/ref/facts buffers BEFORE Pass 1-5 resolution peaks (`K4` RSS).
+    drop(source_by_fid);
+    drop(anchors);
+    for f in &mut indexed_files {
+        f.extracted.nodes = Vec::new();
+        f.extracted.refs = Vec::new();
+        f.extracted.file_facts = pano_contracts::FileFacts::default();
+    }
 
     // 5. Run the 5-pass typed resolver + Pass 4 `ContractEngine`.
     let resolution = resolve_workspace_with_allocator(
@@ -508,8 +516,8 @@ pub fn index_project(
         }
 
         // Persist canonical `PersistedFileSurface` blobs for exact O(1) incremental hydration.
-        for (fid, blob) in &encoded_surfaces {
-            db.upsert_file_surface(*fid, blob)?;
+        for (fid, blob) in encoded_surfaces {
+            db.upsert_file_surface(fid, &blob)?;
         }
 
         // Persist `nid_collisions` for exact incremental allocator replay.
@@ -562,7 +570,6 @@ pub fn index_project(
     let unresolved_refs_count = resolution.unresolved_refs.len();
     let resolution_stats = resolution.stats.clone();
     drop(synth_by_fid);
-    drop(encoded_surfaces);
     drop(iface_map);
     drop(indexed_files);
     drop(resolved_inputs);

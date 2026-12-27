@@ -2674,7 +2674,7 @@ pub fn tools_list_payload() -> Value {
                             "minimum": 0.05,
                             "maximum": 2.0,
                             "default": 0.5,
-                            "description": "Optional Leiden resolution parameter (`0.05..=2.0`, default `0.50`); applies only to `communities`."
+                            "description": "Optional Leiden resolution parameter (`0.05..=2.0`, default `0.25`); applies only to `communities`."
                         },
                         "filter": {
                             "type": "string",

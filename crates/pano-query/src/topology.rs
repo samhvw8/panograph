@@ -25,8 +25,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::QueryEngine;
 
-/// Default Leiden resolution parameter (`gamma`).
-pub const DEFAULT_LEIDEN_GAMMA: f64 = 0.50;
+/// Default Leiden resolution parameter (`gamma`), empirically calibrated (`MoJoFM >= 60%`).
+pub const DEFAULT_LEIDEN_GAMMA: f64 = 0.25;
 /// Minimum valid Leiden resolution parameter (`gamma`).
 pub const MIN_LEIDEN_GAMMA: f64 = 0.05;
 /// Maximum valid Leiden resolution parameter (`gamma`).
