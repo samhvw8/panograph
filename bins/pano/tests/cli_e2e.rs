@@ -206,8 +206,8 @@ fn cli_version_plain_and_strict_pano_v1_json() {
     assert!(plain.status.success());
     let plain_stdout = String::from_utf8_lossy(&plain.stdout);
     assert!(plain_stdout.contains("pano "));
-    assert!(plain_stdout.contains("db_schema=2"));
-    assert!(plain_stdout.contains("cg_format=1"));
+    assert!(plain_stdout.contains("db_schema=3"));
+    assert!(plain_stdout.contains("cg_format=2"));
     assert!(plain_stdout.contains("extractor_abi=1"));
     assert!(plain_stdout.contains("cli_json=pano.v1"));
     assert!(plain_stdout.contains("mcp_schema=pano-mcp.v1"));
@@ -221,8 +221,8 @@ fn cli_version_plain_and_strict_pano_v1_json() {
     let env: Value = serde_json::from_slice(&json_out.stdout).unwrap();
     assert_eq!(env["schema_version"], "pano.v1");
     assert_eq!(env["command"], "version");
-    assert_eq!(env["data"]["db_schema_ver"], 2);
-    assert_eq!(env["data"]["cg_format_ver"], 1);
+    assert_eq!(env["data"]["db_schema_ver"], 3);
+    assert_eq!(env["data"]["cg_format_ver"], 2);
     assert_eq!(env["data"]["extractor_abi_ver"], 1);
     assert_eq!(env["data"]["cli_json_ver"], "pano.v1");
     assert_eq!(env["data"]["mcp_schema_ver"], "pano-mcp.v1");
