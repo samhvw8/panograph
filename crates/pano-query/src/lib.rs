@@ -6,6 +6,7 @@
 
 #![deny(clippy::all)]
 
+pub mod bm25f;
 pub mod config_loader;
 pub mod diagnostics;
 pub mod engine;
@@ -19,6 +20,12 @@ pub mod simulate;
 
 use thiserror::Error;
 
+pub use bm25f::{
+    Bm25fCorpusStats, Bm25fDocument, Bm25fParams, Bm25fScore, DEFAULT_BM25F_K1, FileKind,
+    MAX_TOKEN_LEN, PreparedQuery, QueryClass, RoninVocab, classify_query, compute_max_idf,
+    doc_light_stem, doc_stem_enabled, lex_code_tokens, sanitize_fts5_term, score_documents,
+    split_identifier_deterministic, strip_pr_issue_boilerplate,
+};
 pub use config_loader::{
     LoadedConfig, default_user_config_path, load_effective_config, load_env_overrides,
 };

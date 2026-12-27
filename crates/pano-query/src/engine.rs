@@ -690,6 +690,8 @@ pub struct QueryEngine {
     sources: RefCell<HashMap<PathBuf, Arc<SourceFile>>>,
     /// Texts of the symbols in the files that a worktree changed, see [`Self::overlay_texts`].
     overlay_texts: RefCell<HashMap<FileId, Arc<Vec<SymbolTexts>>>>,
+    /// Cached corpus-frequency Ronin vocabulary for glued lowercase identifier splitting (`W1.1`).
+    ronin_vocab: OnceCell<crate::bm25f::RoninVocab>,
 }
 
 impl QueryEngine {
@@ -1064,6 +1066,7 @@ impl QueryEngine {
             contract_groups: OnceCell::new(),
             sources: RefCell::new(HashMap::new()),
             overlay_texts: RefCell::new(HashMap::new()),
+            ronin_vocab: OnceCell::new(),
         })
     }
 
@@ -1179,6 +1182,7 @@ impl QueryEngine {
             contract_groups: OnceCell::new(),
             sources: RefCell::new(HashMap::new()),
             overlay_texts: RefCell::new(HashMap::new()),
+            ronin_vocab: OnceCell::new(),
         })
     }
 
@@ -3783,12 +3787,28 @@ impl QueryEngine {
     /// filtering, automatic named-symbol flow, and bounded dynamic boundary slicing.
     pub fn find(&self, query: &str, opts: &FindOptions) -> Result<FindResult> {
         let start = Instant::now();
+        let looks_structured_selector = query.contains("~>")
+            || query.contains("file:")
+            || query.contains("kind:")
+            || query.contains("pkg:")
+            || query.contains("lang:")
+            || query.contains("contract:")
+            || query.contains("calls(")
+            || query.contains("called_by(")
+            || query.contains("~test:")
+            || query.contains("test:");
+        let effective_query_owned = if !opts.strict_selector && !looks_structured_selector {
+            crate::bm25f::strip_pr_issue_boilerplate(query)
+        } else {
+            query.to_string()
+        };
+        let effective_query = effective_query_owned.as_str();
         let mut expr = if opts.strict_selector {
             parse_selector(query)?
         } else {
-            parse_selector_lenient(query)?
+            parse_selector_lenient(effective_query)?
         };
-        if !query.trim_start().starts_with("file:")
+        if !effective_query.trim_start().starts_with("file:")
             && let SelectorExpr::Predicate(Predicate::File(ref pat)) = expr
             && !pat.contains('/')
             && self.match_files_by_pattern(pat).is_empty()
@@ -3802,7 +3822,7 @@ impl QueryEngine {
         let include_gen = opts.include_generated || expr.mentions_positive_gen();
 
         if !opts.strict_selector
-            && let Some(err) = crate::selector::lenient_syntax_warning(query)
+            && let Some(err) = crate::selector::lenient_syntax_warning(effective_query)
         {
             // Matches for the words of a broken selector look like its answer, so there are none.
             return Ok(FindResult {
@@ -3841,6 +3861,7 @@ impl QueryEngine {
 
         if let Some(tokens) = expr.as_bare_symbol_bag() {
             ranked = self.rank_symbol_bag(
+                effective_query,
                 &tokens,
                 include_tests,
                 false,
@@ -3885,6 +3906,7 @@ impl QueryEngine {
                     Some(&eff_exclude_files)
                 };
                 ranked = self.rank_symbol_bag(
+                    effective_query,
                     &tokens,
                     eff_include_tests,
                     plan.force_exclude_tests,
@@ -3931,6 +3953,7 @@ impl QueryEngine {
                 let scope_bm = self.eval_expr_bitmap(scope_expr, &mut ctx)?;
                 warnings.extend(ctx.warnings);
                 ranked = self.rank_symbol_bag(
+                    effective_query,
                     &tokens,
                     eff_include_tests,
                     false,
@@ -5854,10 +5877,313 @@ impl QueryEngine {
         flows
     }
 
+    /// Corpus-frequency Ronin vocabulary (cached lazily on first use).
+    #[must_use]
+    pub fn ronin_vocab(&self) -> &crate::bm25f::RoninVocab {
+        self.ronin_vocab.get_or_init(|| {
+            let mut texts: Vec<String> = Vec::new();
+            let mut fids: Vec<FileId> = self.files.keys().copied().collect();
+            fids.sort_unstable();
+            for fid in &fids {
+                if let Some(fe) = self.files.get(fid) {
+                    texts.push(fe.path.clone());
+                }
+            }
+            let mut nids = self.all_live_node_ids();
+            nids.sort_unstable();
+            for nid in nids.into_iter().take(12_000) {
+                if let Some(rec) = self.get_node(nid)
+                    && !matches!(rec.kind, NodeKind::File | NodeKind::Import | NodeKind::Export)
+                {
+                    texts.push(rec.name);
+                }
+            }
+            crate::bm25f::RoninVocab::from_corpus_symbols(texts.iter().map(String::as_str))
+        })
+    }
+
+    /// Look up corpus document frequency `df(term)` for `terms` in deterministic sorted order.
+    ///
+    /// Uses `file_content_vocab` (`fts5vocab`) on D1 DB v3, falling back cleanly when
+    /// running against a legacy v18 DB or empty vocab table.
+    #[must_use]
+    pub fn query_terms_df_sorted(&self, terms: &[String]) -> BTreeMap<String, usize> {
+        let mut out = BTreeMap::new();
+        if let EngineBackend::D1(d1) = &self.backend {
+            let raw = d1.db.query_terms_df(terms);
+            for (k, v) in raw {
+                if v > 0 {
+                    out.insert(k, v);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve a file's [`crate::bm25f::FileKind`] from `file_bm25_stats` when populated,
+    /// falling back deterministically to path-based classification.
+    #[must_use]
+    pub fn file_kind_for(&self, fid: FileId) -> crate::bm25f::FileKind {
+        if let EngineBackend::D1(d1) = &self.backend {
+            let stats = d1.db.load_file_bm25_stats(&[fid]);
+            if let Some(st) = stats.get(&fid) {
+                return crate::bm25f::FileKind::from_u8(st.file_kind);
+            }
+        }
+        match self.files.get(&fid) {
+            Some(fe) => crate::bm25f::FileKind::from_path(&fe.path, fe.is_test, fe.is_generated),
+            None => crate::bm25f::FileKind::Other,
+        }
+    }
+
+    /// Native pre-saturation 2-stage BM25F retrieval (`W1.1`) with 0 float64 drift.
+    ///
+    /// - Stage 1 scores candidate files using `file_bm25_stats` + `file_content_vocab`
+    ///   (with deterministic fallback when unpopulated).
+    /// - Stage 2 scores AST symbol spans inside the top candidate files.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn bm25f_two_stage_rank(
+        &self,
+        raw_query: &str,
+        seed_files: &BTreeSet<FileId>,
+        include_tests: bool,
+        include_gen: bool,
+        scope_files: Option<&HashSet<FileId>>,
+        exclude_files: Option<&HashSet<FileId>>,
+        top_files_cap: usize,
+    ) -> (
+        Vec<crate::bm25f::Bm25fScore>,
+        Vec<crate::bm25f::Bm25fScore>,
+        crate::bm25f::PreparedQuery,
+    ) {
+        let vocab = self.ronin_vocab();
+        let doc_stem = crate::bm25f::doc_stem_enabled();
+        let pq = crate::bm25f::PreparedQuery::prepare(raw_query, vocab, doc_stem);
+        if pq.all_sorted_terms.is_empty() {
+            return (Vec::new(), Vec::new(), pq);
+        }
+
+        // Gather candidate files in deterministic sorted `FileId` order.
+        let mut cand_fids: BTreeSet<FileId> = seed_files.clone();
+        let mut fts_terms: Vec<String> = Vec::new();
+        for t in &pq.all_sorted_terms {
+            if let Some(safe) = crate::bm25f::sanitize_fts5_term(t)
+                && !fts_terms.contains(&safe)
+            {
+                fts_terms.push(safe);
+                if fts_terms.len() >= 12 {
+                    break;
+                }
+            }
+        }
+        if !fts_terms.is_empty() {
+            let fts_q = fts_terms.join(" OR ");
+            for (fid, _) in self.file_content_bm25(&fts_q, 64) {
+                cand_fids.insert(fid);
+            }
+        }
+        // For small/medium repositories (<= 128 files), include all in-scope files so
+        // punctuation-only or Ronin-only hits are never missed by FTS5 tokenization.
+        if self.files.len() <= 128 {
+            for &fid in self.files.keys() {
+                cand_fids.insert(fid);
+            }
+        }
+
+        let allowed_file = |fid: FileId| -> bool {
+            let Some(fe) = self.files.get(&fid) else {
+                return false;
+            };
+            if scope_files.is_some_and(|sf| !sf.contains(&fid))
+                || exclude_files.is_some_and(|ef| ef.contains(&fid))
+            {
+                return false;
+            }
+            if !include_tests && fe.is_test {
+                return false;
+            }
+            if !include_gen && fe.is_generated {
+                return false;
+            }
+            true
+        };
+        let ordered_fids: Vec<FileId> = cand_fids.into_iter().filter(|&f| allowed_file(f)).collect();
+        if ordered_fids.is_empty() {
+            return (Vec::new(), Vec::new(), pq);
+        }
+
+        let (corpus_override, stats_by_fid, ext_df) = match &self.backend {
+            EngineBackend::D1(d1) => {
+                let avgs = d1.db.bm25_corpus_averages();
+                let stats = d1.db.load_file_bm25_stats(&ordered_fids);
+                let df = self.query_terms_df_sorted(&pq.all_sorted_terms);
+                (
+                    if avgs.0 > 0 { Some(avgs) } else { None },
+                    stats,
+                    df,
+                )
+            }
+            EngineBackend::Legacy(_) => (None, HashMap::new(), BTreeMap::new()),
+        };
+
+        // Stage 1: build file-level BM25F documents in ascending `FileId` order.
+        let mut stage1_docs: Vec<crate::bm25f::Bm25fDocument> =
+            Vec::with_capacity(ordered_fids.len());
+        let mut file_cached_lines: BTreeMap<FileId, Vec<(u32, String)>> = BTreeMap::new();
+        for &fid in &ordered_fids {
+            let Some(fe) = self.files.get(&fid) else {
+                continue;
+            };
+            let fk = crate::bm25f::FileKind::from_path(&fe.path, fe.is_test, fe.is_generated);
+            let mut sym_names: Vec<String> = Vec::new();
+            let mut sigdoc_buf = String::new();
+            for nid in self.nodes_in_file_fast(fid, 64) {
+                if let Some(rec) = self.get_node(nid)
+                    && !matches!(
+                        rec.kind,
+                        NodeKind::File | NodeKind::Import | NodeKind::Export | NodeKind::Parameter
+                    )
+                {
+                    sym_names.push(rec.name);
+                    if !rec.qualified_name.is_empty() {
+                        sym_names.push(rec.qualified_name);
+                    }
+                    if let Some(det) = self.get_node_detail(nid) {
+                        if let Some(sig) = det.signature {
+                            sigdoc_buf.push_str(&sig);
+                            sigdoc_buf.push(' ');
+                        }
+                        if let Some(doc) = det.docstring {
+                            sigdoc_buf.push_str(&doc);
+                            sigdoc_buf.push(' ');
+                        }
+                    }
+                }
+            }
+            let content_lines = self.read_source_lines(&fe.path, 1, 200).unwrap_or_default();
+            let mut content_buf = String::new();
+            for (_, line) in &content_lines {
+                if content_buf.len() >= 8192 {
+                    break;
+                }
+                content_buf.push_str(line);
+                content_buf.push('\n');
+            }
+            file_cached_lines.insert(fid, content_lines);
+
+            let sym_refs: Vec<&str> = sym_names.iter().map(String::as_str).collect();
+            let file_nid = self.file_node_id(fid).unwrap_or(NodeId(fid.raw()));
+            stage1_docs.push(crate::bm25f::Bm25fDocument::build(
+                fid,
+                file_nid,
+                &fe.path,
+                &sym_refs,
+                &sigdoc_buf,
+                &content_buf,
+                fk,
+                vocab,
+                doc_stem,
+                stats_by_fid.get(&fid),
+            ));
+        }
+
+        let stage1_corpus = crate::bm25f::Bm25fCorpusStats::from_documents(
+            &stage1_docs,
+            corpus_override,
+            if ext_df.is_empty() { None } else { Some(&ext_df) },
+        );
+        let mut stage1_scores = crate::bm25f::score_documents(&pq, &stage1_docs, &stage1_corpus);
+        let cap = top_files_cap.max(1);
+        stage1_scores.truncate(cap);
+
+        // Stage 2: score AST symbol spans inside the top candidate files.
+        let mut stage2_docs: Vec<crate::bm25f::Bm25fDocument> = Vec::new();
+        let top_fids: BTreeSet<FileId> = stage1_scores.iter().map(|s| s.file_id).collect();
+        for fid in top_fids {
+            let Some(fe) = self.files.get(&fid) else {
+                continue;
+            };
+            let fk = stats_by_fid
+                .get(&fid)
+                .map(|st| crate::bm25f::FileKind::from_u8(st.file_kind))
+                .unwrap_or_else(|| {
+                    crate::bm25f::FileKind::from_path(&fe.path, fe.is_test, fe.is_generated)
+                });
+            let lines = file_cached_lines.get(&fid);
+            for nid in self.nodes_in_file_fast(fid, 128) {
+                let Some(rec) = self.get_node(nid) else {
+                    continue;
+                };
+                if matches!(
+                    rec.kind,
+                    NodeKind::File | NodeKind::Import | NodeKind::Export | NodeKind::Parameter
+                ) {
+                    continue;
+                }
+                if !include_tests
+                    && ((rec.flags & NODE_FLAG_TEST) != 0
+                        || is_inline_test_symbol(&rec.qualified_name))
+                {
+                    continue;
+                }
+                if !include_gen && (rec.flags & NODE_FLAG_GENERATED) != 0 {
+                    continue;
+                }
+                let mut sigdoc_buf = String::new();
+                if let Some(det) = self.get_node_detail(nid) {
+                    if let Some(sig) = det.signature {
+                        sigdoc_buf.push_str(&sig);
+                        sigdoc_buf.push(' ');
+                    }
+                    if let Some(doc) = det.docstring {
+                        sigdoc_buf.push_str(&doc);
+                    }
+                }
+                let mut body_buf = String::new();
+                if let Some(file_lines) = lines {
+                    let lo = rec.start_line.max(1);
+                    let hi = rec.end_line.max(lo).min(lo.saturating_add(80));
+                    for (ln, text) in file_lines {
+                        if *ln >= lo && *ln <= hi {
+                            body_buf.push_str(text);
+                            body_buf.push('\n');
+                            if body_buf.len() >= 2048 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let syms = [rec.name.as_str(), rec.qualified_name.as_str()];
+                stage2_docs.push(crate::bm25f::Bm25fDocument::build(
+                    fid,
+                    nid,
+                    &fe.path,
+                    &syms,
+                    &sigdoc_buf,
+                    &body_buf,
+                    fk,
+                    vocab,
+                    doc_stem,
+                    None,
+                ));
+            }
+        }
+
+        let stage2_corpus = crate::bm25f::Bm25fCorpusStats::from_documents(
+            &stage2_docs,
+            None,
+            if ext_df.is_empty() { None } else { Some(&ext_df) },
+        );
+        let stage2_scores = crate::bm25f::score_documents(&pq, &stage2_docs, &stage2_corpus);
+        (stage1_scores, stage2_scores, pq)
+    }
+
     #[allow(clippy::too_many_lines)]
     #[allow(clippy::too_many_arguments)]
     fn rank_symbol_bag(
         &self,
+        raw_query: &str,
         tokens: &[&str],
         include_tests_arg: bool,
         hard_exclude_tests: bool,
@@ -6181,6 +6507,51 @@ impl QueryEngine {
                             for nid in self.lookup_segment_only(w).into_iter().take(60) {
                                 record_tok(&mut tok_best, nid, 35, "subword");
                             }
+                        }
+                    }
+                }
+            }
+
+            // 6b. Ronin glued-lowercase identifier splitting (`authmiddleware -> auth, middleware`,
+            // `getuserbyid -> get, user, by, id`) when exact/segment lookup did not already find
+            // a strong exact symbol.
+            if !file_like
+                && words.len() == 1
+                && lower.len() >= 6
+                && lower.bytes().all(|b| b.is_ascii_lowercase())
+                && !tok_best.values().any(|&(pts, _)| pts >= 90)
+            {
+                let ronin_parts = self.ronin_vocab().split(&lower);
+                if ronin_parts.len() >= 2 {
+                    let r_snake = ronin_parts.join("_");
+                    let r_compact = ronin_parts.concat();
+                    for variant in [&r_snake, &r_compact] {
+                        for nid in self.lookup_exact_only(variant) {
+                            record_tok(&mut tok_best, nid, 95, "ronin-exact");
+                        }
+                    }
+                    let mut seg_sets: Vec<HashSet<NodeId>> = ronin_parts
+                        .iter()
+                        .filter(|w| w.len() >= 2)
+                        .map(|w| {
+                            self.lookup_segment_only(w)
+                                .into_iter()
+                                .take(1000)
+                                .collect::<HashSet<NodeId>>()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if seg_sets.len() >= 2 {
+                        seg_sets.sort_by_key(HashSet::len);
+                        let mut inter = seg_sets.remove(0);
+                        for next in seg_sets {
+                            inter.retain(|nid| next.contains(nid));
+                            if inter.is_empty() {
+                                break;
+                            }
+                        }
+                        for nid in inter.into_iter().take(60) {
+                            record_tok(&mut tok_best, nid, 65, "ronin-split");
                         }
                     }
                 }
@@ -6763,6 +7134,63 @@ impl QueryEngine {
                             acc.reasons.push("body-bm25-topfile".to_string());
                         }
                     }
+                }
+            }
+        }
+
+        // W1.1: Native pre-saturation 2-stage BM25F signal (file Stage 1 + AST symbol Stage 2).
+        // Skip only when a single exact identifier already uniquely matched from the FST lexicon.
+        let single_exact_hit = tokens.len() == 1
+            && is_identifier_shaped_token(tokens[0])
+            && direct_hit_tokens.contains(&0)
+            && !cand_map.is_empty();
+        if !single_exact_hit && !raw_query.trim().is_empty() {
+            let mut bm25f_seed_files: BTreeSet<FileId> = BTreeSet::new();
+            for &nid in cand_map.keys() {
+                if let Some(rec) = self.get_node(nid) {
+                    bm25f_seed_files.insert(rec.file_id);
+                }
+            }
+            for &fid in path_hits.keys() {
+                bm25f_seed_files.insert(fid);
+            }
+            for (_, _, fids) in &file_token_matches {
+                for &fid in fids {
+                    bm25f_seed_files.insert(fid);
+                }
+            }
+            let (s1_files, s2_syms, _pq) = self.bm25f_two_stage_rank(
+                raw_query,
+                &bm25f_seed_files,
+                include_tests,
+                include_gen,
+                scope_files,
+                exclude_files,
+                20,
+            );
+            if let Some(top_f) = s1_files.first().map(|s| s.score).filter(|&v| v > 0.0) {
+                for hit in &s1_files {
+                    let norm = (hit.score / top_f).clamp(0.0, 1.0);
+                    let bonus = (norm * 22.0).round() as i32;
+                    file_prior
+                        .entry(hit.file_id)
+                        .and_modify(|v| *v = (*v).max(bonus))
+                        .or_insert(bonus);
+                }
+            }
+            if let Some(top_s) = s2_syms.first().map(|s| s.score).filter(|&v| v > 0.0) {
+                for hit in s2_syms.iter().take(24) {
+                    if scope.is_some_and(|bm| !bm.contains(hit.node_id.raw())) {
+                        continue;
+                    }
+                    let norm = (hit.score / top_s).clamp(0.0, 1.0);
+                    let pts = (norm * 36.0).round() as i32;
+                    if pts <= 0 {
+                        continue;
+                    }
+                    let acc = cand_map.entry(hit.node_id).or_default();
+                    acc.base_score += pts;
+                    acc.reasons.push("bm25f-s2".to_string());
                 }
             }
         }

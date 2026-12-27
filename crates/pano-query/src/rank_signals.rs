@@ -15,6 +15,11 @@
 
 use std::collections::HashSet;
 
+pub use crate::bm25f::{
+    FileKind, QueryClass, RoninVocab, classify_query, doc_light_stem, doc_stem_enabled,
+    lex_code_tokens, split_identifier_deterministic, strip_pr_issue_boilerplate,
+};
+
 /// Split an identifier into lowercase words preserving source order and ALL-CAPS acronym
 /// boundaries:
 /// - `OpenRPC` -> `["open", "rpc"]`
