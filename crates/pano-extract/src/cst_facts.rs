@@ -20,6 +20,16 @@ use crate::facts_extract::{
 };
 use crate::scope_tree::{CstPos, ScopeTree, ScopeWindowTuple};
 
+/// Per-function return-path input/auth validation summary computed in a single CST pass (`W1.4`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatorSummary {
+    pub(crate) name: Option<String>,
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) validated_must: bool,
+    pub(crate) validated_may: bool,
+}
+
 /// Facts collected directly from one parsed Tree-sitter CST (merged into [`FileFacts`] during
 /// extraction with zero re-parsing).
 #[derive(Debug, Default)]
@@ -35,6 +45,7 @@ pub(crate) struct CstCollected {
     pub(crate) tags: Vec<JsxOrTemplateTagFact>,
     pub(crate) literals: Vec<LiteralFact>,
     pub(crate) schemas: Vec<SchemaFact>,
+    pub(crate) validator_summaries: Vec<ValidatorSummary>,
 }
 
 impl CstCollected {
@@ -55,6 +66,7 @@ impl CstCollected {
         self.tags.append(&mut other.tags);
         self.literals.append(&mut other.literals);
         self.schemas.append(&mut other.schemas);
+        self.validator_summaries.append(&mut other.validator_summaries);
     }
 
     pub(crate) fn apply_to(self, facts: &mut FileFacts) {
@@ -611,6 +623,11 @@ impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
             // Universal CST env-var reads, generic calls (non-JS/Py/Go/Ruby handled too),
             // and string-literal-only SQL / URL / route / error extraction.
             self.visit_universal_env_and_strings(node);
+
+            // Single-pass return-path dominating-predicate validation summary for functions.
+            if is_validator_function_kind(kind) {
+                self.collect_validator_summary(node);
+            }
 
             let mut cursor = node.walk();
             let children: Vec<Node<'t>> = node.named_children(&mut cursor).collect();
@@ -2658,4 +2675,630 @@ fn unquote_any_string(raw: &str) -> Option<String> {
         return Some(body.replace("\"\"", "\""));
     }
     None
+}
+
+// ============================================================================
+// Return-path dominating-predicate validator summaries (W1.4)
+// ============================================================================
+
+fn is_validator_function_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_declaration"
+            | "generator_function_declaration"
+            | "function_expression"
+            | "arrow_function"
+            | "method_definition"
+            | "function_definition"
+            | "function_item"
+            | "method_declaration"
+            | "constructor_declaration"
+            | "local_function_statement"
+            | "method"
+            | "singleton_method"
+    )
+}
+
+fn is_nested_fn_boundary(kind: &str) -> bool {
+    is_validator_function_kind(kind) || matches!(kind, "lambda" | "closure_expression" | "lambda_expression")
+}
+
+fn is_validator_call_name(raw: &str) -> bool {
+    let tail = raw
+        .trim()
+        .rsplit(['.', ':', '>', '?'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('!');
+    if tail.is_empty() {
+        return false;
+    }
+    let lower = tail.to_ascii_lowercase();
+    if lower.starts_with("validate")
+        || lower.starts_with("ensure")
+        || lower.starts_with("verify")
+        || lower.starts_with("authorize")
+        || lower.starts_with("authenticate")
+        || lower.starts_with("sanitize")
+        || lower.starts_with("require")
+        || lower.starts_with("assert")
+        || lower.starts_with("check_")
+    {
+        return true;
+    }
+    if let Some(rest) = tail.strip_prefix("check")
+        && rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+    {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "is_valid" | "isvalid" | "is_authorized" | "isauthorized" | "is_authenticated"
+            | "isauthenticated" | "has_permission" | "haspermission" | "guard"
+    )
+}
+
+fn is_abort_macro_name(raw: &str) -> bool {
+    let tail = raw
+        .trim()
+        .rsplit([':', '.'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('!');
+    matches!(tail, "panic" | "bail" | "unreachable" | "todo" | "unimplemented")
+}
+
+fn is_validation_macro_name(raw: &str) -> bool {
+    let tail = raw
+        .trim()
+        .rsplit([':', '.'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('!');
+    matches!(
+        tail,
+        "assert" | "assert_eq" | "assert_ne" | "debug_assert" | "debug_assert_eq"
+            | "debug_assert_ne" | "ensure"
+    ) || is_validator_call_name(tail)
+}
+
+fn looks_like_validation_predicate(cond_text: &str) -> bool {
+    let lower = cond_text.to_ascii_lowercase();
+    // Negation or explicit error/null/auth/validity checks.
+    lower.contains("valid")
+        || lower.contains("auth")
+        || lower.contains("perm")
+        || lower.contains("allow")
+        || lower.contains("forbid")
+        || lower.contains("deny")
+        || lower.contains("token")
+        || lower.contains("role")
+        || lower.contains("admin")
+        || lower.contains("guard")
+        || lower.contains("sanitiz")
+        || lower.contains("verif")
+        || lower.contains("check")
+        || lower.contains("schema")
+        || lower.contains("input")
+        || lower.contains("is_empty")
+        || lower.contains("isempty")
+        || lower.contains("!= nil")
+        || lower.contains("== nil")
+        || lower.contains("== null")
+        || lower.contains("=== null")
+        || lower.contains("== undefined")
+        || lower.contains("=== undefined")
+        || lower.contains("is none")
+        || lower.contains("is_none")
+        || lower.contains("is_err")
+        || lower.contains("err != ")
+        || lower.contains("error")
+        || lower.trim_start().starts_with('!')
+        || lower.trim_start().starts_with("(!")
+        || lower.trim_start().starts_with("not ")
+        || lower.contains(" not ")
+}
+
+fn looks_like_error_or_reject_return(ret_text: &str) -> bool {
+    let trimmed = ret_text.trim();
+    let body = trimmed
+        .strip_prefix("return")
+        .unwrap_or(trimmed)
+        .trim()
+        .trim_end_matches(';');
+    if body.is_empty() {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    matches!(lower.as_str(), "null" | "none" | "nil" | "false" | "undefined" | "-1" | "err")
+        || lower.starts_with("err(")
+        || lower.starts_with("error(")
+        || lower.starts_with("errors.")
+        || lower.starts_with("fmt.errorf")
+        || lower.contains("status(400")
+        || lower.contains("status(401")
+        || lower.contains("status(403")
+        || lower.contains("status=400")
+        || lower.contains("status=401")
+        || lower.contains("status=403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("badrequest")
+        || lower.contains("bad_request")
+}
+
+impl<'a, 't, 'o> CstCtx<'a, 't, 'o> {
+    fn collect_validator_summary(&mut self, fn_node: Node<'t>) {
+        let Some(body) = fn_node.child_by_field_name("body").or_else(|| {
+            let mut c = fn_node.walk();
+            fn_node
+                .named_children(&mut c)
+                .filter(|ch| {
+                    matches!(
+                        ch.kind(),
+                        "block"
+                            | "statement_block"
+                            | "compound_statement"
+                            | "body_statement"
+                            | "function_body"
+                    )
+                })
+                .last()
+        }) else {
+            return;
+        };
+
+        let (validated_must, validated_may) = self.analyze_body_validation(body, 0);
+        if !validated_must && !validated_may {
+            return;
+        }
+        let span = self.pos.span(fn_node);
+        let name = self.validator_fn_name(fn_node);
+        self.out.validator_summaries.push(ValidatorSummary {
+            name,
+            start_line: span.0,
+            end_line: span.2,
+            validated_must,
+            validated_may,
+        });
+    }
+
+    fn validator_fn_name(&self, fn_node: Node<'t>) -> Option<String> {
+        if let Some(n) = fn_node.child_by_field_name("name") {
+            let t = self.text(n).trim();
+            if !t.is_empty() {
+                return Some(t.to_owned());
+            }
+        }
+        if let Some(decl) = fn_node.child_by_field_name("declarator") {
+            let mut cur = decl;
+            for _ in 0..4 {
+                if let Some(inner) = cur.child_by_field_name("declarator") {
+                    cur = inner;
+                } else {
+                    break;
+                }
+            }
+            let t = self.text(cur).trim();
+            if !t.is_empty() && is_plain_ident(t) {
+                return Some(t.to_owned());
+            }
+        }
+        if let Some(parent) = fn_node.parent()
+            && matches!(parent.kind(), "variable_declarator" | "pair" | "assignment_expression")
+            && let Some(lhs) = parent
+                .child_by_field_name("name")
+                .or_else(|| parent.child_by_field_name("key"))
+                .or_else(|| parent.child_by_field_name("left"))
+        {
+            let t = self.text(lhs).trim();
+            if !t.is_empty() && is_plain_ident(t) {
+                return Some(t.to_owned());
+            }
+        }
+        None
+    }
+
+    fn analyze_body_validation(&self, body: Node<'t>, depth: u8) -> (bool, bool) {
+        if depth > 4 {
+            return (false, self.subtree_has_validation(body));
+        }
+        let is_block = matches!(
+            body.kind(),
+            "block"
+                | "statement_block"
+                | "compound_statement"
+                | "body_statement"
+                | "function_body"
+        );
+        if !is_block {
+            // Single-expression arrow/closure body.
+            return if self.expr_unconditionally_validates(body) {
+                (true, false)
+            } else if self.subtree_has_validation(body) {
+                (false, true)
+            } else {
+                (false, false)
+            };
+        }
+
+        let mut seen_normal_return = false;
+        let mut must_validated = false;
+        let mut may_validated = false;
+
+        let mut cursor = body.walk();
+        for stmt in body.named_children(&mut cursor) {
+            let skind = stmt.kind();
+            if matches!(
+                skind,
+                "comment" | "line_comment" | "block_comment" | "empty_statement"
+            ) || is_nested_fn_boundary(skind)
+            {
+                continue;
+            }
+
+            if !seen_normal_return {
+                if self.stmt_unconditionally_validates(stmt) {
+                    must_validated = true;
+                    continue;
+                }
+                if matches!(skind, "if_statement" | "if_expression" | "unless_statement") {
+                    match self.classify_if_guard(stmt, depth) {
+                        IfGuardOutcome::DominatingGuard => {
+                            must_validated = true;
+                        }
+                        IfGuardOutcome::ConditionalValidation { has_normal_return } => {
+                            may_validated = true;
+                            if has_normal_return {
+                                seen_normal_return = true;
+                            }
+                        }
+                        IfGuardOutcome::NormalReturnOnly => {
+                            seen_normal_return = true;
+                        }
+                        IfGuardOutcome::Neutral => {}
+                    }
+                    continue;
+                }
+                if matches!(skind, "return_statement" | "return_expression") {
+                    if self.expr_unconditionally_validates(stmt) {
+                        must_validated = true;
+                    } else if self.subtree_has_validation(stmt) {
+                        may_validated = true;
+                    }
+                    seen_normal_return = true;
+                    continue;
+                }
+                if matches!(skind, "try_statement") {
+                    if let Some(try_body) = stmt.child_by_field_name("body") {
+                        let (t_must, t_may) = self.analyze_body_validation(try_body, depth + 1);
+                        if t_must {
+                            let catch_exits = self.try_handlers_abort(stmt);
+                            if catch_exits {
+                                must_validated = true;
+                            } else {
+                                may_validated = true;
+                            }
+                        } else if t_may || self.subtree_has_validation(stmt) {
+                            may_validated = true;
+                        }
+                        if self.subtree_has_return(stmt) {
+                            seen_normal_return = true;
+                        }
+                    }
+                    continue;
+                }
+                if self.subtree_has_validation(stmt) {
+                    may_validated = true;
+                }
+                if self.subtree_has_return(stmt) {
+                    seen_normal_return = true;
+                }
+            } else if self.subtree_has_validation(stmt) {
+                may_validated = true;
+            }
+        }
+
+        if must_validated {
+            (true, false)
+        } else if may_validated {
+            (false, true)
+        } else {
+            (false, false)
+        }
+    }
+
+    fn stmt_unconditionally_validates(&self, stmt: Node<'t>) -> bool {
+        match stmt.kind() {
+            "assert_statement" => true,
+            "expression_statement" | "lexical_declaration" | "variable_declaration"
+            | "let_declaration" | "short_var_declaration" | "local_variable_declaration" => {
+                self.expr_unconditionally_validates(stmt)
+            }
+            "macro_invocation" => stmt
+                .child_by_field_name("macro")
+                .is_some_and(|m| is_validation_macro_name(self.text(m))),
+            _ => false,
+        }
+    }
+
+    fn expr_unconditionally_validates(&self, node: Node<'t>) -> bool {
+        let mut stack = vec![node];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 256 {
+                break;
+            }
+            let kind = cur.kind();
+            if is_nested_fn_boundary(kind)
+                || matches!(
+                    kind,
+                    "if_statement"
+                        | "if_expression"
+                        | "ternary_expression"
+                        | "conditional_expression"
+                        | "match_expression"
+                        | "switch_statement"
+                        | "for_statement"
+                        | "while_statement"
+                )
+            {
+                continue;
+            }
+            // Short-circuit binary operators (`a && validate(b)` / `a || validate(b)`): only
+            // the LHS executes unconditionally; the RHS is conditional!
+            if matches!(kind, "binary_expression" | "boolean_operator") {
+                let txt = self.text(cur);
+                if txt.contains("&&") || txt.contains("||") || txt.contains(" and ") || txt.contains(" or ") {
+                    if let Some(lhs) = cur.child_by_field_name("left").or_else(|| cur.named_child(0)) {
+                        stack.push(lhs);
+                    }
+                    continue;
+                }
+            }
+            match kind {
+                "assert_statement" => return true,
+                "macro_invocation" => {
+                    if cur
+                        .child_by_field_name("macro")
+                        .is_some_and(|m| is_validation_macro_name(self.text(m)))
+                    {
+                        return true;
+                    }
+                }
+                "call_expression" | "call" | "method_invocation" | "invocation_expression" => {
+                    if let Some(callee) = cur
+                        .child_by_field_name("function")
+                        .or_else(|| cur.child_by_field_name("name"))
+                        .or_else(|| cur.named_child(0))
+                    {
+                        if is_validator_call_name(self.text(callee)) {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let mut c = cur.walk();
+            for ch in cur.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        false
+    }
+
+    fn classify_if_guard(&self, if_node: Node<'t>, depth: u8) -> IfGuardOutcome {
+        let cond = if_node.child_by_field_name("condition");
+        let cons = if_node.child_by_field_name("consequence");
+        let alt = if_node.child_by_field_name("alternative");
+
+        let cond_text = cond.map(|c| self.text(c)).unwrap_or("");
+        let cond_has_validation_call = cond.is_some_and(|c| self.subtree_has_validation(c));
+        let cond_is_guard = cond_has_validation_call || looks_like_validation_predicate(cond_text);
+
+        let cons_abort = cons.is_some_and(|c| self.branch_unconditionally_aborts(c));
+        let cons_error_return = cons.is_some_and(|c| self.branch_unconditionally_rejects(c));
+        let cons_any_return = cons.is_some_and(|c| self.subtree_has_return(c));
+        let cons_has_val = cons.is_some_and(|c| self.subtree_has_validation(c));
+
+        if alt.is_none() {
+            if cons_abort || (cons_error_return && cond_is_guard) {
+                return IfGuardOutcome::DominatingGuard;
+            }
+            if cond_has_validation_call || cons_has_val {
+                return IfGuardOutcome::ConditionalValidation {
+                    has_normal_return: cons_any_return && !cons_abort,
+                };
+            }
+            if cons_any_return {
+                return IfGuardOutcome::NormalReturnOnly;
+            }
+            return IfGuardOutcome::Neutral;
+        }
+
+        let alt_node = alt.unwrap();
+        let alt_body = alt_node.child_by_field_name("body").unwrap_or(alt_node);
+        let alt_abort = self.branch_unconditionally_aborts(alt_body);
+        let alt_reject = self.branch_unconditionally_rejects(alt_body);
+        let alt_has_val = self.subtree_has_validation(alt_body);
+        let alt_any_return = self.subtree_has_return(alt_body);
+
+        // `if (isValid(x)) { ... } else { throw/return err }` -> dominating guard!
+        if (alt_abort || (alt_reject && cond_is_guard)) && (cond_is_guard || cons_has_val) {
+            return IfGuardOutcome::DominatingGuard;
+        }
+        // `if (!isValid(x)) { throw/return err } else { ... }` -> dominating guard!
+        if cons_abort || (cons_error_return && cond_is_guard) {
+            return IfGuardOutcome::DominatingGuard;
+        }
+        // Both branches unconditionally validate -> dominating!
+        let cons_must =
+            depth < 4 && cons.is_some_and(|c| self.analyze_body_validation(c, depth + 1).0);
+        let alt_must = depth < 4 && self.analyze_body_validation(alt_body, depth + 1).0;
+        if cons_must && alt_must {
+            return IfGuardOutcome::DominatingGuard;
+        }
+        if cond_has_validation_call || cons_has_val || alt_has_val {
+            return IfGuardOutcome::ConditionalValidation {
+                has_normal_return: (cons_any_return && !cons_abort)
+                    || (alt_any_return && !alt_abort),
+            };
+        }
+        if cons_any_return || alt_any_return {
+            return IfGuardOutcome::NormalReturnOnly;
+        }
+        IfGuardOutcome::Neutral
+    }
+
+    /// True when a branch unconditionally exits via `throw`, `raise`, `panic!`, or `bail!`.
+    fn branch_unconditionally_aborts(&self, branch: Node<'t>) -> bool {
+        let mut stmts = Vec::new();
+        if matches!(
+            branch.kind(),
+            "block" | "statement_block" | "compound_statement" | "body_statement" | "else_clause"
+        ) {
+            let mut c = branch.walk();
+            for ch in branch.named_children(&mut c) {
+                if !matches!(ch.kind(), "comment" | "line_comment" | "block_comment") {
+                    stmts.push(ch);
+                }
+            }
+        } else {
+            stmts.push(branch);
+        }
+        stmts.iter().any(|s| match s.kind() {
+            "throw_statement" | "raise_statement" | "throw_expression" => true,
+            "expression_statement" => s.named_child(0).is_some_and(|inner| {
+                inner.kind() == "macro_invocation"
+                    && inner
+                        .child_by_field_name("macro")
+                        .is_some_and(|m| is_abort_macro_name(self.text(m)))
+            }),
+            "macro_invocation" => s
+                .child_by_field_name("macro")
+                .is_some_and(|m| is_abort_macro_name(self.text(m))),
+            "block" | "statement_block" | "compound_statement" => {
+                self.branch_unconditionally_aborts(*s)
+            }
+            _ => false,
+        })
+    }
+
+    /// True when a branch unconditionally exits via an early `return` (empty or rejection/error).
+    fn branch_unconditionally_rejects(&self, branch: Node<'t>) -> bool {
+        let mut stmts = Vec::new();
+        if matches!(
+            branch.kind(),
+            "block" | "statement_block" | "compound_statement" | "body_statement" | "else_clause"
+        ) {
+            let mut c = branch.walk();
+            for ch in branch.named_children(&mut c) {
+                if !matches!(ch.kind(), "comment" | "line_comment" | "block_comment") {
+                    stmts.push(ch);
+                }
+            }
+        } else {
+            stmts.push(branch);
+        }
+        stmts.iter().any(|s| match s.kind() {
+            "return_statement" | "return_expression" => {
+                looks_like_error_or_reject_return(self.text(*s))
+            }
+            "block" | "statement_block" | "compound_statement" => {
+                self.branch_unconditionally_rejects(*s)
+            }
+            _ => false,
+        })
+    }
+
+    fn try_handlers_abort(&self, try_node: Node<'t>) -> bool {
+        let mut c = try_node.walk();
+        let mut saw_handler = false;
+        for ch in try_node.named_children(&mut c) {
+            if matches!(ch.kind(), "catch_clause" | "except_clause" | "rescue") {
+                saw_handler = true;
+                let hbody = ch.child_by_field_name("body").unwrap_or(ch);
+                if !self.branch_unconditionally_aborts(hbody)
+                    && !self.branch_unconditionally_rejects(hbody)
+                {
+                    return false;
+                }
+            }
+        }
+        saw_handler
+    }
+
+    fn subtree_has_validation(&self, node: Node<'t>) -> bool {
+        let mut stack = vec![node];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let kind = cur.kind();
+            if cur.id() != node.id() && is_nested_fn_boundary(kind) {
+                continue;
+            }
+            match kind {
+                "assert_statement" => return true,
+                "macro_invocation" => {
+                    if cur
+                        .child_by_field_name("macro")
+                        .is_some_and(|m| is_validation_macro_name(self.text(m)))
+                    {
+                        return true;
+                    }
+                }
+                "call_expression" | "call" | "method_invocation" | "invocation_expression" => {
+                    if let Some(callee) = cur
+                        .child_by_field_name("function")
+                        .or_else(|| cur.child_by_field_name("name"))
+                        .or_else(|| cur.named_child(0))
+                        && is_validator_call_name(self.text(callee))
+                    {
+                        return true;
+                    }
+                }
+                "throw_statement" | "raise_statement" => return true,
+                _ => {}
+            }
+            let mut c = cur.walk();
+            for ch in cur.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        false
+    }
+
+    fn subtree_has_return(&self, node: Node<'t>) -> bool {
+        let mut stack = vec![node];
+        let mut visited = 0usize;
+        while let Some(cur) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let kind = cur.kind();
+            if cur.id() != node.id() && is_nested_fn_boundary(kind) {
+                continue;
+            }
+            if matches!(kind, "return_statement" | "return_expression") {
+                return true;
+            }
+            let mut c = cur.walk();
+            for ch in cur.named_children(&mut c) {
+                stack.push(ch);
+            }
+        }
+        false
+    }
+}
+
+enum IfGuardOutcome {
+    DominatingGuard,
+    ConditionalValidation { has_normal_return: bool },
+    NormalReturnOnly,
+    Neutral,
 }

@@ -1593,3 +1593,307 @@ fn p5_local_barrel_reexport_chain_resolves_to_definition_across_ts_py_and_rs() {
         "expected start_worker -> run_job to resolve through pypkg/__init__.py to pypkg/core.py, got {py_targets:?}"
     );
 }
+
+#[test]
+fn w14_validator_flags_edge_provenance_c_ifdef_and_macro_heavy_end_to_end() {
+    use pano_core::{CallKind, EdgeFlags, ProvenanceTier};
+    use pano_storage::cg_format::{
+        NODE_FLAG_MACRO_HEAVY, NODE_FLAG_VALIDATED_MAY, NODE_FLAG_VALIDATED_MUST,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    let cfg = test_config();
+
+    write_file(root, "package.json", r#"{"name":"w14-app","version":"1.0.0"}"#);
+    write_file(
+        root,
+        "src/validators.ts",
+        r#"
+export function sink(x: string): string { return x; }
+
+export function mustAuth(req: string): string | null {
+  if (!isAuthorized(req)) return null;
+  return sink(req);
+}
+
+export function mayCheck(req: string, strict: boolean): string {
+  if (strict) {
+    validateInput(req);
+  }
+  return sink(req);
+}
+
+export function plainFormat(req: string): string {
+  return sink(req);
+}
+"#,
+    );
+    write_file(
+        root,
+        "src/caller.ts",
+        r#"
+import { mustAuth, mayCheck, plainFormat } from './validators';
+
+export function invokeAll(req: string) {
+  mustAuth(req);
+  mayCheck(req, true);
+  plainFormat(req);
+}
+"#,
+    );
+    write_file(
+        root,
+        "native/net.c",
+        r#"
+void tls_connect(void) {}
+void plain_connect(void) {}
+
+void connect_peer(void) {
+#ifdef USE_TLS
+    tls_connect();
+#else
+    plain_connect();
+#endif
+}
+"#,
+    );
+    write_file(
+        root,
+        "native/heavy_macros.c",
+        r#"
+#define PASTE_A(x, y) x##y
+#define PASTE_B(x, y) x##y
+#define PASTE_C(x, y) x##y
+int run_macro_unit(int v) { return v; }
+"#,
+    );
+
+    let report = index_project(root, &cfg, &IndexOptions::default()).expect("index repo");
+    let db = open_db_ro(&root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+        .expect("open db");
+    let graph = open_stacked_graph(root).expect("open stacked graph");
+
+    // 1. Check NODE_FLAG_VALIDATED_MUST / MAY / unvalidated on both SQLite and graph.cg.
+    let node_flags_of = |name: &str| -> (pano_core::NodeId, u32) {
+        let (nid, flags): (u32, u32) = db
+            .conn()
+            .query_row(
+                "SELECT nid, flags FROM nodes WHERE name = ?1 LIMIT 1",
+                [name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|e| panic!("node {name}: {e}"));
+        let nid = pano_core::NodeId(nid);
+        let cg_flags = graph.get_node(nid).expect("node in cg").flags;
+        assert_eq!(flags, cg_flags, "DB vs graph.cg flags mismatch for {name}");
+        (nid, flags)
+    };
+
+    let (must_nid, must_flags) = node_flags_of("mustAuth");
+    let (may_nid, may_flags) = node_flags_of("mayCheck");
+    let (plain_nid, plain_flags) = node_flags_of("plainFormat");
+    let (caller_nid, _) = node_flags_of("invokeAll");
+
+    assert_ne!(must_flags & NODE_FLAG_VALIDATED_MUST, 0);
+    assert_eq!(must_flags & NODE_FLAG_VALIDATED_MAY, 0);
+    assert_eq!(may_flags & NODE_FLAG_VALIDATED_MUST, 0);
+    assert_ne!(may_flags & NODE_FLAG_VALIDATED_MAY, 0);
+    assert_eq!(plain_flags & (NODE_FLAG_VALIDATED_MUST | NODE_FLAG_VALIDATED_MAY), 0);
+
+    // 2. Check edge provenance, CallKind, confidence, and validator propagation in DB & graph.cg.
+    let edge_info = |src: pano_core::NodeId, dst: pano_core::NodeId| -> (EdgeFlags, u8) {
+        let (raw_flags, conf): (u16, u8) = db
+            .conn()
+            .query_row(
+                "SELECT flags, confidence FROM edges WHERE src = ?1 AND dst = ?2 AND kind = 1 LIMIT 1",
+                [i64::from(src.raw()), i64::from(dst.raw())],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("query call edge");
+        let db_flags = EdgeFlags::from_bits_truncate(raw_flags);
+        let cg_edge = graph
+            .forward_neighbors(src)
+            .into_iter()
+            .find(|e| e.peer == dst && e.kind == EdgeKind::Calls)
+            .expect("call edge in cg");
+        assert_eq!(db_flags, cg_edge.flags, "DB vs CG flags mismatch");
+        assert_eq!(conf, cg_edge.confidence, "DB vs CG confidence mismatch");
+        (db_flags, conf)
+    };
+
+    let (f_must, c_must) = edge_info(caller_nid, must_nid);
+    assert_eq!(f_must.provenance(), ProvenanceTier::Extracted);
+    assert_eq!(f_must.call_kind(), CallKind::Direct);
+    assert!(c_must >= 95);
+    assert!(f_must.contains(EdgeFlags::VALIDATED_MUST));
+    assert!(!f_must.contains(EdgeFlags::VALIDATED_MAY));
+    assert!(!f_must.contains(EdgeFlags::OBSERVED));
+
+    let (f_may, c_may) = edge_info(caller_nid, may_nid);
+    assert_eq!(f_may.provenance(), ProvenanceTier::Extracted);
+    assert!(c_may >= 95);
+    assert!(!f_may.contains(EdgeFlags::VALIDATED_MUST));
+    assert!(f_may.contains(EdgeFlags::VALIDATED_MAY));
+    assert!(!f_may.contains(EdgeFlags::OBSERVED));
+
+    let (f_plain, _) = edge_info(caller_nid, plain_nid);
+    assert!(!f_plain.contains(EdgeFlags::VALIDATED_MUST));
+    assert!(!f_plain.contains(EdgeFlags::VALIDATED_MAY));
+
+    // 3. Check C `#ifdef USE_TLS ... #else ... #endif` emits both guarded calls at Inferred (70).
+    let (peer_nid, _) = node_flags_of("connect_peer");
+    let (tls_nid, _) = node_flags_of("tls_connect");
+    let (plain_c_nid, _) = node_flags_of("plain_connect");
+    for dst in [tls_nid, plain_c_nid] {
+        let (flags, conf) = edge_info(peer_nid, dst);
+        assert!(flags.contains(EdgeFlags::GUARDED), "expected GUARDED on C #ifdef call");
+        assert_eq!(flags.provenance(), ProvenanceTier::Inferred);
+        assert_eq!(conf, 70);
+    }
+
+    // 4. Check `NODE_FLAG_MACRO_HEAVY` on `native/heavy_macros.c` File node (and NOT on `native/net.c`).
+    let heavy_file_flags: u32 = db
+        .conn()
+        .query_row(
+            "SELECT n.flags FROM nodes n JOIN files f ON n.file_id = f.file_id
+             WHERE f.path = 'native/heavy_macros.c' AND n.kind = 0",
+            [],
+            |r| r.get(0),
+        )
+        .expect("heavy file node");
+    let normal_file_flags: u32 = db
+        .conn()
+        .query_row(
+            "SELECT n.flags FROM nodes n JOIN files f ON n.file_id = f.file_id
+             WHERE f.path = 'native/net.c' AND n.kind = 0",
+            [],
+            |r| r.get(0),
+        )
+        .expect("normal file node");
+    assert_ne!(heavy_file_flags & NODE_FLAG_MACRO_HEAVY, 0);
+    assert_eq!(normal_file_flags & NODE_FLAG_MACRO_HEAVY, 0);
+    assert!(report.nodes_count > 0);
+}
+
+#[test]
+fn w14_bm25_stats_and_full_fts_body_match_between_full_index_and_incremental_sync() {
+    use std::collections::BTreeMap;
+
+    let tmp_inc = TempDir::new().expect("tempdir inc");
+    let tmp_fresh = TempDir::new().expect("tempdir fresh");
+    let inc_root = tmp_inc.path();
+    let fresh_root = tmp_fresh.path();
+    let cfg = test_config();
+
+    // Build a >12 KiB TypeScript file with a unique tail marker past the old 8 KiB cap.
+    let mut long_body = String::from("/** Core payment processor */\nexport function processPayment(amount: number): number {\n");
+    for i in 0..450 {
+        long_body.push_str(&format!("  const step_{i} = amount + {i};\n"));
+    }
+    long_body.push_str("  const tailMarker = 'unique_w14_tail_body_token_9911';\n  return amount + tailMarker.length;\n}\n");
+    assert!(long_body.len() > 12_000);
+
+    let initial_files: &[(&str, &str)] = &[
+        ("package.json", r#"{"name":"bm25-test","version":"1.0.0"}"#),
+        ("src/payments.ts", &long_body),
+        ("src/payments.test.ts", "import { processPayment } from './payments';\nexport function testPay() { return processPayment(10); }\n"),
+        (".env", "PAYMENT_API_KEY=secret\n"),
+        ("src/api.generated.ts", "// @generated\nexport function genStub() { return 1; }\n"),
+        ("src/obsolete.ts", "export function legacyDropMe() { return 0; }\n"),
+    ];
+    for (p, c) in initial_files {
+        write_file(inc_root, p, c);
+    }
+
+    let _idx = index_project(inc_root, &cfg, &IndexOptions::default()).expect("initial index");
+
+    // Verify full body past 12 KiB is indexed in `file_content_fts`.
+    {
+        let db = open_db_ro(&inc_root.join(".panograph/panograph.db"), &RoOpenOptions::default())
+            .expect("open db");
+        let hit_count: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM file_content_fts WHERE file_content_fts MATCH 'unique_w14_tail_body_token_9911'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("fts tail query");
+        assert_eq!(hit_count, 1, "full function body past 12 KiB must be indexed in file_content_fts");
+
+        // Verify file_kind classifications on initial index.
+        let kind_of = |path: &str| -> u8 {
+            db.conn()
+                .query_row(
+                    "SELECT s.file_kind FROM file_bm25_stats s JOIN files f ON s.file_id = f.file_id WHERE f.path = ?1",
+                    [path],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|e| panic!("bm25 stats for {path}: {e}"))
+        };
+        assert_eq!(kind_of("src/payments.ts"), 0, "Code");
+        assert_eq!(kind_of("src/payments.test.ts"), 1, "Test");
+        assert_eq!(kind_of(".env"), 3, "Config");
+        assert_eq!(kind_of("src/api.generated.ts"), 5, "Generated");
+    }
+
+    // Mutate: edit src/payments.ts, add src/refunds.ts, delete src/obsolete.ts.
+    let updated_payments = format!("{long_body}\nexport function settleBatch(n: number): number {{ return n * 2; }}\n");
+    let refunds = "/** Issue a customer refund */\nexport function issueRefund(orderId: string): boolean { return orderId.length > 0; }\n";
+    write_file(inc_root, "src/payments.ts", &updated_payments);
+    write_file(inc_root, "src/refunds.ts", refunds);
+    std::fs::remove_file(inc_root.join("src/obsolete.ts")).expect("remove obsolete");
+
+    let _sync = sync_project(inc_root, &cfg, &SyncOptions::default()).expect("incremental sync");
+
+    // Mirror exact final tree into `fresh_root` and run full `index_project`.
+    for (p, c) in [
+        ("package.json", r#"{"name":"bm25-test","version":"1.0.0"}"#),
+        ("src/payments.ts", updated_payments.as_str()),
+        ("src/payments.test.ts", "import { processPayment } from './payments';\nexport function testPay() { return processPayment(10); }\n"),
+        (".env", "PAYMENT_API_KEY=secret\n"),
+        ("src/api.generated.ts", "// @generated\nexport function genStub() { return 1; }\n"),
+        ("src/refunds.ts", refunds),
+    ] {
+        write_file(fresh_root, p, c);
+    }
+    let _fresh = index_project(fresh_root, &cfg, &IndexOptions::default()).expect("fresh index");
+
+    let load_stats = |dir: &std::path::Path| -> BTreeMap<String, (u32, u32, u32, u32, u8)> {
+        let db = open_db_ro(&dir.join(".panograph/panograph.db"), &RoOpenOptions::default())
+            .expect("open db");
+        let mut stmt = db
+            .conn()
+            .prepare(
+                "SELECT f.path, s.len_path, s.len_symbol, s.len_sigdoc, s.len_content, s.file_kind
+                 FROM file_bm25_stats s JOIN files f ON s.file_id = f.file_id
+                 ORDER BY f.path",
+            )
+            .expect("prepare");
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, u32>(3)?,
+                    r.get::<_, u32>(4)?,
+                    r.get::<_, u8>(5)?,
+                ),
+            ))
+        })
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect()
+    };
+
+    let inc_stats = load_stats(inc_root);
+    let fresh_stats = load_stats(fresh_root);
+    assert!(!inc_stats.contains_key("src/obsolete.ts"), "deleted file must cascade out of file_bm25_stats");
+    assert!(inc_stats.contains_key("src/refunds.ts"), "added file must be present in file_bm25_stats");
+    assert_eq!(
+        inc_stats, fresh_stats,
+        "file_bm25_stats must be 100% identical between incremental sync and fresh full index"
+    );
+}

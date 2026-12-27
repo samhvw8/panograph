@@ -27,7 +27,8 @@ use pano_grammars::{DocFormat, LanguageId};
 use pano_storage::StorageError;
 use pano_storage::cg_format::{
     NODE_FLAG_ABSTRACT, NODE_FLAG_ASYNC, NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED,
-    NODE_FLAG_STATIC, NODE_FLAG_TEST,
+    NODE_FLAG_MACRO_HEAVY, NODE_FLAG_STATIC, NODE_FLAG_TEST, NODE_FLAG_VALIDATED_MAY,
+    NODE_FLAG_VALIDATED_MUST,
 };
 use pano_workspace::WorkspaceError;
 use thiserror::Error;
@@ -155,6 +156,14 @@ pub fn compute_node_flags(node: &ExtractedNode) -> u32 {
     }
     if node.is_test {
         flags |= NODE_FLAG_TEST;
+    }
+    if node.validated_must {
+        flags |= NODE_FLAG_VALIDATED_MUST;
+    } else if node.validated_may {
+        flags |= NODE_FLAG_VALIDATED_MAY;
+    }
+    if node.macro_heavy {
+        flags |= NODE_FLAG_MACRO_HEAVY;
     }
     if node.kind == pano_core::NodeKind::Route
         || (matches!(node.kind, pano_core::NodeKind::Function) && node.name == "main")

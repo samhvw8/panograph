@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
-use pano_core::{EdgeFlags, EdgeKind, FileId, NodeId, NodeKind};
+use pano_core::{CallKind, EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, ProvenanceTier};
 use pano_extract::ExtractedRef;
 use pano_storage::EdgeMetaRecord;
 
@@ -18,7 +18,7 @@ use crate::passes::{
     resolve_type_name,
 };
 
-const CONFIDENCE: u8 = 80;
+const CONFIDENCE: u8 = 40;
 
 /// A fact together with the file it comes from.
 #[derive(Clone, Copy)]
@@ -341,7 +341,9 @@ impl EdgeSink<'_, '_> {
             kind: EdgeKind::Calls,
             callsite_line: call.fact.line,
             col: call.fact.col,
-            flags: EdgeFlags::SYNTHESIZED | EdgeFlags::DYNAMIC,
+            flags: (EdgeFlags::SYNTHESIZED | EdgeFlags::DYNAMIC)
+                .with_provenance(ProvenanceTier::Ambiguous)
+                .with_call_kind(CallKind::DynamicDispatch),
             confidence: CONFIDENCE,
             pass: 4,
             meta: Some(EdgeMetaRecord {

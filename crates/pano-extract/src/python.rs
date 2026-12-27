@@ -158,6 +158,8 @@ pub struct Walker<'t> {
     fs_values: HashMap<String, u32>,
     fs_value_counts: HashMap<String, u32>,
     value_scopes: Vec<ValueScope<'t>>,
+    /// Deduplicated soft diagnostic for malformed `lambda` or CST `ERROR`/`MISSING` expressions.
+    malformed_warning: Option<String>,
 }
 
 pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
@@ -184,6 +186,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         fs_values: HashMap::new(),
         fs_value_counts: HashMap::new(),
         value_scopes: Vec::new(),
+        malformed_warning: None,
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -225,6 +228,12 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     // (the file node is none) carries the reference's parse warning.
     let errors = if tree.root_node().has_error() && w.node_ids.len() <= 1 {
         w.arena.put(&crate::tree::no_symbols_warning(file_path))
+    } else if let Some(ref msg) = w.malformed_warning {
+        let mut json = String::with_capacity(msg.len() + 64);
+        json.push_str("[{\"message\":");
+        crate::doc::values::push_json_str(&mut json, msg);
+        json.push_str(",\"severity\":\"warning\",\"code\":\"malformed_cst\"}]");
+        w.arena.put(&json)
     } else {
         NONE_STR
     };
@@ -241,7 +250,54 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
 
 impl<'t> Walker<'t> {
     fn text(&self, node: Node) -> &'t str {
-        &self.src[node.byte_range()]
+        if node.is_missing() {
+            return "";
+        }
+        self.src.get(node.byte_range()).unwrap_or("")
+    }
+
+    fn is_malformed_lambda(node: Node<'t>) -> bool {
+        node.kind() == "lambda" && (node.has_error() || node.is_error() || node.is_missing())
+    }
+
+    fn record_malformed_once(&mut self, node: Node<'t>, context: &str) {
+        if self.malformed_warning.is_none() {
+            let line = self.line_of(node);
+            self.malformed_warning = Some(format!(
+                "{}:{}: skipped malformed Python {context} (CST {}) — valid sibling symbols retained",
+                self.file_path,
+                line,
+                node.kind()
+            ));
+        }
+    }
+
+    /// When tree-sitter-python recovers from a malformed `lambda` or `ERROR` node, it can
+    /// swallow a following valid sibling `def`/`class`/`import` inside the broken subtree.
+    /// Rescue only those intact structural declarations while skipping all broken expressions.
+    fn rescue_declarations_from_malformed(&mut self, node: Node<'t>, in_body: bool) {
+        stack_guard!();
+        for c in node.named_children(&mut node.walk()) {
+            let ck = c.kind();
+            if matches!(
+                ck,
+                "function_definition"
+                    | "class_definition"
+                    | "decorated_definition"
+                    | "import_statement"
+                    | "import_from_statement"
+            ) && !c.is_error()
+                && !c.is_missing()
+            {
+                if in_body {
+                    self.visit_for_calls_and_structure(c);
+                } else {
+                    self.visit_node(c);
+                }
+            } else if c.has_error() || c.is_error() || ck == "lambda" || ck == "block" {
+                self.rescue_declarations_from_malformed(c, in_body);
+            }
+        }
     }
     fn line_of(&self, node: Node) -> u32 {
         node.start_position().row as u32 + 1
@@ -421,6 +477,20 @@ impl<'t> Walker<'t> {
     fn visit_node(&mut self, node: Node<'t>) {
         stack_guard!();
         let kind = node.kind();
+        if node.is_missing() {
+            self.record_malformed_once(node, "expression");
+            return;
+        }
+        if Self::is_malformed_lambda(node) {
+            self.record_malformed_once(node, "lambda");
+            self.rescue_declarations_from_malformed(node, false);
+            return;
+        }
+        if node.is_error() {
+            self.record_malformed_once(node, "expression");
+            self.rescue_declarations_from_malformed(node, false);
+            return;
+        }
         let mut skip_children = false;
 
         self.maybe_capture_fn_refs(node);
@@ -469,6 +539,20 @@ impl<'t> Walker<'t> {
     fn visit_for_calls_and_structure(&mut self, node: Node<'t>) {
         stack_guard!();
         let kind = node.kind();
+        if node.is_missing() {
+            self.record_malformed_once(node, "expression");
+            return;
+        }
+        if Self::is_malformed_lambda(node) {
+            self.record_malformed_once(node, "lambda");
+            self.rescue_declarations_from_malformed(node, true);
+            return;
+        }
+        if node.is_error() {
+            self.record_malformed_once(node, "expression");
+            self.rescue_declarations_from_malformed(node, true);
+            return;
+        }
         self.maybe_capture_fn_refs(node);
 
         if kind == "call" {
@@ -646,6 +730,27 @@ impl<'t> Walker<'t> {
         let docstring = preceding_docstring(node, self.src);
         let left = node.child_by_field_name("left").or_else(|| node.named_child(0));
         let right = node.child_by_field_name("right").or_else(|| node.named_child(1));
+        if left.is_some_and(|l| l.is_error() || l.is_missing()) {
+            if let Some(l) = left {
+                self.record_malformed_once(l, "assignment target");
+            }
+            return Vec::new();
+        }
+        let right_broken = right.is_some_and(|r| {
+            r.is_error() || r.is_missing() || Self::is_malformed_lambda(r)
+        });
+        if right_broken {
+            if let Some(r) = right {
+                let ctx = if r.kind() == "lambda" {
+                    "lambda"
+                } else {
+                    "assignment expression"
+                };
+                self.record_malformed_once(r, ctx);
+                self.rescue_declarations_from_malformed(r, false);
+            }
+            return right.map(|r| vec![r.id()]).unwrap_or_default();
+        }
         let mut assigned: Option<(u32, String)> = None;
         if let Some(left) = left {
             if matches!(left.kind(), "identifier" | "constant") {
@@ -774,6 +879,17 @@ impl<'t> Walker<'t> {
         let func = node
             .child_by_field_name("function")
             .or_else(|| node.named_child(0));
+        if let Some(f) = func
+            && (f.is_error() || f.is_missing() || Self::is_malformed_lambda(f) || f.has_error())
+        {
+            let ctx = if f.kind() == "lambda" {
+                "lambda"
+            } else {
+                "call expression"
+            };
+            self.record_malformed_once(f, ctx);
+            return;
+        }
         let mut callee_name = String::new();
 
         if let Some(func) = func {
@@ -945,6 +1061,9 @@ impl<'t> Walker<'t> {
     // --- fn refs (PYTHON_SPEC) ------------------------------------------------------
 
     fn maybe_capture_fn_refs(&mut self, node: Node<'t>) {
+        if node.is_error() || node.is_missing() || Self::is_malformed_lambda(node) {
+            return;
+        }
         let (mode, field): (&str, &str) = match node.kind() {
             "argument_list" => ("args", ""),
             "assignment" => ("rhs", "right"),

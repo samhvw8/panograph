@@ -88,7 +88,8 @@
 
 use crate::buffers::{
     build_meta, edge_kind_index, node_kind_index, Arena, BoolFlags, EdgeRow, EmitOut, NodeRow,
-    RefRow, StrRef, Tables, FLAG_IS_ABSTRACT, FLAG_IS_EXPORTED, FUNCTION_REF_CODE, NONE, NONE_STR,
+    RefRow, StrRef, Tables, FLAG_IS_ABSTRACT, FLAG_IS_EXPORTED, FLAG_MACRO_HEAVY,
+    FUNCTION_REF_CODE, NONE, NONE_STR, REF_FLAG_GUARDED,
 };
 use crate::docstring::preceding_docstring;
 use crate::ids;
@@ -428,6 +429,12 @@ pub struct Walker<'t> {
     walk_declared_types: bool,
     /// What `visibility_of` found for each parent it was asked about, by the parent's id.
     visibility_seen: RefCell<HashMap<usize, Option<u8>>>,
+    /// Nesting depth inside `#ifdef` / `#if` / `#elif` / `#else` preprocessor conditionals.
+    preproc_cond_depth: u32,
+    /// Number of `preproc_function_def` function-like macro definitions in this file.
+    preproc_function_def_count: u32,
+    /// Number of token-pasting (`##`) occurrences inside preprocessor macro definitions.
+    token_paste_count: u32,
 }
 
 pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut, String> {
@@ -480,6 +487,9 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
         class_scope_rows: HashSet::new(),
         walk_declared_types,
         visibility_seen: RefCell::new(HashMap::new()),
+        preproc_cond_depth: 0,
+        preproc_function_def_count: 0,
+        token_paste_count: 0,
     };
 
     let line_count = source.bytes().filter(|b| *b == b'\n').count() as u32 + 1;
@@ -515,6 +525,12 @@ pub fn extract(file_path: &str, source: &str, language: &str) -> Result<EmitOut,
     w.flush_fn_ref_candidates();
     w.flush_value_refs(tree.root_node());
     w.stack.pop();
+
+    // Mark macro-heavy C/C++ translation units on the file node (row 0) when
+    // `preproc_function_def >= 8` or token-pasting (`##`) occurrences >= 3.
+    if w.preproc_function_def_count >= 8 || w.token_paste_count >= 3 {
+        w.tables.set_node_flag_bit(0, FLAG_MACRO_HEAVY, true);
+    }
 
     // TreeSitterExtractor.extract: a tree with an error that gave no symbol
     // (the file node is none; c/cpp have no re-export imports) carries the
@@ -560,15 +576,23 @@ impl<'t> Walker<'t> {
 
     fn push_ref_at(&mut self, from_row: u32, name: &str, kind_code: u8, node: Node) {
         let name_ref = self.arena.put(name);
-        self.tables.push_ref(&RefRow {
-            from_idx: from_row,
-            kind: kind_code,
-            line: self.line_of(node),
-            column: self.col_of(node),
-            reference_name: name_ref,
-            candidates: NONE_STR,
-            from_id_str: NONE_STR,
-        });
+        let ref_flags = if self.preproc_cond_depth > 0 || has_preproc_conditional_ancestor(node) {
+            REF_FLAG_GUARDED
+        } else {
+            0
+        };
+        self.tables.push_ref_flagged(
+            &RefRow {
+                from_idx: from_row,
+                kind: kind_code,
+                line: self.line_of(node),
+                column: self.col_of(node),
+                reference_name: name_ref,
+                candidates: NONE_STR,
+                from_id_str: NONE_STR,
+            },
+            ref_flags,
+        );
         if kind_code == edge_kind_index("imports").unwrap() {
             if util::simple_name().is_match(name) {
                 self.imported_names.insert(name.to_string());
@@ -1205,11 +1229,38 @@ impl<'t> Walker<'t> {
         // directive as their signature — a value, never a callee (#1838).
         // Mirrors tree-sitter.ts visitNode.
         if kind == "preproc_function_def" {
+            self.preproc_function_def_count = self.preproc_function_def_count.saturating_add(1);
+            self.token_paste_count = self
+                .token_paste_count
+                .saturating_add(count_token_pasting(self.text(node)));
             if let Some(name_node) = node.child_by_field_name("name") {
                 let name = self.text(name_node).to_string();
                 let signature = Some(util::js_trim(self.text(node)).to_string());
                 self.create_node("constant", &name, node, Extra { signature, ..Extra::default() });
             }
+            return;
+        }
+        if kind == "preproc_def" {
+            self.token_paste_count = self
+                .token_paste_count
+                .saturating_add(count_token_pasting(self.text(node)));
+        }
+
+        // Dual `#ifdef` / `#if` / `#elif` / `#else` branch walk: traverse BOTH active and
+        // alternative branches while marking emitted edges/refs as preprocessor-guarded.
+        if is_member_conditional(kind) {
+            self.preproc_cond_depth = self.preproc_cond_depth.saturating_add(1);
+            let mut visited_ids = HashSet::new();
+            for c in node.named_children(&mut node.walk()) {
+                visited_ids.insert(c.id());
+                self.visit_node(c);
+            }
+            if let Some(alt) = node.child_by_field_name("alternative")
+                && visited_ids.insert(alt.id())
+            {
+                self.visit_node(alt);
+            }
+            self.preproc_cond_depth = self.preproc_cond_depth.saturating_sub(1);
             return;
         }
 
@@ -2118,6 +2169,31 @@ impl<'t> Walker<'t> {
             self.visit_node(node);
             return;
         }
+        if kind == "preproc_def" {
+            self.token_paste_count = self
+                .token_paste_count
+                .saturating_add(count_token_pasting(self.text(node)));
+            return;
+        }
+        if is_member_conditional(kind) {
+            self.preproc_cond_depth = self.preproc_cond_depth.saturating_add(1);
+            let mut visited_ids = HashSet::new();
+            for c in node.named_children(&mut node.walk()) {
+                visited_ids.insert(c.id());
+                self.visit_for_calls_and_structure(c);
+            }
+            if let Some(alt) = node.child_by_field_name("alternative")
+                && visited_ids.insert(alt.id())
+            {
+                self.visit_for_calls_and_structure(alt);
+            }
+            self.preproc_cond_depth = self.preproc_cond_depth.saturating_sub(1);
+            return;
+        }
+        if kind == "preproc_include" {
+            self.extract_import(node);
+            return;
+        }
         self.maybe_capture_fn_refs(node);
 
         if kind == "call_expression" {
@@ -2735,6 +2811,51 @@ fn is_unnamed_member_type(specifier: Node) -> bool {
 /// MEMBER_CONDITIONALS (languages/c-cpp.ts).
 fn is_member_conditional(kind: &str) -> bool {
     matches!(kind, "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" | "preproc_elifdef")
+}
+
+fn has_preproc_conditional_ancestor(node: Node) -> bool {
+    let mut p = node.parent();
+    while let Some(n) = p {
+        if is_member_conditional(n.kind()) {
+            return true;
+        }
+        p = n.parent();
+    }
+    false
+}
+
+/// Count C/C++ preprocessor token-pasting (`##`) operators outside string literals.
+fn count_token_pasting(src: &str) -> u32 {
+    let bytes = src.as_bytes();
+    let mut i = 0usize;
+    let mut count = 0u32;
+    let mut in_str: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'#' && i + 1 < bytes.len() && bytes[i + 1] == b'#' {
+            count = count.saturating_add(1);
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    count
 }
 
 /// innerDeclarator (languages/c-cpp.ts).

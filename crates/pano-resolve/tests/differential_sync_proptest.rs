@@ -416,6 +416,8 @@ fn snapshot(root: &Path, fallback_db_root: Option<&Path>) -> CanonicalSnapshot {
 
 fn run_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
+        .arg("-c")
+        .arg("core.excludesFile=/dev/null")
         .arg("-C")
         .arg(dir)
         .args(args)

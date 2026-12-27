@@ -303,9 +303,30 @@ pub(crate) struct Collected {
     pub(crate) value_reads: Vec<crate::value_reads::Read>,
     pub(crate) shadowed_names: Vec<(u32, u16, String)>,
     pub(crate) warnings: Vec<String>,
+    warned_malformed: HashSet<(String, String, String)>,
 }
 
 impl Collected {
+    /// Emit at most one deduplicated soft warning per `(file, pack_id, rule_id)` when a
+    /// single `.scm` capture or injection match is malformed/out-of-bounds.
+    pub(crate) fn warn_malformed_once(
+        &mut self,
+        rel_path: &str,
+        pack_id: &str,
+        rule_id: &str,
+        detail: &str,
+    ) {
+        if self.warned_malformed.insert((
+            rel_path.to_owned(),
+            pack_id.to_owned(),
+            rule_id.to_owned(),
+        )) {
+            self.warnings.push(format!(
+                "ts_query rule '{pack_id}/{rule_id}' in '{rel_path}': {detail} (skipped malformed match; valid siblings retained)"
+            ));
+        }
+    }
+
     /// Move the facts into `facts`, sorted and without repeats.
     pub(crate) fn append_to(self, facts: &mut FileFacts) {
         self.cst.apply_to(facts);
@@ -554,7 +575,15 @@ fn run_rules(
                 continue;
             }
         };
-        let (matches, exceeded) = doc.matches(compiled);
+        let (matches, exceeded, had_malformed) = doc.matches(compiled);
+        if had_malformed {
+            out.warn_malformed_once(
+                rel_path,
+                &rule.pack_id,
+                &rule.rule_id,
+                "skipped match with error/missing/out-of-bounds capture",
+            );
+        }
         if exceeded {
             out.warnings.push(format!(
                 "ts_query rule '{}/{}' passed the limit of {QUERY_MATCH_LIMIT} pending matches or {} s in '{rel_path}'; some matches are missing",
@@ -654,10 +683,42 @@ struct WrapperBodyInfo {
 }
 
 impl<'t> Doc<'t> {
-    fn matches(&self, compiled: &CompiledQuery) -> (Vec<Bound<'t>>, bool) {
+    fn utf8_range(&self, node: Node<'t>) -> Option<Range<usize>> {
+        let range = self.map.map_or(node.byte_range(), |m| {
+            m.to8(node.start_byte())..m.to8(node.end_byte())
+        });
+        if range.start <= range.end && self.source.get(range.clone()).is_some() {
+            Some(range)
+        } else {
+            None
+        }
+    }
+
+    fn capture_is_valid(&self, name: Option<&str>, node: Node<'t>) -> bool {
+        if node.is_error() || node.is_missing() {
+            return false;
+        }
+        if self.utf8_range(node).is_none() {
+            return false;
+        }
+        // Scope bodies may enclose a broken sibling statement while still wrapping valid sibling
+        // routes; every other captured expression/token must be error-free.
+        if name != Some("scope.body") && node.has_error() {
+            return false;
+        }
+        true
+    }
+
+    fn match_is_valid(&self, m: &Bound<'t>) -> bool {
+        m.0.iter()
+            .all(|(name, node)| self.capture_is_valid(Some(*name), *node))
+    }
+
+    fn matches(&self, compiled: &CompiledQuery) -> (Vec<Bound<'t>>, bool, bool) {
         let mut cursor = QueryCursor::new();
         cursor.set_match_limit(QUERY_MATCH_LIMIT);
         let mut bound: Vec<Bound<'t>> = Vec::new();
+        let mut had_malformed = false;
         // Matches that differ only in private captures are one match.
         let mut seen: HashSet<Vec<(&'static str, usize)>> = HashSet::new();
         // The match limit bounds the memory of a query, not its time: each pending match is
@@ -668,17 +729,33 @@ impl<'t> Doc<'t> {
                 let range = self.map.map_or(node.byte_range(), |m| {
                     m.to8(node.start_byte())..m.to8(node.end_byte())
                 });
-                std::iter::once(self.source.as_bytes().get(range).unwrap_or_default())
+                let slice = if range.start <= range.end {
+                    self.source.get(range).map(str::as_bytes).unwrap_or_default()
+                } else {
+                    &[]
+                };
+                std::iter::once(slice)
             };
             let mut expired = |_: &QueryCursorState| started.elapsed() > QUERY_TIME_LIMIT;
             let options = QueryCursorOptions::new().progress_callback(&mut expired);
             let mut iter = cursor.matches_with_options(&compiled.query, self.root, text, options);
             while let Some(m) = iter.next() {
-                let mut captures: Vec<_> = m
-                    .captures
-                    .iter()
-                    .filter_map(|c| compiled.captures[c.index as usize].map(|name| (name, c.node)))
-                    .collect();
+                let mut malformed = false;
+                let mut captures: Vec<(&'static str, Node<'t>)> = Vec::with_capacity(m.captures.len());
+                for c in m.captures {
+                    let pub_name = compiled.captures[c.index as usize];
+                    if !self.capture_is_valid(pub_name, c.node) {
+                        malformed = true;
+                        break;
+                    }
+                    if let Some(name) = pub_name {
+                        captures.push((name, c.node));
+                    }
+                }
+                if malformed {
+                    had_malformed = true;
+                    continue;
+                }
                 captures.sort_by_key(|(name, node)| (node.start_byte(), node.end_byte(), *name));
                 captures.dedup();
                 if seen.insert(
@@ -707,13 +784,13 @@ impl<'t> Doc<'t> {
             })
         };
         let kept = bound.iter().filter(|m| !is_partial(m)).cloned().collect();
-        (kept, exceeded)
+        (kept, exceeded, had_malformed)
     }
 
     fn text(&self, node: Node<'t>) -> &'t str {
-        let range = self.map.map_or(node.byte_range(), |m| {
-            m.to8(node.start_byte())..m.to8(node.end_byte())
-        });
+        let Some(range) = self.utf8_range(node) else {
+            return "";
+        };
         self.source.get(range).unwrap_or("")
     }
 
@@ -4798,6 +4875,15 @@ impl<'t> Doc<'t> {
         out: &mut Collected,
         pending_injections: &mut Vec<crate::injection::InjectionJob>,
     ) {
+        if !self.match_is_valid(m) {
+            out.warn_malformed_once(
+                rel_path,
+                &rule.pack_id,
+                &rule.rule_id,
+                "skipped match with error/missing/out-of-bounds capture during emit",
+            );
+            return;
+        }
         let ids = || (rule.pack_id.clone(), rule.rule_id.clone());
         let spec = &rule.spec;
         match spec.emit {
@@ -5259,6 +5345,15 @@ impl<'t> Doc<'t> {
                     return;
                 };
                 for content_node in m.all("inject.content") {
+                    if !self.capture_is_valid(Some("inject.content"), content_node) {
+                        out.warn_malformed_once(
+                            rel_path,
+                            &rule.pack_id,
+                            &rule.rule_id,
+                            "skipped malformed inject.content capture",
+                        );
+                        continue;
+                    }
                     let ranges = crate::injection::extract_content_ranges(
                         content_node,
                         self.source,

@@ -116,7 +116,8 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use pano_contracts::FileFacts;
 use pano_core::{
-    EdgeFlags, EdgeKind, NodeKind, PathValidationError, Span, validate_repo_rel_path,
+    EdgeFlags, EdgeKind, NodeKind, PathValidationError, ProvenanceTier, Span,
+    validate_repo_rel_path,
 };
 use pano_grammars::{DocFormat, LanguageId};
 use rayon::prelude::*;
@@ -172,6 +173,12 @@ pub struct ExtractedNode {
     pub arity: u16,
     pub is_exported: bool,
     pub is_test: bool,
+    #[serde(default)]
+    pub validated_must: bool,
+    #[serde(default)]
+    pub validated_may: bool,
+    #[serde(default)]
+    pub macro_heavy: bool,
     pub parent_key: Option<String>,
     pub decorators: Vec<String>,
     pub metadata_json: Option<String>,
@@ -604,6 +611,9 @@ fn build_contract_only_file(
         arity: 0,
         is_exported: false,
         is_test: false,
+        validated_must: false,
+        validated_may: false,
+        macro_heavy: false,
         parent_key: None,
         decorators: Vec::new(),
         metadata_json: None,
@@ -912,6 +922,7 @@ fn decode_emit_out(
         Vec::new()
     };
     let mut nodes: Vec<ExtractedNode> = Vec::with_capacity(vresult.nodes.len());
+    let macro_heavy_mask: u16 = 0b11 << (buffers::FLAG_MACRO_HEAVY * 2);
     for vnode in &vresult.nodes {
         let kind = NodeKind::from_u8(vnode.kind).unwrap_or(NodeKind::Variable);
         let is_exported = (vnode.flags & 0b11) == 0b11
@@ -922,6 +933,7 @@ fn decode_emit_out(
                             .is_some_and(|decl| {
                                 decl.starts_with("pub ") || decl.starts_with("pub(")
                             }))));
+        let macro_heavy = (vnode.flags & macro_heavy_mask) == macro_heavy_mask;
         let decorators: Vec<String> = vnode
             .decorators
             .as_deref()
@@ -943,6 +955,19 @@ fn decode_emit_out(
             file_is_test || is_rust_inline_test || is_test_symbol(kind, &vnode.name, &decorators);
         let parent_key = parent_by_child.get(&vnode.id).cloned();
         let metadata_json = build_node_metadata(vnode);
+        let (validated_must, validated_may) = if matches!(
+            kind,
+            NodeKind::Function | NodeKind::Method | NodeKind::Component | NodeKind::Route
+        ) {
+            match_validator_summary(
+                &found.cst.validator_summaries,
+                &vnode.name,
+                vnode.start_line,
+                vnode.end_line,
+            )
+        } else {
+            (false, false)
+        };
 
         nodes.push(ExtractedNode {
             local_key: vnode.id.clone(),
@@ -960,6 +985,9 @@ fn decode_emit_out(
             arity,
             is_exported,
             is_test,
+            validated_must,
+            validated_may,
+            macro_heavy,
             parent_key,
             decorators,
             metadata_json,
@@ -968,9 +996,19 @@ fn decode_emit_out(
 
     let mut refs: Vec<ExtractedRef> = Vec::with_capacity(vresult.refs.len() + direct_refs.len());
     refs.extend(direct_refs);
-    for vref in &vresult.refs {
+    for (ref_idx, vref) in vresult.refs.iter().enumerate() {
         let from_key = resolve_end(&vref.from);
-        let (edge_kind, flags) = map_edge_kind(vref.kind);
+        let (edge_kind, mut flags) = map_edge_kind(vref.kind);
+        let raw_flags_byte = emit_out
+            .refs
+            .get(ref_idx * buffers::REF_ROW_SIZE + 5)
+            .copied()
+            .unwrap_or(0);
+        if (raw_flags_byte & buffers::REF_FLAG_GUARDED) != 0 {
+            flags = flags
+                .union(EdgeFlags::GUARDED)
+                .with_provenance(ProvenanceTier::Inferred);
+        }
         let (receiver, target_name) = split_receiver(edge_kind, &vref.name);
         refs.push(ExtractedRef {
             from_key,
@@ -1474,6 +1512,31 @@ fn build_node_metadata(vnode: &doc::values::VNode) -> Option<String> {
     serde_json::to_string(&map).ok()
 }
 
+fn match_validator_summary(
+    summaries: &[cst_facts::ValidatorSummary],
+    name: &str,
+    start_line: u32,
+    end_line: u32,
+) -> (bool, bool) {
+    if summaries.is_empty() {
+        return (false, false);
+    }
+    if let Some(s) = summaries
+        .iter()
+        .find(|s| s.start_line == start_line && s.end_line == end_line)
+    {
+        return (s.validated_must, s.validated_may);
+    }
+    if let Some(s) = summaries.iter().find(|s| {
+        s.end_line == end_line
+            && s.name.as_deref() == Some(name)
+            && s.start_line.abs_diff(start_line) <= 8
+    }) {
+        return (s.validated_must, s.validated_may);
+    }
+    (false, false)
+}
+
 fn parse_warnings_json(raw: Option<&str>) -> Vec<String> {
     let Some(json) = raw else {
         return Vec::new();
@@ -1518,5 +1581,276 @@ mod rust_declaration_tests {
         assert_eq!(find("#[open(\n"), None);
         assert_eq!(rust_declaration(&[], 1, 3), None);
         assert_eq!(rust_declaration(&["pub fn a() {}"], 5, 9), None);
+    }
+}
+
+#[cfg(test)]
+mod w14_hardening_tests {
+    use std::sync::Arc;
+
+    use pano_contracts::{DependencySet, PackRegistry, parse_framework_pack};
+    use pano_core::{EdgeFlags, EdgeKind, NodeKind, ProvenanceTier};
+
+    use super::{TsQuerySet, extract_file, extract_file_with_queries};
+
+    #[test]
+    fn malformed_scm_match_isolates_error_emits_dedup_warning_and_keeps_siblings() {
+        let toml = r#"
+schema_version = 1
+id = "w14-test"
+name = "W1.4 Test Pack"
+languages = ["typescript"]
+
+[[rules]]
+id = "route-rule"
+primitive = "ts_query"
+emit = "route"
+query = '''(call_expression
+  function: (member_expression
+    object: (identifier) @route.owner
+    property: (property_identifier) @route.method)
+  arguments: (arguments . (_) @route.path . (identifier) @route.handler))'''
+"#;
+        let mut reg = PackRegistry::empty();
+        reg.register(parse_framework_pack(toml, None).expect("pack parses"));
+        let set = Arc::new(
+            TsQuerySet::from_registry(&reg, &DependencySet::new()).expect("query compiles"),
+        );
+
+        let src = r#"
+export function okOne() { return 1; }
+export function okTwo() { return 2; }
+app.get('/healthy-one', okOne);
+app.get((1 + ), okOne);
+app.get((2 + ), okTwo);
+app.post('/healthy-two', okTwo);
+"#;
+        let extracted = extract_file_with_queries("src/routes.ts", src.as_bytes(), &set)
+            .expect("extraction succeeds");
+
+        // At most 1 deduplicated soft warning for (src/routes.ts, w14-test, route-rule).
+        let rule_warnings: Vec<&String> = extracted
+            .warnings
+            .iter()
+            .filter(|w| w.contains("w14-test/route-rule"))
+            .collect();
+        assert!(
+            rule_warnings.len() <= 1,
+            "expected <= 1 deduplicated warning per (file, pack, rule), got: {:?}",
+            extracted.warnings
+        );
+
+        // Both valid sibling routes and both valid sibling functions are retained 100%.
+        let route_paths: Vec<&str> = extracted
+            .file_facts
+            .routes
+            .iter()
+            .map(|r| r.path.as_str())
+            .collect();
+        assert!(route_paths.contains(&"/healthy-one"), "routes: {route_paths:?}");
+        assert!(route_paths.contains(&"/healthy-two"), "routes: {route_paths:?}");
+
+        let fn_names: Vec<&str> = extracted
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Function)
+            .map(|n| n.name.as_str())
+            .collect();
+        assert!(fn_names.contains(&"okOne"), "fns: {fn_names:?}");
+        assert!(fn_names.contains(&"okTwo"), "fns: {fn_names:?}");
+    }
+
+    #[test]
+    fn malformed_python_lambda_skips_broken_expr_emits_one_warning_and_keeps_siblings() {
+        let src = r#"
+import os
+
+def helper():
+    return 42
+
+broken_one = (lambda :)
+broken_two = list(map(lambda x, : , [1, 2]))
+
+def before_fn():
+    bad_local = (lambda y: )
+    return helper()
+
+class GoodService:
+    def run(self):
+        return before_fn()
+"#;
+        let extracted = extract_file("app/service.py", src.as_bytes())
+            .expect("malformed python lambda must not fail file extraction");
+
+        assert!(
+            extracted.warnings.len() <= 1,
+            "expected <= 1 deduplicated warning, got: {:?}",
+            extracted.warnings
+        );
+        assert!(
+            !extracted.warnings.is_empty(),
+            "expected 1 soft diagnostic warning for malformed lambda/CST"
+        );
+
+        let names: Vec<(&str, NodeKind)> = extracted
+            .nodes
+            .iter()
+            .map(|n| (n.name.as_str(), n.kind))
+            .collect();
+        assert!(names.contains(&("helper", NodeKind::Function)), "nodes: {names:?}");
+        assert!(names.contains(&("before_fn", NodeKind::Function)), "nodes: {names:?}");
+        assert!(names.contains(&("GoodService", NodeKind::Class)), "nodes: {names:?}");
+        assert!(names.contains(&("run", NodeKind::Method)), "nodes: {names:?}");
+        assert!(
+            extracted
+                .refs
+                .iter()
+                .any(|r| r.edge_kind == EdgeKind::Imports && r.target_name == "os"),
+            "expected valid `import os` retained"
+        );
+        assert!(
+            extracted
+                .refs
+                .iter()
+                .any(|r| r.edge_kind == EdgeKind::Calls && r.target_name == "helper"),
+            "expected valid call `helper()` retained"
+        );
+        assert!(
+            extracted
+                .refs
+                .iter()
+                .any(|r| r.edge_kind == EdgeKind::Calls && r.target_name == "before_fn"),
+            "expected valid call `before_fn()` retained"
+        );
+    }
+
+    #[test]
+    fn validator_summaries_distinguish_must_may_and_unvalidated() {
+        let ts_src = r#"
+export function mustEarlyReturn(req: any) {
+  if (!isAuthorized(req)) return null;
+  return save(req);
+}
+
+export function mustThrow(input: any) {
+  if (!input) {
+    throw new Error('missing');
+  }
+  return save(input);
+}
+
+export function mustCall(payload: any) {
+  validatePayload(payload);
+  return save(payload);
+}
+
+export function mayConditional(payload: any, strict: boolean) {
+  if (strict) {
+    validatePayload(payload);
+  }
+  return save(payload);
+}
+
+export function mayAfterReturn(id: string, cached: boolean) {
+  if (cached) {
+    return readCache(id);
+  }
+  validateId(id);
+  return readDb(id);
+}
+
+export function unvalidatedAdd(a: number, b: number) {
+  return a + b;
+}
+"#;
+        let extracted = extract_file("src/auth.ts", ts_src.as_bytes()).expect("extracts ts");
+        let flags_of = |name: &str| -> (bool, bool) {
+            let n = extracted
+                .nodes
+                .iter()
+                .find(|n| n.name == name)
+                .unwrap_or_else(|| panic!("missing fn {name}"));
+            (n.validated_must, n.validated_may)
+        };
+        assert_eq!(flags_of("mustEarlyReturn"), (true, false));
+        assert_eq!(flags_of("mustThrow"), (true, false));
+        assert_eq!(flags_of("mustCall"), (true, false));
+        assert_eq!(flags_of("mayConditional"), (false, true));
+        assert_eq!(flags_of("mayAfterReturn"), (false, true));
+        assert_eq!(flags_of("unvalidatedAdd"), (false, false));
+    }
+
+    #[test]
+    fn c_dual_ifdef_walks_both_branches_guarded_and_detects_macro_heavy() {
+        let c_src = r#"
+void tls_connect(void) {}
+void plain_connect(void) {}
+void always_log(void) {}
+
+void connect_peer(void) {
+    always_log();
+#ifdef USE_TLS
+    tls_connect();
+#else
+    plain_connect();
+#endif
+}
+"#;
+        let extracted = extract_file("src/net.c", c_src.as_bytes()).expect("extracts c");
+        let file_node = extracted
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::File)
+            .expect("file node");
+        assert!(!file_node.macro_heavy, "normal C file must not be macro_heavy");
+
+        let find_call = |target: &str| {
+            extracted
+                .refs
+                .iter()
+                .find(|r| r.edge_kind == EdgeKind::Calls && r.target_name == target)
+                .unwrap_or_else(|| panic!("missing call to {target}"))
+        };
+        let tls_ref = find_call("tls_connect");
+        let plain_ref = find_call("plain_connect");
+        let always_ref = find_call("always_log");
+
+        assert!(tls_ref.flags.contains(EdgeFlags::GUARDED));
+        assert_eq!(tls_ref.flags.provenance(), ProvenanceTier::Inferred);
+        assert!(plain_ref.flags.contains(EdgeFlags::GUARDED));
+        assert_eq!(plain_ref.flags.provenance(), ProvenanceTier::Inferred);
+        assert!(!always_ref.flags.contains(EdgeFlags::GUARDED));
+
+        // 8 function-like macros trigger `macro_heavy`.
+        let many_macros = (0..8)
+            .map(|i| format!("#define FN_M{i}(x) ((x) + {i})\n"))
+            .collect::<String>()
+            + "int ok(int x) { return FN_M0(x); }\n";
+        let ext_many = extract_file("src/macros.c", many_macros.as_bytes()).expect("extracts");
+        assert!(
+            ext_many
+                .nodes
+                .iter()
+                .find(|n| n.kind == NodeKind::File)
+                .unwrap()
+                .macro_heavy
+        );
+
+        // 3 token-pasting (`##`) macros trigger `macro_heavy`.
+        let paste_macros = r#"
+#define P1(a, b) a##b
+#define P2(a, b) a##b
+#define P3(a, b) a##b
+int ok(int x) { return x; }
+"#;
+        let ext_paste = extract_file("src/paste.c", paste_macros.as_bytes()).expect("extracts");
+        assert!(
+            ext_paste
+                .nodes
+                .iter()
+                .find(|n| n.kind == NodeKind::File)
+                .unwrap()
+                .macro_heavy
+        );
     }
 }

@@ -33,7 +33,7 @@ use pano_storage::cg_format::{NODE_FLAG_DEFAULT_EXPORT, NODE_FLAG_EXPORTED, NODE
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, OVERLAY_META_FILE, WORKTREE_MANIFEST_FILE};
 use pano_storage::{
     CgSnapshot, CgSnapshotBuilder, CsrEdgeInput, CurrentManifest, DeltaGraph, DeltaGraphBuilder,
-    EdgeRow, FileRecord, NodeRecord, NodeRow, OverlayMeta, PackageRecord, PanoDb,
+    EdgeRow, FileBm25Stats, FileRecord, NodeRecord, NodeRow, OverlayMeta, PackageRecord, PanoDb,
     PortablePackOptions, RoOpenOptions, StackedGraph, WorktreeManifest, WriteLock,
     ensure_index_dir, gc_old_snapshots, guard_write_access, open_db_ro, open_db_rw,
     pack_portable_snapshot, pin_worktree_base, pin_worktree_delta,
@@ -492,12 +492,17 @@ pub fn index_project(
                 db.upsert_node(&symbol_to_node_row(sym))?;
             }
 
-            insert_file_fts(
+            insert_file_fts_and_bm25_stats(
                 &db,
                 resolved.file_id,
                 &resolved.rel_path,
+                resolved.is_test_file,
                 &resolved.file_facts,
-                resolved.nodes.iter().chain(extra_nodes.iter().copied()).map(|n| n.name.as_str()),
+                resolved
+                    .nodes
+                    .iter()
+                    .chain(extra_nodes.iter().copied())
+                    .map(|n| (n.kind, n.name.as_str(), n.signature.as_deref(), n.docstring.as_deref())),
                 &file_meta.source_bytes,
             )?;
         }
@@ -546,6 +551,25 @@ pub fn index_project(
         tx.commit()?;
     }
     db.finish_bulk_load()?;
+
+    // Release transient Pass 1–5 extraction/resolution structures BEFORE snapshot compilation
+    // so peak RSS stays minimal while building `graph.<epoch>.cg` (W1.4 memory hygiene).
+    let files_indexed_count = indexed_files.len();
+    let files_excluded_count = walk.excluded_count;
+    let packages_discovered_count = packages.len();
+    let contracts_count = resolution.contracts.len();
+    let contract_links_count = resolution.contract_links.len();
+    let unresolved_refs_count = resolution.unresolved_refs.len();
+    let resolution_stats = resolution.stats.clone();
+    drop(synth_by_fid);
+    drop(encoded_surfaces);
+    drop(iface_map);
+    drop(indexed_files);
+    drop(resolved_inputs);
+    drop(resolution);
+    drop(allocator);
+    drop(walk);
+    drop(packages);
 
     // 7. Compile `snapshots/graph.<epoch>.cg` atomically & verify it opens cleanly.
     let snap_input = db.export_snapshot_input(
@@ -599,16 +623,16 @@ pub fn index_project(
         panograph_dir,
         epoch: new_epoch,
         nonce,
-        files_indexed: indexed_files.len(),
+        files_indexed: files_indexed_count,
         files_skipped,
-        files_excluded: walk.excluded_count,
-        packages_discovered: packages.len(),
+        files_excluded: files_excluded_count,
+        packages_discovered: packages_discovered_count,
         nodes_count,
         edges_count,
-        contracts_count: resolution.contracts.len(),
-        contract_links_count: resolution.contract_links.len(),
-        unresolved_refs_count: resolution.unresolved_refs.len(),
-        resolution_stats: resolution.stats,
+        contracts_count,
+        contract_links_count,
+        unresolved_refs_count,
+        resolution_stats,
         ignore_fingerprint: ignore_fp_hex,
         repo_fingerprint: repo_fp_hex,
         base_commit_oid: commit_oid_str,
@@ -1434,12 +1458,17 @@ pub fn sync_project(
             }
 
             db.delete_file_content_fts_by_id(*fid)?;
-            insert_file_fts(
+            insert_file_fts_and_bm25_stats(
                 &db,
                 *fid,
                 &resolved.rel_path,
+                resolved.is_test_file,
                 &resolved.file_facts,
-                resolved.nodes.iter().chain(extra_nodes.iter().copied()).map(|n| n.name.as_str()),
+                resolved
+                    .nodes
+                    .iter()
+                    .chain(extra_nodes.iter().copied())
+                    .map(|n| (n.kind, n.name.as_str(), n.signature.as_deref(), n.docstring.as_deref())),
                 &meta.source_bytes,
             )?;
             let surface_blob = encode_surface(&PersistedFileSurface::from_resolved(resolved))?;
@@ -1460,13 +1489,18 @@ pub fn sync_project(
             let new_routes = synth_by_fid.get(fid).map_or(&[][..], Vec::as_slice);
             if replace_synthesized_routes(&db, *fid, &dep.extracted, new_routes)? {
                 db.delete_file_content_fts_by_id(*fid)?;
-                let names = node_names(&db, *fid)?;
-                insert_file_fts(
+                let node_meta = node_bm25_rows(&db, *fid)?;
+                let is_test = is_test_rel_path(&dep.extracted.rel_path)
+                    || dep.extracted.nodes.iter().any(|n| n.is_test);
+                insert_file_fts_and_bm25_stats(
                     &db,
                     *fid,
                     &dep.extracted.rel_path,
+                    is_test,
                     &dep.extracted.file_facts,
-                    names.iter().map(String::as_str),
+                    node_meta
+                        .iter()
+                        .map(|(k, name, sig, doc)| (*k, name.as_str(), sig.as_deref(), doc.as_deref())),
                     &dep.source,
                 )?;
             }
@@ -1572,6 +1606,28 @@ pub fn sync_project(
         tx.commit()?;
     }
 
+    // Release transient Pass 1–5 extraction/resolution structures BEFORE delta or full snapshot
+    // compilation so peak RSS does not hold both Pass 1–5 arenas and CSR builders (W1.4).
+    let added_files_count = added_extracted.len();
+    let modified_files_count = modified_extracted.len();
+    let deleted_files_count = deleted_files.len();
+    let early_cutoff_files_count = dirty_plan.early_cutoff_files.len();
+    let re_resolved_files_count = dirty_plan.re_resolve_files.len();
+    drop(changed_meta_by_fid);
+    drop(changed_resolved_by_fid);
+    drop(added_extracted);
+    drop(modified_extracted);
+    drop(deleted_files);
+    drop(dependents);
+    drop(resolution);
+    drop(route_plan);
+    drop(dirty_plan);
+    drop(allocator);
+    drop(walk);
+    drop(packages);
+    drop(interface_hashes);
+    drop(iface_json_to_persist);
+
     fs::create_dir_all(&snapshots_dir)?;
 
     // Try incremental `delta.cg` unless compaction threshold was exceeded or base is missing.
@@ -1605,11 +1661,11 @@ pub fn sync_project(
                 mode: SyncMode::IncrementalDelta,
                 epoch: new_manifest.epoch,
                 delta_seq: next_delta_seq,
-                added_files: added_extracted.len(),
-                modified_files: modified_extracted.len(),
-                deleted_files: deleted_files.len(),
-                early_cutoff_files: dirty_plan.early_cutoff_files.len(),
-                re_resolved_files: dirty_plan.re_resolve_files.len(),
+                added_files: added_files_count,
+                modified_files: modified_files_count,
+                deleted_files: deleted_files_count,
+                early_cutoff_files: early_cutoff_files_count,
+                re_resolved_files: re_resolved_files_count,
                 ignore_fingerprint_changed: ignore_fp_changed,
                 delta_bytes: delta_bytes.len(),
                 gc_removed_count: 0,
@@ -1651,11 +1707,11 @@ pub fn sync_project(
         mode: SyncMode::Compacted,
         epoch: new_epoch,
         delta_seq: 0,
-        added_files: added_extracted.len(),
-        modified_files: modified_extracted.len(),
-        deleted_files: deleted_files.len(),
-        early_cutoff_files: dirty_plan.early_cutoff_files.len(),
-        re_resolved_files: dirty_plan.re_resolve_files.len(),
+        added_files: added_files_count,
+        modified_files: modified_files_count,
+        deleted_files: deleted_files_count,
+        early_cutoff_files: early_cutoff_files_count,
+        re_resolved_files: re_resolved_files_count,
         ignore_fingerprint_changed: ignore_fp_changed,
         delta_bytes: 0,
         gc_removed_count: gc_removed.len(),
@@ -2318,7 +2374,7 @@ pub fn sync_worktree_overlay_with_options(
             kind: edge.kind,
             flags: edge.flags,
             callsite_line: edge.callsite_line,
-            confidence: edge.flags.provenance().default_confidence_u8(),
+            confidence: edge.confidence,
         });
         overlay_edge_count += 1;
     }
@@ -2438,15 +2494,16 @@ pub fn sync_worktree_overlay_with_options(
                 for sym in extra_nodes {
                     ov_db.upsert_node(&symbol_to_node_row(sym))?;
                 }
-                insert_file_fts(
+                insert_file_fts_and_bm25_stats(
                     &ov_db,
                     of.file_id,
                     &of.rel_path,
+                    of.is_test_file,
                     &of.file_facts,
                     of.nodes
                         .iter()
                         .chain(extra_nodes.iter().copied())
-                        .map(|n| n.name.as_str()),
+                        .map(|n| (n.kind, n.name.as_str(), n.signature.as_deref(), n.docstring.as_deref())),
                     source_bytes,
                 )?;
                 let surface_blob = encode_surface(&PersistedFileSurface::from_resolved(of))?;
@@ -3241,7 +3298,7 @@ fn persist_edge(db: &PanoDb, edge: &ResolvedEdge) -> Result<()> {
         col: edge.col,
         flags: edge.flags,
         meta_id,
-        confidence: edge.flags.provenance().default_confidence_u8(),
+        confidence: edge.confidence,
     })?;
     Ok(())
 }
@@ -3286,21 +3343,137 @@ fn replace_synthesized_routes(
     Ok(changed)
 }
 
-fn node_names(db: &PanoDb, file: FileId) -> Result<Vec<String>> {
-    let names = db
+/// Safety cap in UTF-8 bytes for `file_content_fts.body_tokens` so normal source files index
+/// 100% of their function bodies while pathological multi-MB minified blobs stay bounded.
+const MAX_FTS_BODY_BYTES: usize = 512 * 1024;
+
+type NodeBm25Row = (NodeKind, String, Option<String>, Option<String>);
+
+fn node_bm25_rows(db: &PanoDb, file: FileId) -> Result<Vec<NodeBm25Row>> {
+    let rows = db
         .conn()
-        .prepare_cached("SELECT name FROM nodes WHERE file_id = ?1 ORDER BY nid")?
-        .query_map(params![i64::from(file.raw())], |r| r.get(0))?
+        .prepare_cached(
+            "SELECT kind, name, signature, docstring FROM nodes WHERE file_id = ?1 ORDER BY nid",
+        )?
+        .query_map(params![i64::from(file.raw())], |r| {
+            let kind = NodeKind::from_u8(r.get::<_, u8>(0)?).unwrap_or(NodeKind::Variable);
+            Ok((kind, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(names)
+    Ok(rows)
 }
 
-fn insert_file_fts<'n>(
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Count tokens after splitting on `/`, `.`, `_`, `-`, punctuation, whitespace, and camelCase
+/// boundaries (used for `file_bm25_stats` field lengths).
+pub(crate) fn count_split_tokens(text: &str) -> u32 {
+    let mut count = 0u32;
+    for raw_seg in text.split(|c: char| !c.is_alphanumeric()) {
+        if raw_seg.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = raw_seg.chars().collect();
+        let mut sub_count = 0u32;
+        let mut i = 0usize;
+        while i < chars.len() {
+            sub_count = sub_count.saturating_add(1);
+            let mut j = i + 1;
+            while j < chars.len() {
+                let prev = chars[j - 1];
+                let cur = chars[j];
+                let next_is_lower = chars.get(j + 1).is_some_and(|c| c.is_lowercase());
+                let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                    || (prev.is_uppercase() && cur.is_uppercase() && next_is_lower)
+                    || (prev.is_ascii_digit() != cur.is_ascii_digit());
+                if boundary {
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+        }
+        count = count.saturating_add(sub_count);
+    }
+    count
+}
+
+fn count_body_tokens(text: &str) -> u32 {
+    let mut count = 0u32;
+    let mut in_tok = false;
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            if !in_tok {
+                count = count.saturating_add(1);
+                in_tok = true;
+            }
+        } else {
+            in_tok = false;
+        }
+    }
+    count
+}
+
+/// Classify a repository file into `file_bm25_stats.file_kind`:
+/// `0=Code`, `1=Test`, `2=Other`, `3=Config`, `4=Doc`, `5=Generated`.
+pub(crate) fn classify_file_kind(rel_path: &str, is_test: bool, source_text: &str) -> u8 {
+    let lower = rel_path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    let header_preview = truncate_utf8_bytes(source_text, 512);
+    let is_generated = lower.contains(".generated.")
+        || lower.contains(".gen.")
+        || lower.ends_with("_pb2.py")
+        || lower.ends_with(".pb.go")
+        || lower.starts_with("dist/")
+        || lower.contains("/dist/")
+        || lower.starts_with("build/")
+        || lower.contains("/build/")
+        || header_preview.contains("@generated");
+    if is_generated {
+        return 5;
+    }
+    if is_test || is_test_rel_path(rel_path) {
+        return 1;
+    }
+    let ext = Path::new(basename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("");
+    let is_config = matches!(ext, "toml" | "yaml" | "yml" | "json" | "ini" | "env" | "lock")
+        || basename == ".env"
+        || basename.starts_with(".env.")
+        || basename.ends_with(".env")
+        || basename == "makefile"
+        || basename == "dockerfile"
+        || basename.starts_with("dockerfile.");
+    if is_config {
+        return 3;
+    }
+    if matches!(ext, "md" | "mdx" | "rst" | "txt") {
+        return 4;
+    }
+    if is_supported_path(rel_path) {
+        return 0;
+    }
+    2
+}
+
+fn insert_file_fts_and_bm25_stats<'n>(
     db: &PanoDb,
     file: FileId,
     rel_path: &str,
+    is_test: bool,
     facts: &FileFacts,
-    names: impl Iterator<Item = &'n str>,
+    syms: impl Iterator<Item = (NodeKind, &'n str, Option<&'n str>, Option<&'n str>)>,
     source_bytes: &[u8],
 ) -> Result<()> {
     validate_repo_rel_path(rel_path)?;
@@ -3310,27 +3483,53 @@ fn insert_file_fts<'n>(
         .map(|i| i.module_path.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    let split_names = names.collect::<Vec<_>>().join(" ");
+    let mut names_buf: Vec<&'n str> = Vec::new();
+    let mut len_symbol = 0u32;
+    let mut len_sigdoc = 0u32;
+    for (kind, name, sig, doc) in syms {
+        names_buf.push(name);
+        if kind != NodeKind::File && !name.is_empty() {
+            let split = count_split_tokens(name);
+            let sym_tokens = if split > 1 {
+                1u32.saturating_add(split)
+            } else {
+                split.max(1)
+            };
+            len_symbol = len_symbol.saturating_add(sym_tokens);
+        }
+        if let Some(s) = sig {
+            len_sigdoc = len_sigdoc.saturating_add(count_split_tokens(s));
+        }
+        if let Some(d) = doc {
+            len_sigdoc = len_sigdoc.saturating_add(count_split_tokens(d));
+        }
+    }
+    let split_names = names_buf.join(" ");
     let literals = facts
         .literals
         .iter()
         .map(|l| l.value.as_str())
         .collect::<Vec<_>>()
         .join(" ");
-    // Cap raw body tokens indexed in FTS to 32 KiB per file to stay compact & fast.
-    let body_preview = std::str::from_utf8(source_bytes)
-        .unwrap_or("")
-        .chars()
-        .take(8_192)
-        .collect::<String>();
+    let source_text = std::str::from_utf8(source_bytes).unwrap_or("");
+    let body_tokens = truncate_utf8_bytes(source_text, MAX_FTS_BODY_BYTES);
     db.insert_file_content_fts_with_id(
         file,
         rel_path,
         &imports,
         &split_names,
-        &body_preview,
+        body_tokens,
         &literals,
     )?;
+    let stats = FileBm25Stats {
+        file_id: file,
+        len_path: count_split_tokens(rel_path),
+        len_symbol,
+        len_sigdoc,
+        len_content: count_body_tokens(body_tokens),
+        file_kind: classify_file_kind(rel_path, is_test, source_text),
+    };
+    db.upsert_file_bm25_stats(&stats)?;
     Ok(())
 }
 

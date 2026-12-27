@@ -131,6 +131,22 @@ pub const FUNCTION_REF_CODE: u8 = 200;
 
 /// Ref-row flag bit 0: the ref carries `filePath` = the extracted file.
 pub const REF_FLAG_FILE_PATH: u8 = 1;
+/// Ref-row flag bit 1: the ref was extracted inside a conditional preprocessor branch
+/// (`#ifdef` / `#if` / `#elif` / `#else`) and carries [`pano_core::EdgeFlags::GUARDED`].
+pub const REF_FLAG_GUARDED: u8 = 1 << 1;
+
+/// High-water mark (`256 KiB`) above which reusable extraction buffers shrink back on reset/drop.
+pub const BUFFER_HIGH_WATER_BYTES: usize = 256 * 1024;
+
+/// Clear `buf` and shrink its allocation back to at most [`BUFFER_HIGH_WATER_BYTES`] (`256 KiB`)
+/// when it previously grew past the high-water mark.
+#[inline]
+pub fn shrink_byte_buffer(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > BUFFER_HIGH_WATER_BYTES {
+        buf.shrink_to(BUFFER_HIGH_WATER_BYTES);
+    }
+}
 
 /// Ref-row byte 6 (v3): the `language` a reference carries. A walker's
 /// references carry none; a document's carry the file's own (the decode
@@ -242,6 +258,18 @@ impl Arena {
     pub fn into_vec(self) -> Vec<u8> {
         self.buf
     }
+
+    /// Clear the arena and shrink excess capacity above [`BUFFER_HIGH_WATER_BYTES`] (`256 KiB`).
+    pub fn reset_and_shrink(&mut self) {
+        shrink_byte_buffer(&mut self.buf);
+    }
+
+    /// Release spare capacity above [`BUFFER_HIGH_WATER_BYTES`] without discarding bytes.
+    pub fn shrink_if_over_high_water(&mut self) {
+        if self.buf.capacity() > BUFFER_HIGH_WATER_BYTES {
+            self.buf.shrink_to_fit();
+        }
+    }
 }
 
 /// Tri-state booleans packed as (present, value) bit pairs.
@@ -264,6 +292,8 @@ pub const FLAG_IS_ASYNC: u16 = 1;
 pub const FLAG_IS_STATIC: u16 = 2;
 #[allow(dead_code)] // R2 surface — part of the v1 wire contract
 pub const FLAG_IS_ABSTRACT: u16 = 3;
+/// Node flag pair 4 (bits 8/9): C/C++ translation unit exceeds macro-heavy threshold (`W1.4`).
+pub const FLAG_MACRO_HEAVY: u16 = 4;
 
 pub struct NodeRow {
     pub kind: u8,
@@ -367,6 +397,27 @@ impl Tables {
         self.nodes[at + 4..at + 8].copy_from_slice(&extra_json.1.to_le_bytes());
     }
 
+    /// Update the `BoolFlags` (`u16` at bytes 2..4) of a node row already written.
+    pub fn set_node_flag_bit(&mut self, row: u32, pair: u16, value: bool) {
+        let at = row as usize * NODE_ROW_SIZE + 2;
+        if at + 2 > self.nodes.len() {
+            return;
+        }
+        let mut flags = BoolFlags(u16::from_le_bytes([self.nodes[at], self.nodes[at + 1]]));
+        flags.set(pair, value);
+        self.nodes[at..at + 2].copy_from_slice(&flags.0.to_le_bytes());
+    }
+
+    /// Clear all row buffers and shrink any capacity above [`BUFFER_HIGH_WATER_BYTES`].
+    pub fn reset_and_shrink(&mut self) {
+        shrink_byte_buffer(&mut self.nodes);
+        shrink_byte_buffer(&mut self.edges);
+        shrink_byte_buffer(&mut self.refs);
+        self.node_count = 0;
+        self.edge_count = 0;
+        self.ref_count = 0;
+    }
+
     pub fn push_edge(&mut self, r: &EdgeRow) {
         let buf = &mut self.edges;
         buf.extend_from_slice(&r.source_idx.to_le_bytes());
@@ -414,6 +465,17 @@ pub struct EmitOut {
     pub edges: Vec<u8>,
     pub refs: Vec<u8>,
     pub arena: Vec<u8>,
+}
+
+impl EmitOut {
+    /// Release excess capacity on any buffer exceeding [`BUFFER_HIGH_WATER_BYTES`].
+    pub fn shrink_if_over_high_water(&mut self) {
+        for buf in [&mut self.meta, &mut self.nodes, &mut self.edges, &mut self.refs, &mut self.arena] {
+            if buf.capacity() > BUFFER_HIGH_WATER_BYTES {
+                buf.shrink_to_fit();
+            }
+        }
+    }
 }
 
 pub fn build_meta(t: &Tables, arena_len: u32, errors_json: StrRef, duration_ms: f64) -> Vec<u8> {
@@ -503,5 +565,28 @@ mod tests {
         t.push_ref_full(&row, REF_FLAG_FILE_PATH, REF_LANG_NONE);
         assert_eq!((t.refs[5], t.refs[6], t.refs[7]), (0, ref_language_code("objc").unwrap(), 0));
         assert_eq!((t.refs[REF_ROW_SIZE + 5], t.refs[REF_ROW_SIZE + 6]), (REF_FLAG_FILE_PATH, 0));
+    }
+
+    #[test]
+    fn high_water_buffer_shrinks_back_to_256kib() {
+        let mut buf = Vec::with_capacity(BUFFER_HIGH_WATER_BYTES * 4);
+        buf.resize(BUFFER_HIGH_WATER_BYTES * 2, 0xAB);
+        assert!(buf.capacity() > BUFFER_HIGH_WATER_BYTES);
+        shrink_byte_buffer(&mut buf);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() <= BUFFER_HIGH_WATER_BYTES);
+
+        let mut arena = Arena {
+            buf: vec![0x42; BUFFER_HIGH_WATER_BYTES * 2],
+            limit: usize::MAX,
+        };
+        arena.reset_and_shrink();
+        assert_eq!(arena.len(), 0);
+        assert!(arena.buf.capacity() <= BUFFER_HIGH_WATER_BYTES);
+
+        let mut tables = Tables::default();
+        tables.nodes.reserve(BUFFER_HIGH_WATER_BYTES * 3);
+        tables.reset_and_shrink();
+        assert!(tables.nodes.capacity() <= BUFFER_HIGH_WATER_BYTES);
     }
 }

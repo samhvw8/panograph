@@ -34,12 +34,13 @@ use pano_contracts::{
     EmittedContract, FileFacts, ImportBinding, ValueRead, analyze_contracts, parse_http_contract_key,
 };
 use pano_core::{
-    ContractKind, EdgeFlags, EdgeKind, FileId, IdNamespace, NodeId, NodeIdAllocator, NodeKind,
-    PackageId,
+    CallKind, ContractKind, EdgeFlags, EdgeKind, FileId, IdNamespace, NodeId, NodeIdAllocator,
+    NodeKind, PackageId, ProvenanceTier,
 };
 use pano_extract::{ExtractedFile, ExtractedNode, ExtractedRef};
 use pano_storage::cg_format::{
     NODE_FLAG_DEFAULT_EXPORT, NODE_FLAG_ENTRYPOINT, NODE_FLAG_EXPORTED, NODE_FLAG_TEST,
+    NODE_FLAG_VALIDATED_MAY, NODE_FLAG_VALIDATED_MUST,
 };
 use pano_storage::{ContractRecord, EdgeMetaRecord, NodeRecord, UnresolvedRefRecord};
 use pano_workspace::DiscoveredPackage;
@@ -502,7 +503,22 @@ pub(crate) fn resolve_workspace_with_allocator(
         let key = (edge.src, edge.dst, edge.kind, edge.callsite_line);
         match edge_map.get_mut(&key) {
             Some(existing) => {
-                existing.flags |= edge.flags;
+                let (winner_prov, winner_ck) = if edge.confidence > existing.confidence {
+                    (edge.flags.provenance(), edge.flags.call_kind())
+                } else {
+                    (existing.flags.provenance(), existing.flags.call_kind())
+                };
+                let single_bits = EdgeFlags::OBSERVED.bits()
+                    | EdgeFlags::SYNTHESIZED.bits()
+                    | EdgeFlags::DYNAMIC.bits()
+                    | EdgeFlags::GUARDED.bits()
+                    | EdgeFlags::CROSS_TIER.bits()
+                    | EdgeFlags::VALIDATED_MUST.bits()
+                    | EdgeFlags::VALIDATED_MAY.bits();
+                let merged = (existing.flags.bits() | edge.flags.bits()) & single_bits;
+                existing.flags = EdgeFlags::from_bits_truncate(merged)
+                    .with_provenance(winner_prov)
+                    .with_call_kind(winner_ck);
                 if edge.confidence > existing.confidence {
                     existing.confidence = edge.confidence;
                     existing.pass = edge.pass;
@@ -544,7 +560,9 @@ pub(crate) fn resolve_workspace_with_allocator(
                     kind: EdgeKind::Contains,
                     callsite_line: sym.start_line,
                     col: sym.start_col,
-                    flags: EdgeFlags::NONE,
+                    flags: EdgeFlags::NONE
+                        .with_provenance(ProvenanceTier::Extracted)
+                        .with_call_kind(CallKind::Direct),
                     confidence: 100,
                     pass: 0,
                     meta: None,
@@ -578,7 +596,9 @@ pub(crate) fn resolve_workspace_with_allocator(
                         kind: EdgeKind::Imports,
                         callsite_line: line,
                         col: 0,
-                        flags: EdgeFlags::NONE,
+                        flags: EdgeFlags::NONE
+                            .with_provenance(ProvenanceTier::Extracted)
+                            .with_call_kind(CallKind::ImportOrReexport),
                         confidence: 100,
                         pass: 1,
                         meta: None,
@@ -595,7 +615,9 @@ pub(crate) fn resolve_workspace_with_allocator(
                         kind: EdgeKind::Imports,
                         callsite_line: line,
                         col: 0,
-                        flags: EdgeFlags::NONE,
+                        flags: EdgeFlags::NONE
+                            .with_provenance(ProvenanceTier::Extracted)
+                            .with_call_kind(CallKind::ImportOrReexport),
                         confidence: 100,
                         pass: 1,
                         meta: None,
@@ -612,7 +634,9 @@ pub(crate) fn resolve_workspace_with_allocator(
                         kind: EdgeKind::Exports,
                         callsite_line: line,
                         col: 0,
-                        flags: EdgeFlags::NONE,
+                        flags: EdgeFlags::NONE
+                            .with_provenance(ProvenanceTier::Extracted)
+                            .with_call_kind(CallKind::ImportOrReexport),
                         confidence: 100,
                         pass: 1,
                         meta: None,
@@ -687,8 +711,10 @@ pub(crate) fn resolve_workspace_with_allocator(
                     kind: EdgeKind::Overrides,
                     callsite_line: sym.start_line,
                     col: sym.start_col,
-                    flags: EdgeFlags::NONE,
-                    confidence: 95,
+                    flags: EdgeFlags::NONE
+                        .with_provenance(ProvenanceTier::Inferred)
+                        .with_call_kind(CallKind::Method),
+                    confidence: 85,
                     pass: 2,
                     meta: None,
                 })
@@ -734,14 +760,27 @@ pub(crate) fn resolve_workspace_with_allocator(
                 caller_is_test,
             ) {
                 ValueTarget::Variable(dst, pass) => {
+                    let same_file = idx
+                        .node_by_id
+                        .get(&dst)
+                        .is_some_and(|s| s.file_id == file.file_id);
+                    let (prov, conf) = if pass == 1 {
+                        (ProvenanceTier::Extracted, 100)
+                    } else if same_file {
+                        (ProvenanceTier::Extracted, 95)
+                    } else {
+                        (ProvenanceTier::Inferred, 80)
+                    };
                     if insert_edge(ResolvedEdge {
                         src: from_nid,
                         dst,
                         kind: EdgeKind::References,
                         callsite_line: read.line,
                         col: read.col,
-                        flags: EdgeFlags::NONE,
-                        confidence: if pass == 1 { 100 } else { 90 },
+                        flags: EdgeFlags::NONE
+                            .with_provenance(prov)
+                            .with_call_kind(CallKind::Direct),
+                        confidence: conf,
                         pass,
                         meta: None,
                     }) {
@@ -827,14 +866,22 @@ pub(crate) fn resolve_workspace_with_allocator(
                             })
                     });
                     if let Some(dst_nid) = local_nested {
+                        let (stamped_flags, conf) = stamp_resolved_edge_flags(
+                            eref.flags,
+                            eref.edge_kind,
+                            eref.receiver.as_deref(),
+                            idx.node_by_id.get(&dst_nid).copied(),
+                            ProvenanceTier::Extracted,
+                            95,
+                        );
                         if insert_edge(ResolvedEdge {
                             src: from_nid,
                             dst: dst_nid,
                             kind: eref.edge_kind,
                             callsite_line: eref.line,
                             col: eref.col,
-                            flags: eref.flags,
-                            confidence: 95,
+                            flags: stamped_flags,
+                            confidence: conf,
                             pass: 3,
                             meta: None,
                         }) {
@@ -853,8 +900,10 @@ pub(crate) fn resolve_workspace_with_allocator(
                     kind: EdgeKind::References,
                     callsite_line: eref.line,
                     col: eref.col,
-                    flags: EdgeFlags::NONE,
-                    confidence: 90,
+                    flags: EdgeFlags::NONE
+                        .with_provenance(ProvenanceTier::Inferred)
+                        .with_call_kind(CallKind::Direct),
+                    confidence: 80,
                     pass: 3,
                     meta: None,
                 });
@@ -887,7 +936,9 @@ pub(crate) fn resolve_workspace_with_allocator(
                                 kind: EdgeKind::References,
                                 callsite_line: eref.line,
                                 col: eref.col,
-                                flags: EdgeFlags::NONE,
+                                flags: EdgeFlags::NONE
+                                    .with_provenance(ProvenanceTier::Extracted)
+                                    .with_call_kind(CallKind::Direct),
                                 confidence: 100,
                                 pass: 1,
                                 meta: None,
@@ -897,14 +948,28 @@ pub(crate) fn resolve_workspace_with_allocator(
                     }
                 }
                 if dst_nid != from_nid || eref.edge_kind == EdgeKind::Calls {
+                    let combined = eref.flags | flags;
+                    let (base_prov, base_conf) = if combined.contains(EdgeFlags::SYNTHESIZED) {
+                        (ProvenanceTier::Inferred, 85)
+                    } else {
+                        (ProvenanceTier::Extracted, 100)
+                    };
+                    let (stamped_flags, conf) = stamp_resolved_edge_flags(
+                        combined,
+                        eref.edge_kind,
+                        eref.receiver.as_deref(),
+                        idx.node_by_id.get(&dst_nid).copied(),
+                        base_prov,
+                        base_conf,
+                    );
                     if insert_edge(ResolvedEdge {
                         src: from_nid,
                         dst: dst_nid,
                         kind: eref.edge_kind,
                         callsite_line: eref.line,
                         col: eref.col,
-                        flags: eref.flags | flags,
-                        confidence: 100,
+                        flags: stamped_flags,
+                        confidence: conf,
                         pass: 1,
                         meta: None,
                     }) {
@@ -953,7 +1018,7 @@ pub(crate) fn resolve_workspace_with_allocator(
                 continue;
             }
 
-            // --- Pass 2: Receiver / Type & Hierarchy Resolution (confidence = 90..=95) ---
+            // --- Pass 2: Receiver / Type & Hierarchy Resolution ---
             if let Some((dst_nid, conf, extra_flags)) = resolve_pass2(
                 &idx,
                 file,
@@ -963,14 +1028,28 @@ pub(crate) fn resolve_workspace_with_allocator(
                 eref,
                 from_nid,
             ) {
+                let combined = eref.flags | extra_flags;
+                let (base_prov, base_conf) = if combined.contains(EdgeFlags::DYNAMIC) {
+                    (ProvenanceTier::Ambiguous, 40)
+                } else {
+                    (ProvenanceTier::Inferred, conf.clamp(65, 85))
+                };
+                let (stamped_flags, final_conf) = stamp_resolved_edge_flags(
+                    combined,
+                    eref.edge_kind,
+                    eref.receiver.as_deref(),
+                    idx.node_by_id.get(&dst_nid).copied(),
+                    base_prov,
+                    base_conf,
+                );
                 if insert_edge(ResolvedEdge {
                     src: from_nid,
                     dst: dst_nid,
                     kind: eref.edge_kind,
                     callsite_line: eref.line,
                     col: eref.col,
-                    flags: eref.flags | extra_flags,
-                    confidence: conf,
+                    flags: stamped_flags,
+                    confidence: final_conf,
                     pass: 2,
                     meta: None,
                 }) {
@@ -979,18 +1058,37 @@ pub(crate) fn resolve_workspace_with_allocator(
                 continue;
             }
 
-            // --- Pass 3: Same-File & Same-Package Exact Match (confidence = 80..=90) ---
+            // --- Pass 3: Same-File & Same-Package Exact Match ---
             if let Some((dst_nid, conf)) =
                 resolve_pass3(&idx, file, bindings, type_hints, eref, from_nid, caller_is_test)
             {
+                let same_file = conf >= 90
+                    && idx
+                        .node_by_id
+                        .get(&dst_nid)
+                        .is_some_and(|s| s.file_id == file.file_id);
+                let (base_prov, base_conf) =
+                    if same_file && !eref.flags.contains(EdgeFlags::SYNTHESIZED) {
+                        (ProvenanceTier::Extracted, 95)
+                    } else {
+                        (ProvenanceTier::Inferred, conf.clamp(65, 85))
+                    };
+                let (stamped_flags, final_conf) = stamp_resolved_edge_flags(
+                    eref.flags,
+                    eref.edge_kind,
+                    eref.receiver.as_deref(),
+                    idx.node_by_id.get(&dst_nid).copied(),
+                    base_prov,
+                    base_conf,
+                );
                 if insert_edge(ResolvedEdge {
                     src: from_nid,
                     dst: dst_nid,
                     kind: eref.edge_kind,
                     callsite_line: eref.line,
                     col: eref.col,
-                    flags: eref.flags,
-                    confidence: conf,
+                    flags: stamped_flags,
+                    confidence: final_conf,
                     pass: 3,
                     meta: None,
                 }) {
@@ -1003,14 +1101,23 @@ pub(crate) fn resolve_workspace_with_allocator(
             // (Pass 4 cross-tier contracts run globally right below.)
             match resolve_pass5(&idx, file, bindings, type_hints, eref, from_nid, caller_is_test) {
                 Pass5Outcome::Resolved { dst, confidence } => {
+                    let ck = if eref.flags.contains(EdgeFlags::SYNTHESIZED) {
+                        CallKind::Callback
+                    } else {
+                        CallKind::DynamicDispatch
+                    };
+                    let stamped_flags = eref
+                        .flags
+                        .with_provenance(ProvenanceTier::Ambiguous)
+                        .with_call_kind(ck);
                     if insert_edge(ResolvedEdge {
                         src: from_nid,
                         dst,
                         kind: eref.edge_kind,
                         callsite_line: eref.line,
                         col: eref.col,
-                        flags: eref.flags,
-                        confidence,
+                        flags: stamped_flags,
+                        confidence: confidence.clamp(20, 45),
                         pass: 5,
                         meta: None,
                     }) {
@@ -1389,8 +1496,10 @@ pub(crate) fn resolve_workspace_with_allocator(
                         kind: EdgeKind::Contains,
                         callsite_line: c.line,
                         col: 0,
-                        flags: EdgeFlags::SYNTHESIZED,
-                        confidence: 100,
+                        flags: EdgeFlags::SYNTHESIZED
+                            .with_provenance(ProvenanceTier::Inferred)
+                            .with_call_kind(CallKind::CrossTier),
+                        confidence: 85,
                         pass: 0,
                         meta: None,
                     }) {
@@ -1417,8 +1526,10 @@ pub(crate) fn resolve_workspace_with_allocator(
                         kind: EdgeKind::Calls,
                         callsite_line: c.line,
                         col: 0,
-                        flags: EdgeFlags::SYNTHESIZED,
-                        confidence: 90,
+                        flags: EdgeFlags::SYNTHESIZED
+                            .with_provenance(ProvenanceTier::Inferred)
+                            .with_call_kind(CallKind::CrossTier),
+                        confidence: 85,
                         pass: 4,
                         meta: None,
                     }) {
@@ -1586,14 +1697,21 @@ pub(crate) fn resolve_workspace_with_allocator(
         };
 
         for dst in std::iter::once(dst).chain(view_method(&idx, link, dst)) {
+            let ct_conf = if extra_flags.contains(EdgeFlags::DYNAMIC) {
+                75
+            } else {
+                80
+            };
             if insert_edge(ResolvedEdge {
                 src,
                 dst,
                 kind: edge_kind,
                 callsite_line: line,
                 col: 0,
-                flags: EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED | extra_flags,
-                confidence: 90,
+                flags: (EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED | extra_flags)
+                    .with_provenance(ProvenanceTier::Inferred)
+                    .with_call_kind(CallKind::CrossTier),
+                confidence: ct_conf,
                 pass: 4,
                 meta: Some(meta.clone()),
             }) {
@@ -1615,8 +1733,10 @@ pub(crate) fn resolve_workspace_with_allocator(
                     kind: EdgeKind::Calls,
                     callsite_line: line,
                     col: 0,
-                    flags: EdgeFlags::SYNTHESIZED | EdgeFlags::DYNAMIC,
-                    confidence: 90,
+                    flags: (EdgeFlags::SYNTHESIZED | EdgeFlags::DYNAMIC)
+                        .with_provenance(ProvenanceTier::Ambiguous)
+                        .with_call_kind(CallKind::DynamicDispatch),
+                    confidence: 40,
                     pass: 4,
                     meta: Some(EdgeMetaRecord {
                         metadata_json: serde_json::json!({ "synth_by": DJANGO_VIEW_DISPATCH })
@@ -1645,6 +1765,26 @@ pub(crate) fn resolve_workspace_with_allocator(
             Entry::Occupied(_) => continue,
         }
         out.stats.synthesized_edges += 1;
+    }
+
+    // Propagate per-function validator summary flags (`VALIDATED_MUST` / `VALIDATED_MAY`) onto
+    // non-structural edges when either caller or target carries the summary, keeping `OBSERVED`
+    // strictly orthogonal.
+    for edge in edge_map.values_mut() {
+        if edge.kind == EdgeKind::Contains {
+            continue;
+        }
+        let src_flags = idx.node_by_id.get(&edge.src).map_or(0, |s| s.flags);
+        let dst_flags = idx.node_by_id.get(&edge.dst).map_or(0, |s| s.flags);
+        let both = src_flags | dst_flags;
+        if (both & NODE_FLAG_VALIDATED_MUST) != 0 {
+            edge.flags = EdgeFlags::from_bits_truncate(
+                (edge.flags.bits() & !EdgeFlags::VALIDATED_MAY.bits())
+                    | EdgeFlags::VALIDATED_MUST.bits(),
+            );
+        } else if (both & NODE_FLAG_VALIDATED_MAY) != 0 {
+            edge.flags |= EdgeFlags::VALIDATED_MAY;
+        }
     }
 
     out.file_deps = record_workspace_read_deps(
@@ -6682,7 +6822,7 @@ pub(crate) fn resolve_pass5(
     if count == 1 {
         return Pass5Outcome::Resolved {
             dst: cands[0].nid,
-            confidence: 75,
+            confidence: 35,
         };
     }
 
@@ -6692,7 +6832,7 @@ pub(crate) fn resolve_pass5(
     if cands.len() == 1 {
         return Pass5Outcome::Resolved {
             dst: cands[0].nid,
-            confidence: 75,
+            confidence: 35,
         };
     }
 
@@ -8871,8 +9011,10 @@ fn synthesize_pytest_fixture_edges(
                         kind: EdgeKind::Calls,
                         callsite_line: sym.start_line,
                         col: 0,
-                        flags: EdgeFlags::SYNTHESIZED,
-                        confidence: 95,
+                        flags: EdgeFlags::SYNTHESIZED
+                            .with_provenance(ProvenanceTier::Inferred)
+                            .with_call_kind(CallKind::Callback),
+                        confidence: 80,
                         pass: 3,
                         meta: None,
                     });
@@ -8896,8 +9038,10 @@ fn synthesize_pytest_fixture_edges(
                             kind: EdgeKind::Calls,
                             callsite_line: sym.start_line,
                             col: 0,
-                            flags: EdgeFlags::SYNTHESIZED,
-                            confidence: 95,
+                            flags: EdgeFlags::SYNTHESIZED
+                                .with_provenance(ProvenanceTier::Inferred)
+                                .with_call_kind(CallKind::Callback),
+                            confidence: 80,
                             pass: 3,
                             meta: None,
                         });
@@ -8905,6 +9049,80 @@ fn synthesize_pytest_fixture_edges(
                 }
             }
         }
+    }
+}
+
+/// Stamp `(ProvenanceTier, CallKind, confidence)` onto a resolved Pass 1–3 edge.
+///
+/// Preserves C/C++ preprocessor-guarded edges (`EdgeFlags::GUARDED`) at `ProvenanceTier::Inferred`
+/// (`confidence = 70`) even when resolved via Pass 1 or Pass 3a, and keeps `EdgeFlags::OBSERVED`
+/// orthogonal.
+fn stamp_resolved_edge_flags(
+    raw_flags: EdgeFlags,
+    edge_kind: EdgeKind,
+    receiver: Option<&str>,
+    dst_sym: Option<&AllocatedSymbol>,
+    base_provenance: ProvenanceTier,
+    base_confidence: u8,
+) -> (EdgeFlags, u8) {
+    let (provenance, confidence) = if raw_flags.contains(EdgeFlags::GUARDED)
+        && base_provenance != ProvenanceTier::Ambiguous
+    {
+        (ProvenanceTier::Inferred, 70)
+    } else {
+        (base_provenance, base_confidence)
+    };
+    let call_kind = infer_call_kind(edge_kind, receiver, raw_flags, dst_sym);
+    let stamped = raw_flags
+        .with_provenance(provenance)
+        .with_call_kind(call_kind);
+    (stamped, confidence)
+}
+
+fn infer_call_kind(
+    kind: EdgeKind,
+    receiver: Option<&str>,
+    flags: EdgeFlags,
+    dst_sym: Option<&AllocatedSymbol>,
+) -> CallKind {
+    if flags.contains(EdgeFlags::CROSS_TIER) {
+        return CallKind::CrossTier;
+    }
+    if flags.contains(EdgeFlags::DYNAMIC) {
+        return CallKind::DynamicDispatch;
+    }
+    match kind {
+        EdgeKind::Imports
+        | EdgeKind::Exports
+        | EdgeKind::Extends
+        | EdgeKind::Implements
+        | EdgeKind::TypeOf
+        | EdgeKind::Returns => CallKind::ImportOrReexport,
+        EdgeKind::Instantiates => CallKind::Constructor,
+        EdgeKind::Decorates => CallKind::MacroOrDecorator,
+        EdgeKind::Overrides => CallKind::Method,
+        EdgeKind::Calls => {
+            if receiver.is_some() {
+                CallKind::Method
+            } else if dst_sym.is_some_and(|s| {
+                matches!(s.kind, NodeKind::Class | NodeKind::Struct)
+                    || matches!(s.name.as_str(), "__init__" | "constructor")
+            }) {
+                CallKind::Constructor
+            } else if flags.contains(EdgeFlags::SYNTHESIZED) {
+                CallKind::Callback
+            } else {
+                CallKind::Direct
+            }
+        }
+        EdgeKind::References => {
+            if flags.contains(EdgeFlags::SYNTHESIZED) {
+                CallKind::Callback
+            } else {
+                CallKind::Direct
+            }
+        }
+        EdgeKind::Contains => CallKind::Direct,
     }
 }
 

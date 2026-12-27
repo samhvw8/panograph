@@ -53,7 +53,7 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
         decs.sort();
         let dec_joined = decs.join(",");
         symbol_entries.push(format!(
-            "S|{}|{}|{}|{}|{}|{}|{}|{}",
+            "S|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             node.kind as u8,
             node.name,
             node.qualified_name,
@@ -61,6 +61,8 @@ pub fn compute_interface_hash(file: &ExtractedFile) -> FileInterfaceHash {
             node.arity,
             u8::from(node.is_exported),
             u8::from(node.is_test),
+            u8::from(node.validated_must),
+            u8::from(node.validated_may),
             dec_joined,
         ));
     }

@@ -44,6 +44,9 @@ pub(crate) fn extract_content_ranges(
     host_source: &str,
     map: Option<&Utf16Map>,
 ) -> Vec<Range> {
+    if node.is_error() || node.is_missing() || node.has_error() {
+        return Vec::new();
+    }
     let to_utf8_span = |n: Node<'_>| -> (usize, usize) {
         match map {
             Some(m) => (m.to8(n.start_byte()), m.to8(n.end_byte())),
@@ -60,12 +63,15 @@ pub(crate) fn extract_content_ranges(
     ) {
         let mut cursor = node.walk();
         for ch in node.children(&mut cursor) {
+            if ch.is_error() || ch.is_missing() {
+                continue;
+            }
             if matches!(
                 ch.kind(),
                 "string_fragment" | "string_content" | "raw_text" | "interpreted_string_literal_content"
             ) {
                 let (s, e) = to_utf8_span(ch);
-                if s < e && e <= host_source.len() {
+                if s < e && host_source.get(s..e).is_some() {
                     fragments.push((s, e));
                 }
             }
@@ -81,14 +87,16 @@ pub(crate) fn extract_content_ranges(
 
     // 2. Plain string or raw text node: trim matching outer quotes/delimiters in UTF-8 bytes.
     let (raw_s, raw_e) = to_utf8_span(node);
-    if raw_s >= raw_e || raw_e > host_source.len() {
+    if raw_s >= raw_e {
         return Vec::new();
     }
-    let slice = &host_source[raw_s..raw_e];
+    let Some(slice) = host_source.get(raw_s..raw_e) else {
+        return Vec::new();
+    };
     let (trim_s, trim_e) = trim_string_delimiters(slice);
     let abs_s = raw_s + trim_s;
     let abs_e = raw_s + trim_e;
-    if abs_s >= abs_e {
+    if abs_s >= abs_e || host_source.get(abs_s..abs_e).is_none() {
         return Vec::new();
     }
     range_from_utf8_span(host_source, abs_s, abs_e).into_iter().collect()
@@ -110,13 +118,34 @@ pub(crate) fn run_injection_job(
         return;
     }
 
+    let mut valid_ranges: Vec<Range> = Vec::with_capacity(job.ranges.len());
+    let mut had_invalid_range = false;
+    for &r in &job.ranges {
+        if r.start_byte < r.end_byte && host_source.get(r.start_byte..r.end_byte).is_some() {
+            valid_ranges.push(r);
+        } else {
+            had_invalid_range = true;
+        }
+    }
+    if had_invalid_range {
+        out.warn_malformed_once(
+            rel_path,
+            &job.pack_id,
+            &job.rule_id,
+            "skipped out-of-bounds or non-UTF-8 injection sub-range",
+        );
+    }
+    if valid_ranges.is_empty() {
+        return;
+    }
+
     let guest = job.guest_lang.trim().to_ascii_lowercase();
     match guest.as_str() {
         "sql" | "postgres" | "postgresql" | "mysql" | "sqlite" => {
             let seq_order = migration_seq_from_path(rel_path);
             let before_schemas = out.cst.schemas.len();
             let before_lits = out.cst.literals.len();
-            for r in &job.ranges {
+            for r in &valid_ranges {
                 let Some(slice) = host_source.get(r.start_byte..r.end_byte) else {
                     continue;
                 };
@@ -183,7 +212,7 @@ pub(crate) fn run_injection_job(
                 return;
             }
             let Ok(tree) =
-                parse_included_ranges_no_observe(&mut parser, host_source, &job.ranges, "graphql")
+                parse_included_ranges_no_observe(&mut parser, host_source, &valid_ranges, "graphql")
             else {
                 return;
             };
@@ -226,7 +255,7 @@ pub(crate) fn run_injection_job(
                 return;
             }
             if let Ok(tree) =
-                parse_included_ranges_no_observe(&mut parser, host_source, &job.ranges, norm)
+                parse_included_ranges_no_observe(&mut parser, host_source, &valid_ranges, norm)
             {
                 observe_guest_tree(
                     &tree,
@@ -294,6 +323,9 @@ fn collect_graphql_cst(
 
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
+        if node.is_error() || node.is_missing() {
+            continue;
+        }
         match node.kind() {
             "object_type_definition" | "object_type_extension" => {
                 let mut type_name = None;
