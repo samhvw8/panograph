@@ -8762,10 +8762,11 @@ impl QueryEngine {
                     || self.lookup_exact_only(w).into_iter().any(is_in_scope)
                     || self.lookup_segment_only(w).into_iter().any(is_in_scope)
                     || stem_hit
-                    || self
-                        .files
-                        .values()
-                        .any(|f| f.path.to_ascii_lowercase().contains(w));
+                    || self.files.values().any(|f| {
+                        f.path
+                            .split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|seg| seg.eq_ignore_ascii_case(w))
+                    });
                 if in_corpus {
                     matched_words += 1;
                 }
