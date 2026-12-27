@@ -4468,7 +4468,6 @@ impl QueryEngine {
         // content words) has >= 4 absent words and <= 35% vocabulary overlap.
         if is_bare_bag_query
             && !bag_evidence.has_compound_code_match
-            && literal_hits.is_empty()
             && flow_scope.groups.is_empty()
         {
             let unmatched = bag_evidence
@@ -4479,9 +4478,14 @@ impl QueryEngine {
             } else {
                 1.0
             };
-            let zero_overlap = bag_evidence.total_words > 0 && bag_evidence.matched_words == 0;
-            let low_nl_overlap =
-                bag_evidence.total_words >= 5 && unmatched >= 4 && ratio <= 0.35;
+            let has_quoted_literal = query.contains('"') || query.contains('\'');
+            let zero_overlap = literal_hits.is_empty()
+                && bag_evidence.total_words > 0
+                && bag_evidence.matched_words == 0;
+            let low_nl_overlap = !has_quoted_literal
+                && bag_evidence.total_words >= 5
+                && unmatched >= 4
+                && ratio <= 0.35;
             if zero_overlap || low_nl_overlap {
                 ranked.clear();
                 literal_hits.clear();
