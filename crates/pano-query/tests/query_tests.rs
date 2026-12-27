@@ -3851,21 +3851,24 @@ fn k2_weakest_hop_flow_and_hub_truncation_50plus_callers_and_tia_labels() {
         packed_flow.text
     );
 
-    // B. >50-caller hub truncation (`returned < total`, `total == 55 > 50`, `truncated == true`).
-    let blast = engine.blast("core_dispatch", 2).unwrap();
+    // B. >50-caller hub: unbounded default stays lossless, bounded query reports `returned/total`.
+    let blast_all = engine.blast("core_dispatch", 2).unwrap();
+    assert_eq!(blast_all.returned, 55, "unbounded default blast must stay lossless");
+    assert_eq!(blast_all.total, 55);
+    assert!(!blast_all.truncated);
+
+    let blast = engine
+        .blast_with_limit("core_dispatch", 2, pano_query::engine::DEFAULT_BLAST_CALLER_LIMIT)
+        .unwrap();
     assert_eq!(blast.total, 55, "expected 55 total callers");
-    assert_eq!(blast.returned, 50, "default blast cap must return 50 callers");
-    assert!(blast.truncated, "55-caller hub must set truncated=true");
+    assert_eq!(blast.returned, 50, "bounded blast cap must return 50 callers");
+    assert!(blast.truncated, "55-caller bounded hub must set truncated=true");
     assert_eq!(blast.truncation_badge().as_deref(), Some("[truncated: 50/55]"));
     assert!(
         blast.warnings.iter().any(|w| w.contains("[truncated: 50/55]")),
         "warnings must include explicit truncation ratio: {:?}",
         blast.warnings
     );
-    let blast_all = engine.blast_with_limit("core_dispatch", 2, 0).unwrap();
-    assert_eq!(blast_all.returned, 55);
-    assert_eq!(blast_all.total, 55);
-    assert!(!blast_all.truncated);
 
     // C. TIA `Measured ([OBS])` vs `Inferred (static CSR)` labels.
     let obs_t = blast

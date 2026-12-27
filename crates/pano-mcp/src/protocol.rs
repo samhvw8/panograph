@@ -1774,12 +1774,18 @@ impl McpServerState {
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
         let depth = input.depth.unwrap_or(DEFAULT_IMPACT_DEPTH).clamp(1, 10);
+        let row_limit = input.limit.unwrap_or(0).min(MAX_QUERY_LIMIT);
         let action = input.action.trim().to_ascii_lowercase();
         let target = input.target.clone();
+        let mut is_truncated = false;
 
         let (cmd, data) = match action.as_str() {
             "blast" => {
-                let res: BlastResult = engine.blast(&target, depth)?;
+                let res: BlastResult = engine.blast_with_limit(&target, depth, row_limit)?;
+                if res.truncated {
+                    is_truncated = true;
+                    warnings.extend(res.warnings.iter().cloned());
+                }
                 if engine.is_blast_target_missing(&target, &res) {
                     let report = engine.missing_report(&[target.trim().to_string()]);
                     warnings.push(report.trim_end().to_string());
@@ -1814,7 +1820,8 @@ impl McpServerState {
             epoch,
             freshness,
             data,
-        );
+        )
+        .with_truncated(is_truncated);
         for w in warnings {
             env = env.with_warning(w);
         }
@@ -3593,8 +3600,9 @@ fn format_blast_text(res: &BlastResult, epoch: u64, limit: usize) -> String {
     }
     if res.direct_callers.len() > direct_show {
         out.push_str(&format!(
-            "  MORE: +{} more direct caller(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            "  MORE: +{} more direct caller(s) omitted by limit={limit} [truncated: {direct_show}/{}] (pass limit: 0 for all {})\n",
             res.direct_callers.len() - direct_show,
+            res.direct_callers.len(),
             res.direct_callers.len()
         ));
     }
@@ -3607,8 +3615,9 @@ fn format_blast_text(res: &BlastResult, epoch: u64, limit: usize) -> String {
     }
     if res.transitive_callers.len() > trans_show {
         out.push_str(&format!(
-            "  MORE: +{} more transitive caller(s) omitted by limit={limit} (pass limit: 0 for all {})\n",
+            "  MORE: +{} more transitive caller(s) omitted by limit={limit} [truncated: {trans_show}/{}] (pass limit: 0 for all {})\n",
             res.transitive_callers.len() - trans_show,
+            res.transitive_callers.len(),
             res.transitive_callers.len()
         ));
     }

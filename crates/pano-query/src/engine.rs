@@ -7325,9 +7325,8 @@ impl QueryEngine {
         }
 
         // W1.1: Native pre-saturation 2-stage BM25F signal (file Stage 1 + AST symbol Stage 2).
-        // Skip only when a single exact identifier already uniquely matched from the FST lexicon.
+        // Skip when a single-token query already directly matched an exact symbol in the lexicon.
         let single_exact_hit = tokens.len() == 1
-            && is_identifier_shaped_token(tokens[0])
             && direct_hit_tokens.contains(&0)
             && !cand_map.is_empty();
         let mut bm25f_top_score = 0.0f64;
@@ -9392,7 +9391,7 @@ impl QueryEngine {
     /// contract key (`http::POST::/api/orders`, `table::orders`), or the bare name of a contract
     /// that no symbol matches.
     pub fn blast(&self, target: &str, depth: u8) -> Result<BlastResult> {
-        self.blast_with_limit(target, depth, DEFAULT_BLAST_CALLER_LIMIT)
+        self.blast_with_limit(target, depth, 0)
     }
 
     /// Compute transitive impact radius with an explicit caller cap (`0` = unlimited).
@@ -9784,7 +9783,7 @@ impl QueryEngine {
     /// Compute transitive impact radius from an explicit list of seed `NodeId`s.
     #[must_use]
     pub fn blast_nodes(&self, seeds: &[NodeId], depth: u8) -> BlastResult {
-        self.blast_nodes_with_limit(seeds, depth, DEFAULT_BLAST_CALLER_LIMIT)
+        self.blast_nodes_with_limit(seeds, depth, 0)
     }
 
     /// Compute transitive impact radius from explicit seed `NodeId`s with caller cap (`0` = unlimited).
