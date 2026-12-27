@@ -677,7 +677,9 @@ pub fn sync_project(
     let _class = guard_write_access(&manifest.version_envelope, &current_env)?;
 
     let db = open_db_rw(&db_path)?;
-    if manifest.version_envelope.db_schema_ver < pano_core::CURRENT_DB_SCHEMA_VER {
+    if manifest.version_envelope.db_schema_ver < pano_core::CURRENT_DB_SCHEMA_VER
+        || manifest.version_envelope.cg_format_ver < pano_core::CURRENT_CG_FORMAT_VER
+    {
         drop(db);
         drop(lock);
         return full_index();
@@ -2316,6 +2318,7 @@ pub fn sync_worktree_overlay_with_options(
             kind: edge.kind,
             flags: edge.flags,
             callsite_line: edge.callsite_line,
+            confidence: edge.flags.provenance().default_confidence_u8(),
         });
         overlay_edge_count += 1;
     }
@@ -2336,6 +2339,7 @@ pub fn sync_worktree_overlay_with_options(
                     kind: rev.kind,
                     flags: rev.flags,
                     callsite_line: rev.callsite_line,
+                    confidence: rev.confidence,
                 });
                 overlay_edge_count += 1;
             }
@@ -3237,6 +3241,7 @@ fn persist_edge(db: &PanoDb, edge: &ResolvedEdge) -> Result<()> {
         col: edge.col,
         flags: edge.flags,
         meta_id,
+        confidence: edge.flags.provenance().default_confidence_u8(),
     })?;
     Ok(())
 }

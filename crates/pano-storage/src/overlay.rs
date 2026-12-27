@@ -25,7 +25,8 @@ use xxhash_rust::xxh3::xxh3_128;
 
 use crate::cg_format::{
     AdjacentEdge, CgSnapshot, CsrEdgeInput, DELTA_MAGIC, FLAG_IS_DELTA, FLAG_IS_OVERLAY,
-    NodeRecord, atomic_write_bytes, pack_kind_flags, unpack_kind_flags,
+    NodeRecord, atomic_write_bytes, pack_kind_flags, pack_line_conf, unpack_kind_flags,
+    unpack_line_conf,
 };
 use crate::{Result, StorageError};
 
@@ -147,17 +148,24 @@ impl DeltaGraphBuilder {
         let mut rev_edges: BTreeMap<NodeId, Vec<AdjacentEdge>> = BTreeMap::new();
 
         for e in self.edges {
+            let conf = if e.confidence == 0 {
+                e.flags.provenance().default_confidence_u8()
+            } else {
+                e.confidence.min(100)
+            };
             fwd_edges.entry(e.src).or_default().push(AdjacentEdge {
                 peer: e.dst,
                 kind: e.kind,
                 flags: e.flags,
                 callsite_line: e.callsite_line,
+                confidence: conf,
             });
             rev_edges.entry(e.dst).or_default().push(AdjacentEdge {
                 peer: e.src,
                 kind: e.kind,
                 flags: e.flags,
                 callsite_line: e.callsite_line,
+                confidence: conf,
             });
         }
         for list in fwd_edges.values_mut() {
@@ -195,7 +203,7 @@ impl DeltaGraph {
                 edges.push((
                     src.raw(),
                     e.peer.raw(),
-                    e.callsite_line,
+                    pack_line_conf(e.callsite_line, e.confidence),
                     pack_kind_flags(e.kind, e.flags),
                 ));
             }
@@ -358,16 +366,18 @@ impl DeltaGraph {
                 qualified_name: n.qualified_name,
             });
         }
-        for (src, dst, callsite_line, kf) in decoded.edges {
+        for (src, dst, raw_line_conf, kf) in decoded.edges {
             let (kind, eflags) = unpack_kind_flags(kf).ok_or_else(|| {
                 StorageError::CorruptGraph(format!("invalid EdgeKind in delta edge: {kf:#06x}"))
             })?;
+            let (callsite_line, confidence) = unpack_line_conf(raw_line_conf, eflags);
             builder.add_edge(CsrEdgeInput {
                 src: NodeId(src),
                 dst: NodeId(dst),
                 kind,
                 flags: eflags,
                 callsite_line,
+                confidence,
             });
         }
         Ok(builder.build())

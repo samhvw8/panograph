@@ -756,13 +756,13 @@ fn verify_graph_cg_roundtrip() -> Result<u64, String> {
                 qualified_name: "src/beta.ts::beta".to_string(),
             },
         ],
-        edges: vec![CsrEdgeInput {
-            src: n1,
-            dst: n2,
-            kind: EdgeKind::Calls,
-            flags: EdgeFlags::empty(),
-            callsite_line: 2,
-        }],
+        edges: vec![CsrEdgeInput::new(
+            n1,
+            n2,
+            EdgeKind::Calls,
+            EdgeFlags::empty(),
+            2,
+        )],
         contracts: vec![ContractPostingInput {
             contract_key: "http:GET:/health".to_string(),
             nid: n1,

@@ -1315,6 +1315,7 @@ impl QueryEngine {
                 kind: row.kind,
                 flags: row.flags,
                 callsite_line: row.line,
+                confidence: row.flags.provenance().default_confidence_u8(),
             });
             if let Some(meta_json) = row.metadata_json {
                 let key = if forward {
@@ -1879,6 +1880,7 @@ impl QueryEngine {
                         kind: EdgeKind::Calls,
                         flags: EdgeFlags::OBSERVED,
                         callsite_line: 0,
+                        confidence: obs.confidence.clamp(1, 100),
                     });
                 }
             }
@@ -1906,6 +1908,7 @@ impl QueryEngine {
                         kind: EdgeKind::Calls,
                         flags: EdgeFlags::OBSERVED,
                         callsite_line: 0,
+                        confidence: obs.confidence.clamp(1, 100),
                     });
                 }
             }

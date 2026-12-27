@@ -402,15 +402,10 @@ fn build_rich_d1_fixture() -> TestFixture {
             col: 0,
             flags,
             meta_id,
+            confidence: flags.provenance().default_confidence_u8(),
         })
         .unwrap();
-        snap_edges.push(CsrEdgeInput {
-            src,
-            dst,
-            kind,
-            flags,
-            callsite_line: line,
-        });
+        snap_edges.push(CsrEdgeInput::new(src, dst, kind, flags, line));
     };
 
     // Call flow: main -> login -> verify_password -[via:callback when:mfaEnabled]-> issue_jwt
@@ -2898,13 +2893,13 @@ fn p4_cross_tier_flow_scoped_contracts_inline_arrow_and_compact_paths() {
             name: name.clone(),
             qualified_name: name,
         });
-        cg_edges.push(CsrEdgeInput {
-            src: NodeId(1),
-            dst: nid,
-            kind: EdgeKind::Calls,
-            flags: EdgeFlags::NONE,
-            callsite_line: 2,
-        });
+        cg_edges.push(CsrEdgeInput::new(
+            NodeId(1),
+            nid,
+            EdgeKind::Calls,
+            EdgeFlags::NONE,
+            2,
+        ));
     }
 
     // CSR CROSS_TIER HTTP edge: markRead (TS) -> mark_notification_read (Python)
@@ -2925,16 +2920,17 @@ fn p4_cross_tier_flow_scoped_contracts_inline_arrow_and_compact_paths() {
         col: 2,
         flags: EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED,
         meta_id: Some(meta_http),
+        confidence: 80,
     })
     .unwrap();
     for dst in [NodeId(3), NodeId(5), NodeId(6)] {
-        cg_edges.push(CsrEdgeInput {
-            src: NodeId(1),
+        cg_edges.push(CsrEdgeInput::new(
+            NodeId(1),
             dst,
-            kind: EdgeKind::Calls,
-            flags: EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED,
-            callsite_line: 3,
-        });
+            EdgeKind::Calls,
+            EdgeFlags::CROSS_TIER | EdgeFlags::SYNTHESIZED,
+            3,
+        ));
     }
 
     // Contracts table:
@@ -3391,18 +3387,18 @@ fn p5_waypoint_chain_hop_depth_literal_enclosing_and_primary_class_parity() {
 
     let edges = vec![
         // Direct shortcut `start -> finish` AND 2-leg `start -> middle -> finish`!
-        CsrEdgeInput { src: NodeId(1), dst: NodeId(4), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 3 },
-        CsrEdgeInput { src: NodeId(1), dst: NodeId(2), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 2 },
-        CsrEdgeInput { src: NodeId(2), dst: NodeId(4), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 7 },
+        CsrEdgeInput::new(NodeId(1), NodeId(4), EdgeKind::Calls, EdgeFlags::NONE, 3),
+        CsrEdgeInput::new(NodeId(1), NodeId(2), EdgeKind::Calls, EdgeFlags::NONE, 2),
+        CsrEdgeInput::new(NodeId(2), NodeId(4), EdgeKind::Calls, EdgeFlags::NONE, 7),
         // 3-hop chain `h0 -> h1 -> h2 -> h3`
-        CsrEdgeInput { src: NodeId(5), dst: NodeId(6), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 18 },
-        CsrEdgeInput { src: NodeId(6), dst: NodeId(7), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 19 },
-        CsrEdgeInput { src: NodeId(7), dst: NodeId(8), kind: EdgeKind::Calls, flags: EdgeFlags::NONE, callsite_line: 20 },
+        CsrEdgeInput::new(NodeId(5), NodeId(6), EdgeKind::Calls, EdgeFlags::NONE, 18),
+        CsrEdgeInput::new(NodeId(6), NodeId(7), EdgeKind::Calls, EdgeFlags::NONE, 19),
+        CsrEdgeInput::new(NodeId(7), NodeId(8), EdgeKind::Calls, EdgeFlags::NONE, 20),
         // Config contains methods
-        CsrEdgeInput { src: NodeId(12), dst: NodeId(13), kind: EdgeKind::Contains, flags: EdgeFlags::NONE, callsite_line: 3 },
-        CsrEdgeInput { src: NodeId(12), dst: NodeId(14), kind: EdgeKind::Contains, flags: EdgeFlags::NONE, callsite_line: 5 },
-        CsrEdgeInput { src: NodeId(12), dst: NodeId(15), kind: EdgeKind::Contains, flags: EdgeFlags::NONE, callsite_line: 7 },
-        CsrEdgeInput { src: NodeId(12), dst: NodeId(16), kind: EdgeKind::Contains, flags: EdgeFlags::NONE, callsite_line: 9 },
+        CsrEdgeInput::new(NodeId(12), NodeId(13), EdgeKind::Contains, EdgeFlags::NONE, 3),
+        CsrEdgeInput::new(NodeId(12), NodeId(14), EdgeKind::Contains, EdgeFlags::NONE, 5),
+        CsrEdgeInput::new(NodeId(12), NodeId(15), EdgeKind::Contains, EdgeFlags::NONE, 7),
+        CsrEdgeInput::new(NodeId(12), NodeId(16), EdgeKind::Contains, EdgeFlags::NONE, 9),
     ];
     let snap_input = SnapshotBuildInput {
         epoch: 1,

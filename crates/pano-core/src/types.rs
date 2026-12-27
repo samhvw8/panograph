@@ -491,16 +491,131 @@ impl Span {
     }
 }
 
-/// Bitflags annotating graph edges (`u16`).
+/// 2-bit structural provenance tier packed into [`EdgeFlags`] bits `5..=6`.
+///
+/// Orthogonal to [`EdgeFlags::OBSERVED`] (runtime/coverage evidence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum ProvenanceTier {
+    /// Direct Tree-sitter AST definition/reference/import/call (`1.00` default confidence).
+    #[default]
+    Extracted = 0,
+    /// Cross-file type-resolved, wrapper-synthesized, or contract-matched edge (`0.80` default).
+    Inferred = 1,
+    /// Dynamic dispatch, reflection, or unresolved-prefix/alpha fallback (`0.20` default, capped <= `0.40`).
+    Ambiguous = 2,
+}
+
+impl ProvenanceTier {
+    /// Decode from a 2-bit integer (`0` = Extracted, `1` = Inferred, `2|3` = Ambiguous).
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            0 => Self::Extracted,
+            1 => Self::Inferred,
+            _ => Self::Ambiguous,
+        }
+    }
+
+    /// Default integer confidence (`0..=100`, representing `0.00..=1.00`) for this tier.
+    #[must_use]
+    pub const fn default_confidence_u8(self) -> u8 {
+        match self {
+            Self::Extracted => 100,
+            Self::Inferred => 80,
+            Self::Ambiguous => 20,
+        }
+    }
+
+    /// Canonical lowercase label for CLI/MCP serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Extracted => "extracted",
+            Self::Inferred => "inferred",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+/// 3-bit compact call/edge mechanism kind packed into [`EdgeFlags`] bits `7..=9`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum CallKind {
+    /// Direct static function call or unspecified non-call structural edge.
+    #[default]
+    Direct = 0,
+    /// Receiver/member method call (`obj.method()`).
+    Method = 1,
+    /// Object/class/struct construction (`new Foo()`, `Foo::__init__`).
+    Constructor = 2,
+    /// Higher-order callback, JSX component render, or event listener reference.
+    Callback = 3,
+    /// Dynamic dispatch, interface/virtual call, or reflection boundary.
+    DynamicDispatch = 4,
+    /// Decorator, attribute, or macro-expanded invocation.
+    MacroOrDecorator = 5,
+    /// Cross-tier HTTP/RPC/WS/SQL/env/queue contract hop.
+    CrossTier = 6,
+    /// Module import, barrel re-export, or type reference.
+    ImportOrReexport = 7,
+}
+
+impl CallKind {
+    /// Decode from a 3-bit integer (`0..=7`).
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        match bits & 0b111 {
+            0 => Self::Direct,
+            1 => Self::Method,
+            2 => Self::Constructor,
+            3 => Self::Callback,
+            4 => Self::DynamicDispatch,
+            5 => Self::MacroOrDecorator,
+            6 => Self::CrossTier,
+            _ => Self::ImportOrReexport,
+        }
+    }
+
+    /// Canonical snake_case label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Method => "method",
+            Self::Constructor => "constructor",
+            Self::Callback => "callback",
+            Self::DynamicDispatch => "dynamic_dispatch",
+            Self::MacroOrDecorator => "macro_or_decorator",
+            Self::CrossTier => "cross_tier",
+            Self::ImportOrReexport => "import_or_reexport",
+        }
+    }
+}
+
+/// Bitflags annotating graph edges (`u16`, low 12 bits packed into CSR v2 `kind_flags`).
+///
+/// Bit layout:
+/// - `0`: `OBSERVED` (`[OBS]`, orthogonal runtime/coverage evidence)
+/// - `1`: `SYNTHESIZED`
+/// - `2`: `DYNAMIC`
+/// - `3`: `GUARDED`
+/// - `4`: `CROSS_TIER`
+/// - `5..=6`: 2-bit [`ProvenanceTier`] (`Extracted=0`, `Inferred=1`, `Ambiguous=2`)
+/// - `7..=9`: 3-bit [`CallKind`] (`0..=7`)
+/// - `10`: `VALIDATED_MUST` (dominating-predicate return-path validation)
+/// - `11`: `VALIDATED_MAY` (conditional branch validation)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
 #[repr(transparent)]
 pub struct EdgeFlags(pub u16);
 
 impl EdgeFlags {
-    /// Empty bitset (no flags set).
+    /// Empty bitset (no flags set; `ProvenanceTier::Extracted`, `CallKind::Direct`).
     pub const NONE: Self = Self(0);
 
-    /// Edge observed at runtime or via test trace execution.
+    /// Edge observed at runtime or via test trace execution (orthogonal to static provenance).
     pub const OBSERVED: Self = Self(1 << 0);
 
     /// Edge synthesized by a framework/callback/resolver pass rather than direct AST call.
@@ -515,14 +630,24 @@ impl EdgeFlags {
     /// Edge crossing a service/network/queue/process tier boundary.
     pub const CROSS_TIER: Self = Self(1 << 4);
 
-    /// Mask of all currently defined flag bits.
-    pub const ALL: Self = Self(
-        Self::OBSERVED.0
-            | Self::SYNTHESIZED.0
-            | Self::DYNAMIC.0
-            | Self::GUARDED.0
-            | Self::CROSS_TIER.0,
-    );
+    /// Bit shift for the 2-bit [`ProvenanceTier`] field (bits `5..=6`).
+    pub const PROVENANCE_SHIFT: u32 = 5;
+    /// Bitmask for the 2-bit [`ProvenanceTier`] field (`0b11 << 5`).
+    pub const PROVENANCE_MASK: u16 = 0b11 << Self::PROVENANCE_SHIFT;
+
+    /// Bit shift for the 3-bit [`CallKind`] field (bits `7..=9`).
+    pub const CALL_KIND_SHIFT: u32 = 7;
+    /// Bitmask for the 3-bit [`CallKind`] field (`0b111 << 7`).
+    pub const CALL_KIND_MASK: u16 = 0b111 << Self::CALL_KIND_SHIFT;
+
+    /// Target/return path is dominated by an input/auth validation guard on all normal exits.
+    pub const VALIDATED_MUST: Self = Self(1 << 10);
+
+    /// Target/return path has conditional validation on at least one branch.
+    pub const VALIDATED_MAY: Self = Self(1 << 11);
+
+    /// Mask of all currently defined flag bits (bits `0..=11`, 12 bits total).
+    pub const ALL: Self = Self(0x0FFF);
 
     /// Return an empty [`EdgeFlags`].
     #[must_use]
@@ -536,10 +661,36 @@ impl EdgeFlags {
         self.0
     }
 
-    /// Construct from raw bits, discarding unknown bits.
+    /// Construct from raw bits, discarding unknown bits above bit 11.
     #[must_use]
     pub const fn from_bits_truncate(bits: u16) -> Self {
         Self(bits & Self::ALL.0)
+    }
+
+    /// Set the 2-bit [`ProvenanceTier`] without disturbing any other flag (incl. `OBSERVED`).
+    #[must_use]
+    pub const fn with_provenance(self, tier: ProvenanceTier) -> Self {
+        let cleared = self.0 & !Self::PROVENANCE_MASK;
+        Self(cleared | (((tier as u16) & 0b11) << Self::PROVENANCE_SHIFT))
+    }
+
+    /// Extract the 2-bit [`ProvenanceTier`].
+    #[must_use]
+    pub const fn provenance(self) -> ProvenanceTier {
+        ProvenanceTier::from_bits(((self.0 & Self::PROVENANCE_MASK) >> Self::PROVENANCE_SHIFT) as u8)
+    }
+
+    /// Set the 3-bit [`CallKind`] without disturbing any other flag.
+    #[must_use]
+    pub const fn with_call_kind(self, kind: CallKind) -> Self {
+        let cleared = self.0 & !Self::CALL_KIND_MASK;
+        Self(cleared | (((kind as u16) & 0b111) << Self::CALL_KIND_SHIFT))
+    }
+
+    /// Extract the 3-bit [`CallKind`].
+    #[must_use]
+    pub const fn call_kind(self) -> CallKind {
+        CallKind::from_bits(((self.0 & Self::CALL_KIND_MASK) >> Self::CALL_KIND_SHIFT) as u8)
     }
 
     /// True if no bits are set.

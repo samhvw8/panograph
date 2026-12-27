@@ -432,15 +432,10 @@ fn build_tui_fixture() -> TuiFixture {
             col: 0,
             flags,
             meta_id,
+            confidence: flags.provenance().default_confidence_u8(),
         })
         .expect("edge");
-        snap_edges.push(CsrEdgeInput {
-            src,
-            dst,
-            kind,
-            flags,
-            callsite_line: line,
-        });
+        snap_edges.push(CsrEdgeInput::new(src, dst, kind, flags, line));
     };
 
     add_edge(n_main, n_login, EdgeKind::Calls, EdgeFlags::NONE, 1, None);

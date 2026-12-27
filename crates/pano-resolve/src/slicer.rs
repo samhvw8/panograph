@@ -565,6 +565,7 @@ mod tests {
                     kind: EdgeKind::Calls,
                     flags: EdgeFlags::DYNAMIC,
                     callsite_line: 10,
+                    confidence: 20,
                 },
                 CsrEdgeInput {
                     src: NodeId(1),
@@ -572,6 +573,7 @@ mod tests {
                     kind: EdgeKind::Instantiates,
                     flags: EdgeFlags::NONE,
                     callsite_line: 9,
+                    confidence: 100,
                 },
                 CsrEdgeInput {
                     src: NodeId(3),
@@ -579,6 +581,7 @@ mod tests {
                     kind: EdgeKind::Contains,
                     flags: EdgeFlags::NONE,
                     callsite_line: 20,
+                    confidence: 100,
                 },
             ],
             contracts: Vec::new(),

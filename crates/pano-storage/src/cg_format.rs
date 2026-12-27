@@ -71,6 +71,12 @@ pub const NODE_FLAG_GENERATED: u32 = 1 << 5;
 pub const NODE_FLAG_SYNTHETIC: u32 = 1 << 6;
 pub const NODE_FLAG_ENTRYPOINT: u32 = 1 << 7;
 pub const NODE_FLAG_DEFAULT_EXPORT: u32 = 1 << 8;
+/// Return path is dominated by an input/auth validation guard on all normal exits (`W1.4`).
+pub const NODE_FLAG_VALIDATED_MUST: u32 = 1 << 9;
+/// Return path has conditional validation on at least one branch (`W1.4`).
+pub const NODE_FLAG_VALIDATED_MAY: u32 = 1 << 10;
+/// File or symbol resides in a macro-heavy C/C++ translation unit (`W1.4`).
+pub const NODE_FLAG_MACRO_HEAVY: u32 = 1 << 11;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -339,21 +345,90 @@ impl BitmapTag {
     }
 }
 
-/// Pack `(EdgeKind, EdgeFlags)` into the compact `u16` CSR slot:
-/// low 6 bits = `EdgeKind`, high 10 bits = `EdgeFlags`.
+const _: () = assert!((EdgeKind::Decorates as u8) < 16);
+
+/// Pack `(EdgeKind, EdgeFlags)` into the compact `u16` CSR v2 slot:
+/// low 4 bits = `EdgeKind` (`0..=11`, capacity `0..=15`), high 12 bits = `EdgeFlags` (`0..=11`).
 #[must_use]
 pub const fn pack_kind_flags(kind: EdgeKind, flags: EdgeFlags) -> u16 {
-    ((flags.bits() & 0x03FF) << 6) | ((kind as u16) & 0x003F)
+    ((flags.bits() & 0x0FFF) << 4) | ((kind as u16) & 0x000F)
 }
 
-/// Unpack a compact `u16` CSR slot into `(EdgeKind, EdgeFlags)`.
+/// Unpack a compact `u16` CSR v2 slot into `(EdgeKind, EdgeFlags)`.
 #[must_use]
 pub const fn unpack_kind_flags(raw: u16) -> Option<(EdgeKind, EdgeFlags)> {
+    let Some(kind) = EdgeKind::from_u8((raw & 0x000F) as u8) else {
+        return None;
+    };
+    let flags = EdgeFlags::from_bits_truncate(raw >> 4);
+    Some((kind, flags))
+}
+
+/// Unpack a legacy `v0.1.0` (`format_ver == 1`) `u16` CSR slot into `(EdgeKind, EdgeFlags)`.
+/// Low 6 bits = `EdgeKind`, high 10 bits = `EdgeFlags`.
+#[must_use]
+pub const fn unpack_kind_flags_v1(raw: u16) -> Option<(EdgeKind, EdgeFlags)> {
     let Some(kind) = EdgeKind::from_u8((raw & 0x003F) as u8) else {
         return None;
     };
-    let flags = EdgeFlags::from_bits_truncate(raw >> 6);
+    let mut flags = EdgeFlags::from_bits_truncate(raw >> 6);
+    if flags.contains(EdgeFlags::DYNAMIC) {
+        flags = flags.with_provenance(pano_core::ProvenanceTier::Ambiguous);
+    }
     Some((kind, flags))
+}
+
+#[inline]
+const fn unpack_kind_flags_for_ver(raw: u16, format_ver: u16) -> Option<(EdgeKind, EdgeFlags)> {
+    if format_ver == 1 {
+        unpack_kind_flags_v1(raw)
+    } else {
+        unpack_kind_flags(raw)
+    }
+}
+
+#[inline]
+const fn unpack_line_conf_for_ver(raw: u32, flags: EdgeFlags, format_ver: u16) -> (u32, u8) {
+    if format_ver == 1 {
+        let conf = if flags.contains(EdgeFlags::DYNAMIC) {
+            20
+        } else {
+            100
+        };
+        (raw, conf)
+    } else {
+        unpack_line_conf(raw, flags)
+    }
+}
+
+/// Pack `(callsite_line: 24-bit, confidence: 8-bit 0..=100)` into the existing `u32` CSR slot
+/// at 0 extra bytes per edge (`0.00%` CSR size delta).
+#[must_use]
+pub const fn pack_line_conf(callsite_line: u32, confidence: u8) -> u32 {
+    let clamped_line = if callsite_line > 0x00FF_FFFF {
+        0x00FF_FFFF
+    } else {
+        callsite_line
+    };
+    let clamped_conf = if confidence > 100 { 100 } else { confidence };
+    ((clamped_conf as u32) << 24) | clamped_line
+}
+
+/// Unpack `(callsite_line, confidence)` from a packed `u32` CSR slot.
+///
+/// When the stored confidence byte is `0`, falls back to `flags.provenance().default_confidence_u8()`.
+#[must_use]
+pub const fn unpack_line_conf(raw: u32, flags: EdgeFlags) -> (u32, u8) {
+    let line = raw & 0x00FF_FFFF;
+    let raw_conf = (raw >> 24) as u8;
+    let conf = if raw_conf == 0 {
+        flags.provenance().default_confidence_u8()
+    } else if raw_conf > 100 {
+        100
+    } else {
+        raw_conf
+    };
+    (line, conf)
 }
 
 /// Owned symbol node record used when building snapshots, deltas, and query outputs.
@@ -380,6 +455,29 @@ pub struct CsrEdgeInput {
     pub kind: EdgeKind,
     pub flags: EdgeFlags,
     pub callsite_line: u32,
+    /// Confidence score `0..=100` (`0` = use tier default from `flags.provenance()`).
+    pub confidence: u8,
+}
+
+impl CsrEdgeInput {
+    /// Construct a [`CsrEdgeInput`] deriving default confidence from `flags.provenance()`.
+    #[must_use]
+    pub const fn new(
+        src: NodeId,
+        dst: NodeId,
+        kind: EdgeKind,
+        flags: EdgeFlags,
+        callsite_line: u32,
+    ) -> Self {
+        Self {
+            src,
+            dst,
+            kind,
+            flags,
+            callsite_line,
+            confidence: flags.provenance().default_confidence_u8(),
+        }
+    }
 }
 
 /// Single neighbor entry yielded by forward or reverse CSR adjacency lookups.
@@ -389,6 +487,8 @@ pub struct AdjacentEdge {
     pub kind: EdgeKind,
     pub flags: EdgeFlags,
     pub callsite_line: u32,
+    /// Edge confidence `1..=100` (`100` = `1.00`).
+    pub confidence: u8,
 }
 
 /// Contract-to-node posting entry indexed in `FST_CONTRACTS`.
@@ -614,17 +714,24 @@ impl CgSnapshotBuilder {
         for e in unique_edges {
             let src_idx = nid_to_idx[&e.src.raw()];
             let dst_idx = nid_to_idx[&e.dst.raw()];
+            let conf = if e.confidence == 0 {
+                e.flags.provenance().default_confidence_u8()
+            } else {
+                e.confidence.min(100)
+            };
             fwd_adj[src_idx].push(AdjacentEdge {
                 peer: e.dst,
                 kind: e.kind,
                 flags: e.flags,
                 callsite_line: e.callsite_line,
+                confidence: conf,
             });
             rev_adj[dst_idx].push(AdjacentEdge {
                 peer: e.src,
                 kind: e.kind,
                 flags: e.flags,
                 callsite_line: e.callsite_line,
+                confidence: conf,
             });
         }
         for list in &mut fwd_adj {
@@ -1035,8 +1142,8 @@ impl CgSnapshot {
             validate_nodes_soa(nodes_soa, strtab, header.node_count as usize)?;
 
             // Guardrail #4: Validate monotonic clamped CSR slices & valid EdgeKinds on open.
-            validate_csr_section(fwd_csr, header.node_count as usize, "FWD_CSR")?;
-            validate_csr_section(rev_csr, header.node_count as usize, "REV_CSR")?;
+            validate_csr_section(fwd_csr, header.node_count as usize, header.format_ver, "FWD_CSR")?;
+            validate_csr_section(rev_csr, header.node_count as usize, header.format_ver, "REV_CSR")?;
 
             // Validate all 4 BurntSushi FST lexicons on open.
             let fst_exact_bytes = sec(SectionKind::FstExact)?;
@@ -1219,7 +1326,7 @@ impl CgSnapshot {
         let Some(idx) = self.dense_index(src) else {
             return Vec::new();
         };
-        read_csr_row(self.yoke.get().fwd_csr, idx)
+        read_csr_row(self.yoke.get().fwd_csr, idx, self.header().format_ver)
     }
 
     /// Reverse incoming callers of `dst` (clamped, bounds-checked CSR read).
@@ -1228,7 +1335,7 @@ impl CgSnapshot {
         let Some(idx) = self.dense_index(dst) else {
             return Vec::new();
         };
-        read_csr_row(self.yoke.get().rev_csr, idx)
+        read_csr_row(self.yoke.get().rev_csr, idx, self.header().format_ver)
     }
 
     /// Lookup a precomputed `RoaringBitmap` by `(tag, key)`.
@@ -1429,7 +1536,7 @@ fn validate_header(header: &GraphHeader, actual_file_len: usize) -> Result<()> {
             upgrade_cmd: UPGRADE_COMMAND.to_string(),
         });
     }
-    if u32::from(header.format_ver) != CURRENT_CG_FORMAT_VER {
+    if header.format_ver == 0 || u32::from(header.format_ver) > CURRENT_CG_FORMAT_VER {
         return Err(StorageError::CorruptGraph(format!(
             "unsupported cg format_ver: {}",
             header.format_ver
@@ -1601,7 +1708,12 @@ fn validate_nodes_soa(soa: &ArchivedNodesSoa, strtab: &[u8], expected_n: usize) 
     Ok(())
 }
 
-fn validate_csr_section(csr: &ArchivedCsrSection, node_count: usize, label: &str) -> Result<()> {
+fn validate_csr_section(
+    csr: &ArchivedCsrSection,
+    node_count: usize,
+    format_ver: u16,
+    label: &str,
+) -> Result<()> {
     let expected_ptrs = node_count
         .checked_add(1)
         .ok_or_else(|| StorageError::CorruptGraph(format!("{label}: node_count overflow")))?;
@@ -1635,7 +1747,7 @@ fn validate_csr_section(csr: &ArchivedCsrSection, node_count: usize, label: &str
     }
 
     for (i, kf) in csr.kind_flags.as_slice().iter().enumerate() {
-        if unpack_kind_flags(kf.to_native()).is_none() {
+        if unpack_kind_flags_for_ver(kf.to_native(), format_ver).is_none() {
             return Err(StorageError::CorruptGraph(format!(
                 "{label}: invalid EdgeKind in kind_flags[{i}]={:#06x}",
                 kf.to_native()
@@ -1646,7 +1758,7 @@ fn validate_csr_section(csr: &ArchivedCsrSection, node_count: usize, label: &str
     Ok(())
 }
 
-fn read_csr_row(csr: &ArchivedCsrSection, idx: usize) -> Vec<AdjacentEdge> {
+fn read_csr_row(csr: &ArchivedCsrSection, idx: usize, format_ver: u16) -> Vec<AdjacentEdge> {
     let Some(start) = csr.row_ptr.get(idx).map(|v| v.to_native() as usize) else {
         return Vec::new();
     };
@@ -1668,12 +1780,15 @@ fn read_csr_row(csr: &ArchivedCsrSection, idx: usize) -> Vec<AdjacentEdge> {
 
     let mut out = Vec::with_capacity(end - start);
     for i in 0..peers.len() {
-        if let Some((kind, flags)) = unpack_kind_flags(kfs[i].to_native()) {
+        if let Some((kind, flags)) = unpack_kind_flags_for_ver(kfs[i].to_native(), format_ver) {
+            let (callsite_line, confidence) =
+                unpack_line_conf_for_ver(lines[i].to_native(), flags, format_ver);
             out.push(AdjacentEdge {
                 peer: NodeId(peers[i].to_native()),
                 kind,
                 flags,
-                callsite_line: lines[i].to_native(),
+                callsite_line,
+                confidence,
             });
         }
     }
@@ -1691,7 +1806,7 @@ fn build_csr_section(adj: &[Vec<AdjacentEdge>]) -> CsrSection {
     for list in adj {
         for e in list {
             col_peer.push(e.peer.raw());
-            callsite_line.push(e.callsite_line);
+            callsite_line.push(pack_line_conf(e.callsite_line, e.confidence));
             kind_flags.push(pack_kind_flags(e.kind, e.flags));
         }
         row_ptr.push(col_peer.len() as u32);

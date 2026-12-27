@@ -482,7 +482,7 @@ pub fn build_cumulative_delta(
     //    outgoing edges into `delta.edges`.
     {
         let mut estmt = conn.prepare_cached(
-            "SELECT dst, kind, callsite_line, flags FROM edges WHERE src = ?1",
+            "SELECT dst, kind, callsite_line, flags, confidence FROM edges WHERE src = ?1",
         )?;
         for (nid, node) in &current_nodes {
             builder.add_node(node.clone());
@@ -491,12 +491,19 @@ pub fn build_cumulative_delta(
             let erows = estmt.query_map(params![i64::from(nid.raw())], |r| {
                 let kind = EdgeKind::from_u8(r.get::<_, u8>(1)?).unwrap_or(EdgeKind::References);
                 let flags = EdgeFlags::from_bits_truncate(r.get::<_, u16>(3)?);
+                let raw_conf: u8 = r.get::<_, u8>(4).unwrap_or(0);
+                let confidence = if raw_conf == 0 {
+                    flags.provenance().default_confidence_u8()
+                } else {
+                    raw_conf.min(100)
+                };
                 Ok(CsrEdgeInput {
                     src: *nid,
                     dst: NodeId(r.get::<_, u32>(0)?),
                     kind,
                     flags,
                     callsite_line: r.get::<_, u32>(2)?,
+                    confidence,
                 })
             })?;
             for row in erows {

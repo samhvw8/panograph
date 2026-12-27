@@ -116,6 +116,39 @@ impl SqliteMigrationStep for V1ToV2FileSurfacesAndDepsStep {
     }
 }
 
+/// Built-in additive SQLite migration `v2 -> v3` adding `edges.confidence`,
+/// `file_bm25_stats`, and `file_content_vocab` (`fts5vocab`).
+pub struct V2ToV3EdgeProvenanceAndBm25Step;
+
+impl MigrationStep for V2ToV3EdgeProvenanceAndBm25Step {
+    fn id(&self) -> &'static str {
+        "v2_to_v3_edge_provenance_and_bm25"
+    }
+
+    fn source_version(&self) -> u32 {
+        2
+    }
+
+    fn target_version(&self) -> u32 {
+        3
+    }
+
+    fn description(&self) -> &'static str {
+        "Add edges.confidence, file_bm25_stats, and file_content_vocab for W1.1/W1.2"
+    }
+
+    fn is_breaking(&self) -> bool {
+        false
+    }
+}
+
+impl SqliteMigrationStep for V2ToV3EdgeProvenanceAndBm25Step {
+    fn apply(&self, tx: &Transaction<'_>) -> Result<()> {
+        crate::db::apply_v2_to_v3_upgrade(tx)?;
+        Ok(())
+    }
+}
+
 /// Unified, idempotent migration runner for a repository root.
 pub struct MigrationRunner {
     current_env: VersionEnvelope,
@@ -127,6 +160,7 @@ impl Default for MigrationRunner {
     fn default() -> Self {
         let mut runner = Self::new(VersionEnvelope::current());
         runner.register_step(Box::new(V1ToV2FileSurfacesAndDepsStep));
+        runner.register_step(Box::new(V2ToV3EdgeProvenanceAndBm25Step));
         runner
     }
 }
@@ -545,6 +579,7 @@ impl MigrationRunner {
                 col: 0,
                 flags: le.flags,
                 meta_id,
+                confidence: le.flags.provenance().default_confidence_u8(),
             })?;
             migrated_edges += 1;
         }

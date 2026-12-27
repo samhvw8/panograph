@@ -29,8 +29,8 @@ pub use id::{
     semantic_hash_128,
 };
 pub use types::{
-    ContractKind, EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, PackageId, PathValidationError,
-    Span, validate_package_root_path, validate_repo_rel_path,
+    CallKind, ContractKind, EdgeFlags, EdgeKind, FileId, NodeId, NodeKind, PackageId,
+    PathValidationError, ProvenanceTier, Span, validate_package_root_path, validate_repo_rel_path,
 };
 pub use version::{
     CURRENT_CG_FORMAT_VER, CURRENT_CLI_JSON_VER, CURRENT_DB_SCHEMA_VER,

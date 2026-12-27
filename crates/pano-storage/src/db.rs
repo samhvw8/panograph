@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS edges (
     col            INTEGER NOT NULL DEFAULT 0,
     flags          INTEGER NOT NULL DEFAULT 0,
     meta_id        INTEGER REFERENCES edge_meta(meta_id),
+    confidence     INTEGER NOT NULL DEFAULT 100,
     PRIMARY KEY (src, dst, kind, callsite_line)
 ) WITHOUT ROWID;
 
@@ -275,6 +276,17 @@ CREATE TABLE IF NOT EXISTS file_deps (
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_file_deps_file ON file_deps(file_id);
+
+CREATE TABLE IF NOT EXISTS file_bm25_stats (
+    file_id        INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+    len_path       INTEGER NOT NULL DEFAULT 0,
+    len_symbol     INTEGER NOT NULL DEFAULT 0,
+    len_sigdoc     INTEGER NOT NULL DEFAULT 0,
+    len_content    INTEGER NOT NULL DEFAULT 0,
+    file_kind      INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS file_content_vocab USING fts5vocab(file_content_fts, row);
 "#;
 
 /// How a SQLite connection was opened under the `0444`/`0555` fallback protocol.
@@ -582,13 +594,19 @@ impl PanoDb {
 
     /// Insert or replace a directed graph edge.
     pub fn upsert_edge(&self, edge: &EdgeRow) -> Result<()> {
+        let conf = if edge.confidence == 0 {
+            edge.flags.provenance().default_confidence_u8()
+        } else {
+            edge.confidence.min(100)
+        };
         let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO edges (src, dst, kind, callsite_line, col, flags, meta_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO edges (src, dst, kind, callsite_line, col, flags, meta_id, confidence)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(src, dst, kind, callsite_line) DO UPDATE SET
                 col = excluded.col,
                 flags = excluded.flags,
-                meta_id = excluded.meta_id",
+                meta_id = excluded.meta_id,
+                confidence = excluded.confidence",
         )?;
         stmt.execute(params![
             i64::from(edge.src.raw()),
@@ -598,6 +616,7 @@ impl PanoDb {
             i64::from(edge.col),
             i64::from(edge.flags.bits()),
             edge.meta_id,
+            i64::from(conf),
         ])?;
         Ok(())
     }
@@ -883,23 +902,66 @@ impl PanoDb {
 
         let mut edges = Vec::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT src, dst, kind, callsite_line, flags FROM edges ORDER BY src ASC, dst ASC, kind ASC, callsite_line ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                let kind_u8 = r.get::<_, u8>(2)?;
-                let kind = EdgeKind::from_u8(kind_u8).unwrap_or(EdgeKind::References);
-                let flags = EdgeFlags::from_bits_truncate(r.get::<_, u16>(4)?);
-                Ok(crate::CsrEdgeInput {
-                    src: NodeId(r.get::<_, u32>(0)?),
-                    dst: NodeId(r.get::<_, u32>(1)?),
-                    kind,
-                    flags,
-                    callsite_line: r.get::<_, u32>(3)?,
+            let has_conf_col: bool = self
+                .conn
+                .prepare("PRAGMA table_info(edges)")
+                .and_then(|mut s| {
+                    let mut rows = s.query([])?;
+                    while let Some(r) = rows.next()? {
+                        let col_name: String = r.get(1)?;
+                        if col_name == "confidence" {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
                 })
-            })?;
-            for row in rows {
-                edges.push(row?);
+                .unwrap_or(false);
+            if has_conf_col {
+                let mut stmt = self.conn.prepare(
+                    "SELECT src, dst, kind, callsite_line, flags, confidence FROM edges ORDER BY src ASC, dst ASC, kind ASC, callsite_line ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    let kind_u8 = r.get::<_, u8>(2)?;
+                    let kind = EdgeKind::from_u8(kind_u8).unwrap_or(EdgeKind::References);
+                    let flags = EdgeFlags::from_bits_truncate(r.get::<_, u16>(4)?);
+                    let raw_conf: u8 = r.get::<_, u8>(5).unwrap_or(0);
+                    let confidence = if raw_conf == 0 {
+                        flags.provenance().default_confidence_u8()
+                    } else {
+                        raw_conf.min(100)
+                    };
+                    Ok(crate::CsrEdgeInput {
+                        src: NodeId(r.get::<_, u32>(0)?),
+                        dst: NodeId(r.get::<_, u32>(1)?),
+                        kind,
+                        flags,
+                        callsite_line: r.get::<_, u32>(3)?,
+                        confidence,
+                    })
+                })?;
+                for row in rows {
+                    edges.push(row?);
+                }
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT src, dst, kind, callsite_line, flags FROM edges ORDER BY src ASC, dst ASC, kind ASC, callsite_line ASC",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    let kind_u8 = r.get::<_, u8>(2)?;
+                    let kind = EdgeKind::from_u8(kind_u8).unwrap_or(EdgeKind::References);
+                    let flags = EdgeFlags::from_bits_truncate(r.get::<_, u16>(4)?);
+                    Ok(crate::CsrEdgeInput {
+                        src: NodeId(r.get::<_, u32>(0)?),
+                        dst: NodeId(r.get::<_, u32>(1)?),
+                        kind,
+                        flags,
+                        callsite_line: r.get::<_, u32>(3)?,
+                        confidence: flags.provenance().default_confidence_u8(),
+                    })
+                })?;
+                for row in rows {
+                    edges.push(row?);
+                }
             }
         }
 
@@ -1040,6 +1102,118 @@ impl PanoDb {
         }
         Ok(out.into_iter().collect())
     }
+
+    /// Upsert pre-computed per-file BM25F field lengths and file kind classification (`W1.1`).
+    pub fn upsert_file_bm25_stats(&self, stats: &FileBm25Stats) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO file_bm25_stats (file_id, len_path, len_symbol, len_sigdoc, len_content, file_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(file_id) DO UPDATE SET
+                len_path = excluded.len_path,
+                len_symbol = excluded.len_symbol,
+                len_sigdoc = excluded.len_sigdoc,
+                len_content = excluded.len_content,
+                file_kind = excluded.file_kind",
+        )?;
+        stmt.execute(params![
+            i64::from(stats.file_id.raw()),
+            i64::from(stats.len_path),
+            i64::from(stats.len_symbol),
+            i64::from(stats.len_sigdoc),
+            i64::from(stats.len_content),
+            i64::from(stats.file_kind),
+        ])?;
+        Ok(())
+    }
+
+    /// Load corpus-level single-index BM25F document count and average field lengths (`avl_c`).
+    #[must_use]
+    pub fn bm25_corpus_averages(&self) -> (usize, [f64; 4]) {
+        let Ok(res) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(AVG(len_path), 1.0), COALESCE(AVG(len_symbol), 1.0),
+                    COALESCE(AVG(len_sigdoc), 1.0), COALESCE(AVG(len_content), 1.0)
+             FROM file_bm25_stats",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as usize,
+                    [
+                        r.get::<_, f64>(1)?.max(1.0),
+                        r.get::<_, f64>(2)?.max(1.0),
+                        r.get::<_, f64>(3)?.max(1.0),
+                        r.get::<_, f64>(4)?.max(1.0),
+                    ],
+                ))
+            },
+        ) else {
+            return (0, [4.0, 20.0, 40.0, 200.0]);
+        };
+        res
+    }
+
+    /// Look up exact per-file BM25F stats for a batch of `FileId`s.
+    #[must_use]
+    pub fn load_file_bm25_stats(
+        &self,
+        fids: &[FileId],
+    ) -> std::collections::HashMap<FileId, FileBm25Stats> {
+        let mut out = std::collections::HashMap::with_capacity(fids.len());
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT len_path, len_symbol, len_sigdoc, len_content, file_kind
+             FROM file_bm25_stats WHERE file_id = ?1",
+        ) else {
+            return out;
+        };
+        for &fid in fids {
+            if let Ok(row) = stmt.query_row(params![i64::from(fid.raw())], |r| {
+                Ok(FileBm25Stats {
+                    file_id: fid,
+                    len_path: r.get::<_, u32>(0)?,
+                    len_symbol: r.get::<_, u32>(1)?,
+                    len_sigdoc: r.get::<_, u32>(2)?,
+                    len_content: r.get::<_, u32>(3)?,
+                    file_kind: r.get::<_, u8>(4)?,
+                })
+            }) {
+                out.insert(fid, row);
+            }
+        }
+        out
+    }
+
+    /// Exact corpus document frequency `df(term)` via `fts5vocab` in O(|terms| log V).
+    #[must_use]
+    pub fn query_terms_df(&self, terms: &[String]) -> std::collections::HashMap<String, usize> {
+        let mut out = std::collections::HashMap::with_capacity(terms.len());
+        let Ok(mut stmt) = self
+            .conn
+            .prepare_cached("SELECT doc FROM file_content_vocab WHERE term = ?1")
+        else {
+            return out;
+        };
+        for t in terms {
+            let lower = t.to_ascii_lowercase();
+            if lower.is_empty() || out.contains_key(&lower) {
+                continue;
+            }
+            if let Ok(doc) = stmt.query_row(params![lower.as_str()], |r| r.get::<_, i64>(0)) {
+                out.insert(lower, doc.max(0) as usize);
+            }
+        }
+        out
+    }
+}
+
+/// Per-file BM25F field-length & kind row stored in `file_bm25_stats`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileBm25Stats {
+    pub file_id: FileId,
+    pub len_path: u32,
+    pub len_symbol: u32,
+    pub len_sigdoc: u32,
+    pub len_content: u32,
+    /// `0=Code, 1=Test, 2=Other, 3=Config, 4=Doc, 5=Generated`.
+    pub file_kind: u8,
 }
 
 /// Package row stored in `packages`.
@@ -1114,6 +1288,8 @@ pub struct EdgeRow {
     pub col: u16,
     pub flags: EdgeFlags,
     pub meta_id: Option<i64>,
+    /// Confidence score `0..=100` (`0` = default from `flags.provenance()`).
+    pub confidence: u8,
 }
 
 /// Cross-boundary contract row stored in `contracts`.
@@ -1159,6 +1335,62 @@ pub struct ObservedEdgeRecord {
     pub confidence: u8,
     pub observed_at: i64,
     pub artifact_hash: [u8; 16],
+}
+
+/// Idempotent additive SQLite upgrade from schema v2 (`v0.1.0`) to schema v3 (`v0.2`):
+/// adds `edges.confidence`, backfills 2-bit [`pano_core::ProvenanceTier`] flags and confidence
+/// from legacy v2 bitflags, ensures `file_bm25_stats` + `file_content_vocab` exist, and rebuilds
+/// the FTS5 vocab index.
+pub(crate) fn apply_v2_to_v3_upgrade(conn: &Connection) -> Result<()> {
+    let has_conf: bool = {
+        let mut stmt = conn.prepare("PRAGMA table_info(edges)")?;
+        let mut rows = stmt.query([])?;
+        let mut found = false;
+        while let Some(r) = rows.next()? {
+            let name: String = r.get(1)?;
+            if name == "confidence" {
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !has_conf {
+        conn.execute_batch(
+            "ALTER TABLE edges ADD COLUMN confidence INTEGER NOT NULL DEFAULT 100;",
+        )?;
+        // Backfill legacy v2 flags: DYNAMIC (bit 2) -> Ambiguous (20),
+        // SYNTHESIZED (bit 1) or CROSS_TIER (bit 4) -> Inferred (80), else Extracted (100).
+        conn.execute_batch(
+            "UPDATE edges SET
+                flags = CASE
+                    WHEN (flags & 4) != 0 THEN (flags & 31) | (2 << 5)
+                    WHEN (flags & 18) != 0 THEN (flags & 31) | (1 << 5)
+                    ELSE flags
+                END,
+                confidence = CASE
+                    WHEN (flags & 4) != 0 THEN 20
+                    WHEN (flags & 18) != 0 THEN 80
+                    ELSE 100
+                END;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS file_bm25_stats (
+             file_id      INTEGER PRIMARY KEY REFERENCES files(file_id) ON DELETE CASCADE,
+             len_path     INTEGER NOT NULL DEFAULT 0,
+             len_symbol   INTEGER NOT NULL DEFAULT 0,
+             len_sigdoc   INTEGER NOT NULL DEFAULT 0,
+             len_content  INTEGER NOT NULL DEFAULT 0,
+             file_kind    INTEGER NOT NULL DEFAULT 0
+         ) WITHOUT ROWID;
+         CREATE VIRTUAL TABLE IF NOT EXISTS file_content_vocab USING fts5vocab(file_content_fts, row);",
+    )?;
+    let _ = conn.execute(
+        "INSERT INTO file_content_fts(file_content_fts) VALUES('rebuild')",
+        [],
+    );
+    Ok(())
 }
 
 /// Open or initialize `panograph.db` in read-write mode with canonical WAL PRAGMAs and DDL.
@@ -1224,7 +1456,22 @@ pub fn open_db_rw(path: &Path) -> Result<PanoDb> {
             params![
                 i64::from(DB_SCHEMA_VERSION),
                 now,
-                "Panograph D1 canonical schema v1"
+                "Panograph D1 canonical schema v3"
+            ],
+        )?;
+    } else if let Some(ver) = existing_ver
+        && ver < i64::from(DB_SCHEMA_VERSION)
+    {
+        // Additive v2 -> v3 upgrade so opening an existing v0.1.0 `panograph.db` in RW mode
+        // never fails when inserting `edges.confidence` or querying `file_content_vocab`.
+        apply_v2_to_v3_upgrade(&conn)?;
+        let now = unix_timestamp_secs();
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_versions (version, applied_at, description) VALUES (?1, ?2, ?3)",
+            params![
+                i64::from(DB_SCHEMA_VERSION),
+                now,
+                "Panograph D1 additive upgrade v3: edge confidence, BM25F stats, fts5vocab"
             ],
         )?;
     }

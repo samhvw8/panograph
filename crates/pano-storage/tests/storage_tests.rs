@@ -176,27 +176,21 @@ fn build_sample_snapshot_input() -> SnapshotBuildInput {
     ];
 
     let edges = vec![
-        CsrEdgeInput {
-            src: NodeId(10),
-            dst: NodeId(20),
-            kind: EdgeKind::Calls,
-            flags: EdgeFlags::NONE,
-            callsite_line: 14,
-        },
-        CsrEdgeInput {
-            src: NodeId(30),
-            dst: NodeId(10),
-            kind: EdgeKind::Calls,
-            flags: EdgeFlags::SYNTHESIZED | EdgeFlags::OBSERVED,
-            callsite_line: 42,
-        },
-        CsrEdgeInput {
-            src: NodeId(20),
-            dst: NodeId(40),
-            kind: EdgeKind::References,
-            flags: EdgeFlags::CROSS_TIER,
-            callsite_line: 21,
-        },
+        CsrEdgeInput::new(NodeId(10), NodeId(20), EdgeKind::Calls, EdgeFlags::NONE, 14),
+        CsrEdgeInput::new(
+            NodeId(30),
+            NodeId(10),
+            EdgeKind::Calls,
+            EdgeFlags::SYNTHESIZED | EdgeFlags::OBSERVED,
+            42,
+        ),
+        CsrEdgeInput::new(
+            NodeId(20),
+            NodeId(40),
+            EdgeKind::References,
+            EdgeFlags::CROSS_TIER,
+            21,
+        ),
     ];
 
     SnapshotBuildInput {
@@ -491,7 +485,7 @@ fn db_canonical_schema_fts5_contracts_observed_and_e302_rejection() {
     let db_path = tmp.path().join("panograph.db");
     let db = open_db_rw(&db_path).unwrap();
 
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
     assert!(db.integrity_check_ok().unwrap());
     assert_eq!(db.count_file_surfaces().unwrap(), 0);
     assert!(db.query_files_by_dep_hashes(&[42]).unwrap().is_empty());
@@ -645,6 +639,7 @@ fn db_canonical_schema_fts5_contracts_observed_and_e302_rejection() {
         col: 8,
         flags: EdgeFlags::SYNTHESIZED,
         meta_id: Some(meta_id),
+        confidence: 80,
     })
     .unwrap();
 
@@ -1222,7 +1217,7 @@ proptest! {
             let src = NodeId(s);
             let dst = NodeId(d);
             if ref_nodes.contains_key(&src) && ref_nodes.contains_key(&dst) {
-                base_edges.insert(CsrEdgeInput { src, dst, kind, flags, callsite_line: line });
+                base_edges.insert(CsrEdgeInput::new(src, dst, kind, flags, line));
             }
         }
         let mut ref_edges = base_edges.clone();
@@ -1269,7 +1264,7 @@ proptest! {
             let src = NodeId(s);
             let dst = NodeId(d);
             if ref_nodes.contains_key(&src) && ref_nodes.contains_key(&dst) {
-                let e = CsrEdgeInput { src, dst, kind, flags, callsite_line: line };
+                let e = CsrEdgeInput::new(src, dst, kind, flags, line);
                 d_builder.add_edge(e);
                 ref_edges.insert(e);
             }
@@ -1316,7 +1311,7 @@ proptest! {
             let src = decode_id(s_idx);
             let dst = decode_id(d_idx);
             if ref_nodes.contains_key(&src) && ref_nodes.contains_key(&dst) {
-                let e = CsrEdgeInput { src, dst, kind, flags, callsite_line: line };
+                let e = CsrEdgeInput::new(src, dst, kind, flags, line);
                 o_builder.add_edge(e);
                 ref_edges.insert(e);
             }
@@ -1665,13 +1660,13 @@ fn stacked_graph_replaced_source_drops_ghost_reverse_caller_and_rejects_nonce_mi
     // removes `10 -> 20` and adds `10 -> 40`.
     let mut d = DeltaGraphBuilder::new_delta(input.epoch, input.nonce, 1);
     d.replace_source(NodeId(10));
-    d.add_edge(CsrEdgeInput {
-        src: NodeId(10),
-        dst: NodeId(40),
-        kind: EdgeKind::Calls,
-        flags: EdgeFlags::NONE,
-        callsite_line: 19,
-    });
+    d.add_edge(CsrEdgeInput::new(
+        NodeId(10),
+        NodeId(40),
+        EdgeKind::Calls,
+        EdgeFlags::NONE,
+        19,
+    ));
     let delta = d.build();
 
     let stacked = StackedGraph::new(base, Some(delta), None).unwrap();
@@ -1922,4 +1917,304 @@ fn open_for_queries_has_the_bitmaps_and_reports_damaged_ones() {
     bytes[40..56].copy_from_slice(&hash);
     fs::write(&path, &bytes).unwrap();
     assert!(matches!(CgSnapshot::open_for_queries(&path), Err(StorageError::CorruptGraph(_))));
+}
+
+#[test]
+fn k2_edge_provenance_call_kind_validator_and_confidence_roundtrip_100pct() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("panograph.db");
+    let db = open_db_rw(&db_path).unwrap();
+    db.upsert_file(&FileRecord {
+        file_id: FileId(1),
+        path: "src/lib.rs".to_string(),
+        pkg_id: PackageId::ROOT,
+        content_hash: vec![0xAA; 16],
+        git_blob_oid: None,
+        language: 1,
+        size: 120,
+        modified_at: 1,
+        indexed_at: 1,
+        node_count: 12,
+        flags: 0,
+        errors: None,
+        scip_doc_hash: None,
+    })
+    .unwrap();
+    let mut nodes = Vec::new();
+    for raw in 1u32..=12 {
+        let nr = sample_node(
+            raw,
+            1,
+            NodeKind::Function,
+            &format!("fn_{raw}"),
+            &format!("mod::fn_{raw}"),
+            0,
+        );
+        let h = semantic_hash_128(nr.file_id, nr.kind, &nr.qualified_name, nr.arity);
+        db.upsert_node(&NodeRow {
+            nid: nr.nid,
+            semantic_hash: h,
+            file_id: nr.file_id,
+            pkg_id: nr.pkg_id,
+            kind: nr.kind,
+            language: nr.lang,
+            flags: nr.flags,
+            arity: nr.arity,
+            start_line: nr.start_line,
+            end_line: nr.end_line,
+            start_col: 0,
+            end_col: 1,
+            sig_hash: u64::from(raw),
+            name: nr.name.clone(),
+            qualified_name: nr.qualified_name.clone(),
+            docstring: None,
+            signature: None,
+            decorators: None,
+            type_params: None,
+            return_type: None,
+        })
+        .unwrap();
+        nodes.push(nr);
+    }
+
+    // Exercise every ProvenanceTier x CallKind x OBSERVED x VALIDATED_MUST/MAY x explicit u8 conf.
+    let matrix = [
+        (
+            1u32,
+            2u32,
+            EdgeKind::Calls,
+            EdgeFlags::NONE
+                .with_provenance(pano_core::ProvenanceTier::Extracted)
+                .with_call_kind(pano_core::CallKind::Direct)
+                | EdgeFlags::VALIDATED_MUST,
+            100u8,
+            11u32,
+        ),
+        (
+            2,
+            3,
+            EdgeKind::Calls,
+            EdgeFlags::SYNTHESIZED
+                .with_provenance(pano_core::ProvenanceTier::Inferred)
+                .with_call_kind(pano_core::CallKind::Method)
+                | EdgeFlags::OBSERVED
+                | EdgeFlags::VALIDATED_MAY,
+            85,
+            22,
+        ),
+        (
+            3,
+            4,
+            EdgeKind::Calls,
+            EdgeFlags::DYNAMIC
+                .with_provenance(pano_core::ProvenanceTier::Ambiguous)
+                .with_call_kind(pano_core::CallKind::DynamicDispatch)
+                | EdgeFlags::GUARDED,
+            25,
+            33,
+        ),
+        (
+            4,
+            5,
+            EdgeKind::Calls,
+            EdgeFlags::CROSS_TIER
+                .with_provenance(pano_core::ProvenanceTier::Inferred)
+                .with_call_kind(pano_core::CallKind::CrossTier),
+            72,
+            44,
+        ),
+        (
+            5,
+            6,
+            EdgeKind::Instantiates,
+            EdgeFlags::NONE
+                .with_provenance(pano_core::ProvenanceTier::Extracted)
+                .with_call_kind(pano_core::CallKind::Constructor),
+            95,
+            55,
+        ),
+        (
+            6,
+            7,
+            EdgeKind::Decorates,
+            EdgeFlags::SYNTHESIZED
+                .with_provenance(pano_core::ProvenanceTier::Inferred)
+                .with_call_kind(pano_core::CallKind::MacroOrDecorator),
+            65,
+            66,
+        ),
+        (
+            7,
+            8,
+            EdgeKind::Imports,
+            EdgeFlags::NONE
+                .with_provenance(pano_core::ProvenanceTier::Extracted)
+                .with_call_kind(pano_core::CallKind::ImportOrReexport),
+            100,
+            77,
+        ),
+        (
+            8,
+            9,
+            EdgeKind::Calls,
+            EdgeFlags::OBSERVED
+                .with_provenance(pano_core::ProvenanceTier::Ambiguous)
+                .with_call_kind(pano_core::CallKind::Callback),
+            20,
+            88,
+        ),
+    ];
+
+    for &(src, dst, kind, flags, conf, line) in &matrix {
+        db.upsert_edge(&EdgeRow {
+            src: NodeId(src),
+            dst: NodeId(dst),
+            kind,
+            callsite_line: line,
+            col: 1,
+            flags,
+            meta_id: None,
+            confidence: conf,
+        })
+        .unwrap();
+    }
+
+    // Export DB -> graph.cg (CSR v2) and verify 100% lossless round-trip.
+    let snap_in = db
+        .export_snapshot_input(1, 777, [0x11; 32], [0x22; 20])
+        .unwrap();
+    let cg_path = tmp.path().join("graph.1.cg");
+    CgSnapshotBuilder::write_atomic(&snap_in, &cg_path).unwrap();
+    let snap = CgSnapshot::open(&cg_path).unwrap();
+    assert_eq!(snap.header().format_ver, pano_core::CURRENT_CG_FORMAT_VER as u16);
+
+    for &(src, dst, kind, flags, conf, line) in &matrix {
+        let fwd = snap.forward_neighbors(NodeId(src));
+        let e = fwd
+            .iter()
+            .find(|e| e.peer == NodeId(dst) && e.kind == kind)
+            .expect("edge present in fwd CSR");
+        assert_eq!(e.flags, flags, "flags round-trip failed for {src}->{dst}");
+        assert_eq!(e.flags.provenance(), flags.provenance());
+        assert_eq!(e.flags.call_kind(), flags.call_kind());
+        assert_eq!(e.flags.contains(EdgeFlags::OBSERVED), flags.contains(EdgeFlags::OBSERVED));
+        assert_eq!(e.flags.contains(EdgeFlags::VALIDATED_MUST), flags.contains(EdgeFlags::VALIDATED_MUST));
+        assert_eq!(e.flags.contains(EdgeFlags::VALIDATED_MAY), flags.contains(EdgeFlags::VALIDATED_MAY));
+        assert_eq!(e.confidence, conf, "confidence round-trip failed for {src}->{dst}");
+        assert_eq!(e.callsite_line, line);
+
+        // Also check reverse CSR parity!
+        let rev = snap.reverse_neighbors(NodeId(dst));
+        let re = rev
+            .iter()
+            .find(|e| e.peer == NodeId(src) && e.kind == kind)
+            .expect("edge present in rev CSR");
+        assert_eq!(re.flags, flags);
+        assert_eq!(re.confidence, conf);
+        assert_eq!(re.callsite_line, line);
+    }
+
+    // Verify DeltaGraph round-trip preserves identical metadata.
+    let mut dbld = DeltaGraphBuilder::new_delta(1, 777, 1);
+    for &(src, dst, kind, flags, conf, line) in &matrix {
+        dbld.add_edge(CsrEdgeInput {
+            src: NodeId(src),
+            dst: NodeId(dst),
+            kind,
+            flags,
+            callsite_line: line,
+            confidence: conf,
+        });
+    }
+    let delta_path = tmp.path().join("delta.1.1.cg");
+    dbld.build().write_atomic(&delta_path).unwrap();
+    let delta = DeltaGraph::open(&delta_path).unwrap();
+    for &(src, dst, kind, flags, conf, line) in &matrix {
+        let e = delta
+            .fwd_edges
+            .get(&NodeId(src))
+            .unwrap()
+            .iter()
+            .find(|e| e.peer == NodeId(dst) && e.kind == kind)
+            .unwrap();
+        assert_eq!(e.flags, flags);
+        assert_eq!(e.confidence, conf);
+        assert_eq!(e.callsite_line, line);
+    }
+}
+
+#[test]
+fn k2_v010_to_v02_additive_migration_and_shadow_csr_v2_upgrade() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    let pano_dir = repo.join(".panograph");
+    fs::create_dir_all(pano_dir.join("snapshots")).unwrap();
+
+    // Synthesize an exact v0.1.0 SQLite v2 database (no `edges.confidence`, no `file_bm25_stats`).
+    let db_path = pano_dir.join("panograph.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL, description TEXT NOT NULL);
+             CREATE TABLE project_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+             CREATE TABLE packages (pkg_id INTEGER PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE, ecosystem TEXT NOT NULL, manifest_rel TEXT NOT NULL DEFAULT '', flags INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE files (file_id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, pkg_id INTEGER NOT NULL DEFAULT 0, content_hash BLOB NOT NULL, git_blob_oid BLOB, language INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, modified_at INTEGER NOT NULL DEFAULT 0, indexed_at INTEGER NOT NULL, node_count INTEGER NOT NULL DEFAULT 0, flags INTEGER NOT NULL DEFAULT 0, errors TEXT, scip_doc_hash BLOB);
+             CREATE TABLE nodes (nid INTEGER PRIMARY KEY, semantic_hash BLOB NOT NULL, file_id INTEGER NOT NULL, pkg_id INTEGER NOT NULL DEFAULT 0, kind INTEGER NOT NULL, language INTEGER NOT NULL DEFAULT 0, flags INTEGER NOT NULL DEFAULT 0, arity INTEGER NOT NULL DEFAULT 0, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, start_col INTEGER NOT NULL DEFAULT 0, end_col INTEGER NOT NULL DEFAULT 0, sig_hash INTEGER NOT NULL DEFAULT 0, name TEXT NOT NULL, qualified_name TEXT NOT NULL, docstring TEXT, signature TEXT, decorators TEXT, type_params TEXT, return_type TEXT);
+             CREATE TABLE edges (src INTEGER NOT NULL, dst INTEGER NOT NULL, kind INTEGER NOT NULL, callsite_line INTEGER NOT NULL DEFAULT 0, col INTEGER NOT NULL DEFAULT 0, flags INTEGER NOT NULL DEFAULT 0, meta_id INTEGER, PRIMARY KEY (src, dst, kind, callsite_line)) WITHOUT ROWID;
+             CREATE TABLE contracts (contract_pk INTEGER PRIMARY KEY, file_id INTEGER NOT NULL, contract_type INTEGER NOT NULL, key TEXT NOT NULL, role INTEGER NOT NULL, seq_order INTEGER, line INTEGER NOT NULL, pkg_id INTEGER NOT NULL DEFAULT 0, nid INTEGER, confidence INTEGER NOT NULL DEFAULT 100, flags INTEGER NOT NULL DEFAULT 0, source_tag TEXT, meta_json TEXT);
+             CREATE VIRTUAL TABLE file_content_fts USING fts5(file_path UNINDEXED, imports, split_names, body_tokens, literals, tokenize='unicode61');
+             INSERT INTO schema_versions VALUES (2, 1700000000, 'v0.1.0 schema v2');
+             INSERT INTO packages VALUES (0, 'root', '', 'generic', '', 0);
+             INSERT INTO files VALUES (1, 'src/app.rs', 0, X'0102030405060708090a0b0c0d0e0f10', NULL, 1, 40, 1, 1, 2, 0, NULL, NULL);
+             INSERT INTO nodes VALUES (1, X'0102030405060708090a0b0c0d0e0f11', 1, 0, 1, 1, 0, 0, 1, 5, 0, 1, 1, 'caller', 'app::caller', NULL, NULL, NULL, NULL, NULL);
+             INSERT INTO nodes VALUES (2, X'0102030405060708090a0b0c0d0e0f12', 1, 0, 1, 1, 0, 0, 6, 10, 0, 1, 2, 'callee', 'app::callee', NULL, NULL, NULL, NULL, NULL);
+             INSERT INTO edges VALUES (1, 2, 1, 3, 2, 4, NULL);",
+        )
+        .unwrap();
+    }
+
+    // Write a v0.1.0 manifest (`db_schema_ver = 2`, `cg_format_ver = 1`).
+    let mut v01_env = VersionEnvelope::current();
+    v01_env.db_schema_ver = 2;
+    v01_env.cg_format_ver = 1;
+    let old_manifest = CurrentManifest {
+        version_envelope: v01_env,
+        repo_fingerprint: "11".repeat(32),
+        base_commit_oid: "22".repeat(20),
+        epoch: 4,
+        nonce: 99,
+        delta_seq: 0,
+        db_wal_gen: 1,
+    };
+    old_manifest
+        .write_atomic(&pano_dir.join("current.manifest"))
+        .unwrap();
+
+    // Run MigrationRunner -> must classify as Class 2 AdditiveSqlite, backfill edges.confidence,
+    // create file_bm25_stats + file_content_vocab, and shadow-compile CSR v2 `graph.5.cg`.
+    let runner = MigrationRunner::default();
+    let outcome = runner.run(repo, MigrateOptions::default()).unwrap();
+    match outcome {
+        MigrateOutcome::Migrated { plan, backups, .. } => {
+            assert_eq!(plan.upgrade_class, pano_core::UpgradeClass::AdditiveSqlite);
+            assert!(!backups.is_empty(), "must create timestamped DB backup");
+        }
+        other => panic!("expected Migrated, got {other:?}"),
+    }
+
+    let new_manifest = CurrentManifest::read_from(&pano_dir.join("current.manifest")).unwrap();
+    assert_eq!(new_manifest.version_envelope.db_schema_ver, 3);
+    assert_eq!(new_manifest.version_envelope.cg_format_ver, 2);
+    assert_eq!(new_manifest.epoch, 5);
+
+    let snap = CgSnapshot::open(&pano_dir.join("snapshots").join("graph.5.cg")).unwrap();
+    let fwd = snap.forward_neighbors(NodeId(1));
+    assert_eq!(fwd.len(), 1);
+    assert_eq!(fwd[0].flags.provenance(), pano_core::ProvenanceTier::Ambiguous);
+    assert_eq!(fwd[0].confidence, 20);
+    assert_eq!(fwd[0].callsite_line, 3);
+
+    // Re-running MigrationRunner must be idempotent `UpToDate`.
+    let second = runner.run(repo, MigrateOptions::default()).unwrap();
+    assert_eq!(second, MigrateOutcome::UpToDate);
 }

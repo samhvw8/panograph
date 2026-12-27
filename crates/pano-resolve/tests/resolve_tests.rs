@@ -971,67 +971,37 @@ fn demand_slicer_surfaces_subtypes_di_bindings_and_enforces_budget() {
         mk(8, NodeKind::Function, "checkout", "checkout"),
     ];
     let mut edges = vec![
-        CsrEdgeInput {
-            src: NodeId(1),
-            dst: NodeId(2),
-            kind: EdgeKind::Contains,
-            flags: EdgeFlags::NONE,
-            callsite_line: 2,
-        },
-        CsrEdgeInput {
-            src: NodeId(3),
-            dst: NodeId(1),
-            kind: EdgeKind::Implements,
-            flags: EdgeFlags::NONE,
-            callsite_line: 3,
-        },
-        CsrEdgeInput {
-            src: NodeId(3),
-            dst: NodeId(4),
-            kind: EdgeKind::Contains,
-            flags: EdgeFlags::NONE,
-            callsite_line: 4,
-        },
-        CsrEdgeInput {
-            src: NodeId(5),
-            dst: NodeId(1),
-            kind: EdgeKind::Implements,
-            flags: EdgeFlags::NONE,
-            callsite_line: 5,
-        },
-        CsrEdgeInput {
-            src: NodeId(5),
-            dst: NodeId(6),
-            kind: EdgeKind::Contains,
-            flags: EdgeFlags::NONE,
-            callsite_line: 6,
-        },
-        CsrEdgeInput {
-            src: NodeId(7),
-            dst: NodeId(1),
-            kind: EdgeKind::References,
-            flags: EdgeFlags::DYNAMIC | EdgeFlags::SYNTHESIZED,
-            callsite_line: 7,
-        },
-        CsrEdgeInput {
-            src: NodeId(8),
-            dst: NodeId(2),
-            kind: EdgeKind::Calls,
-            flags: EdgeFlags::DYNAMIC,
-            callsite_line: 8,
-        },
+        CsrEdgeInput::new(NodeId(1), NodeId(2), EdgeKind::Contains, EdgeFlags::NONE, 2),
+        CsrEdgeInput::new(NodeId(3), NodeId(1), EdgeKind::Implements, EdgeFlags::NONE, 3),
+        CsrEdgeInput::new(NodeId(3), NodeId(4), EdgeKind::Contains, EdgeFlags::NONE, 4),
+        CsrEdgeInput::new(NodeId(5), NodeId(1), EdgeKind::Implements, EdgeFlags::NONE, 5),
+        CsrEdgeInput::new(NodeId(5), NodeId(6), EdgeKind::Contains, EdgeFlags::NONE, 6),
+        CsrEdgeInput::new(
+            NodeId(7),
+            NodeId(1),
+            EdgeKind::References,
+            EdgeFlags::DYNAMIC | EdgeFlags::SYNTHESIZED,
+            7,
+        ),
+        CsrEdgeInput::new(
+            NodeId(8),
+            NodeId(2),
+            EdgeKind::Calls,
+            EdgeFlags::DYNAMIC,
+            8,
+        ),
     ];
 
     // Add 300 extra subtype nodes to verify budget enforcement on a dense hierarchy
     for i in 100u32..400 {
         nodes.push(mk(i, NodeKind::Class, "ExtraSub", &format!("ExtraSub{i}")));
-        edges.push(CsrEdgeInput {
-            src: NodeId(i),
-            dst: NodeId(1),
-            kind: EdgeKind::Implements,
-            flags: EdgeFlags::NONE,
-            callsite_line: i,
-        });
+        edges.push(CsrEdgeInput::new(
+            NodeId(i),
+            NodeId(1),
+            EdgeKind::Implements,
+            EdgeFlags::NONE,
+            i,
+        ));
     }
 
     let input = SnapshotBuildInput {

@@ -23,13 +23,15 @@ pub use cg_format::{
     AdjacentEdge, BitmapTag, CgSnapshot, CgSnapshotBuilder, ContractPostingInput, CsrEdgeInput,
     DELTA_MAGIC, ENDIAN_MARKER, FLAG_HAS_OBSERVED, FLAG_IS_DELTA, FLAG_IS_OVERLAY,
     FLAG_IS_PORTABLE, FLAG_SHA256_COMMIT_OID, GRAPH_MAGIC, GraphHeader, HEADER_SIZE,
-    NODE_FLAG_DEFAULT_EXPORT, NodeRecord, SECTION_ALIGN, SectionDescriptor, SectionKind,
-    SnapshotBuildInput, pack_kind_flags, split_identifier_segments, unpack_kind_flags,
+    NODE_FLAG_DEFAULT_EXPORT, NODE_FLAG_MACRO_HEAVY, NODE_FLAG_VALIDATED_MAY,
+    NODE_FLAG_VALIDATED_MUST, NodeRecord, SECTION_ALIGN, SectionDescriptor, SectionKind,
+    SnapshotBuildInput, pack_kind_flags, pack_line_conf, split_identifier_segments,
+    unpack_kind_flags, unpack_line_conf,
 };
 pub use db::{
-    CANONICAL_META_KEYS, ContractRecord, DbOpenMode, EdgeMetaRecord, EdgeRow, FileRecord,
-    NodeRow, ObservedEdgeRecord, PackageRecord, PanoDb, RoOpenOptions, UnresolvedRefRecord,
-    open_db_ro, open_db_rw,
+    CANONICAL_META_KEYS, ContractRecord, DbOpenMode, EdgeMetaRecord, EdgeRow, FileBm25Stats,
+    FileRecord, NodeRow, ObservedEdgeRecord, PackageRecord, PanoDb, RoOpenOptions,
+    UnresolvedRefRecord, open_db_ro, open_db_rw,
 };
 pub use legacy_v18::{
     LegacyEdgeRecord, LegacyFileRecord, LegacyIndexSummary, LegacyNodeRecord, LegacyV18Store,
