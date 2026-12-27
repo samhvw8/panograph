@@ -18,13 +18,15 @@ use pano_core::{
     repo_telemetry_tag, scrub_telemetry_query, validate_repo_rel_path,
 };
 use pano_query::{
-    BlastResult, ContractQuery, ContractStatus, ContractsReport, DEFAULT_MAX_CHARS,
-    DeadCodeReport, DeadMode, FindOptions, FindResult, FlowOptions, FlowResult, IndexState,
-    KnapsackOptions, MapResult, OrphanMode, QueryEngine, QueryError, SeenSession, SimulationReport,
-    StatusReport, TiaReport, UnreachableFilesReport, VirtualEdit, WireFormat, analyze_dead_code,
-    detect_coverage_format, find_unreachable_files, import_coverage_into_db, load_effective_config,
-    normalize_contract_key, pack_find_result, parse_selector, simulate_edit, status_report,
-    tia_for_diff, tia_for_symbols,
+    BlastResult, BridgeReport, ChokepointReport, CommunityReport, ContractQuery, ContractStatus,
+    ContractsReport, DEFAULT_LEIDEN_GAMMA, DEFAULT_MAX_CHARS, DeadCodeReport, DeadMode,
+    FindOptions, FindResult, FlowOptions, FlowResult, IndexState, KnapsackOptions, MapResult,
+    OrphanMode, QueryEngine, QueryError, SeenSession, SimulationReport, StatusReport, TiaReport,
+    UnreachableFilesReport, VirtualEdit, WireFormat, analyze_dead_code, detect_bridges,
+    detect_chokepoints, detect_communities, detect_coverage_format, find_unreachable_files,
+    import_coverage_into_db, load_effective_config, normalize_contract_key, pack_find_result,
+    parse_selector, simulate_edit, status_report, tia_for_diff, tia_for_symbols,
+    validate_leiden_gamma,
 };
 use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
 use pano_query::knapsack::ReadHint;
@@ -54,7 +56,7 @@ pub const SERVER_INSTRUCTIONS: &str = "\
 Panograph provides 3 orthogonal read-only code-graph tools:\n\
 1. pano_query (PRIMARY): retrieve symbols, flows (A ~> B), edit-safe line-numbered source bodies, and repo maps. Pass the `epoch=N` of your own last `PANO:` line to compress unchanged bodies to 1-line @seen refs.\n\
 2. pano_impact (PRE-EDIT): compute blast radius (`action=\"blast\"`), <10ms virtual refactor simulation (`action=\"simulate\"`), and affected tests with passive coverage (`action=\"tests\"`).\n\
-3. pano_audit (HYGIENE): 18-bucket `dead_code`, `unreachable_files`, persisted `contracts`, Tarjan `cycles`, and index `health`.\n\
+3. pano_audit (HYGIENE): 18-bucket `dead_code`, `unreachable_files`, persisted `contracts`, Tarjan `cycles`, lazy topology (`communities`, `chokepoints`, `bridges`), and index `health`.\n\
 Notes: OpenCode prefixes tools as `<server>_<tool>` (keep `codemode: false`). Never run `pano index` unless the user asks; recoverable states return actionable guidance with `isError: false`.";
 
 /// Standard JSON-RPC 2.0 request envelope.
@@ -890,11 +892,18 @@ impl McpServerState {
                 Some("contracts") => "contracts",
                 _ => "blast",
             },
-            "pano_audit" => match args.get("check").and_then(Value::as_str) {
+            "pano_audit" => match args
+                .get("action")
+                .or_else(|| args.get("check"))
+                .and_then(Value::as_str)
+            {
                 Some("contracts") => "contracts",
                 Some("dead_code") => "dead_code",
                 Some("cycles") => "cycles",
                 Some("health") => "health",
+                Some("communities") => "communities",
+                Some("chokepoints") => "chokepoints",
+                Some("bridges") => "bridges",
                 _ => "check",
             },
             _ => normalized,
@@ -969,9 +978,8 @@ impl McpServerState {
         let normalized = match tool.trim() {
             "query" | "pano_query" | "find" | "flow" | "read" | "map" => "pano_query",
             "impact" | "pano_impact" | "blast" | "simulate" | "tests" => "pano_impact",
-            "audit" | "pano_audit" | "check" | "dead_code" | "contracts" | "cycles" | "health" => {
-                "pano_audit"
-            }
+            "audit" | "pano_audit" | "check" | "dead_code" | "contracts" | "cycles" | "health"
+            | "communities" | "chokepoints" | "bridges" => "pano_audit",
             other => {
                 return Err(McpError::Http(format!(
                     "unsupported /v1/query tool '{other}' (expected query|impact|audit)"
@@ -1822,7 +1830,7 @@ impl McpServerState {
             Ok(i) => i,
             Err(err) => {
                 return ToolCallResult::recoverable(format!(
-                    "Invalid pano_audit arguments: {err}. Expected `{{\"action\": \"dead_code|unreachable_files|contracts|cycles|health\"}}`."
+                    "Invalid pano_audit arguments: {err}. Expected `{{\"action\": \"dead_code|unreachable_files|contracts|cycles|health|communities|chokepoints|bridges\"}}`."
                 ));
             }
         };
@@ -1986,8 +1994,25 @@ impl McpServerState {
                 ))),
                 Err(err) => map_error_to_tool_result(McpError::Query(err)),
             },
+            "communities" => {
+                let gamma = input.gamma.unwrap_or(DEFAULT_LEIDEN_GAMMA);
+                let report = detect_communities(&engine, gamma);
+                ToolCallResult::success(with_warnings(format_communities_text(
+                    &report, epoch, limit,
+                )))
+            }
+            "chokepoints" => {
+                let report = detect_chokepoints(&engine);
+                ToolCallResult::success(with_warnings(format_chokepoints_text(
+                    &report, epoch, limit,
+                )))
+            }
+            "bridges" => {
+                let report = detect_bridges(&engine);
+                ToolCallResult::success(with_warnings(format_bridges_text(&report, epoch, limit)))
+            }
             other => ToolCallResult::recoverable(format!(
-                "Unknown pano_audit action '{other}'. Valid actions: dead_code, unreachable_files, contracts, cycles, health."
+                "Unknown pano_audit action '{other}'. Valid actions: dead_code, unreachable_files, contracts, cycles, health, communities, chokepoints, bridges."
             )),
         }
     }
@@ -2103,6 +2128,19 @@ impl McpServerState {
             "cycles" => {
                 let map_res: MapResult = engine.map(input.filter.as_deref())?;
                 ("cycles", serde_json::to_value(map_res.cycles)?)
+            }
+            "communities" => {
+                let gamma = input.gamma.unwrap_or(DEFAULT_LEIDEN_GAMMA);
+                let report: CommunityReport = detect_communities(&engine, gamma);
+                ("communities", serde_json::to_value(report)?)
+            }
+            "chokepoints" => {
+                let report: ChokepointReport = detect_chokepoints(&engine);
+                ("chokepoints", serde_json::to_value(report)?)
+            }
+            "bridges" => {
+                let report: BridgeReport = detect_bridges(&engine);
+                ("bridges", serde_json::to_value(report)?)
             }
             other => {
                 return Err(McpError::Http(format!(
@@ -2469,6 +2507,8 @@ struct PanoAuditInput {
     include_generated: Option<bool>,
     #[serde(default, alias = "orphansOnly")]
     orphans_only: Option<bool>,
+    #[serde(default)]
+    gamma: Option<f64>,
 }
 
 /// Canonical `tools/list` response exposing the exact 3 orthogonal Panograph tools.
@@ -2611,7 +2651,7 @@ pub fn tools_list_payload() -> Value {
             },
             {
                 "name": "pano_audit",
-                "description": "Repository hygiene, persisted cross-tier contracts, circular import detection, and index health diagnostics.",
+                "description": "Repository hygiene, persisted cross-tier contracts, circular import detection, lazy topology audits (Leiden communities, Lengauer-Tarjan chokepoints, Tarjan bridges), and index health diagnostics.",
                 "annotations": {
                     "readOnlyHint": true
                 },
@@ -2620,7 +2660,14 @@ pub fn tools_list_payload() -> Value {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["dead_code", "unreachable_files", "contracts", "cycles", "health"]
+                            "enum": ["dead_code", "unreachable_files", "contracts", "cycles", "health", "communities", "chokepoints", "bridges"]
+                        },
+                        "gamma": {
+                            "type": "number",
+                            "minimum": 0.05,
+                            "maximum": 2.0,
+                            "default": 0.5,
+                            "description": "Optional Leiden resolution parameter (`0.05..=2.0`, default `0.50`); applies only to `communities`."
                         },
                         "filter": {
                             "type": "string",
@@ -2918,6 +2965,9 @@ fn validate_pano_audit_bounds(input: &PanoAuditInput) -> McpResult<()> {
         return Err(McpError::InvalidParams(format!(
             "Invalid limit={lim} for pano_audit: must be between 1 and 500."
         )));
+    }
+    if let Some(gamma) = input.gamma {
+        validate_leiden_gamma(gamma).map_err(McpError::InvalidParams)?;
     }
     Ok(())
 }
@@ -3784,6 +3834,84 @@ fn format_cycles_text(map_res: &MapResult, epoch: u64, limit: usize) -> String {
     );
     for (idx, c) in map_res.cycles.iter().take(limit).enumerate() {
         out.push_str(&format!("  #{}: {}\n", idx + 1, c.files.join(" -> ")));
+    }
+    out
+}
+
+fn format_communities_text(report: &CommunityReport, epoch: u64, limit: usize) -> String {
+    let mut out = format!(
+        "COMMUNITIES (epoch={epoch}, gamma={:.2}): {} cluster(s), {} active files (isolates={}, barrels={}, splits={}, Q={:.3}, MoJoFM={:.1}%, ARI={:.3})\n",
+        report.gamma,
+        report.communities.len(),
+        report.active_files,
+        report.isolates_filtered,
+        report.barrels_excluded.len(),
+        report.oversized_splits,
+        report.modularity,
+        report.mojofm_vs_dirs,
+        report.ari_vs_dirs
+    );
+    if !report.barrels_excluded.is_empty() {
+        out.push_str(&format!(
+            "  BARRELS_EXCLUDED: {}\n",
+            report.barrels_excluded.join(", ")
+        ));
+    }
+    for c in report.communities.iter().take(limit) {
+        let preview: Vec<&str> = c.files.iter().take(5).map(String::as_str).collect();
+        let more = if c.files.len() > 5 {
+            format!(" (+{} more)", c.files.len() - 5)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "  #{} [{}] size={} cohesion={:.2}: {}{more}\n",
+            c.id,
+            c.label,
+            c.size,
+            c.cohesion,
+            preview.join(", ")
+        ));
+    }
+    out
+}
+
+fn format_chokepoints_text(report: &ChokepointReport, epoch: u64, limit: usize) -> String {
+    let mut out = format!(
+        "CHOKEPOINTS (epoch={epoch}): {} chokepoint(s), {} reachable / {} active (pruned={}, roots={})\n",
+        report.chokepoints.len(),
+        report.reachable_files,
+        report.active_files,
+        report.unreachable_pruned,
+        report.roots.len()
+    );
+    for cp in report.chokepoints.iter().take(limit) {
+        let idom = cp.idom.as_deref().unwrap_or("<root>");
+        out.push_str(&format!(
+            "  {} dominates={} idom={} in={} out={}\n",
+            cp.file, cp.dominated_count, idom, cp.in_degree, cp.out_degree
+        ));
+    }
+    out
+}
+
+fn format_bridges_text(report: &BridgeReport, epoch: u64, limit: usize) -> String {
+    let mut out = format!(
+        "BRIDGES (epoch={epoch}): {} articulation point(s), {} bridge(s), {} active files (isolates={}, components={})\n",
+        report.articulation_points.len(),
+        report.bridges.len(),
+        report.active_files,
+        report.isolates_filtered,
+        report.connected_components
+    );
+    for ap in report.articulation_points.iter().take(limit) {
+        out.push_str(&format!(
+            "  AP {} splits={} degree={}\n",
+            ap.file, ap.components_split, ap.degree
+        ));
+    }
+    for (a, b) in report.bridges.iter().take(limit) {
+        out.push_str(&format!("  BRIDGE {a} <-> {b}\n"));
     }
     out
 }

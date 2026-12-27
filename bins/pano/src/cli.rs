@@ -102,7 +102,7 @@ pub enum Command {
     /// Simulate an edit without touching any file (same as `pano blast <TARGET> --sim <EDIT>`).
     Simulate(SimulateArgs),
 
-    /// Run hygiene, contracts, cycles, implementations, worktree, ignore, and index diagnostics.
+    /// Run hygiene, contracts, cycles, topology (communities, chokepoints, bridges), implementations, worktree, ignore, and index diagnostics.
     Check(CheckArgs),
 
     /// Show index status (same as `pano check --status`).
@@ -331,12 +331,20 @@ impl SimulateArgs {
     }
 }
 
+/// Validate `--gamma` resolution parameter (`0.05..=2.0`, finite).
+fn parse_leiden_gamma(raw: &str) -> Result<f64, String> {
+    let parsed: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid gamma '{raw}': expected a finite float in 0.05..=2.0"))?;
+    pano_query::validate_leiden_gamma(parsed)
+}
+
 #[derive(Debug, Default, Args)]
 pub struct CheckArgs {
     /// Detect git checkout/worktree/submodule/bare layout, repo fingerprint, and packages.
     #[arg(
         long,
-        conflicts_with_all = ["why_ignored", "status", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol"]
+        conflicts_with_all = ["why_ignored", "status", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol", "communities", "chokepoints", "bridges", "gamma"]
     )]
     pub worktree: bool,
 
@@ -344,21 +352,21 @@ pub struct CheckArgs {
     #[arg(
         long = "why-ignored",
         value_name = "PATH",
-        conflicts_with_all = ["worktree", "status", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol"]
+        conflicts_with_all = ["worktree", "status", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol", "communities", "chokepoints", "bridges", "gamma"]
     )]
     pub why_ignored: Option<PathBuf>,
 
     /// Inspect `.panograph/` D1 status or legacy `.codegraph/` (`v18` RO) detection (default).
     #[arg(
         long,
-        conflicts_with_all = ["worktree", "why_ignored", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol"]
+        conflicts_with_all = ["worktree", "why_ignored", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol", "communities", "chokepoints", "bridges", "gamma"]
     )]
     pub status: bool,
 
     /// Verify all 31 tree-sitter grammars (plus CFML tags) and `graph.cg` round-trip.
     #[arg(
         long = "self-test",
-        conflicts_with_all = ["worktree", "why_ignored", "status", "dead", "orphans", "contracts", "cycles", "impl_symbol"]
+        conflicts_with_all = ["worktree", "why_ignored", "status", "dead", "orphans", "contracts", "cycles", "impl_symbol", "communities", "chokepoints", "bridges", "gamma"]
     )]
     pub self_test: bool,
 
@@ -383,11 +391,32 @@ pub struct CheckArgs {
     #[arg(long = "cycles")]
     pub cycles: bool,
 
+    /// Detect architectural communities lazily via seeded 3-phase CSR Leiden.
+    #[arg(long = "communities")]
+    pub communities: bool,
+
+    /// Detect architectural chokepoints lazily via Lengauer-Tarjan dominators.
+    #[arg(long = "chokepoints")]
+    pub chokepoints: bool,
+
+    /// Detect articulation points and bridge edges lazily via iterative Tarjan DFS.
+    #[arg(long = "bridges")]
+    pub bridges: bool,
+
+    /// Leiden resolution parameter for `--communities` (`0.05..=2.0`, default `0.50`).
+    #[arg(
+        long = "gamma",
+        value_name = "FLOAT",
+        value_parser = parse_leiden_gamma,
+        allow_hyphen_values = true
+    )]
+    pub gamma: Option<f64>,
+
     /// List ancestors and subtypes implementing/extending `<SYMBOL>`.
     #[arg(long = "impl", value_name = "SYMBOL")]
     pub impl_symbol: Option<String>,
 
-    /// Maximum rows per `--dead`, `--orphans`, `--contracts` or `--cycles` list (`0` = all).
+    /// Maximum rows per `--dead`, `--orphans`, `--contracts`, `--cycles`, `--communities`, `--chokepoints` or `--bridges` list (`0` = all).
     #[arg(long = "limit", value_name = "N", default_value_t = 20)]
     pub limit: usize,
 
@@ -412,6 +441,9 @@ impl CheckArgs {
             || self.orphans
             || self.contracts.is_some()
             || self.cycles
+            || self.communities
+            || self.chokepoints
+            || self.bridges
             || self.impl_symbol.is_some()
     }
 }

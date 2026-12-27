@@ -18,12 +18,14 @@ use pano_core::{
     PanoEnvelope, RemoteMode,
 };
 use pano_query::{
-    BlastResult, ContractQuery, ContractStatus, ContractsReport, CoverageFormat, DeadCodeReport,
-    DeadMode, EngineOpenOptions, FindOptions, FlowOptions, ImportCoverageReport, ImportCycle,
+    BlastResult, BridgeReport, ChokepointReport, CommunityReport, ContractQuery, ContractStatus,
+    ContractsReport, CoverageFormat, DEFAULT_LEIDEN_GAMMA, DeadCodeReport, DeadMode,
+    EngineOpenOptions, FindOptions, FlowOptions, ImportCoverageReport, ImportCycle,
     KnapsackOptions, MapResult, OrphanMode, QueryEngine, SeenSession, SimulationReport,
     TestEvidence, TiaReport, TtyStyle, TypeHierarchyResult, UnreachableFilesReport, VirtualEdit,
-    WireFormat, analyze_dead_code, find_unreachable_files, import_coverage_into_db,
-    load_effective_config, load_env_overrides, pack_find_result, simulate_edit, tia_for_symbols,
+    WireFormat, analyze_dead_code, detect_bridges, detect_chokepoints, detect_communities,
+    find_unreachable_files, import_coverage_into_db, load_effective_config, load_env_overrides,
+    pack_find_result, simulate_edit, tia_for_symbols,
 };
 use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
 use pano_query::knapsack::MCP_READ_MAX_LINES;
@@ -1130,6 +1132,12 @@ struct CheckQueryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     cycles: Option<Vec<ImportCycle>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    communities: Option<CommunityReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chokepoints: Option<ChokepointReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bridges: Option<BridgeReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     implementations: Option<TypeHierarchyResult>,
 }
 
@@ -1154,6 +1162,11 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
     } else {
         None
     };
+    let communities = args
+        .communities
+        .then(|| detect_communities(engine, args.gamma.unwrap_or(DEFAULT_LEIDEN_GAMMA)));
+    let chokepoints = args.chokepoints.then(|| detect_chokepoints(engine));
+    let bridges = args.bridges.then(|| detect_bridges(engine));
     let implementations = if let Some(sym) = &args.impl_symbol {
         Some(engine.implementations(sym).map_err(|e| e.to_string())?)
     } else {
@@ -1165,6 +1178,9 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
         orphans,
         contracts,
         cycles,
+        communities,
+        chokepoints,
+        bridges,
         implementations,
     };
 
@@ -1279,6 +1295,85 @@ pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> 
             outln!("  cycle ({} files): {}", c.files.len(), c.files.join(" -> "));
         }
         print_omitted(cyc.len());
+    }
+    if let Some(comm) = &report.communities {
+        outln!(
+            "COMMUNITIES (Leiden, gamma={:.2}): {} cluster(s), {} active files (isolates={}, barrels={}, splits={}, Q={:.3}, MoJoFM={:.1}%, ARI={:.3})",
+            comm.gamma,
+            comm.communities.len(),
+            comm.active_files,
+            comm.isolates_filtered,
+            comm.barrels_excluded.len(),
+            comm.oversized_splits,
+            comm.modularity,
+            comm.mojofm_vs_dirs,
+            comm.ari_vs_dirs
+        );
+        if !comm.barrels_excluded.is_empty() {
+            outln!("  barrels excluded: {}", comm.barrels_excluded.join(", "));
+        }
+        for c in comm.communities.iter().take(limit) {
+            let preview: Vec<&str> = c.files.iter().take(5).map(String::as_str).collect();
+            let more = if c.files.len() > 5 {
+                format!(" (+{} more)", c.files.len() - 5)
+            } else {
+                String::new()
+            };
+            outln!(
+                "  #{} [{}] size={} cohesion={:.2}: {}{more}",
+                c.id,
+                c.label,
+                c.size,
+                c.cohesion,
+                preview.join(", ")
+            );
+        }
+        print_omitted(comm.communities.len());
+    }
+    if let Some(cp) = &report.chokepoints {
+        outln!(
+            "CHOKEPOINTS (Lengauer-Tarjan): {} chokepoint(s), {} reachable / {} active (pruned={}, roots={})",
+            cp.chokepoints.len(),
+            cp.reachable_files,
+            cp.active_files,
+            cp.unreachable_pruned,
+            cp.roots.len()
+        );
+        for node in cp.chokepoints.iter().take(limit) {
+            let idom = node.idom.as_deref().unwrap_or("<root>");
+            outln!(
+                "  {} dominates={} idom={} in={} out={}",
+                node.file,
+                node.dominated_count,
+                idom,
+                node.in_degree,
+                node.out_degree
+            );
+        }
+        print_omitted(cp.chokepoints.len());
+    }
+    if let Some(br) = &report.bridges {
+        outln!(
+            "BRIDGES (Iterative Tarjan): {} articulation point(s), {} bridge(s), {} active files (isolates={}, components={})",
+            br.articulation_points.len(),
+            br.bridges.len(),
+            br.active_files,
+            br.isolates_filtered,
+            br.connected_components
+        );
+        for ap in br.articulation_points.iter().take(limit) {
+            outln!(
+                "  AP {} splits={} degree={}",
+                ap.file,
+                ap.components_split,
+                ap.degree
+            );
+        }
+        print_omitted(br.articulation_points.len());
+        for (a, b) in br.bridges.iter().take(limit) {
+            outln!("  BRIDGE {a} <-> {b}");
+        }
+        print_omitted(br.bridges.len());
     }
     if let Some(im) = &report.implementations {
         outln!(

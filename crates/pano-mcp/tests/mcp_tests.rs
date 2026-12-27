@@ -2995,3 +2995,165 @@ fn mcp_legacy_codegraph_warns_on_health_and_once_per_session_turn1_only() {
         q_other.content[0].text
     );
 }
+
+#[test]
+fn pano_audit_topology_actions_and_strict_3_tool_invariant() {
+    // 1. Verify hard invariant: `tools/list` exposes strictly 3 tools total.
+    let payload = tools_list_payload();
+    let tools = payload["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 3, "MCP tools/list must expose strictly 3 tools");
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["pano_query", "pano_impact", "pano_audit"]);
+
+    let audit_schema = &tools[2]["inputSchema"]["properties"];
+    let actions: Vec<&str> = audit_schema["action"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(actions.contains(&"communities"));
+    assert!(actions.contains(&"chokepoints"));
+    assert!(actions.contains(&"bridges"));
+    assert_eq!(audit_schema["gamma"]["type"], "number");
+
+    // 2. Build a multi-module TypeScript fixture repo with two dense modules linked by a bridge.
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    fs::create_dir_all(root.join("src/auth")).unwrap();
+    fs::create_dir_all(root.join("src/billing")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"name":"topo-fixture","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    // Module A (`src/auth`): triangle a0 <-> a1 <-> a2
+    fs::write(
+        root.join("src/auth/a0.ts"),
+        "import { a1 } from './a1';\nimport { a2 } from './a2';\nexport function a0() { return a1() + a2(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth/a1.ts"),
+        "import { a2 } from './a2';\nexport function a1() { return a2() + 1; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/auth/a2.ts"),
+        "import { b0 } from '../billing/b0';\nexport function a2() { return b0() + 1; }\n",
+    )
+    .unwrap();
+    // Module B (`src/billing`): triangle b0 -> b1 -> b2 -> b0
+    fs::write(
+        root.join("src/billing/b0.ts"),
+        "import { b1 } from './b1';\nimport { b2 } from './b2';\nexport function b0() { return b1() + b2(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing/b1.ts"),
+        "import { b2 } from './b2';\nexport function b1() { return b2() + 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/billing/b2.ts"),
+        "export function b2() { return 42; }\n",
+    )
+    .unwrap();
+
+    index_project(&root, &default_effective_config(), &IndexOptions::default())
+        .expect("index fixture");
+
+    let state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(root.clone()),
+        max_repos: 8,
+        auto_sync: false,
+        effective_config: default_effective_config(),
+    });
+
+    // 3. `communities` (text + JSON) with explicit `gamma: 0.5`.
+    let comm_text = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "communities", "gamma": 0.5 }),
+        "topo-s1",
+    );
+    assert!(!comm_text.is_error, "communities text error: {:?}", comm_text);
+    assert!(
+        comm_text.content[0].text.contains("COMMUNITIES"),
+        "unexpected communities text:\n{}",
+        comm_text.content[0].text
+    );
+
+    let comm_json_res = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "communities", "gamma": 0.5, "format": "json" }),
+        "topo-s1",
+    );
+    assert!(!comm_json_res.is_error);
+    let comm_env: Value = serde_json::from_str(&comm_json_res.content[0].text).unwrap();
+    assert_eq!(comm_env["command"], "communities");
+    let comm_data = &comm_env["data"];
+    assert_eq!(comm_data["active_files"].as_u64(), Some(6));
+    assert!((comm_data["gamma"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(comm_data["communities"].as_array().unwrap().len(), 2);
+    assert!(
+        (comm_data["mojofm_vs_dirs"].as_f64().unwrap() - 100.0).abs() < 1e-6,
+        "expected 100% MoJoFM on 2 clean modules: {comm_data}"
+    );
+    assert!((comm_data["ari_vs_dirs"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    // 4. `chokepoints` (text + JSON).
+    let cp_text = state.dispatch_tool("pano_audit", json!({ "action": "chokepoints" }), "topo-s1");
+    assert!(!cp_text.is_error);
+    assert!(cp_text.content[0].text.contains("CHOKEPOINTS"));
+
+    let cp_json_res = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "chokepoints", "format": "json" }),
+        "topo-s1",
+    );
+    assert!(!cp_json_res.is_error);
+    let cp_env: Value = serde_json::from_str(&cp_json_res.content[0].text).unwrap();
+    assert_eq!(cp_env["command"], "chokepoints");
+    let cp_list = cp_env["data"]["chokepoints"].as_array().unwrap();
+    assert!(
+        cp_list
+            .iter()
+            .any(|c| c["file"] == "src/billing/b0.ts" && c["dominated_count"] == 3),
+        "expected src/billing/b0.ts dominating 3 files: {cp_list:?}"
+    );
+
+    // 5. `bridges` (text + JSON).
+    let br_text = state.dispatch_tool("pano_audit", json!({ "action": "bridges" }), "topo-s1");
+    assert!(!br_text.is_error);
+    assert!(br_text.content[0].text.contains("BRIDGES"));
+
+    let br_json_res = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "bridges", "format": "json" }),
+        "topo-s1",
+    );
+    assert!(!br_json_res.is_error);
+    let br_env: Value = serde_json::from_str(&br_json_res.content[0].text).unwrap();
+    assert_eq!(br_env["command"], "bridges");
+    let bridges = br_env["data"]["bridges"].as_array().unwrap();
+    assert!(
+        bridges.contains(&json!(["src/auth/a2.ts", "src/billing/b0.ts"])),
+        "expected single cross-module bridge src/auth/a2.ts <-> src/billing/b0.ts: {bridges:?}"
+    );
+
+    // 6. Out-of-range `gamma` returns recoverable guidance (`isError: false`).
+    let bad_gamma = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "communities", "gamma": 9.5 }),
+        "topo-s1",
+    );
+    assert!(!bad_gamma.is_error);
+    assert!(
+        bad_gamma.content[0].text.contains("gamma"),
+        "expected gamma error guidance: {}",
+        bad_gamma.content[0].text
+    );
+}

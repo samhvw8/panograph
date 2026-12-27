@@ -120,3 +120,12 @@ pub enum QueryError {
 
 /// Convenience result alias for `pano-query`.
 pub type Result<T> = std::result::Result<T, QueryError>;
+
+pub mod topology;
+pub use topology::{
+    ArticulationPoint, BridgeReport, ChokepointNode, ChokepointReport, CommunityCluster,
+    CommunityReport, DEFAULT_LEIDEN_GAMMA, DominatorTree, FileTopologyGraph, MAX_LEIDEN_GAMMA,
+    MIN_LEIDEN_GAMMA, adjusted_rand_index, clamp_leiden_gamma, compute_dominators, detect_bridges,
+    detect_bridges_on_graph, detect_chokepoints, detect_chokepoints_on_graph, detect_communities,
+    detect_communities_on_graph, dir_ground_truth_label, mojofm, validate_leiden_gamma,
+};

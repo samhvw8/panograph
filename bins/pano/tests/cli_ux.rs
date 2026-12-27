@@ -6925,3 +6925,91 @@ fn qa_v21_p0_p1_and_p2_regressions() {
         "P2-7 unknown capture error must list optional @guard.target: {err3}"
     );
 }
+
+#[test]
+fn check_topology_communities_chokepoints_and_bridges_cli() {
+    let repo = repo_of(&[
+        ("package.json", r#"{"name":"cli-topo","version":"1.0.0"}"#),
+        // Module A (`src/auth`): K3 clique
+        (
+            "src/auth/a0.ts",
+            "import { a1 } from './a1';\nimport { a2 } from './a2';\nexport function a0() { return a1() + a2(); }\n",
+        ),
+        (
+            "src/auth/a1.ts",
+            "import { a2 } from './a2';\nexport function a1() { return a2() + 1; }\n",
+        ),
+        (
+            "src/auth/a2.ts",
+            "import { b0 } from '../billing/b0';\nexport function a2() { return b0() + 1; }\n",
+        ),
+        // Module B (`src/billing`): K3 clique linked to Module A via single bridge a2 -> b0
+        (
+            "src/billing/b0.ts",
+            "import { b1 } from './b1';\nimport { b2 } from './b2';\nexport function b0() { return b1() + b2(); }\n",
+        ),
+        (
+            "src/billing/b1.ts",
+            "import { b2 } from './b2';\nexport function b1() { return b2() + 2; }\n",
+        ),
+        ("src/billing/b2.ts", "export function b2() { return 42; }\n"),
+        // Isolated file (filtered by topology projections)
+        ("src/unused.ts", "export const UNUSED = 1;\n"),
+    ]);
+
+    // 1. `--communities --gamma 0.5 --json`
+    let comm_raw = repo.ok(&["check", "--communities", "--gamma", "0.5", "--json", "--no-sync"]);
+    let comm_env: Value = serde_json::from_str(&comm_raw).expect("valid communities JSON");
+    let comm = &comm_env["data"]["communities"];
+    assert!((comm["gamma"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    assert_eq!(comm["active_files"].as_u64(), Some(6));
+    assert_eq!(comm["isolates_filtered"].as_u64(), Some(1));
+    assert_eq!(comm["communities"].as_array().unwrap().len(), 2);
+    assert!((comm["mojofm_vs_dirs"].as_f64().unwrap() - 100.0).abs() < 1e-6);
+    assert!((comm["ari_vs_dirs"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    // Text mode for `--communities`.
+    let comm_txt = repo.ok(&["check", "--communities", "--gamma", "0.5", "--no-sync"]);
+    assert!(comm_txt.contains("COMMUNITIES (Leiden, gamma=0.50)"), "{comm_txt}");
+
+    // 2. `--chokepoints --json`
+    let cp_raw = repo.ok(&["check", "--chokepoints", "--json", "--no-sync"]);
+    let cp_env: Value = serde_json::from_str(&cp_raw).expect("valid chokepoints JSON");
+    let cp = &cp_env["data"]["chokepoints"];
+    assert_eq!(cp["active_files"].as_u64(), Some(6));
+    assert_eq!(cp["reachable_files"].as_u64(), Some(6));
+    let cps = cp["chokepoints"].as_array().unwrap();
+    assert!(
+        cps.iter()
+            .any(|c| c["file"] == "src/billing/b0.ts" && c["dominated_count"] == 3),
+        "expected src/billing/b0.ts chokepoint: {cps:?}"
+    );
+
+    // 3. `--bridges --json`
+    let br_raw = repo.ok(&["check", "--bridges", "--json", "--no-sync"]);
+    let br_env: Value = serde_json::from_str(&br_raw).expect("valid bridges JSON");
+    let br = &br_env["data"]["bridges"];
+    assert_eq!(br["active_files"].as_u64(), Some(6));
+    assert_eq!(br["isolates_filtered"].as_u64(), Some(1));
+    let bridges = br["bridges"].as_array().unwrap();
+    assert_eq!(bridges, &vec![json!(["src/auth/a2.ts", "src/billing/b0.ts"])]);
+    let aps = br["articulation_points"].as_array().unwrap();
+    let ap_files: Vec<&str> = aps.iter().map(|a| a["file"].as_str().unwrap()).collect();
+    assert!(ap_files.contains(&"src/auth/a2.ts"));
+    assert!(ap_files.contains(&"src/billing/b0.ts"));
+
+    // 4. Invalid `--gamma` values exit with code 2 and clear diagnostic message.
+    for bad in ["-0.5", "0.01", "2.5", "NaN", "inf"] {
+        let out = repo.pano(&["check", "--communities", "--gamma", bad, "--no-sync"]);
+        let code = out.status.code().unwrap_or(-1);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            code, 2,
+            "expected exit code 2 for --gamma {bad}, got {code}; stderr:\n{err}"
+        );
+        assert!(
+            err.contains("gamma") || err.contains("0.05..=2.0"),
+            "expected clear gamma error for {bad}, got:\n{err}"
+        );
+    }
+}
