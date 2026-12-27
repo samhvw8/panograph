@@ -19,7 +19,7 @@ use pano_contracts::ContractRole;
 use pano_contracts::escape::UNRESOLVED_PREFIX;
 use pano_core::{
     ContractKind, EdgeFlags, EdgeKind, FileId, Freshness, FreshnessMode, NodeId, NodeKind,
-    PackageId,
+    PackageId, ProvenanceTier,
 };
 use pano_resolve::{DEFAULT_SLICE_BUDGET, SliceCandidate, SymbolTexts, demand_slice, symbol_texts};
 use pano_storage::cg_format::{
@@ -49,6 +49,47 @@ use crate::selector::{
     Predicate, SelectorExpr, TraversalDir, levenshtein, parse_selector, parse_selector_lenient,
 };
 use crate::{QueryError, Result};
+
+/// Evidence summary collected during bare-bag ranking for the minimum-evidence abstention gate (`K3`).
+#[derive(Debug, Default, Clone)]
+struct BagEvidence {
+    has_exact_or_prefix_sym: bool,
+    has_path_or_contract: bool,
+    top_bm25f_score: f64,
+    content_term_count: usize,
+    total_distinctive: usize,
+    matched_distinctive: usize,
+}
+
+/// Apply caller-count truncation (`limit > 0`) to a [`BlastResult`] and populate
+/// `returned`, `total`, `truncated` metadata (`W1.2`).
+fn apply_blast_truncation(blast: &mut BlastResult, limit: usize) {
+    let total_callers = blast
+        .direct_callers
+        .len()
+        .saturating_add(blast.transitive_callers.len());
+    blast.total = total_callers;
+    if limit > 0 && total_callers > limit {
+        let keep_direct = blast.direct_callers.len().min(limit);
+        blast.direct_callers.truncate(keep_direct);
+        let rem = limit.saturating_sub(keep_direct);
+        blast.transitive_callers.truncate(rem);
+        blast.returned = blast
+            .direct_callers
+            .len()
+            .saturating_add(blast.transitive_callers.len());
+        blast.truncated = blast.returned < blast.total;
+        if blast.truncated {
+            blast.warnings.push(format!(
+                "callers capped at {} [truncated: {}/{}]; pass --limit 0 for all callers",
+                limit, blast.returned, blast.total
+            ));
+        }
+    } else {
+        blast.returned = total_callers;
+        blast.truncated = false;
+    }
+}
 
 /// Start of the [`FindResult::warnings`] entry for selector-looking input that did not parse.
 pub const SYNTAX_WARNING_PREFIX: &str = "WARNING: selector syntax error";
@@ -210,6 +251,28 @@ pub struct DynamicBoundary {
     pub budget_exhausted: bool,
 }
 
+const fn default_confidence_u8() -> u8 {
+    100
+}
+
+/// Default caller cap for [`QueryEngine::blast`] (`0` = unlimited via [`QueryEngine::blast_with_limit`]).
+pub const DEFAULT_BLAST_CALLER_LIMIT: usize = 50;
+
+/// Compute `(weakest_confidence, weakest_provenance)` across all hops of a [`FlowPath`].
+#[must_use]
+pub fn compute_weakest_hop(hops: &[FlowHop]) -> (u8, ProvenanceTier) {
+    if hops.is_empty() {
+        return (100, ProvenanceTier::Extracted);
+    }
+    let min_conf = hops.iter().map(|h| h.confidence).min().unwrap_or(100);
+    let max_tier = hops
+        .iter()
+        .map(|h| h.provenance)
+        .max()
+        .unwrap_or(ProvenanceTier::Extracted);
+    (min_conf, max_tier)
+}
+
 /// Single hop along a guarded execution flow path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlowHop {
@@ -229,6 +292,10 @@ pub struct FlowHop {
     pub cross_tier: bool,
     pub dynamic: bool,
     pub synthesized: bool,
+    #[serde(default = "default_confidence_u8")]
+    pub confidence: u8,
+    #[serde(default)]
+    pub provenance: ProvenanceTier,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -243,6 +310,10 @@ pub struct FlowPath {
     pub unnamed_bridge_count: usize,
     pub has_observed: bool,
     pub has_cross_tier: bool,
+    #[serde(default = "default_confidence_u8")]
+    pub weakest_confidence: u8,
+    #[serde(default)]
+    pub weakest_provenance: ProvenanceTier,
 }
 
 /// Options controlling [`QueryEngine::flow`] and [`QueryEngine::flow_between_nodes`].
@@ -322,7 +393,25 @@ pub struct BlastResult {
     pub callees: Vec<ImpactedSymbol>,
     pub contract_consumers: Vec<ImpactedContractConsumer>,
     pub affected_tests: Vec<AffectedTest>,
+    #[serde(default)]
+    pub returned: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub truncated: bool,
     pub warnings: Vec<String>,
+}
+
+impl BlastResult {
+    /// Formatted `[truncated: R/T]` badge when caller lists were bounded (`W1.2`).
+    #[must_use]
+    pub fn truncation_badge(&self) -> Option<String> {
+        if self.truncated {
+            Some(format!("[truncated: {}/{}]", self.returned, self.total))
+        } else {
+            None
+        }
+    }
 }
 
 /// Single file entry inside [`MapResult`].
@@ -539,6 +628,44 @@ pub struct FindResult {
     pub omitted_neighbors: usize,
     pub warnings: Vec<String>,
     pub elapsed_us: u64,
+}
+
+impl FindResult {
+    /// Number of returned ranked matches (`W1.2`).
+    #[must_use]
+    pub fn returned(&self) -> usize {
+        self.matches.len()
+    }
+
+    /// Total ranked matches before `--limit` truncation (`W1.2`).
+    #[must_use]
+    pub fn total(&self) -> usize {
+        self.matches.len().saturating_add(self.omitted_matches)
+    }
+
+    /// True when matches, neighbors, or flows were truncated (`W1.2`).
+    #[must_use]
+    pub fn truncated(&self) -> bool {
+        self.omitted_matches > 0 || self.omitted_neighbors > 0 || self.omitted_flows > 0
+    }
+
+    /// Concise `[truncated: R/T]` badge for match truncation when present.
+    #[must_use]
+    pub fn truncation_badge(&self) -> Option<String> {
+        if self.omitted_matches > 0 {
+            Some(format!("[truncated: {}/{}]", self.returned(), self.total()))
+        } else if self.omitted_neighbors > 0 {
+            let ret = self.neighbors.len();
+            let tot = ret.saturating_add(self.omitted_neighbors);
+            Some(format!("[truncated: {ret}/{tot}]"))
+        } else if self.omitted_flows > 0 {
+            let ret = self.flows.len();
+            let tot = ret.saturating_add(self.omitted_flows);
+            Some(format!("[truncated: {ret}/{tot}]"))
+        } else {
+            None
+        }
+    }
 }
 
 /// Best matches whose contracts a `find` answer follows.
@@ -3858,8 +3985,11 @@ impl QueryEngine {
         let mut eff_include_tests = include_tests;
         let mut eff_exclude_files: HashSet<FileId> = HashSet::new();
         let mut is_explicit_flow_query = false;
+        let mut bag_evidence = BagEvidence::default();
+        let mut is_bare_bag_query = false;
 
         if let Some(tokens) = expr.as_bare_symbol_bag() {
+            is_bare_bag_query = true;
             ranked = self.rank_symbol_bag(
                 effective_query,
                 &tokens,
@@ -3872,6 +4002,7 @@ impl QueryEngine {
                 None,
                 &mut literal_hits,
                 &mut missing_symbols,
+                &mut bag_evidence,
             );
             if opts.include_flows {
                 flows = self.compute_auto_flows(
@@ -3917,6 +4048,7 @@ impl QueryEngine {
                     plan.sql_prefix.as_deref(),
                     &mut literal_hits,
                     &mut missing_symbols,
+                    &mut bag_evidence,
                 );
                 if let Some(ref inc) = plan.include_files {
                     literal_hits.retain(|h| inc.contains(&h.file_id));
@@ -3964,6 +4096,7 @@ impl QueryEngine {
                     None,
                     &mut literal_hits,
                     &mut missing_symbols,
+                    &mut bag_evidence,
                 );
                 literal_hits.retain(|h| h.nid.is_none_or(|n| scope_bm.contains(n.raw())));
                 if opts.include_flows {
@@ -4330,6 +4463,34 @@ impl QueryEngine {
         {
             ranked.clear();
             flows.clear();
+        }
+
+        // Minimum-evidence abstention gate (`K3`): on non-selector bare queries, abstain cleanly
+        // when there are 0 exact/prefix symbol matches, 0 path/contract/literal matches, AND
+        // distinctive-term lexical evidence is below threshold.
+        if is_bare_bag_query
+            && !bag_evidence.has_exact_or_prefix_sym
+            && !bag_evidence.has_path_or_contract
+            && literal_hits.is_empty()
+            && flow_scope.groups.is_empty()
+        {
+            let zero_distinctive =
+                bag_evidence.total_distinctive > 0 && bag_evidence.matched_distinctive == 0;
+            let low_nl_coverage = bag_evidence.content_term_count >= 3
+                && bag_evidence.total_distinctive > 0
+                && ((bag_evidence.matched_distinctive as f64)
+                    / (bag_evidence.total_distinctive as f64))
+                    < 0.25
+                && bag_evidence.top_bm25f_score < 2.0;
+            if zero_distinctive || low_nl_coverage {
+                ranked.clear();
+                literal_hits.clear();
+                flows.clear();
+                warnings.push(format!(
+                    "No confident matches in index for \"{}\" (0 exact symbols; lexical evidence below threshold).",
+                    query.trim()
+                ));
+            }
         }
 
         let top_nids: Vec<NodeId> = ranked.iter().take(10).map(|m| m.detail.nid).collect();
@@ -5033,15 +5194,20 @@ impl QueryEngine {
                 cross_tier: true,
                 dynamic: true,
                 synthesized: true,
+                confidence: ProvenanceTier::Inferred.default_confidence_u8(),
+                provenance: ProvenanceTier::Inferred,
                 dynamic_label: Some(cand.label),
                 registered_at: cand.registered_at,
             };
+            let (weakest_confidence, weakest_provenance) = compute_weakest_hop(std::slice::from_ref(&hop));
             flows.push(FlowPath {
                 nodes: vec![hop.from_nid, hop.to_nid],
                 has_observed: false,
                 has_cross_tier: true,
                 hops: vec![hop],
                 unnamed_bridge_count: 0,
+                weakest_confidence,
+                weakest_provenance,
             });
             if cand.priority == 0 {
                 added_p0 += 1;
@@ -5170,6 +5336,7 @@ impl QueryEngine {
                         }
                         let mut hops = prefix.hops.clone();
                         hops.extend(suffix.hops.iter().cloned());
+                        let (weakest_confidence, weakest_provenance) = compute_weakest_hop(&hops);
                         stitched.push(FlowPath {
                             nodes,
                             hops,
@@ -5177,6 +5344,8 @@ impl QueryEngine {
                                 + suffix.unnamed_bridge_count,
                             has_observed: prefix.has_observed || suffix.has_observed,
                             has_cross_tier: prefix.has_cross_tier || suffix.has_cross_tier,
+                            weakest_confidence,
+                            weakest_provenance,
                         });
                     }
                 }
@@ -5282,15 +5451,21 @@ impl QueryEngine {
                         cross_tier: true,
                         dynamic: true,
                         synthesized: true,
+                        confidence: ProvenanceTier::Inferred.default_confidence_u8(),
+                        provenance: ProvenanceTier::Inferred,
                         dynamic_label: Some(label),
                         registered_at: Some(format!("{}:{}", f_ep.file_path, f_ep.line)),
                     };
+                    let (weakest_confidence, weakest_provenance) =
+                        compute_weakest_hop(std::slice::from_ref(&hop));
                     return Some(FlowPath {
                         nodes: vec![hop.from_nid, hop.to_nid],
                         has_observed: false,
                         has_cross_tier: true,
                         hops: vec![hop],
                         unnamed_bridge_count: 0,
+                        weakest_confidence,
+                        weakest_provenance,
                     });
                 }
             }
@@ -5858,17 +6033,27 @@ impl QueryEngine {
                 cross_tier: cand.edge.flags.contains(EdgeFlags::CROSS_TIER),
                 dynamic: true,
                 synthesized: true,
+                confidence: if cand.edge.confidence == 0 {
+                    cand.edge.flags.provenance().default_confidence_u8()
+                } else {
+                    cand.edge.confidence.min(100)
+                },
+                provenance: cand.edge.flags.provenance(),
                 dynamic_label: Some(cand.label),
                 registered_at: cand.registered_at,
             };
             let nodes = vec![cand.src, cand.dst];
             if flow_seen.insert(nodes.clone()) {
+                let (weakest_confidence, weakest_provenance) =
+                    compute_weakest_hop(std::slice::from_ref(&hop));
                 flows.push(FlowPath {
                     nodes,
                     has_observed: hop.observed,
                     has_cross_tier: hop.cross_tier,
                     hops: vec![hop],
                     unnamed_bridge_count: 0,
+                    weakest_confidence,
+                    weakest_provenance,
                 });
                 synth_added += 1;
             }
@@ -6194,6 +6379,7 @@ impl QueryEngine {
         scope_prefix: Option<&str>,
         literal_hits_out: &mut Vec<LiteralHit>,
         missing_symbols_out: &mut Vec<String>,
+        evidence_out: &mut BagEvidence,
     ) -> Vec<RankedMatch> {
         let include_tests = !hard_exclude_tests
             && (include_tests_arg
@@ -7144,6 +7330,9 @@ impl QueryEngine {
             && is_identifier_shaped_token(tokens[0])
             && direct_hit_tokens.contains(&0)
             && !cand_map.is_empty();
+        let mut bm25f_top_score = 0.0f64;
+        let mut bm25f_pq_terms: Vec<String> = Vec::new();
+        let mut bm25f_matched_terms: BTreeSet<String> = BTreeSet::new();
         if !single_exact_hit && !raw_query.trim().is_empty() {
             let mut bm25f_seed_files: BTreeSet<FileId> = BTreeSet::new();
             for &nid in cand_map.keys() {
@@ -7159,7 +7348,7 @@ impl QueryEngine {
                     bm25f_seed_files.insert(fid);
                 }
             }
-            let (s1_files, s2_syms, _pq) = self.bm25f_two_stage_rank(
+            let (s1_files, s2_syms, pq) = self.bm25f_two_stage_rank(
                 raw_query,
                 &bm25f_seed_files,
                 include_tests,
@@ -7168,7 +7357,9 @@ impl QueryEngine {
                 exclude_files,
                 20,
             );
+            bm25f_pq_terms = pq.all_sorted_terms.clone();
             if let Some(top_f) = s1_files.first().map(|s| s.score).filter(|&v| v > 0.0) {
+                bm25f_top_score = bm25f_top_score.max(top_f);
                 for hit in &s1_files {
                     let norm = (hit.score / top_f).clamp(0.0, 1.0);
                     let bonus = (norm * 22.0).round() as i32;
@@ -7179,6 +7370,7 @@ impl QueryEngine {
                 }
             }
             if let Some(top_s) = s2_syms.first().map(|s| s.score).filter(|&v| v > 0.0) {
+                bm25f_top_score = bm25f_top_score.max(top_s);
                 for hit in s2_syms.iter().take(24) {
                     if scope.is_some_and(|bm| !bm.contains(hit.node_id.raw())) {
                         continue;
@@ -7191,6 +7383,14 @@ impl QueryEngine {
                     let acc = cand_map.entry(hit.node_id).or_default();
                     acc.base_score += pts;
                     acc.reasons.push("bm25f-s2".to_string());
+                }
+            }
+            if !s1_files.is_empty() || !s2_syms.is_empty() {
+                let df_map = self.query_terms_df_sorted(&bm25f_pq_terms);
+                for t in &bm25f_pq_terms {
+                    if df_map.get(t).copied().unwrap_or(0) > 0 {
+                        bm25f_matched_terms.insert(t.clone());
+                    }
                 }
             }
         }
@@ -8432,6 +8632,134 @@ impl QueryEngine {
 
         // Primary deterministic sort: non-test before test (when prod matches exist), then score desc.
         let has_prod = !include_tests && pre_scored.iter().any(|m| !m.is_test);
+
+        // W1.3: Deterministic 20-iteration anchor-only PPR + MaxIDF-weighted RRF fusion
+        // for multi-term queries (preserves exact single-symbol precision).
+        if tokens.len() >= 2 && pre_scored.len() >= 2 {
+            let mut lex_sort_idx: Vec<usize> = (0..pre_scored.len()).collect();
+            lex_sort_idx.sort_by(|&ia, &ib| {
+                let a = &pre_scored[ia];
+                let b = &pre_scored[ib];
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| a.nid.cmp(&b.nid))
+            });
+            let anchors: Vec<(NodeId, f64)> = lex_sort_idx
+                .iter()
+                .filter_map(|&idx| {
+                    let item = &pre_scored[idx];
+                    if item.is_low_signal_kind || (has_prod && item.is_test) || item.score <= 0 {
+                        return None;
+                    }
+                    Some((item.nid, f64::from(item.score)))
+                })
+                .take(8)
+                .collect();
+            if !anchors.is_empty() {
+                let ppr_scores = crate::ppr::compute_anchor_ppr(
+                    self,
+                    &anchors,
+                    &crate::ppr::PprConfig::default(),
+                );
+                if !ppr_scores.is_empty() {
+                    let df_terms: Vec<String> = if bm25f_pq_terms.is_empty() {
+                        tokens.iter().map(|t| t.to_ascii_lowercase()).collect()
+                    } else {
+                        bm25f_pq_terms.clone()
+                    };
+                    let df_map = self.query_terms_df_sorted(&df_terms);
+                    let doc_count = self.files.len().max(1);
+                    let max_idf = crate::bm25f::compute_max_idf(&df_terms, doc_count, &df_map);
+                    let lexical_order: Vec<NodeId> =
+                        lex_sort_idx.iter().map(|&idx| pre_scored[idx].nid).collect();
+                    let fused = crate::ppr::max_idf_rrf_fuse(
+                        &lexical_order,
+                        &ppr_scores,
+                        max_idf,
+                        crate::ppr::DEFAULT_RRF_K,
+                    );
+                    if let Some(top_rrf) = fused.first().map(|(_, s)| *s).filter(|&v| v > 0.0) {
+                        let (_, w_ppr) = crate::ppr::max_idf_rrf_weights(max_idf);
+                        let rrf_by_nid: BTreeMap<NodeId, f64> = fused.into_iter().collect();
+                        let ppr_set: BTreeSet<NodeId> = ppr_scores.iter().map(|s| s.nid).collect();
+                        for item in &mut pre_scored {
+                            if item.is_low_signal_kind || (has_prod && item.is_test) {
+                                continue;
+                            }
+                            if let Some(&rrf) = rrf_by_nid.get(&item.nid)
+                                && ppr_set.contains(&item.nid)
+                            {
+                                // Bounded structural RRF boost proportional to `w_ppr` (never overrides
+                                // a strong exact/compound lexical winner).
+                                let lift = ((rrf / top_rrf) * w_ppr * 32.0).round() as i32;
+                                if lift > 0 {
+                                    item.score += lift;
+                                    item.reasons.push("ppr-rrf".to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Populate `BagEvidence` for K3 minimum-evidence abstention gate.
+        {
+            let has_exact_or_prefix = pre_scored.iter().any(|item| {
+                !(has_prod && item.is_test)
+                    && item.reasons.iter().any(|r| {
+                        r.starts_with("exact:")
+                            || r.starts_with("stem-exact:")
+                            || r.starts_with("qualified:")
+                            || r.starts_with("cross-case:")
+                            || r.starts_with("compound-subword:")
+                            || r.starts_with("ronin-exact:")
+                            || r.starts_with("ronin-split:")
+                            || r.starts_with("segment:")
+                            || r.starts_with("segment-all:")
+                            || r.starts_with("stem-segment:")
+                            || r.starts_with("phrase:")
+                            || r.starts_with("route:")
+                    })
+            });
+            let content_terms: Vec<String> = tokens
+                .iter()
+                .map(|t| t.to_ascii_lowercase())
+                .filter(|t| {
+                    t.len() >= 2
+                        && !crate::selector::is_nl_stopword(t)
+                        && !NL_FRAMING_WORDS.contains(&t.as_str())
+                })
+                .collect();
+            let df_map = self.query_terms_df_sorted(&content_terms);
+            let n_docs = self.files.len().max(1) as f64;
+            let mut total_distinctive = 0usize;
+            let mut matched_distinctive = 0usize;
+            for ct in &content_terms {
+                let df = df_map.get(ct).copied().unwrap_or(0);
+                let idf = (1.0 + (n_docs - (df as f64).min(n_docs) + 0.5) / ((df as f64) + 0.5))
+                    .ln()
+                    .max(0.0);
+                if idf > 1.2 {
+                    total_distinctive += 1;
+                    let matched_in_corpus = df > 0
+                        || bm25f_matched_terms.contains(ct)
+                        || self.lookup_exact_only(ct).into_iter().any(is_in_scope)
+                        || self.lookup_segment_only(ct).into_iter().any(is_in_scope);
+                    if matched_in_corpus {
+                        matched_distinctive += 1;
+                    }
+                }
+            }
+            evidence_out.has_exact_or_prefix_sym = has_exact_or_prefix;
+            evidence_out.has_path_or_contract =
+                !path_hits.is_empty() || !file_token_matches.is_empty() || wants_route;
+            evidence_out.top_bm25f_score = bm25f_top_score;
+            evidence_out.content_term_count = content_terms.len();
+            evidence_out.total_distinctive = total_distinctive;
+            evidence_out.matched_distinctive = matched_distinctive;
+        }
+
         pre_scored.sort_by(|a, b| {
             let test_ord = if has_prod {
                 a.is_test.cmp(&b.is_test)
@@ -9010,6 +9338,13 @@ impl QueryEngine {
                 });
             let when_guard = ann.and_then(|a| a.guard);
 
+            let provenance = edge.flags.provenance();
+            let confidence = if edge.confidence == 0 {
+                provenance.default_confidence_u8()
+            } else {
+                edge.confidence.min(100)
+            };
+
             hops.push(FlowHop {
                 from_nid: prev_nid,
                 from_name: from_rec.qualified_name,
@@ -9027,17 +9362,22 @@ impl QueryEngine {
                 cross_tier,
                 dynamic,
                 synthesized,
+                confidence,
+                provenance,
                 dynamic_label,
                 registered_at,
             });
         }
 
+        let (weakest_confidence, weakest_provenance) = compute_weakest_hop(&hops);
         Some(FlowPath {
             nodes,
             hops,
             unnamed_bridge_count,
             has_observed,
             has_cross_tier,
+            weakest_confidence,
+            weakest_provenance,
         })
     }
 
@@ -9052,9 +9392,21 @@ impl QueryEngine {
     /// contract key (`http::POST::/api/orders`, `table::orders`), or the bare name of a contract
     /// that no symbol matches.
     pub fn blast(&self, target: &str, depth: u8) -> Result<BlastResult> {
+        self.blast_with_limit(target, depth, DEFAULT_BLAST_CALLER_LIMIT)
+    }
+
+    /// Compute transitive impact radius with an explicit caller cap (`0` = unlimited).
+    pub fn blast_with_limit(
+        &self,
+        target: &str,
+        depth: u8,
+        caller_limit: usize,
+    ) -> Result<BlastResult> {
         let groups = self.contract_target_groups(target);
         if !groups.is_empty() {
-            return Ok(self.blast_contracts(&groups, depth));
+            let mut res = self.blast_contracts(&groups, depth);
+            apply_blast_truncation(&mut res, caller_limit);
+            return Ok(res);
         }
         if is_contract_shaped(target) {
             let trimmed = target.trim();
@@ -9073,12 +9425,14 @@ impl QueryEngine {
                     })
                 })
                 .collect();
-            return Ok(self.blast_nodes(&exact_non_route, depth));
+            return Ok(self.blast_nodes_with_limit(&exact_non_route, depth, caller_limit));
         }
         let mut expr = match parse_selector(target) {
             Ok(expr) => expr,
             // `/api/orders/{id}` is no selector, but it is a well-formed route that nobody serves.
-            Err(_) if is_contract_shaped(target) => return Ok(self.blast_nodes(&[], depth)),
+            Err(_) if is_contract_shaped(target) => {
+                return Ok(self.blast_nodes_with_limit(&[], depth, caller_limit));
+            }
             Err(err) => return Err(err.into()),
         };
         if !target.trim_start().starts_with("file:")
@@ -9131,7 +9485,7 @@ impl QueryEngine {
         } else {
             seeds = self.prefer_exact_case(target, seeds);
         }
-        let mut res = self.blast_nodes(&seeds, depth);
+        let mut res = self.blast_nodes_with_limit(&seeds, depth, caller_limit);
         res.warnings.extend(eval.warnings);
         Ok(res)
     }
@@ -9372,6 +9726,7 @@ impl QueryEngine {
                 .then_with(|| a.qualified_name.cmp(&b.qualified_name))
                 .then_with(|| a.nid.cmp(&b.nid))
         });
+        let total = direct_callers.len().saturating_add(transitive_callers.len());
         let mut blast = BlastResult {
             seeds,
             depth: max_depth,
@@ -9380,6 +9735,9 @@ impl QueryEngine {
             callees: self.callees_of(&starts),
             contract_consumers,
             affected_tests: tia_for_symbols(self, &tested, max_depth).affected_tests,
+            returned: total,
+            total,
+            truncated: false,
             warnings: Vec::new(),
         };
         self.load_blast_signatures(&mut blast);
@@ -9426,7 +9784,19 @@ impl QueryEngine {
     /// Compute transitive impact radius from an explicit list of seed `NodeId`s.
     #[must_use]
     pub fn blast_nodes(&self, seeds: &[NodeId], depth: u8) -> BlastResult {
+        self.blast_nodes_with_limit(seeds, depth, DEFAULT_BLAST_CALLER_LIMIT)
+    }
+
+    /// Compute transitive impact radius from explicit seed `NodeId`s with caller cap (`0` = unlimited).
+    #[must_use]
+    pub fn blast_nodes_with_limit(
+        &self,
+        seeds: &[NodeId],
+        depth: u8,
+        caller_limit: usize,
+    ) -> BlastResult {
         let mut blast = self.blast_without_signatures(seeds, depth);
+        apply_blast_truncation(&mut blast, caller_limit);
         self.load_blast_signatures(&mut blast);
         blast
     }
@@ -9542,6 +9912,7 @@ impl QueryEngine {
         }
         let tia = tia_for_symbols(self, &tia_seeds, max_depth);
 
+        let total = direct_callers.len().saturating_add(transitive_callers.len());
         BlastResult {
             seeds: seed_details,
             depth: max_depth,
@@ -9550,6 +9921,9 @@ impl QueryEngine {
             callees,
             contract_consumers,
             affected_tests: tia.affected_tests,
+            returned: total,
+            total,
+            truncated: false,
             warnings: Vec::new(),
         }
     }

@@ -7,6 +7,7 @@
 #![deny(clippy::all)]
 
 pub mod bm25f;
+pub mod ppr;
 pub mod config_loader;
 pub mod diagnostics;
 pub mod engine;
@@ -56,6 +57,11 @@ pub use observed::{
     OBSERVED_SOURCE_GO_COVER, OBSERVED_SOURCE_LCOV, OBSERVED_SOURCE_V8, TestEvidence, TiaReport,
     detect_coverage_format, import_coverage_into_db, parse_coverage_to_observed_edges,
     tia_for_diff, tia_for_symbols,
+};
+pub use ppr::{
+    DEFAULT_PPR_ALPHA, DEFAULT_PPR_ITERATIONS, DEFAULT_RRF_K, PprConfig, PprScore,
+    compute_anchor_ppr, max_idf_rrf_fuse, max_idf_rrf_weights, read_ppr_alpha,
+    structural_edge_weight,
 };
 pub use selector::{
     ByteSpan, ContractFilterToken, ContractStatusFilter, DeadMode, MAX_TRAVERSAL_DEPTH,

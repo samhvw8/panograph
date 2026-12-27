@@ -23,7 +23,7 @@ use crate::engine::{
     NodeDetail, QueryEngine, SYNTAX_WARNING_PREFIX, contract_in_flows, contract_relevance,
     is_contract_shaped,
 };
-use crate::observed::{AffectedTest, TestEvidence};
+use crate::observed::AffectedTest;
 
 /// Default wire character budget (`22,000` chars).
 pub const DEFAULT_MAX_CHARS: usize = 22_000;
@@ -700,11 +700,21 @@ pub fn pack_find_result(
     let mut queued_nids: HashSet<NodeId> = HashSet::new();
     let mut overflow_matches: Vec<NodeDetail> = Vec::new();
 
-    // Direct matched symbols first (highest relevance, up to 12 distinct targets).
+    // Direct matched symbols first (highest relevance, up to 25 distinct targets).
+    // Keep `file_kind == Test` files out of primary non-test `SRC:` promotion unless the query
+    // explicitly asks for tests (`W1.2`).
+    let allow_test_src = query_requests_tests(&result.query)
+        || !result.matches.iter().any(|m| {
+            !m.detail.is_test
+                && engine.file_kind_for(m.detail.file_id) != crate::bm25f::FileKind::Test
+        });
     let mut matched_targets_queued = 0usize;
     for m in &result.matches {
         if queued_nids.insert(m.detail.nid) {
-            if matched_targets_queued >= MAX_TIER1_MATCHED_TARGETS {
+            let is_test_kind = m.detail.is_test
+                || engine.file_kind_for(m.detail.file_id) == crate::bm25f::FileKind::Test;
+            if (!allow_test_src && is_test_kind) || matched_targets_queued >= MAX_TIER1_MATCHED_TARGETS
+            {
                 overflow_matches.push(m.detail.clone());
                 continue;
             }
@@ -789,6 +799,58 @@ pub fn pack_find_result(
     let mut emitted_bodies: Vec<EmittedBody> = Vec::new();
 
     if !spine_order.is_empty() {
+        // Detect whether `max_chars` will actually truncate `spine_order` across multiple files.
+        // STRICTLY when `max_chars` truncates (leaving unbounded/non-truncated output 100% lossless):
+        //   1. Allocate slots across top distinct files using Sainte-Laguë divisors (1, 3, 5, 7, ...),
+        //   2. Emit compact 1-line declaration headers (`DECL:`) across top distinct files FIRST,
+        //   3. Enforce per-file full-body soft cap of 2 symbols in `SRC:`.
+        let mut distinct_files: Vec<FileId> = Vec::new();
+        let mut est_total_bytes = 0usize;
+        for (d, _, _) in &spine_order {
+            if !distinct_files.contains(&d.file_id) {
+                distinct_files.push(d.file_id);
+            }
+            let est_lines = (d.end_line.saturating_sub(d.start_line) as usize + 1)
+                .min(opts.slice_threshold_lines);
+            est_total_bytes += est_lines * 44 + 72;
+        }
+        let bounded_sainte_lague = distinct_files.len() >= 2
+            && est_total_bytes > effective_t1_budget
+            && effective_t1_budget >= 650;
+
+        if bounded_sainte_lague {
+            spine_order = order_sainte_lague(spine_order);
+            let decl_cap = (effective_t1_budget / 3).min(950);
+            let decl_header = match opts.format {
+                WireFormat::Tree => "DECL:\n",
+                WireFormat::Raw => "## Declarations\n\n",
+                WireFormat::Tty => {
+                    if opts.tty.color {
+                        "\x1b[1;36mDECL:\x1b[0m\n"
+                    } else {
+                        "DECL:\n"
+                    }
+                }
+            };
+            let mut decl_buf = String::from(decl_header);
+            let mut decl_files_seen: HashSet<FileId> = HashSet::new();
+            for (det, _, _) in &spine_order {
+                if decl_files_seen.len() >= 8 {
+                    break;
+                }
+                if !decl_files_seen.insert(det.file_id) {
+                    continue;
+                }
+                let line = render_outline_detail_line(engine, det, &legend, opts);
+                if decl_buf.len() + line.len() <= decl_cap || decl_files_seen.len() <= 5 {
+                    decl_buf.push_str(&line);
+                }
+            }
+            if decl_buf.len() > decl_header.len() {
+                tier1_buf.push_str(&decl_buf);
+            }
+        }
+
         let src_header = match opts.format {
             WireFormat::Tree => "SRC:\n",
             WireFormat::Raw => "## Source\n\n",
@@ -807,24 +869,43 @@ pub fn pack_find_result(
         let names_one_symbol = quote_helper.focused
             && (total_spine <= TOP_RANK_COUNT
                 || spine_order.iter().filter(|(_, _, requested)| *requested).count() == 1);
-        let single_body_cap = if total_spine >= 3 {
+        let single_body_cap = if bounded_sainte_lague {
+            let rem = effective_t1_budget.saturating_sub(tier1_buf.len());
+            (rem * 45 / 100).max(400)
+        } else if total_spine >= 3 {
             (effective_t1_budget * 40 / 100).max(1600)
         } else {
             effective_t1_budget
         };
         // Bodies printed whole so far: `(file, first line, last line)`.
         let mut emitted_full_spans: Vec<(FileId, u32, u32)> = Vec::new();
+        // Merged line ranges already emitted in `SRC:` per file (full AND sliced) for AST overlap dedup.
+        let mut emitted_line_ranges: HashMap<FileId, Vec<(u32, u32)>> = HashMap::new();
+        // Per-file full-body count under bounded Sainte-Laguë packing (soft cap = 2).
+        let mut per_file_bodies: HashMap<FileId, usize> = HashMap::new();
         // Matches whose lines a body above already prints.
         let mut included: Vec<(NodeDetail, SymbolBody)> = Vec::new();
         let mut whole_large_bodies_used = 0usize;
         for (idx, (detail, callsites, requested)) in spine_order.into_iter().enumerate() {
+            if bounded_sainte_lague && *per_file_bodies.get(&detail.file_id).unwrap_or(&0) >= 2 {
+                overflow_matches.push(detail);
+                continue;
+            }
             let body = SymbolBody::load(engine, &detail, &legend, opts);
 
-            // A child of a body printed whole above needs no second copy of its lines.
+            // AST-block overlap dedup: a child or overlapping AST span whose source lines
+            // were already printed above needs no second copy of its lines.
             let parent = emitted_full_spans.iter().find(|(fid, lo, hi)| {
                 *fid == detail.file_id && *lo <= detail.start_line && body.last_line <= *hi
             });
-            if parent.is_some() {
+            if parent.is_some()
+                || is_span_covered(
+                    &emitted_line_ranges,
+                    detail.file_id,
+                    detail.start_line,
+                    body.last_line,
+                )
+            {
                 included.push((detail, body));
                 continue;
             }
@@ -934,6 +1015,7 @@ pub fn pack_find_result(
 
             if idx == 0 || tier1_buf.len() + rendered.text.len() <= effective_t1_budget {
                 bodies_included += 1;
+                *per_file_bodies.entry(detail.file_id).or_insert(0) += 1;
                 if rendered.sliced {
                     bodies_sliced += 1;
                 } else {
@@ -942,6 +1024,12 @@ pub fn pack_find_result(
                         body.first_line,
                         body.last_line,
                     ));
+                }
+                let shown_now = shown_ranges(&rendered.rows);
+                if !shown_now.is_empty() {
+                    let entry = emitted_line_ranges.entry(detail.file_id).or_default();
+                    entry.extend(shown_now);
+                    *entry = merge_ranges(std::mem::take(entry));
                 }
                 if used_exemption {
                     whole_large_bodies_used += 1;
@@ -1265,6 +1353,24 @@ pub fn pack_find_result(
     // ------------------------------------------------------------------------
     // Tier 4 (8% budget + remaining): Lossless MORE: overflow pointers + NOTE: dynamic boundaries
     // ------------------------------------------------------------------------
+    let mut effective_warnings = result.warnings.clone();
+    let has_macro_heavy = result.matches.iter().any(|m| {
+        let sym_macro = engine
+            .get_node(m.detail.nid)
+            .is_some_and(|r| (r.flags & pano_storage::cg_format::NODE_FLAG_MACRO_HEAVY) != 0);
+        let file_macro = engine
+            .file_node_id(m.detail.file_id)
+            .and_then(|fnid| engine.get_node(fnid))
+            .is_some_and(|r| (r.flags & pano_storage::cg_format::NODE_FLAG_MACRO_HEAVY) != 0);
+        sym_macro || file_macro
+    });
+    if has_macro_heavy {
+        effective_warnings.push(
+            "C/C++ macro-heavy file(s) detected; use `rg` fallback for macro-expanded symbols."
+                .to_string(),
+        );
+    }
+
     let used_before_t4 =
         est_header_len + tier3_block.len() + tier1_buf.len() + tier2_buf.len();
     let effective_t4_budget = max_chars.saturating_sub(used_before_t4);
@@ -1275,7 +1381,7 @@ pub fn pack_find_result(
         result.omitted_matches,
         result.omitted_neighbors,
         &result.dynamic_boundaries,
-        &result.warnings,
+        &effective_warnings,
         &legend,
         opts,
         effective_t4_budget,
@@ -1388,10 +1494,16 @@ fn render_header_and_paths(
         }
     }
 
+    let trunc_suffix = if result.omitted_matches > 0 {
+        format!(" [truncated: {}/{}]", result.returned(), result.total())
+    } else {
+        String::new()
+    };
+
     match opts.format {
         WireFormat::Tree => {
             out.push_str(&format!(
-                "PANO: find '{}' | {} match(es) · {} file(s) · {} flow(s) · {:.1}ms · epoch {}\n",
+                "PANO: find '{}' | {} match(es){trunc_suffix} · {} file(s) · {} flow(s) · {:.1}ms · epoch {}\n",
                 result.query,
                 result.matches.len(),
                 unique_files.len(),
@@ -1406,7 +1518,7 @@ fn render_header_and_paths(
         }
         WireFormat::Raw => {
             out.push_str(&format!(
-                "# find `{}` ({} matches, {} files, epoch {})\n\n",
+                "# find `{}` ({} matches{trunc_suffix}, {} files, epoch {})\n\n",
                 result.query,
                 result.matches.len(),
                 unique_files.len(),
@@ -1422,7 +1534,7 @@ fn render_header_and_paths(
         WireFormat::Tty => {
             if opts.tty.color {
                 out.push_str(&format!(
-                    "\x1b[1mPANO:\x1b[0m find '\x1b[36m{}\x1b[0m' \x1b[90m| {} match(es) · {} file(s) · {:.1}ms · epoch {}\x1b[0m\n",
+                    "\x1b[1mPANO:\x1b[0m find '\x1b[36m{}\x1b[0m' \x1b[90m| {} match(es){trunc_suffix} · {} file(s) · {:.1}ms · epoch {}\x1b[0m\n",
                     result.query,
                     result.matches.len(),
                     unique_files.len(),
@@ -1431,7 +1543,7 @@ fn render_header_and_paths(
                 ));
             } else {
                 out.push_str(&format!(
-                    "PANO: find '{}' | {} match(es) · {} file(s) · {:.1}ms · epoch {}\n",
+                    "PANO: find '{}' | {} match(es){trunc_suffix} · {} file(s) · {:.1}ms · epoch {}\n",
                     result.query,
                     result.matches.len(),
                     unique_files.len(),
@@ -1506,8 +1618,9 @@ fn render_tier3(
             .saturating_add(formatted_flows.len().saturating_sub(shown_flows));
         if total_omitted > 0 {
             tier3_truncated = true;
+            let total_flows = shown_flows.saturating_add(total_omitted);
             buf.push_str(&format!(
-                "  ... (+{total_omitted} more flow(s); raise --max-chars or run `pano blast`)\n"
+                "  ... (+{total_omitted} more flow(s) [truncated: {shown_flows}/{total_flows}]; raise --max-chars or run `pano blast`)\n"
             ));
         }
         if buf.len() > heading.len() {
@@ -1520,7 +1633,13 @@ fn render_tier3(
         let mut buf = String::new();
         if !result.neighbors.is_empty() {
             // OUTLINE names them.
-            buf.push_str(&format!("BLAST: {} neighbor(s)\n", result.neighbors.len()));
+            if result.omitted_neighbors > 0 {
+                let ret = result.neighbors.len();
+                let tot = ret.saturating_add(result.omitted_neighbors);
+                buf.push_str(&format!("BLAST: {ret} neighbor(s) [truncated: {ret}/{tot}]\n"));
+            } else {
+                buf.push_str(&format!("BLAST: {} neighbor(s)\n", result.neighbors.len()));
+            }
         }
         if !result.affected_tests.is_empty() {
             let t_items: Vec<String> = result
@@ -1641,6 +1760,16 @@ fn format_flow_path(
     legend: &PathLegend,
     opts: &KnapsackOptions,
 ) -> String {
+    let conf_badge = if fp.weakest_confidence < 100 {
+        format!(
+            " [conf: {}%, {}]",
+            fp.weakest_confidence,
+            fp.weakest_provenance.as_str()
+        )
+    } else {
+        String::new()
+    };
+
     // Concise 1-hop rendering: cross-tier hops show both endpoint locations and a clean
     // `[cross-tier ...]` arrow; in-process dynamic-dispatch links preserve `[dynamic: ...]`.
     if fp.hops.len() == 1 {
@@ -1653,7 +1782,7 @@ fn format_flow_path(
             let from_loc = format_loc(repo_root, &hop.from_file, hop.from_line, legend, opts);
             let to_loc = format_loc(repo_root, &hop.to_file, hop.to_line, legend, opts);
             return format!(
-                "  {} ({from_loc}) -[{lbl}]-> {} ({to_loc})\n",
+                "  {} ({from_loc}) -[{lbl}]-> {} ({to_loc}){conf_badge}\n",
                 hop.from_name, hop.to_name
             );
         }
@@ -1664,13 +1793,14 @@ fn format_flow_path(
                 .map(|r| format!(" @{r}"))
                 .unwrap_or_default();
             return format!(
-                "  {} -> {}   [dynamic: {dyn_lbl}{reg}]\n",
+                "  {} -> {}   [dynamic: {dyn_lbl}{reg}]{conf_badge}\n",
                 hop.from_name, hop.to_name
             );
         }
     }
 
     let mut out = String::new();
+    let last_hop_idx = fp.hops.len().saturating_sub(1);
     for (idx, hop) in fp.hops.iter().enumerate() {
         if idx == 0 {
             out.push_str(&format!(
@@ -1724,8 +1854,13 @@ fn format_flow_path(
             }
             _ => format!("-[{edge_label}]->"),
         };
+        let tail_badge = if idx == last_hop_idx {
+            conf_badge.as_str()
+        } else {
+            ""
+        };
         out.push_str(&format!(
-            "    {arrow} {} ({})\n",
+            "    {arrow} {} ({}){tail_badge}\n",
             hop.to_name,
             format_loc(repo_root, &hop.to_file, hop.to_line, legend, opts)
         ));
@@ -1739,16 +1874,110 @@ fn format_test_item(
     legend: &PathLegend,
     opts: &KnapsackOptions,
 ) -> String {
-    let tag = match t.evidence {
-        TestEvidence::Observed => " [OBS]",
-        TestEvidence::Both => " [OBS+static]",
-        TestEvidence::Static => "",
+    let label = if !t.provenance_label.is_empty() {
+        t.provenance_label.as_str()
+    } else {
+        t.evidence.provenance_label()
     };
     let loc = format_path_only(repo_root, &t.file_path, legend, opts);
     if t.test_name == t.file_path {
-        return format!("{loc}{tag}");
+        return format!("{loc} [{label}]");
     }
-    format!("{loc}:{}{tag}", t.test_name)
+    format!("{loc}:{} [{label}]", t.test_name)
+}
+
+/// True when the query explicitly asks for test files or test symbols.
+fn query_requests_tests(query: &str) -> bool {
+    let lower = query.to_ascii_lowercase();
+    for tok in lower.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '&' | '|')) {
+        if tok.is_empty() || tok.starts_with("~test") {
+            continue;
+        }
+        if tok == "test"
+            || tok == "tests"
+            || tok == "spec"
+            || tok == "test:"
+            || tok.ends_with("_test.go")
+            || tok.ends_with("_test.rs")
+            || tok.contains(".test.")
+            || tok.contains(".spec.")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when every line in `lo..=hi` for `fid` is already covered by merged emitted `SRC:` ranges.
+fn is_span_covered(
+    ranges: &HashMap<FileId, Vec<(u32, u32)>>,
+    fid: FileId,
+    lo: u32,
+    hi: u32,
+) -> bool {
+    if lo == 0 || hi < lo {
+        return false;
+    }
+    let Some(list) = ranges.get(&fid) else {
+        return false;
+    };
+    list.iter().any(|&(rlo, rhi)| rlo <= lo && hi <= rhi)
+}
+
+type SpineItem = (NodeDetail, Vec<u32>, bool);
+
+/// Reorder `spine_order` across distinct files using Sainte-Laguë divisors (`1, 3, 5, 7, ...`)
+/// so top distinct files receive balanced interleaved slots before any single file dominates.
+fn order_sainte_lague(spine_order: Vec<SpineItem>) -> Vec<SpineItem> {
+    let mut groups: Vec<(FileId, Vec<SpineItem>)> = Vec::new();
+    for item in spine_order {
+        let fid = item.0.file_id;
+        if let Some((_, list)) = groups.iter_mut().find(|(f, _)| *f == fid) {
+            list.push(item);
+        } else {
+            groups.push((fid, vec![item]));
+        }
+    }
+    let n_files = groups.len();
+    if n_files <= 1 {
+        return groups.into_iter().flat_map(|(_, v)| v).collect();
+    }
+    // Relevance votes decreasing smoothly by first-appearance file rank.
+    let votes: Vec<f64> = (0..n_files)
+        .map(|i| 1000.0 / (1.0 + 0.25 * (i as f64)))
+        .collect();
+    let mut seats = vec![0usize; n_files];
+    let mut cursors = vec![0usize; n_files];
+    let total_items: usize = groups.iter().map(|(_, v)| v.len()).sum();
+    let mut ordered = Vec::with_capacity(total_items);
+
+    // Phase 1: allocate up to per-file soft cap (2) via Sainte-Laguë divisors (1, 3, 5, ...).
+    // Phase 2: append remaining symbols beyond soft cap in Sainte-Laguë order.
+    for phase_cap in [2usize, usize::MAX] {
+        loop {
+            let mut best_fi: Option<usize> = None;
+            let mut best_q = -1.0f64;
+            for fi in 0..n_files {
+                if cursors[fi] >= groups[fi].1.len() || cursors[fi] >= phase_cap {
+                    continue;
+                }
+                let divisor = (2 * seats[fi] + 1) as f64;
+                let q = votes[fi] / divisor;
+                if q > best_q + 1e-12 {
+                    best_q = q;
+                    best_fi = Some(fi);
+                }
+            }
+            let Some(fi) = best_fi else {
+                break;
+            };
+            let idx = cursors[fi];
+            ordered.push(groups[fi].1[idx].clone());
+            cursors[fi] += 1;
+            seats[fi] += 1;
+        }
+    }
+    ordered
 }
 
 fn format_contract_line(

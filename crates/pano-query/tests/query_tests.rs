@@ -3513,3 +3513,574 @@ fn p5_waypoint_chain_hop_depth_literal_enclosing_and_primary_class_parity() {
         g_op.matches.iter().map(|m| &m.detail.name).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn k2_weakest_hop_flow_and_hub_truncation_50plus_callers_and_tia_labels() {
+    use pano_core::ProvenanceTier;
+    use pano_storage::cg_format::NODE_FLAG_MACRO_HEAVY;
+    use pano_storage::ObservedEdgeRecord;
+
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path();
+
+    // 1. Hub + 3-hop confidence chain + macro-heavy C file + 55 callers + observed/static tests.
+    let mut callers_src = String::new();
+    for i in 0..55 {
+        callers_src.push_str(&format!(
+            "pub fn caller_{i:02}() {{ core_dispatch({i}); }}\n"
+        ));
+    }
+    write_file(
+        root,
+        "src/hub.rs",
+        "pub fn core_dispatch(x: i32) -> i32 { x + 1 }\n\
+         pub fn entry_api() { middle_handler(); }\n\
+         pub fn middle_handler() { dynamic_router(); }\n\
+         pub fn dynamic_router() { sink_exec(); }\n\
+         pub fn sink_exec() {}\n",
+    );
+    write_file(root, "src/callers.rs", &callers_src);
+    write_file(
+        root,
+        "src/macros.c",
+        "#define GEN_FN(x) int macro_sym_##x(void) { return x; }\nint macro_target(void) { return 7; }\n",
+    );
+    write_file(
+        root,
+        "tests/hub_test.rs",
+        "pub fn test_observed_dispatch() {}\npub fn test_static_dispatch() { core_dispatch(1); }\n",
+    );
+
+    let pano_dir = root.join(".panograph");
+    let snap_dir = pano_dir.join("snapshots");
+    fs::create_dir_all(&snap_dir).unwrap();
+    let db_path = pano_dir.join("panograph.db");
+    let db = open_db_rw(&db_path).unwrap();
+    db.upsert_package(&PackageRecord {
+        pkg_id: PackageId(0),
+        name: "k2pkg".to_string(),
+        root_path: String::new(),
+        ecosystem: "cargo".to_string(),
+        manifest_rel: "Cargo.toml".to_string(),
+        flags: 0,
+    })
+    .unwrap();
+
+    let rust_lang = pano_resolve::language_to_u8("rust");
+    let c_lang = pano_resolve::language_to_u8("c");
+    let f_hub = FileId(1);
+    let f_callers = FileId(2);
+    let f_macros = FileId(3);
+    let f_tests = FileId(4);
+
+    let files = vec![
+        (f_hub, "src/hub.rs", rust_lang, 0u32, 6u32),
+        (f_callers, "src/callers.rs", rust_lang, 0u32, 56u32),
+        (f_macros, "src/macros.c", c_lang, 0u32, 2u32),
+        (f_tests, "tests/hub_test.rs", rust_lang, 2u32, 3u32),
+    ];
+    let mut snap_files = Vec::new();
+    for &(fid, path, lang, flags, ncnt) in &files {
+        let content = fs::read_to_string(root.join(path)).unwrap_or_default();
+        db.upsert_file(&FileRecord {
+            file_id: fid,
+            path: path.to_string(),
+            pkg_id: PackageId(0),
+            content_hash: blake3::hash(content.as_bytes()).as_bytes().to_vec(),
+            git_blob_oid: None,
+            language: lang,
+            size: content.len() as i64,
+            modified_at: 1000,
+            indexed_at: 1000,
+            node_count: ncnt,
+            flags,
+            errors: None,
+            scip_doc_hash: None,
+        })
+        .unwrap();
+        snap_files.push((fid, path.to_string()));
+    }
+
+    let mut nodes: Vec<NodeRecord> = Vec::new();
+    let mut node_rows: Vec<NodeRow> = Vec::new();
+    let mut next_nid = 1u32;
+    let mut push_node = |fid: FileId,
+                         lang: u8,
+                         kind: NodeKind,
+                         name: &str,
+                         qname: &str,
+                         sl: u32,
+                         el: u32,
+                         flags: u32|
+     -> NodeId {
+        let nid = NodeId(next_nid);
+        next_nid += 1;
+        let hash = *blake3::hash(qname.as_bytes()).as_bytes();
+        let mut sh = [0u8; 16];
+        sh.copy_from_slice(&hash[..16]);
+        nodes.push(NodeRecord {
+            nid,
+            file_id: fid,
+            pkg_id: PackageId(0),
+            kind,
+            lang,
+            flags,
+            arity: 0,
+            start_line: sl,
+            end_line: el,
+            name: name.to_string(),
+            qualified_name: qname.to_string(),
+        });
+        node_rows.push(NodeRow {
+            nid,
+            semantic_hash: sh,
+            file_id: fid,
+            pkg_id: PackageId(0),
+            kind,
+            language: lang,
+            flags,
+            arity: 0,
+            start_line: sl,
+            end_line: el,
+            start_col: 0,
+            end_col: 1,
+            sig_hash: 0,
+            name: name.to_string(),
+            qualified_name: qname.to_string(),
+            docstring: None,
+            signature: Some(format!("fn {name}()")),
+            decorators: None,
+            type_params: None,
+            return_type: None,
+        });
+        nid
+    };
+
+    let _fn_hub = push_node(f_hub, rust_lang, NodeKind::File, "hub.rs", "src/hub.rs", 1, 5, 0);
+    let n_dispatch = push_node(f_hub, rust_lang, NodeKind::Function, "core_dispatch", "core_dispatch", 1, 1, NODE_FLAG_EXPORTED);
+    let n_entry = push_node(f_hub, rust_lang, NodeKind::Function, "entry_api", "entry_api", 2, 2, NODE_FLAG_EXPORTED);
+    let n_mid = push_node(f_hub, rust_lang, NodeKind::Function, "middle_handler", "middle_handler", 3, 3, NODE_FLAG_EXPORTED);
+    let n_dyn = push_node(f_hub, rust_lang, NodeKind::Function, "dynamic_router", "dynamic_router", 4, 4, NODE_FLAG_EXPORTED);
+    let n_sink = push_node(f_hub, rust_lang, NodeKind::Function, "sink_exec", "sink_exec", 5, 5, NODE_FLAG_EXPORTED);
+
+    let _fn_callers = push_node(f_callers, rust_lang, NodeKind::File, "callers.rs", "src/callers.rs", 1, 55, 0);
+    let mut caller_nids = Vec::new();
+    for i in 0..55u32 {
+        let cname = format!("caller_{i:02}");
+        caller_nids.push(push_node(
+            f_callers,
+            rust_lang,
+            NodeKind::Function,
+            &cname,
+            &cname,
+            i + 1,
+            i + 1,
+            NODE_FLAG_EXPORTED,
+        ));
+    }
+
+    let _fn_macros = push_node(
+        f_macros,
+        c_lang,
+        NodeKind::File,
+        "macros.c",
+        "src/macros.c",
+        1,
+        2,
+        NODE_FLAG_MACRO_HEAVY,
+    );
+    let _n_macro_target = push_node(
+        f_macros,
+        c_lang,
+        NodeKind::Function,
+        "macro_target",
+        "macro_target",
+        2,
+        2,
+        NODE_FLAG_EXPORTED,
+    );
+
+    let _fn_tests = push_node(f_tests, rust_lang, NodeKind::File, "hub_test.rs", "tests/hub_test.rs", 1, 2, NODE_FLAG_TEST);
+    let n_test_obs = push_node(
+        f_tests,
+        rust_lang,
+        NodeKind::Function,
+        "test_observed_dispatch",
+        "test_observed_dispatch",
+        1,
+        1,
+        NODE_FLAG_TEST,
+    );
+    let n_test_static = push_node(
+        f_tests,
+        rust_lang,
+        NodeKind::Function,
+        "test_static_dispatch",
+        "test_static_dispatch",
+        2,
+        2,
+        NODE_FLAG_TEST,
+    );
+
+    for nr in &node_rows {
+        db.upsert_node(nr).unwrap();
+    }
+
+    let mut edges: Vec<CsrEdgeInput> = Vec::new();
+    // 55 callers -> core_dispatch
+    for (i, &cnid) in caller_nids.iter().enumerate() {
+        edges.push(CsrEdgeInput {
+            src: cnid,
+            dst: n_dispatch,
+            kind: EdgeKind::Calls,
+            flags: EdgeFlags::NONE.with_provenance(ProvenanceTier::Extracted),
+            callsite_line: (i as u32) + 1,
+            confidence: 100,
+        });
+    }
+    // 3-hop chain with confidences 100 -> 65 -> 20
+    edges.push(CsrEdgeInput {
+        src: n_entry,
+        dst: n_mid,
+        kind: EdgeKind::Calls,
+        flags: EdgeFlags::NONE.with_provenance(ProvenanceTier::Extracted),
+        callsite_line: 2,
+        confidence: 100,
+    });
+    edges.push(CsrEdgeInput {
+        src: n_mid,
+        dst: n_dyn,
+        kind: EdgeKind::Calls,
+        flags: EdgeFlags::SYNTHESIZED.with_provenance(ProvenanceTier::Inferred),
+        callsite_line: 3,
+        confidence: 65,
+    });
+    edges.push(CsrEdgeInput {
+        src: n_dyn,
+        dst: n_sink,
+        kind: EdgeKind::Calls,
+        flags: EdgeFlags::DYNAMIC.with_provenance(ProvenanceTier::Ambiguous),
+        callsite_line: 4,
+        confidence: 20,
+    });
+    // Static test -> core_dispatch
+    edges.push(CsrEdgeInput {
+        src: n_test_static,
+        dst: n_dispatch,
+        kind: EdgeKind::Calls,
+        flags: EdgeFlags::NONE.with_provenance(ProvenanceTier::Extracted),
+        callsite_line: 2,
+        confidence: 100,
+    });
+
+    for e in &edges {
+        db.upsert_edge(&EdgeRow {
+            src: e.src,
+            dst: e.dst,
+            kind: e.kind,
+            callsite_line: e.callsite_line,
+            col: 0,
+            flags: e.flags,
+            meta_id: None,
+            confidence: e.confidence,
+        })
+        .unwrap();
+    }
+    // Observed test -> core_dispatch via `observed_edges`
+    db.upsert_observed_edge(&ObservedEdgeRecord {
+        src_nid: n_test_obs,
+        dst_nid: n_dispatch,
+        test_nid: n_test_obs.raw(),
+        source_kind: 1,
+        confidence: 100,
+        hit_count: 5,
+        artifact_hash: [7u8; 16],
+        observed_at: 1_700_000_000,
+    })
+    .unwrap();
+
+    let snap_input = SnapshotBuildInput {
+        epoch: 1,
+        nonce: 42,
+        repo_fingerprint: [0xCD; 32],
+        base_commit_oid: [0x22; 20],
+        pkg_count: 1,
+        files: snap_files,
+        nodes,
+        edges,
+        contracts: Vec::new(),
+        is_portable: false,
+    };
+    CgSnapshotBuilder::write_atomic(&snap_input, &snap_dir.join("graph.1.cg")).unwrap();
+    let manifest = CurrentManifest {
+        version_envelope: VersionEnvelope::current(),
+        repo_fingerprint: "cd".repeat(32),
+        base_commit_oid: "22".repeat(20),
+        epoch: 1,
+        nonce: 42,
+        delta_seq: 0,
+        db_wal_gen: 1,
+    };
+    manifest
+        .write_atomic(&pano_dir.join(CURRENT_MANIFEST_FILE))
+        .unwrap();
+
+    let engine = QueryEngine::open(root).unwrap();
+
+    // A. Weakest-hop flow propagation (`100 -> 65 -> 20`) + text badge `[conf: 20%, ambiguous]`.
+    let flow_res = engine
+        .flow("entry_api", "sink_exec", &FlowOptions::default())
+        .unwrap();
+    assert_eq!(flow_res.paths.len(), 1, "{:?}", flow_res.paths);
+    let fp = &flow_res.paths[0];
+    assert_eq!(fp.hops.len(), 3);
+    assert_eq!(
+        fp.hops.iter().map(|h| h.confidence).collect::<Vec<_>>(),
+        vec![100, 65, 20]
+    );
+    assert_eq!(fp.weakest_confidence, 20);
+    assert_eq!(fp.weakest_provenance, ProvenanceTier::Ambiguous);
+
+    let find_flow = engine
+        .find("entry_api ~> sink_exec", &FindOptions::default())
+        .unwrap();
+    let packed_flow = pack_find_result(&engine, &find_flow, &KnapsackOptions::default(), None);
+    assert!(
+        packed_flow.text.contains("[conf: 20%, ambiguous]"),
+        "FLOW output must render weakest-hop confidence/provenance badge:\n{}",
+        packed_flow.text
+    );
+
+    // B. >50-caller hub truncation (`returned < total`, `total == 55 > 50`, `truncated == true`).
+    let blast = engine.blast("core_dispatch", 2).unwrap();
+    assert_eq!(blast.total, 55, "expected 55 total callers");
+    assert_eq!(blast.returned, 50, "default blast cap must return 50 callers");
+    assert!(blast.truncated, "55-caller hub must set truncated=true");
+    assert_eq!(blast.truncation_badge().as_deref(), Some("[truncated: 50/55]"));
+    assert!(
+        blast.warnings.iter().any(|w| w.contains("[truncated: 50/55]")),
+        "warnings must include explicit truncation ratio: {:?}",
+        blast.warnings
+    );
+    let blast_all = engine.blast_with_limit("core_dispatch", 2, 0).unwrap();
+    assert_eq!(blast_all.returned, 55);
+    assert_eq!(blast_all.total, 55);
+    assert!(!blast_all.truncated);
+
+    // C. TIA `Measured ([OBS])` vs `Inferred (static CSR)` labels.
+    let obs_t = blast
+        .affected_tests
+        .iter()
+        .find(|t| t.test_name == "test_observed_dispatch")
+        .expect("observed test missing");
+    assert_eq!(obs_t.evidence, TestEvidence::Observed);
+    assert_eq!(obs_t.provenance_label, "Measured ([OBS])");
+
+    let static_t = blast
+        .affected_tests
+        .iter()
+        .find(|t| t.test_name == "test_static_dispatch")
+        .expect("static test missing");
+    assert_eq!(static_t.evidence, TestEvidence::Static);
+    assert_eq!(static_t.provenance_label, "Inferred (static CSR)");
+
+    let find_hub = engine.find("core_dispatch", &FindOptions::default()).unwrap();
+    let packed_hub = pack_find_result(&engine, &find_hub, &KnapsackOptions::default(), None);
+    assert!(
+        packed_hub.text.contains("Measured ([OBS])")
+            && packed_hub.text.contains("Inferred (static CSR)"),
+        "packed TESTS must distinguish Measured ([OBS]) vs Inferred (static CSR):\n{}",
+        packed_hub.text
+    );
+
+    // D. NODE_FLAG_MACRO_HEAVY 1-line NOTE hint suggesting `rg` fallback.
+    let find_macro = engine.find("macro_target", &FindOptions::default()).unwrap();
+    let packed_macro = pack_find_result(&engine, &find_macro, &KnapsackOptions::default(), None);
+    assert!(
+        packed_macro.text.contains("NOTE:") && packed_macro.text.contains("`rg`"),
+        "macro-heavy file must emit concise rg fallback NOTE:\n{}",
+        packed_macro.text
+    );
+}
+
+#[test]
+fn k3_ppr_deterministic_anchor_only_and_abstention_and_sainte_lague_2400() {
+    use pano_core::{CliOverrides, EffectiveConfig, EnvOverrides, UserConfig};
+    use pano_query::{PprConfig, compute_anchor_ppr};
+    use pano_resolve::{IndexOptions, index_project};
+
+    let dir = TempDir::new().expect("tempdir");
+    let root = fs::canonicalize(dir.path()).unwrap();
+
+    // Build 5 distinct production modules, each with 3 large 35-line functions matching
+    // `payment_pipeline` / `payment` concepts, connected structurally via imports & calls,
+    // plus a test file that must stay out of primary non-test `SRC:`.
+    let make_long_mod = |prefix: &str, next_call: Option<&str>| -> String {
+        let mut s = String::new();
+        if let Some(nc) = next_call {
+            s.push_str(&format!("use crate::{nc};\n"));
+        }
+        for k in 1..=3 {
+            s.push_str(&format!(
+                "/// Processes payment pipeline stage {prefix}_{k} for checkout ledger.\n\
+                 pub fn {prefix}_payment_stage_{k}(amount: i64) -> i64 {{\n\
+                     let mut acc = amount;\n"
+            ));
+            for line in 0..32 {
+                s.push_str(&format!("    acc += {line};\n"));
+            }
+            if k == 1
+                && let Some(nc) = next_call
+            {
+                s.push_str(&format!("    acc += {nc}(acc);\n"));
+            }
+            s.push_str("    acc\n}\n\n");
+        }
+        s
+    };
+
+    write_file(
+        &root,
+        "src/alpha.rs",
+        &make_long_mod("alpha", Some("beta::beta_payment_stage_1")),
+    );
+    write_file(
+        &root,
+        "src/beta.rs",
+        &make_long_mod("beta", Some("gamma::gamma_payment_stage_1")),
+    );
+    write_file(
+        &root,
+        "src/gamma.rs",
+        &make_long_mod("gamma", Some("delta::delta_payment_stage_1")),
+    );
+    write_file(
+        &root,
+        "src/delta.rs",
+        &make_long_mod("delta", Some("epsilon::epsilon_payment_stage_1")),
+    );
+    write_file(&root, "src/epsilon.rs", &make_long_mod("epsilon", None));
+    write_file(
+        &root,
+        "tests/payment_test.rs",
+        "#[test]\npub fn test_payment_pipeline() { let _ = 1; }\n",
+    );
+
+    let cfg = EffectiveConfig::resolve(
+        &UserConfig::default(),
+        None,
+        &EnvOverrides::default(),
+        &CliOverrides::default(),
+    )
+    .unwrap();
+    index_project(&root, &cfg, &IndexOptions::default()).unwrap();
+    let engine = QueryEngine::open(&root).unwrap();
+
+    // 1. 20-iteration anchor-only PPR determinism across shuffled anchor input orders.
+    let alpha_nids = engine.lookup_symbol_nodes("alpha_payment_stage_1");
+    let beta_nids = engine.lookup_symbol_nodes("beta_payment_stage_1");
+    let gamma_nids = engine.lookup_symbol_nodes("gamma_payment_stage_1");
+    assert!(!alpha_nids.is_empty() && !beta_nids.is_empty() && !gamma_nids.is_empty());
+
+    let base_anchors = vec![
+        (alpha_nids[0], 100.0),
+        (beta_nids[0], 80.0),
+        (gamma_nids[0], 60.0),
+    ];
+    let rev_anchors = vec![
+        (gamma_nids[0], 60.0),
+        (alpha_nids[0], 100.0),
+        (beta_nids[0], 80.0),
+    ];
+    let ppr_cfg = PprConfig {
+        alpha: 0.70,
+        iterations: 20,
+        ..PprConfig::default()
+    };
+    let ppr_a = compute_anchor_ppr(&engine, &base_anchors, &ppr_cfg);
+    let ppr_b = compute_anchor_ppr(&engine, &rev_anchors, &ppr_cfg);
+    assert!(!ppr_a.is_empty());
+    assert_eq!(
+        ppr_a.iter().map(|s| (s.nid, s.score.to_bits())).collect::<Vec<_>>(),
+        ppr_b.iter().map(|s| (s.nid, s.score.to_bits())).collect::<Vec<_>>(),
+        "20-iteration PPR must be bit-for-bit deterministic across shuffled anchor order"
+    );
+
+    // 2. Clean abstention on absent-capability queries with 0 `SRC:` bodies.
+    let absent = engine
+        .find(
+            "quantum zkSNARK homomorphic blockchain prover",
+            &FindOptions::default(),
+        )
+        .unwrap();
+    assert!(
+        absent.matches.is_empty(),
+        "absent-capability query must abstain with 0 matches, got: {:?}",
+        absent.matches.iter().map(|m| &m.detail.name).collect::<Vec<_>>()
+    );
+    assert!(
+        absent
+            .warnings
+            .iter()
+            .any(|w| w.contains("No confident matches in index")),
+        "absent-capability query must emit concise abstention note: {:?}",
+        absent.warnings
+    );
+    let absent_packed = pack_find_result(&engine, &absent, &KnapsackOptions::default(), None);
+    assert!(
+        !absent_packed.text.contains("\nSRC:\n") && !absent_packed.text.starts_with("SRC:\n"),
+        "abstained result must emit 0 SRC: bodies:\n{}",
+        absent_packed.text
+    );
+
+    // 3. Non-abstention on real positive queries.
+    let positive = engine
+        .find("payment pipeline stage checkout ledger", &FindOptions::default())
+        .unwrap();
+    assert!(
+        !positive.matches.is_empty(),
+        "real domain query must NOT abstain"
+    );
+    assert!(
+        !positive
+            .warnings
+            .iter()
+            .any(|w| w.contains("No confident matches in index")),
+        "real domain query must not emit abstention warning: {:?}",
+        positive.warnings
+    );
+
+    // 4. Sainte-Laguë declaration-first packing under `--max-chars 2400`:
+    //    MUST surface declarations from ALL 5 top files (`5/5` recall) within `<= 2400` chars
+    //    and keep `tests/payment_test.rs` out of primary non-test `SRC:`.
+    let tight_opts = KnapsackOptions {
+        max_chars: 2400,
+        ..KnapsackOptions::default()
+    };
+    let packed_2400 = pack_find_result(&engine, &positive, &tight_opts, None);
+    assert!(
+        packed_2400.text.len() <= 2400,
+        "packed len {} exceeded 2400",
+        packed_2400.text.len()
+    );
+    assert!(
+        packed_2400.text.contains("DECL:"),
+        "truncated multi-file packing must emit declaration-first DECL: block:\n{}",
+        packed_2400.text
+    );
+    for fname in ["alpha.rs", "beta.rs", "gamma.rs", "delta.rs", "epsilon.rs"] {
+        assert!(
+            packed_2400.text.contains(fname),
+            "5/5 file declaration recall at --max-chars 2400 missed `{fname}`:\n{}",
+            packed_2400.text
+        );
+    }
+    if let Some((_, src_part)) = packed_2400.text.split_once("\nSRC:\n") {
+        let src_only = src_part.split("\nOUTLINE:\n").next().unwrap_or(src_part);
+        assert!(
+            !src_only.contains("test_payment_pipeline"),
+            "test file must not enter primary non-test SRC:\n{src_only}"
+        );
+    }
+}
+

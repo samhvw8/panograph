@@ -71,6 +71,19 @@ pub enum TestEvidence {
     Both,
 }
 
+impl TestEvidence {
+    /// Human-readable provenance label distinguishing runtime-measured (`[OBS]`)
+    /// from static CSR inference (`W1.2`).
+    #[must_use]
+    pub const fn provenance_label(self) -> &'static str {
+        match self {
+            Self::Observed => "Measured ([OBS])",
+            Self::Static => "Inferred (static CSR)",
+            Self::Both => "Measured ([OBS]) + Inferred (static CSR)",
+        }
+    }
+}
+
 /// Single affected test entry returned by Test-Impact Analysis (`tia_for_*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AffectedTest {
@@ -78,6 +91,8 @@ pub struct AffectedTest {
     pub test_name: String,
     pub file_path: String,
     pub evidence: TestEvidence,
+    #[serde(default)]
+    pub provenance_label: String,
     pub hit_count: u32,
     pub distance: u8,
     pub covered_targets: Vec<String>,
@@ -759,6 +774,7 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
                 test_name: td.qualified_name.clone(),
                 file_path: td.file_path.clone(),
                 evidence: TestEvidence::Observed,
+                provenance_label: TestEvidence::Observed.provenance_label().to_string(),
                 hit_count: 0,
                 distance: 1,
                 covered_targets: Vec::new(),
@@ -797,6 +813,7 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
                     || (is_obs_edge && existing.evidence == TestEvidence::Static)
                 {
                     existing.evidence = TestEvidence::Both;
+                    existing.provenance_label = TestEvidence::Both.provenance_label().to_string();
                 }
                 existing.distance = existing.distance.min(next_dist);
                 if !existing.covered_targets.contains(&origin_name.to_string()) {
@@ -804,17 +821,19 @@ pub fn tia_for_symbols(engine: &QueryEngine, changed_nids: &[NodeId], depth: u8)
                 }
             }
             None => {
+                let ev = if is_obs_edge {
+                    TestEvidence::Observed
+                } else {
+                    TestEvidence::Static
+                };
                 by_key.insert(
                     key,
                     AffectedTest {
                         test_nid: Some(detail.nid),
                         test_name: detail.qualified_name.clone(),
                         file_path: detail.file_path.clone(),
-                        evidence: if is_obs_edge {
-                            TestEvidence::Observed
-                        } else {
-                            TestEvidence::Static
-                        },
+                        evidence: ev,
+                        provenance_label: ev.provenance_label().to_string(),
                         hit_count: u32::from(is_obs_edge),
                         distance: next_dist,
                         covered_targets: vec![origin_name.to_string()],
