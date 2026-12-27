@@ -1,4 +1,5 @@
 # Decisions
 
+* [v0.2 Wave 1 Non-Embedding Semantic Upgrades (W1.1–W1.5)](2026-12-27-wave1-non-embedding-semantics.md) - 2026-12-27T23:52: Native pre-saturation 2-stage BM25F + Ronin splitting, zero-overhead CSR v2 / DB v3 edge provenance, anchor-only PPR + MaxIDF RRF + wordlist-free abstention (`13/14`) + bounded Sainte-Laguë packing, Pass 1–5 hardening (`-369 MiB` peak RSS), and lazy seeded Leiden (`gamma=0.25`, `60.93%` MoJoFM) / Lengauer-Tarjan / Tarjan audits.
 * [CLI, MCP, Ignore Stack, Version-Lock, and Portable Snapshots](2026-12-23-cli-mcp-ignore-and-version-lock.md) - 2026-12-23T17:04: Locked CLI paradigm (D1), legacy RO policy (D2), dual-transport MCP and `/v1/*` remote sync (D3), TUI/git defaults (D4-D5), repo location (D6), 5-layer ignore stack, Version-Lock and `pano migrate`, and portable commit-keyed snapshots.
 * [D1 Hybrid Storage Engine and Opt-In Daemon Policy](2026-12-23-d1-storage-and-daemon-policy.md) - 2026-12-23T17:02: Locked D1 SQLite + `mmap` `graph.cg`/`delta.cg`/worktree overlay architecture, `0444`/`0555` RO protocol, 5 UB guardrails, and daemonless-by-default (`mode = "off"`) execution.

@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-27
+* 23:52 **Update**: Implement v0.2 Wave 1 non-embedding semantic upgrades (W1.1-W1.5) and pass K1-K5 kill-tests
+
 ## 2026-12-26
 * 17:16 **Update**: Add pano init alias (-i compat), 4-state session-start hook warnings, legacy .codegraph/ CLI/MCP warnings, and single-runner dual-target macOS CI
 * 16:47 **Update**: Ship committed plugins for all 8 harnesses + hordo embedded via include_str! in pano setup and switch x86_64-apple-darwin CI to macos-latest cross-compile

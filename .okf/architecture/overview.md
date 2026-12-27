@@ -6,7 +6,7 @@ tags: [architecture, workspace, d1-storage, zero-tokio, mcp]
 keywords: [receiver gate, package links, module variable, value_reads, overlay.state, worktree, gitignore, conversation token, viz, crates, dag, pano-core, pano-storage, pano-workspace, pano-query, pano-mcp, mmap, rkyv, sqlite, roaring, fst, seen, epoch, ranking, blast, drop_column, dead code, orphans]
 covers: ["Cargo.toml", "deny.toml", "crates/**", "bins/**", ".github/workflows/release.yml"]
 status: stable
-generated: { by: process:panograph-v3.6, at: "2026-12-26T11:45:00+07:00" }
+generated: { by: process:panograph-v0.2-wave1, at: "2026-12-27T23:52:00+07:00" }
 ---
 
 # Overview
@@ -16,6 +16,7 @@ Panograph replaces a Node.js/TypeScript runtime, standing daemon, and browser-ba
 Framework support is described in [Framework Packs and Dynamic Dispatch](framework-packs.md).
 
 Related decisions:
+- [v0.2 Wave 1 Non-Embedding Semantic Upgrades (W1.1–W1.5)](../decisions/2026-12-27-wave1-non-embedding-semantics.md)
 - [D1 Storage and Daemon Policy](../decisions/2026-12-23-d1-storage-and-daemon-policy.md)
 - [CLI, MCP, Ignore, Version-Lock, and Portable Snapshots](../decisions/2026-12-23-cli-mcp-ignore-and-version-lock.md)
 
@@ -27,7 +28,7 @@ The Cargo workspace contains 11 library crates plus the thin binary package `bin
 |---|---|---|---|
 | 0 | `pano-core` | `crates/pano-core` | Pure domain types (`NodeId(u32)`, `FileId(u32)`, `PkgId(u16)`, `VersionEnvelope`, selector AST, errors). Zero I/O, zero async. |
 | 1 | `pano-grammars` | `crates/pano-grammars` | 31 code grammars + CFML tags + lean guest grammars (`html`, `graphql`, `yaml`), patched scanners, bundled upstream `.scm` query registry (`upstream_queries_for`), `require_signed_char()` build guard. |
-| 1 | `pano-storage` | `crates/pano-storage` | D1 hybrid store: bundled SQLite Schema v2 (`panograph.db` with `file_surfaces` & `file_deps`), immutable `mmap` `graph.cg`, `delta.cg`, worktree `overlay.{db,cg}`, `0444`/`0555` RO fallback, `v18` `.codegraph/` RO adapter, migrations, portable `.tar.zst` snapshots. |
+| 1 | `pano-storage` | `crates/pano-storage` | D1 hybrid store: bundled SQLite Schema v3 (`panograph.db` with `file_surfaces`, `file_deps`, `edges.confidence`, `file_bm25_stats`, and `file_content_vocab`), immutable `mmap` CSR v2 `graph.cg` (backward-compatible v1 RO reader), `delta.cg`, worktree `overlay.{db,cg}`, `0444`/`0555` RO fallback, `v18` `.codegraph/` RO adapter, migrations, portable `.tar.zst` snapshots. |
 | 1 | `pano-workspace` | `crates/pano-workspace` | Monorepo manifest discovery, 5-layer BurntSushi `ignore` walker, `blake3` `ignore_fingerprint`, `--why-ignored` provenance, `gix` plumbing. |
 | 2 | `pano-extract` | `crates/pano-extract` | Single-pass AST walkers, Tree-sitter 0.25 CST facts (`cst_facts.rs`), byte-range `ScopeTree` (`scope_tree.rs`), unified `WrapperFlowSummary` (`wrapper_flow.rs`), native `Parser::set_included_ranges` `InjectionEngine` (`injection.rs`), document extractors, and `.scm` `ts_query` execution in one pass. |
 | 2 | `pano-contracts` | `crates/pano-contracts` | 7 declarative rule primitives (including `ts_query` Overlay Engine v2: `flow`, `guard`, `orm`/`schema`, `env`, `inject`), 37 built-in framework packs, the `.panograph/frameworks/*.toml` loader, and stateful escape hatches. |
@@ -179,6 +180,15 @@ Measured on macOS arm64 with the release binary built from `5c1e498` (2026-12-25
 - **130-case 4-arm run:** `3` `PANO+OP WINS`, `14` `PANO WINS`, `111` `TIE`, `2` `705F WINS` (`A01`, `axum-002`), and `0` arm-level regressions against `v3.4`.
 - **Beyond-Benchmark v2:** `15/15` checks pass. On the nine fix checks `B7–B15`, `v3.4` passes `0/9` and `705f0fe1` passes `2/9`.
 - **Limit of these numbers:** gate cases `D5` and `D7` score on counts, so wrong extra output can look like a win. Check the extra rows before you report such a win.
+
+# v0.2 Wave 1 Non-Embedding Semantic Upgrades & K1–K5 Baseline
+
+Implemented across `crates/pano-core`, `crates/pano-storage`, `crates/pano-extract`, `crates/pano-resolve`, `crates/pano-query`, `crates/pano-mcp`, and `bins/pano` (see [Wave 1 Decision](../decisions/2026-12-27-wave1-non-embedding-semantics.md)):
+
+- **CSR v2 & SQLite v3 (`W1.2`):** Packs 2-bit `ProvenanceTier`, 3-bit `CallKind`, `VALIDATED_MUST`/`VALIDATED_MAY`, and 8-bit `confidence` (`0..=100`) into existing CSR slots (`0.00%` size delta across 18 repos), preserves `0444` v1 RO compatibility, adds weakest-hop `FLOW:` confidence, bounded `[truncated: R/T]` badges (with lossless unbounded defaults), and `Measured ([OBS])` vs `Inferred (static CSR)` TIA labels.
+- **Pre-Saturation 2-Stage `BM25F` + `Ronin` (`W1.1`) & `PPR` + `MaxIDF` RRF + Abstention + `Sainte-Laguë` (`W1.3`):** `bm25f.rs` and `ppr.rs` deliver `0`-ULP deterministic ranking, wordlist-free corpus-coverage abstention (`1/14 -> 13/14` absent-capability abstentions with `0/260` false abstentions), and bounded `--max-chars 2400` declaration-first packing (`3/5 -> 5/5` in `DECL:`) while cutting 130-case tokens `-3.5%` (`same`) / `-3.3%` (`op`) with `0/130` `705F WINS`.
+- **Pass 1–5 Hardening (`W1.4`):** Per-match `.scm` and malformed Python `lambda` isolation, dominating-predicate `validated_must`/`validated_may` flags, C/C++ dual `#ifdef`/`#else` + macro-heavy `rg` hints, and pre-resolve AST buffer drops cutting `gortex` peak RSS by `-369.4 MiB` (`-11.4%`) with `0` diffs across `220`-seed `--release` `differential_sync_proptest`.
+- **Lazy Topology Audits (`W1.5`):** `topology.rs` adds seeded 3-phase CSR Leiden (`DEFAULT_LEIDEN_GAMMA = 0.25`, `60.93%` overall `MoJoFM` / `70.71%` stage2 across 18 repos), iterative Lengauer-Tarjan dominators, and iterative `O(V+E)` Tarjan AP/bridges under `pano check --communities|--chokepoints|--bridges` and existing `pano_audit` (preserving strictly 3 MCP tools).
 
 # Phase 3 Chaos Verification & Cross-Platform Release CI
 
