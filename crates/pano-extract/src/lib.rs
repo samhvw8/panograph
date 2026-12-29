@@ -21,10 +21,13 @@ macro_rules! stack_guard {
 // --- Clean native Rust glue modules (0 warnings allowed) ---
 mod cst_facts;
 mod facts_extract;
+mod formal_specs;
 mod injection;
 mod langs;
 mod routes;
 mod scope_tree;
+mod shell;
+mod toml_extract;
 mod wrapper_flow;
 
 // --- Verbatim salvaged extractor, document, and pre-parse modules ---
@@ -116,11 +119,12 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use pano_contracts::FileFacts;
 use pano_core::{
-    EdgeFlags, EdgeKind, NodeKind, PathValidationError, ProvenanceTier, Span,
+    EdgeFlags, EdgeKind, NodeKind, PathValidationError, ProvenanceTier, Span, TomlIndexMode,
     validate_repo_rel_path,
 };
 use pano_grammars::{DocFormat, LanguageId};
 use rayon::prelude::*;
+pub use toml_extract::is_mise_toml_path;
 pub use ts_query::{QUERY_MATCH_LIMIT, TsQueryError, TsQuerySet};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -232,6 +236,11 @@ enum FileTarget {
     Sql,
     Proto,
     GraphQl,
+    Tla,
+    Spock,
+    Lean,
+    Shell,
+    Toml,
     RouteFile(routes::RouteFileKind),
 }
 
@@ -244,20 +253,51 @@ impl FileTarget {
             Self::Sql => "sql",
             Self::Proto => "proto",
             Self::GraphQl => "graphql",
+            Self::Tla => "tla",
+            Self::Spock => "spock",
+            Self::Lean => "lean",
+            Self::Shell => "shell",
+            Self::Toml => "toml",
             Self::RouteFile(kind) => kind.language(),
         }
     }
 }
 
 /// Returns `true` if `rel_path` has a supported code language, composite document
-/// format, or declarative contract file extension that [`extract_file`] can parse.
-///
-/// Use this before `fs::read` in indexing, incremental sync, and worktree overlay
-/// loops so unsupported assets (`.png`, `.md`, `.lock`, `.json`, `.csv`, etc.) are
-/// skipped with zero file I/O.
+/// format, or declarative contract file extension that [`extract_file`] can parse
+/// under the default [`TomlIndexMode::All`] policy.
 #[must_use]
 pub fn is_supported_path(rel_path: &str) -> bool {
-    classify_path(rel_path).is_some()
+    is_supported_path_with_toml(rel_path, TomlIndexMode::All)
+}
+
+/// Returns `true` if `rel_path` is supported under the configured [`TomlIndexMode`].
+#[must_use]
+pub fn is_supported_path_with_toml(rel_path: &str, toml_mode: TomlIndexMode) -> bool {
+    match classify_path(rel_path) {
+        Some(FileTarget::Toml) => match toml_mode {
+            TomlIndexMode::All => true,
+            TomlIndexMode::MiseOnly => is_mise_toml_path(rel_path),
+            TomlIndexMode::Off => false,
+        },
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn is_panograph_metadata_toml(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    norm.split('/').enumerate().any(|(idx, seg)| {
+        seg == ".panograph"
+            && norm
+                .split('/')
+                .nth(idx + 1)
+                .is_some_and(|next| {
+                    next.eq_ignore_ascii_case("config.toml")
+                        || next.eq_ignore_ascii_case("config.local.toml")
+                        || next == "frameworks"
+                })
+    })
 }
 
 fn classify_path(rel_path: &str) -> Option<FileTarget> {
@@ -278,11 +318,21 @@ fn classify_path(rel_path: &str) -> Option<FileTarget> {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)?;
 
-    // Contract / IDL files
+    // Contract / IDL / formal spec / shell / TOML files
     match ext.as_str() {
         "sql" => return Some(FileTarget::Sql),
         "proto" => return Some(FileTarget::Proto),
         "graphql" | "gql" => return Some(FileTarget::GraphQl),
+        "tla" => return Some(FileTarget::Tla),
+        "spock" => return Some(FileTarget::Spock),
+        "lean" => return Some(FileTarget::Lean),
+        "sh" | "bash" | "zsh" => return Some(FileTarget::Shell),
+        "toml" => {
+            if is_panograph_metadata_toml(rel_path) {
+                return None;
+            }
+            return Some(FileTarget::Toml);
+        }
         "cfq" | "cfquery" => return Some(FileTarget::Language(LanguageId::CfQuery)),
         _ => {}
     }
@@ -395,6 +445,11 @@ pub fn extract_file_with_queries(
             text,
             facts_extract::extract_graphql_facts(rel_path, text),
         )),
+        FileTarget::Tla => Ok(formal_specs::extract_tla(rel_path, text, content_hash)),
+        FileTarget::Spock => Ok(formal_specs::extract_spock(rel_path, text, content_hash)),
+        FileTarget::Lean => Ok(formal_specs::extract_lean(rel_path, text, content_hash)),
+        FileTarget::Shell => Ok(shell::extract_shell(rel_path, text, content_hash)),
+        FileTarget::Toml => Ok(toml_extract::extract_toml(rel_path, text, content_hash)),
         FileTarget::Document(doc_fmt, lang_tag) => {
             extract_document_inner(rel_path, text, content_hash, doc_fmt, lang_tag, queries)
         }
@@ -479,6 +534,11 @@ pub fn extract_file_with_language(
             text,
             facts_extract::extract_graphql_facts(rel_path, text),
         )),
+        "tla" => Ok(formal_specs::extract_tla(rel_path, text, content_hash)),
+        "spock" => Ok(formal_specs::extract_spock(rel_path, text, content_hash)),
+        "lean" => Ok(formal_specs::extract_lean(rel_path, text, content_hash)),
+        "shell" | "sh" | "bash" | "zsh" => Ok(shell::extract_shell(rel_path, text, content_hash)),
+        "toml" => Ok(toml_extract::extract_toml(rel_path, text, content_hash)),
         _ => Err(ExtractError::UnsupportedLanguage {
             rel_path: rel_path.to_owned(),
             language: language.to_owned(),
