@@ -76,14 +76,18 @@ use pano_query::{
 };
 use pano_resolve::{
     IndexOptions, IndexReport, OverlayReport, PortableBundleSummary, ResolutionStats, SyncMode,
-    SyncOptions, SyncReport, index_project, sync_project, sync_worktree_overlay,
+    SyncOptions, SyncReport, index_project, sync_project,
+    sync_worktree_overlay_prefix_with_options,
 };
 use pano_storage::manifest::CURRENT_MANIFEST_FILE;
 use pano_storage::{
     CgSnapshot, CgSnapshotBuilder, ContractPostingInput, CsrEdgeInput, MigrateOptions,
     MigrateOutcome, MigrationRunner, NodeRecord, SnapshotBuildInput,
 };
-use pano_workspace::{GitCheckout, IgnoreLayer, discover_repo};
+use pano_workspace::{
+    GitCheckout, IgnoreLayer, NestedRepoEntry, ResolvedIndex, discover_repo,
+    find_enclosing_umbrella, resolve_index_root,
+};
 use serde::Serialize;
 
 use crate::cli::{
@@ -157,6 +161,12 @@ struct IndexFullCliReport {
     repo_fingerprint: String,
     base_commit_oid: String,
     portable_bundle: Option<PortableBundleSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nested_repos: Vec<NestedRepoEntry>,
+    #[serde(default)]
+    pruned_worktrees: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ignored_nested_repos: Vec<String>,
     elapsed_ms: u64,
 }
 
@@ -817,18 +827,38 @@ fn run_index(cli: &Cli, args: &IndexArgs) -> Result<ExitCode, String> {
     let loaded = load_effective_config(Some(discovery.root()), &env_overrides, &cli_overrides)
         .map_err(|e| e.to_string())?;
 
-    if !args.portable {
-        if let GitCheckout::LinkedWorktree { main_root, .. } = &discovery.checkout {
-            if main_root
-                .join(".panograph")
-                .join(CURRENT_MANIFEST_FILE)
-                .exists()
-            {
-                let overlay = sync_worktree_overlay(discovery.root(), main_root, &loaded.effective)
-                    .map_err(|e| e.to_string())?;
-                return emit_index_overlay(cli, overlay);
-            }
-        }
+    if !args.portable
+        && let Ok(ResolvedIndex::WorktreeOverlay {
+            wt_root,
+            base_root,
+            base_prefix,
+            ..
+        }) = resolve_index_root(&cwd)
+        && base_root
+            .join(".panograph")
+            .join(CURRENT_MANIFEST_FILE)
+            .is_file()
+    {
+        let overlay = sync_worktree_overlay_prefix_with_options(
+            &wt_root,
+            &base_root,
+            base_prefix.as_deref(),
+            &loaded.effective,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        return emit_index_overlay(cli, overlay);
+    }
+
+    if !discovery.root().join(".panograph").join(CURRENT_MANIFEST_FILE).is_file()
+        && let Some((umb_root, _pfx)) = find_enclosing_umbrella(discovery.root())
+        && !cli.json
+    {
+        eprintln!(
+            "note: enclosing umbrella index exists at {}/.panograph/; local index at {}/.panograph/ will take precedence inside this repo",
+            umb_root.display(),
+            discovery.root().display()
+        );
     }
 
     let portable_out = if args.portable {
@@ -882,6 +912,9 @@ fn emit_index_full(cli: &Cli, forced: bool, report: IndexReport) -> Result<ExitC
         repo_fingerprint: report.repo_fingerprint,
         base_commit_oid: report.base_commit_oid,
         portable_bundle: report.portable_bundle,
+        nested_repos: report.nested_repos,
+        pruned_worktrees: report.pruned_worktrees,
+        ignored_nested_repos: report.ignored_nested_repos,
         elapsed_ms: report.elapsed_ms,
     }));
 
@@ -958,31 +991,45 @@ fn emit_index_overlay(cli: &Cli, overlay: OverlayReport) -> Result<ExitCode, Str
 
 fn run_sync(cli: &Cli, args: &SyncArgs) -> Result<ExitCode, String> {
     let cwd = resolve_cwd(cli)?;
-    let discovery = discover_repo(&cwd).map_err(|e| e.to_string())?;
+    let resolved = resolve_index_root(&cwd).map_err(|e| e.to_string())?;
     let env_overrides = load_env_overrides().map_err(|e| e.to_string())?;
     let cli_overrides = build_cli_overrides(cli);
-    let loaded = load_effective_config(Some(discovery.root()), &env_overrides, &cli_overrides)
+    let sync_target = match &resolved {
+        ResolvedIndex::WorktreeOverlay { wt_root, .. } => wt_root.as_path(),
+        ResolvedIndex::UmbrellaChild { umbrella_root, .. } => umbrella_root.as_path(),
+        _ => resolved.discovery().root(),
+    };
+    let loaded = load_effective_config(Some(sync_target), &env_overrides, &cli_overrides)
         .map_err(|e| e.to_string())?;
 
-    if let GitCheckout::LinkedWorktree { main_root, .. } = &discovery.checkout {
-        if main_root
+    if let ResolvedIndex::WorktreeOverlay {
+        wt_root,
+        base_root,
+        base_prefix,
+        ..
+    } = &resolved
+        && base_root
             .join(".panograph")
             .join(CURRENT_MANIFEST_FILE)
-            .exists()
-        {
-            let overlay = sync_worktree_overlay(discovery.root(), main_root, &loaded.effective)
-                .map_err(|e| e.to_string())?;
-            return emit_sync_overlay(cli, overlay);
-        }
+            .is_file()
+    {
+        let overlay = sync_worktree_overlay_prefix_with_options(
+            wt_root,
+            base_root,
+            base_prefix.as_deref(),
+            &loaded.effective,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        return emit_sync_overlay(cli, overlay);
     }
 
     let opts = SyncOptions {
         force_compact: args.force_compact,
         ..SyncOptions::default()
     };
-    let report = sync_project(discovery.root(), &loaded.effective, &opts)
-        .map_err(|e| e.to_string())?;
-    emit_sync_project(cli, discovery.root(), report)
+    let report = sync_project(sync_target, &loaded.effective, &opts).map_err(|e| e.to_string())?;
+    emit_sync_project(cli, sync_target, report)
 }
 
 fn emit_sync_project(cli: &Cli, repo_root: &Path, report: SyncReport) -> Result<ExitCode, String> {
@@ -1417,9 +1464,14 @@ fn print_status_report(report: &StatusReport, mode: FreshnessMode) {
         IndexState::Panograph(pano) => {
             match &report.checkout {
                 GitCheckout::LinkedWorktree { main_root, .. } if report.worktree_overlay => {
+                    let display_base = pano
+                        .umbrella_root
+                        .as_deref()
+                        .map(Path::new)
+                        .unwrap_or(main_root.as_path());
                     outln!(
                         "index: panograph (worktree overlay on {}/.panograph/)",
-                        main_root.display()
+                        display_base.display()
                     );
                     match &pano.worktree_manifest {
                         Some(wt) => outln!(
@@ -1468,6 +1520,27 @@ fn print_status_report(report: &StatusReport, mode: FreshnessMode) {
             }
             if let Some(err) = &pano.graph_error {
                 outln!("graph_error: {err}");
+            }
+            if !pano.nested_repos.is_empty() {
+                let sample: Vec<&str> = pano
+                    .nested_repos
+                    .iter()
+                    .take(8)
+                    .map(|r| r.prefix.as_str())
+                    .collect();
+                let suffix = if pano.nested_repos.len() > 8 { ", ..." } else { "" };
+                outln!(
+                    "umbrella: {} nested repo(s) ({}{})",
+                    pano.nested_repos.len(),
+                    sample.join(", "),
+                    suffix
+                );
+            }
+            if let Some(ref umb) = pano.umbrella_root {
+                outln!("umbrella_root: {umb}");
+            }
+            if let Some(ref pfx) = pano.active_repo_prefix {
+                outln!("active_repo_prefix: {pfx} (default queries all repos; pass --in-repo . to narrow)");
             }
             if let Some(mode) = &pano.db_open_mode {
                 outln!("panograph_db: present (mode={mode})");
@@ -1636,6 +1709,13 @@ fn print_config_report(loaded: &LoadedConfig) {
         "# project_config = {}",
         loaded.project_config_path.as_deref().unwrap_or("<none>")
     );
+    outln!(
+        "# local_config = {}",
+        loaded.local_config_path.as_deref().unwrap_or("<none>")
+    );
+    outln!();
+    outln!("[index]");
+    outln!("toml = \"{}\"", cfg.index.toml.as_str());
     outln!();
     outln!("[daemon]");
     outln!("mode = \"{}\"", format_daemon_mode(cfg.daemon.mode));
@@ -1649,6 +1729,9 @@ fn print_config_report(loaded: &LoadedConfig) {
     outln!("respect_gitignore = {}", cfg.ignore.respect_gitignore);
     outln!("global_file = \"{}\"", cfg.ignore.global_file);
     outln!("project_file = \"{}\"", cfg.ignore.project_file);
+    if !cfg.ignore.excludes.is_empty() {
+        outln!("excludes = {:?}", cfg.ignore.excludes);
+    }
     outln!("no_ignore = {}", cfg.no_ignore);
     if !cfg.cli_ignore_files.is_empty() {
         outln!("cli_ignore_files = {:?}", cfg.cli_ignore_files);
@@ -1784,6 +1867,9 @@ fn print_index_report(report: &IndexCliReport) {
                 panograph_db_bytes,
                 graph_cg_bytes,
                 portable_bundle,
+                nested_repos,
+                pruned_worktrees,
+                ignored_nested_repos,
                 elapsed_ms,
                 ..
             } = full.as_ref();
@@ -1792,6 +1878,26 @@ fn print_index_report(report: &IndexCliReport) {
             outln!(
                 "indexed: files={files_indexed} skipped={files_skipped} excluded={files_excluded} packages={packages_discovered}"
             );
+            if !nested_repos.is_empty() || *pruned_worktrees > 0 {
+                outln!(
+                    "umbrella: nested_repos={} pruned_worktrees={pruned_worktrees}",
+                    nested_repos.len()
+                );
+            }
+            if !ignored_nested_repos.is_empty() {
+                let sample: Vec<&str> = ignored_nested_repos
+                    .iter()
+                    .take(6)
+                    .map(String::as_str)
+                    .collect();
+                let more = if ignored_nested_repos.len() > 6 { ", ..." } else { "" };
+                outln!(
+                    "hint: {} nested git repo(s) excluded by ignore rules ({}{}); re-include with `!<dir>/` in .panographignore",
+                    ignored_nested_repos.len(),
+                    sample.join(", "),
+                    more
+                );
+            }
             outln!(
                 "graph: nodes={nodes_count} edges={edges_count} contracts={contracts_count} contract_links={contract_links_count} unresolved_refs={unresolved_refs_count}"
             );

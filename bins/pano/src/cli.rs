@@ -23,6 +23,19 @@ pub struct Cli {
     #[arg(short = 'C', long = "repo", value_name = "PATH", global = true)]
     pub repo: Option<PathBuf>,
 
+    /// Opt-in filter narrowing queries/audits to specific nested git repo(s) (name, prefix, glob, `.`, or comma-separated).
+    #[arg(
+        long = "in-repo",
+        value_name = "NAME_OR_GLOB",
+        value_delimiter = ',',
+        global = true
+    )]
+    pub in_repo: Vec<String>,
+
+    /// Explicitly query all nested git repositories in an umbrella index (default behavior).
+    #[arg(long = "all-repos", global = true, conflicts_with = "in_repo")]
+    pub all_repos: bool,
+
     /// Emit strict `pano.v1` JSON output envelope.
     #[arg(long = "json", global = true)]
     pub json: bool,
@@ -46,6 +59,10 @@ pub struct Cli {
     /// Bypass Layers 1b-4 ignore files (immutable metadata dirs .git/.panograph/.codegraph stay excluded).
     #[arg(long = "no-ignore", global = true)]
     pub no_ignore: bool,
+
+    /// Control `.toml` indexing mode (`all`, `mise_only`, `off`).
+    #[arg(long = "toml", value_enum, value_name = "MODE", global = true)]
+    pub toml: Option<CliTomlMode>,
 
     /// Remote Panograph HTTP server URL (e.g. `http://127.0.0.1:7521`).
     #[arg(long = "remote", value_name = "URL", global = true)]
@@ -830,6 +847,25 @@ pub fn resolve_cwd(cli: &Cli) -> Result<PathBuf, String> {
     }
 }
 
+/// CLI value enum for `--toml <MODE>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliTomlMode {
+    All,
+    #[value(name = "mise_only", alias = "mise-only", alias = "mise")]
+    MiseOnly,
+    Off,
+}
+
+impl From<CliTomlMode> for pano_core::TomlIndexMode {
+    fn from(v: CliTomlMode) -> Self {
+        match v {
+            CliTomlMode::All => Self::All,
+            CliTomlMode::MiseOnly => Self::MiseOnly,
+            CliTomlMode::Off => Self::Off,
+        }
+    }
+}
+
 pub fn build_cli_overrides(cli: &Cli) -> CliOverrides {
     CliOverrides {
         no_daemon: cli.no_daemon,
@@ -841,6 +877,7 @@ pub fn build_cli_overrides(cli: &Cli) -> CliOverrides {
         ignore_files: cli.ignore_file.clone(),
         excludes: cli.exclude.clone(),
         no_ignore: cli.no_ignore,
+        toml_mode: cli.toml.map(Into::into),
     }
 }
 

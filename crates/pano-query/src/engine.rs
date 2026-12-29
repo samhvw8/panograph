@@ -28,10 +28,11 @@ use pano_storage::cg_format::{
 };
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, OVERLAY_META_FILE, WORKTREE_MANIFEST_FILE};
 use pano_storage::{
-    AdjacentEdge, BitmapTag, CgSnapshot, CurrentManifest, DbOpenMode, DeltaGraph,
+    AdjacentEdge, BitmapTag, CgSnapshot, CurrentManifest, DbOpenMode, DeltaGraph, DualRootMapper,
     LegacyNodeRecord, LegacyV18Store, NodeRecord, OverlayMeta, PanoDb, RoOpenOptions,
     StackedGraph, WorktreeManifest, open_db_ro,
 };
+use pano_workspace::NestedRepoEntry;
 use roaring::RoaringBitmap;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -450,7 +451,7 @@ pub struct ImportCycle {
 }
 
 /// Repository topology and Tarjan SCC cycle report returned by [`QueryEngine::map`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MapResult {
     pub packages: Vec<MapPackageNode>,
     pub files: Vec<MapFileNode>,
@@ -583,6 +584,13 @@ pub struct FindOptions {
     pub include_blast: bool,
     pub strict_selector: bool,
     pub slice_budget: Duration,
+    /// Optional per-call working directory for resolving bare `pkg:` (avoids sticky `self.cwd`).
+    pub cwd: Option<PathBuf>,
+    /// Auto-detected caller nested repository prefix (for `1.30x` default ranking boost,
+    /// `repo:.` resolution, and seed disambiguation without hiding sibling repos).
+    pub active_repo_prefix: Option<String>,
+    /// Opt-in nested repository filter (`--in-repo` / MCP `scope="repo:..."`). `None` = ALL repos.
+    pub repo_filter: Option<String>,
 }
 
 impl Default for FindOptions {
@@ -596,6 +604,9 @@ impl Default for FindOptions {
             include_blast: true,
             strict_selector: false,
             slice_budget: DEFAULT_SLICE_BUDGET,
+            cwd: None,
+            active_repo_prefix: None,
+            repo_filter: None,
         }
     }
 }
@@ -800,6 +811,10 @@ enum EngineBackend {
 pub struct QueryEngine {
     repo_root: PathBuf,
     cwd: Option<PathBuf>,
+    mapper: DualRootMapper,
+    nested_repos: Vec<NestedRepoEntry>,
+    active_call_repo: RefCell<Option<String>>,
+    active_call_cwd: RefCell<Option<PathBuf>>,
     backend: EngineBackend,
     files: HashMap<FileId, FileEntry>,
     file_path_to_id: HashMap<String, FileId>,
@@ -998,6 +1013,42 @@ impl QueryEngine {
             db.open_mode(),
             DbOpenMode::ReadOnlyImmutable | DbOpenMode::ReadOnlyCheckpointedCache { .. }
         );
+        let nested_repos: Vec<NestedRepoEntry> = db
+            .get_metadata(pano_resolve::META_NESTED_REPOS)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<NestedRepoEntry>>(&raw).ok())
+            .unwrap_or_default();
+        let mapper = if is_worktree_overlay {
+            let wt_manifest_path = pano_dir.join(WORKTREE_MANIFEST_FILE);
+            let from_manifest = WorktreeManifest::read_from(&wt_manifest_path)
+                .ok()
+                .and_then(|m| match (m.base_root, m.base_prefix) {
+                    (Some(br), Some(bp)) if !br.trim().is_empty() && !bp.trim().is_empty() => {
+                        Some((PathBuf::from(br), bp))
+                    }
+                    _ => None,
+                });
+            let resolved_pair = from_manifest.or_else(|| {
+                pano_workspace::resolve_index_root(&root)
+                    .ok()
+                    .and_then(|r| match r {
+                        pano_workspace::ResolvedIndex::WorktreeOverlay {
+                            base_root,
+                            base_prefix: Some(bp),
+                            ..
+                        } => Some((base_root, bp)),
+                        _ => None,
+                    })
+            });
+            if let Some((base_root, base_prefix)) = resolved_pair {
+                DualRootMapper::with_overlay(base_root, Some(base_prefix), root.clone())
+            } else {
+                DualRootMapper::single(root.clone())
+            }
+        } else {
+            DualRootMapper::single(root.clone())
+        };
 
         let mut delta_by_nid: BTreeMap<NodeId, NodeRecord> = BTreeMap::new();
         if let Some(d) = stacked.delta() {
@@ -1166,6 +1217,10 @@ impl QueryEngine {
         Ok(Self {
             repo_root: root,
             cwd: opts.cwd,
+            mapper,
+            nested_repos,
+            active_call_repo: RefCell::new(None),
+            active_call_cwd: RefCell::new(None),
             backend: EngineBackend::D1(Box::new(D1Backend {
                 stacked,
                 db,
@@ -1290,8 +1345,12 @@ impl QueryEngine {
         }
 
         Ok(Self {
-            repo_root: root,
+            repo_root: root.clone(),
             cwd: opts.cwd,
+            mapper: DualRootMapper::single(root),
+            nested_repos: Vec::new(),
+            active_call_repo: RefCell::new(None),
+            active_call_cwd: RefCell::new(None),
             backend: EngineBackend::Legacy(Box::new(LegacyBackend {
                 store,
                 db_path: legacy_db,
@@ -1916,9 +1975,23 @@ impl QueryEngine {
         if let Some(known) = self.overlay_texts.borrow().get(&detail.file_id) {
             return Arc::clone(known);
         }
-        let source = self.source_file(&self.repo_root.join(&detail.file_path));
-        let texts =
-            source.map(|s| symbol_texts(&self.repo_root, &detail.file_path, s.text.as_bytes()));
+        let abs = self
+            .mapper
+            .resolve_disk_path(&detail.file_path)
+            .unwrap_or_else(|| self.repo_root.join(&detail.file_path));
+        let source = self.source_file(&abs);
+        let read_root = self
+            .mapper
+            .strip_overlay_prefix(&detail.file_path)
+            .and_then(|_| self.mapper.overlay().map(|(_, wt)| wt))
+            .unwrap_or_else(|| self.mapper.base_root());
+        let texts = source.map(|s| {
+            let local_rel = self
+                .mapper
+                .strip_overlay_prefix(&detail.file_path)
+                .unwrap_or(&detail.file_path);
+            symbol_texts(read_root, local_rel, s.text.as_bytes())
+        });
         let texts = Arc::new(texts.unwrap_or_default());
         self.overlay_texts.borrow_mut().insert(detail.file_id, Arc::clone(&texts));
         texts
@@ -2474,6 +2547,147 @@ impl QueryEngine {
         names.into_iter().take(3).map(|(_, name)| name).collect()
     }
 
+    /// Discovered nested git repositories indexed under an umbrella root.
+    #[must_use]
+    pub fn nested_repos(&self) -> &[NestedRepoEntry] {
+        &self.nested_repos
+    }
+
+    /// Dual-root mapper routing prefix-mapped worktree overlay paths to `wt_root` and siblings
+    /// to `base_root`.
+    #[must_use]
+    pub fn mapper(&self) -> &DualRootMapper {
+        &self.mapper
+    }
+
+    /// Resolve a repo/umbrella-relative POSIX path to its verified on-disk path.
+    #[must_use]
+    pub fn resolve_disk_path(&self, file_path: &str) -> Option<PathBuf> {
+        self.mapper.resolve_disk_path(file_path)
+    }
+
+    /// Match nested repo prefixes against an opt-in `repo:` pattern (`None` / `"."` = active
+    /// caller repo; `"*"` / `"all"` = all nested repos; comma-separated globs/names/prefixes).
+    #[must_use]
+    pub fn match_repo_prefixes(
+        &self,
+        pat: Option<&str>,
+        active_prefix: Option<&str>,
+    ) -> Vec<String> {
+        let raw = pat.map(str::trim).unwrap_or(".");
+        if raw.is_empty() || raw == "." {
+            return active_prefix
+                .map(|p| vec![p.trim_matches('/').to_string()])
+                .unwrap_or_default();
+        }
+        if raw == "*" || raw.eq_ignore_ascii_case("all") {
+            return self.nested_repos.iter().map(|r| r.prefix.clone()).collect();
+        }
+        let mut out = BTreeSet::new();
+        for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if token == "." {
+                if let Some(p) = active_prefix {
+                    out.insert(p.trim_matches('/').to_string());
+                }
+                continue;
+            }
+            if token == "*" || token.eq_ignore_ascii_case("all") {
+                for nr in &self.nested_repos {
+                    out.insert(nr.prefix.clone());
+                }
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            let mut matched_any = false;
+            for nr in &self.nested_repos {
+                let p_low = nr.prefix.to_ascii_lowercase();
+                let n_low = nr.name.to_ascii_lowercase();
+                if glob_match(&lower, &n_low) || glob_match(&lower, &p_low) {
+                    out.insert(nr.prefix.clone());
+                    matched_any = true;
+                }
+            }
+            if !matched_any {
+                out.insert(token.trim_matches('/').to_string());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Resolve package IDs belonging to the given `repo:` pattern (`BitmapTag::PackageId`).
+    #[must_use]
+    pub fn package_ids_for_repo_pattern(
+        &self,
+        pat: Option<&str>,
+        active_prefix: Option<&str>,
+    ) -> Vec<PackageId> {
+        let prefixes = self.match_repo_prefixes(pat, active_prefix);
+        if prefixes.is_empty() {
+            return Vec::new();
+        }
+        let mut out = BTreeSet::new();
+        for pkg in self.packages.values() {
+            for pfx in &prefixes {
+                if pkg.root_path == *pfx
+                    || pkg
+                        .root_path
+                        .strip_prefix(pfx.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+                {
+                    out.insert(pkg.pkg_id);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Resolve file IDs belonging to the given `repo:` pattern (used for legacy fallback and
+    /// scoped hygiene/topology audits).
+    #[must_use]
+    pub fn file_ids_for_repo_pattern(
+        &self,
+        pat: Option<&str>,
+        active_prefix: Option<&str>,
+    ) -> HashSet<FileId> {
+        let prefixes = self.match_repo_prefixes(pat, active_prefix);
+        if prefixes.is_empty() {
+            return HashSet::new();
+        }
+        let mut out = HashSet::new();
+        for fe in self.files.values() {
+            if prefixes.iter().any(|pfx| {
+                fe.path
+                    .strip_prefix(pfx.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+            }) {
+                out.insert(fe.file_id);
+            }
+        }
+        out
+    }
+
+    /// Read source lines resolving child-relative paths (`src/lib.rs` -> `<active_prefix>/src/lib.rs`)
+    /// when `active_prefix` is set and the direct umbrella-relative path does not exist.
+    #[must_use]
+    pub fn read_source_lines_with_prefix(
+        &self,
+        file_path: &str,
+        start_line: u32,
+        end_line: u32,
+        active_prefix: Option<&str>,
+    ) -> Option<(String, Vec<(u32, String)>)> {
+        if let Some(lines) = self.read_source_lines(file_path, start_line, end_line) {
+            return Some((file_path.to_string(), lines));
+        }
+        let pfx = active_prefix?.trim_matches('/');
+        if pfx.is_empty() || file_path.starts_with(&format!("{pfx}/")) {
+            return None;
+        }
+        let candidate = format!("{pfx}/{file_path}");
+        let lines = self.read_source_lines(&candidate, start_line, end_line)?;
+        Some((candidate, lines))
+    }
+
     /// Safely read 1-based inclusive source lines `[start_line..=end_line]` from a
     /// repo-relative file path. Returns `None` if the file is missing or escapes `repo_root`.
     #[must_use]
@@ -2486,7 +2700,8 @@ impl QueryEngine {
         if file_path.is_empty() || file_path.starts_with('/') || file_path.contains("..") {
             return None;
         }
-        let source = self.source_file(&self.repo_root.join(file_path))?;
+        let abs = self.mapper.resolve_disk_path(file_path)?;
+        let source = self.source_file(&abs)?;
         let start = start_line.max(1);
         let end = end_line.max(start);
         let Some(&offset) = source.line_starts.get(start as usize - 1) else {
@@ -2522,37 +2737,58 @@ impl QueryEngine {
     #[must_use]
     pub fn git_diff_files(&self, range: Option<&str>) -> Vec<String> {
         let mut paths = BTreeSet::new();
-        if let Some(spec) = range {
-            let trimmed = spec.trim();
-            if trimmed.eq_ignore_ascii_case("staged") || trimmed.eq_ignore_ascii_case("cached") {
-                if let Some(out) = run_git_lines(&self.repo_root, &["diff", "--cached", "--name-only"]) {
-                    for p in out {
-                        paths.insert(normalize_rel_path(&p));
+        let collect_in_dir = |dir: &Path, pfx: Option<&str>, out: &mut BTreeSet<String>| {
+            let prepend = |p: String| {
+                let norm = normalize_rel_path(&p);
+                match pfx {
+                    Some(prefix) => format!("{prefix}/{norm}"),
+                    None => norm,
+                }
+            };
+            if let Some(spec) = range {
+                let trimmed = spec.trim();
+                if trimmed.eq_ignore_ascii_case("staged") || trimmed.eq_ignore_ascii_case("cached")
+                {
+                    if let Some(lines) = run_git_lines(dir, &["diff", "--cached", "--name-only"]) {
+                        for p in lines {
+                            out.insert(prepend(p));
+                        }
+                    }
+                } else if let Some(lines) = run_git_lines(dir, &["diff", "--name-only", trimmed]) {
+                    for p in lines {
+                        out.insert(prepend(p));
                     }
                 }
-            } else if let Some(out) = run_git_lines(&self.repo_root, &["diff", "--name-only", trimmed]) {
-                for p in out {
-                    paths.insert(normalize_rel_path(&p));
-                }
-            }
-        } else {
-            // Uncommitted working tree + staged changes
-            if let Some(out) = run_git_lines(&self.repo_root, &["status", "--porcelain"]) {
-                for line in out {
+            } else if let Some(lines) = run_git_lines(dir, &["status", "--porcelain"]) {
+                for line in lines {
                     if line.len() >= 4 {
                         let raw = line[3..].trim();
                         let path_part = raw.rsplit(" -> ").next().unwrap_or(raw);
-                        paths.insert(normalize_rel_path(path_part.trim_matches('"')));
+                        out.insert(prepend(path_part.trim_matches('"').to_string()));
                     }
                 }
             }
-            // Also include any files modified in delta/overlay if git returned nothing.
-            if paths.is_empty() {
-                if let EngineBackend::D1(d1) = &self.backend {
-                    for rec in &d1.delta_nodes {
-                        if let Some(fe) = self.files.get(&rec.file_id) {
-                            paths.insert(fe.path.clone());
-                        }
+        };
+
+        if let Some((pfx, wt_root)) = self.mapper.overlay() {
+            collect_in_dir(wt_root, Some(pfx), &mut paths);
+        } else if !self.nested_repos.is_empty() && !self.repo_root.join(".git").exists() {
+            for nr in &self.nested_repos {
+                let nr_dir = self.repo_root.join(&nr.prefix);
+                if nr_dir.is_dir() {
+                    collect_in_dir(&nr_dir, Some(&nr.prefix), &mut paths);
+                }
+            }
+        } else {
+            collect_in_dir(&self.repo_root, None, &mut paths);
+        }
+
+        // Also include any files modified in delta/overlay if git returned nothing.
+        if paths.is_empty() && range.is_none() {
+            if let EngineBackend::D1(d1) = &self.backend {
+                for rec in &d1.delta_nodes {
+                    if let Some(fe) = self.files.get(&rec.file_id) {
+                        paths.insert(fe.path.clone());
                     }
                 }
             }
@@ -2902,7 +3138,7 @@ impl QueryEngine {
         if fe.size > 2_000_000 {
             return None;
         }
-        let full = self.repo_root.join(&fe.path);
+        let full = self.mapper.resolve_disk_path(&fe.path)?;
         let text = fs::read_to_string(&full).ok()?;
         let lower = needle.to_ascii_lowercase();
         let mut best: Option<(u8, u32, String)> = None;
@@ -3604,6 +3840,28 @@ impl QueryEngine {
                     bm |= self.bitmap_for_tag(BitmapTag::PackageId, pkg_id.raw());
                 }
             }
+            Predicate::Repo(opt_pat) => {
+                let active_binding = self.active_call_repo.borrow();
+                let active = active_binding.as_deref();
+                let is_all = opt_pat
+                    .as_deref()
+                    .is_some_and(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("all"));
+                if is_all {
+                    bm = self.universe_bitmap();
+                } else {
+                    let pkg_ids = self.package_ids_for_repo_pattern(opt_pat.as_deref(), active);
+                    if !pkg_ids.is_empty() && matches!(self.backend, EngineBackend::D1(_)) {
+                        for pkg_id in pkg_ids {
+                            bm |= self.bitmap_for_tag(BitmapTag::PackageId, pkg_id.raw());
+                        }
+                    } else {
+                        let fids = self.file_ids_for_repo_pattern(opt_pat.as_deref(), active);
+                        for nid in self.node_ids_in_files(&fids) {
+                            bm.insert(nid.raw());
+                        }
+                    }
+                }
+            }
             Predicate::File(pat) => {
                 let matched_fids = self.match_files_by_pattern(pat);
                 for &fid in &matched_fids {
@@ -3781,7 +4039,8 @@ impl QueryEngine {
     }
 
     fn active_cwd_package(&self) -> PackageId {
-        let Some(cwd) = &self.cwd else {
+        let borrowed_cwd = self.active_call_cwd.borrow();
+        let Some(cwd) = borrowed_cwd.as_ref().or(self.cwd.as_ref()) else {
             return PackageId::ROOT;
         };
         let canon = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
@@ -3915,6 +4174,7 @@ impl QueryEngine {
             || query.contains("file:")
             || query.contains("kind:")
             || query.contains("pkg:")
+            || query.contains("repo:")
             || query.contains("lang:")
             || query.contains("contract:")
             || query.contains("calls(")
@@ -3927,11 +4187,41 @@ impl QueryEngine {
             query.to_string()
         };
         let effective_query = effective_query_owned.as_str();
+        let prev_call_repo = self.active_call_repo.replace(opts.active_repo_prefix.clone());
+        let prev_call_cwd = self.active_call_cwd.replace(opts.cwd.clone());
+        struct CallCtxGuard<'a> {
+            engine: &'a QueryEngine,
+            prev_repo: Option<String>,
+            prev_cwd: Option<PathBuf>,
+        }
+        impl Drop for CallCtxGuard<'_> {
+            fn drop(&mut self) {
+                self.engine.active_call_repo.replace(self.prev_repo.take());
+                self.engine.active_call_cwd.replace(self.prev_cwd.take());
+            }
+        }
+        let _call_ctx_guard = CallCtxGuard {
+            engine: self,
+            prev_repo: prev_call_repo,
+            prev_cwd: prev_call_cwd,
+        };
+
         let mut expr = if opts.strict_selector {
             parse_selector(query)?
         } else {
             parse_selector_lenient(effective_query)?
         };
+        if let Some(ref rf) = opts.repo_filter {
+            let trimmed = rf.trim();
+            if !trimmed.is_empty() && trimmed != "*" && !trimmed.eq_ignore_ascii_case("all") {
+                let repo_pred = SelectorExpr::Predicate(Predicate::Repo(Some(trimmed.to_string())));
+                expr = SelectorExpr::And {
+                    lhs: Box::new(repo_pred),
+                    rhs: Box::new(expr),
+                    implicit: false,
+                };
+            }
+        }
         if !effective_query.trim_start().starts_with("file:")
             && let SelectorExpr::Predicate(Predicate::File(ref pat)) = expr
             && !pat.contains('/')
@@ -4385,6 +4675,19 @@ impl QueryEngine {
                     matched_lines,
                 });
             }
+            // Gentle 1.30x caller-location boost when querying all repos inside a nested child repo
+            // so caller's repo wins ties and rises to the top without hiding siblings.
+            if opts.repo_filter.is_none()
+                && let Some(ref active_pfx) = opts.active_repo_prefix
+                && !active_pfx.is_empty()
+            {
+                let pfx_slash = format!("{}/", active_pfx.trim_matches('/'));
+                for m in &mut scored {
+                    if m.detail.file_path.starts_with(&pfx_slash) {
+                        m.score = ((m.score as f64) * 1.30).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+                    }
+                }
+            }
             scored.sort_by(|a, b| {
                 b.score
                     .cmp(&a.score)
@@ -4393,6 +4696,27 @@ impl QueryEngine {
                     .then_with(|| a.detail.qualified_name.cmp(&b.detail.qualified_name))
             });
             ranked = scored;
+        }
+
+        // Apply caller-location 1.30x boost on bare-bag results too when querying all repos.
+        if is_bare_bag_query
+            && opts.repo_filter.is_none()
+            && let Some(ref active_pfx) = opts.active_repo_prefix
+            && !active_pfx.is_empty()
+        {
+            let pfx_slash = format!("{}/", active_pfx.trim_matches('/'));
+            for m in &mut ranked {
+                if m.detail.file_path.starts_with(&pfx_slash) {
+                    m.score = ((m.score as f64) * 1.30).round().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+                }
+            }
+            ranked.sort_by(|a, b| {
+                b.score
+                    .cmp(&a.score)
+                    .then_with(|| a.detail.file_path.cmp(&b.detail.file_path))
+                    .then_with(|| a.detail.start_line.cmp(&b.detail.start_line))
+                    .then_with(|| a.detail.qualified_name.cmp(&b.detail.qualified_name))
+            });
         }
 
         let mut omitted_matches = 0usize;
@@ -9413,6 +9737,49 @@ impl QueryEngine {
     /// that no symbol matches.
     pub fn blast(&self, target: &str, depth: u8) -> Result<BlastResult> {
         self.blast_with_limit(target, depth, 0)
+    }
+
+    /// Compute transitive impact radius with optional `repo:` seed scoping and caller-location
+    /// seed disambiguation while still traversing callers across all repositories.
+    pub fn blast_scoped(
+        &self,
+        target: &str,
+        depth: u8,
+        caller_limit: usize,
+        repo_filter: Option<&str>,
+        active_prefix: Option<&str>,
+    ) -> Result<BlastResult> {
+        let full = self.blast_with_limit(target, depth, caller_limit)?;
+        if full.seeds.is_empty() {
+            return Ok(full);
+        }
+        if let Some(pat) = repo_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let allowed = self.file_ids_for_repo_pattern(Some(pat), active_prefix);
+            let seeds: Vec<NodeId> = full
+                .seeds
+                .iter()
+                .filter(|s| self.get_node(s.nid).is_some_and(|n| allowed.contains(&n.file_id)))
+                .map(|s| s.nid)
+                .collect();
+            return Ok(self.blast_nodes_with_limit(&seeds, depth, caller_limit));
+        }
+        if let Some(pfx) = active_prefix
+            .map(|p| p.trim_matches('/'))
+            .filter(|p| !p.is_empty())
+            && full.seeds.len() > 1
+        {
+            let pfx_slash = format!("{pfx}/");
+            let local_seeds: Vec<NodeId> = full
+                .seeds
+                .iter()
+                .filter(|s| s.file_path.starts_with(&pfx_slash))
+                .map(|s| s.nid)
+                .collect();
+            if !local_seeds.is_empty() && local_seeds.len() < full.seeds.len() {
+                return Ok(self.blast_nodes_with_limit(&local_seeds, depth, caller_limit));
+            }
+        }
+        Ok(full)
     }
 
     /// Compute transitive impact radius with an explicit caller cap (`0` = unlimited).

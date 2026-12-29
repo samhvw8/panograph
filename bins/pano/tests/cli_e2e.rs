@@ -3393,3 +3393,433 @@ fn cli_init_alias_session_start_four_states_and_legacy_status_warnings() {
         "expected legacy warning in status JSON warnings: {warns:?}"
     );
 }
+
+#[test]
+fn umbrella_polyrepo_cli_and_worktree_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let umbrella = base.join("workspace");
+    fs::create_dir_all(&umbrella).unwrap();
+    fs::write(umbrella.join(".gitignore"), "ignored-repo/\n").unwrap();
+
+    // 3 nested git repos (repo-a, repo-b, repo-c) + 1 gitignored nested repo.
+    let repo_a = umbrella.join("repo-a");
+    fs::create_dir_all(repo_a.join("src")).unwrap();
+    fs::write(
+        repo_a.join("package.json"),
+        r#"{"name":"repo-a","dependencies":{"express":"^4.18.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo_a.join("src/server.ts"),
+        "import express from 'express';\nconst app = express();\nexport function handleSharedOrder() { return 'from-a'; }\napp.get('/api/umbrella-orders', (_req, res) => res.json(handleSharedOrder()));\n",
+    )
+    .unwrap();
+    run_git(&repo_a, &["init", "-b", "main"]);
+    run_git(&repo_a, &["add", "."]);
+    run_git(&repo_a, &["commit", "-m", "init a"]);
+
+    let repo_b = umbrella.join("repo-b");
+    fs::create_dir_all(repo_b.join("src")).unwrap();
+    fs::write(repo_b.join("package.json"), r#"{"name":"repo-b"}"#).unwrap();
+    fs::write(
+        repo_b.join("src/client.ts"),
+        "export function handleSharedOrder() { return 'from-b'; }\nexport async function fetchUmbrellaOrders() { return fetch('/api/umbrella-orders'); }\n",
+    )
+    .unwrap();
+    run_git(&repo_b, &["init", "-b", "main"]);
+    run_git(&repo_b, &["add", "."]);
+    run_git(&repo_b, &["commit", "-m", "init b"]);
+
+    let repo_c = umbrella.join("repo-c");
+    fs::create_dir_all(repo_c.join("src")).unwrap();
+    fs::write(repo_c.join("package.json"), r#"{"name":"repo-c"}"#).unwrap();
+    fs::write(
+        repo_c.join("src/worker.ts"),
+        "export function runWorkerTask() { return 'worker-c'; }\n",
+    )
+    .unwrap();
+    run_git(&repo_c, &["init", "-b", "main"]);
+    run_git(&repo_c, &["add", "."]);
+    run_git(&repo_c, &["commit", "-m", "init c"]);
+
+    let ignored = umbrella.join("ignored-repo");
+    fs::create_dir_all(ignored.join("src")).unwrap();
+    fs::write(
+        ignored.join("src/secret.ts"),
+        "export function hiddenIgnoredSecret() { return 0; }\n",
+    )
+    .unwrap();
+    run_git(&ignored, &["init", "-b", "main"]);
+    run_git(&ignored, &["add", "."]);
+    run_git(&ignored, &["commit", "-m", "init ignored"]);
+
+    // 1 nested linked worktree (must be pruned by umbrella index) + 1 external linked worktree.
+    let nested_wt = repo_a.join(".claude/worktrees/wt1");
+    fs::create_dir_all(nested_wt.parent().unwrap()).unwrap();
+    run_git(&repo_a, &["worktree", "add", "-b", "wt1", nested_wt.to_str().unwrap()]);
+    let ext_wt = base.join("wt-ext-a");
+    run_git(&repo_a, &["worktree", "add", "-b", "ext-a", ext_wt.to_str().unwrap()]);
+
+    // 1. Zero-config `pano init` inside umbrella root.
+    let init_out = pano_bin()
+        .args(["-C", umbrella.to_str().unwrap(), "init", "-i"])
+        .env("PANO_TELEMETRY", "0")
+        .env("XDG_CONFIG_HOME", base.join("xdg"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "pano init failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&init_out.stdout),
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_stdout = String::from_utf8_lossy(&init_out.stdout);
+    let init_stderr = String::from_utf8_lossy(&init_out.stderr);
+    let init_combined = format!("{init_stdout}\n{init_stderr}");
+    assert!(
+        init_combined.contains("nested_repos=3") && init_combined.contains("pruned_worktrees=1"),
+        "expected nested_repos=3 pruned_worktrees=1, got:\n{init_combined}"
+    );
+    assert!(
+        init_combined.contains("ignored-repo"),
+        "expected ignored nested repo hint, got:\n{init_combined}"
+    );
+
+    // Ignored repo and nested worktree files must be absent.
+    let ign_find = pano_bin()
+        .args(["-C", umbrella.to_str().unwrap(), "find", "hiddenIgnoredSecret", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(ign_find.status.success());
+    let ign_json: Value = serde_json::from_slice(&ign_find.stdout).unwrap();
+    assert!(
+        ign_json["data"]["result"]["matches"].as_array().unwrap().is_empty(),
+        "ignored-repo symbol must not be indexed: {ign_json}"
+    );
+
+    // 2. From child `-C <umbrella>/repo-a`: default queries ALL repos with 1.30x caller boost
+    // and umbrella header tag.
+    let child_find_txt = pano_bin()
+        .args(["-C", repo_a.to_str().unwrap(), "find", "handleSharedOrder"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(child_find_txt.status.success());
+    let child_txt = String::from_utf8_lossy(&child_find_txt.stdout);
+    assert!(
+        child_txt.contains("[umbrella: 3 repos · cwd: repo:repo-a]"),
+        "expected umbrella cwd header tag, got:\n{child_txt}"
+    );
+
+    let child_find_json = pano_bin()
+        .args(["-C", repo_a.to_str().unwrap(), "find", "handleSharedOrder", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(child_find_json.status.success());
+    let cfj: Value = serde_json::from_slice(&child_find_json.stdout).unwrap();
+    let matches = cfj["data"]["result"]["matches"].as_array().unwrap();
+    let paths: Vec<&str> = matches
+        .iter()
+        .filter_map(|m| m["detail"]["file_path"].as_str())
+        .collect();
+    assert!(
+        paths.iter().any(|p| p.starts_with("repo-a/"))
+            && paths.iter().any(|p| p.starts_with("repo-b/")),
+        "default query must return matches across all repos: {paths:?}"
+    );
+    assert!(
+        paths[0].starts_with("repo-a/"),
+        "caller-location boost must rank repo-a first from repo-a cwd: {paths:?}"
+    );
+
+    // Same behavior when running with real OS cwd inside `repo-a`.
+    let cwd_find_json = pano_bin()
+        .current_dir(&repo_a)
+        .args(["find", "--in-repo", ".", "handleSharedOrder", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(cwd_find_json.status.success());
+    let narrow_a: Value = serde_json::from_slice(&cwd_find_json.stdout).unwrap();
+    let narrow_a_paths: Vec<&str> = narrow_a["data"]["result"]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["detail"]["file_path"].as_str())
+        .collect();
+    assert!(!narrow_a_paths.is_empty() && narrow_a_paths.iter().all(|p| p.starts_with("repo-a/")));
+
+    // `--in-repo repo-b` and `repo:.` and `--all-repos`.
+    let only_b = pano_bin()
+        .args(["-C", repo_a.to_str().unwrap(), "find", "--in-repo", "repo-b", "handleSharedOrder", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    let only_b_j: Value = serde_json::from_slice(&only_b.stdout).unwrap();
+    let only_b_paths: Vec<&str> = only_b_j["data"]["result"]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["detail"]["file_path"].as_str())
+        .collect();
+    assert!(!only_b_paths.is_empty() && only_b_paths.iter().all(|p| p.starts_with("repo-b/")));
+
+    let all_out = pano_bin()
+        .args(["-C", repo_a.to_str().unwrap(), "find", "--all-repos", "runWorkerTask", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    let all_j: Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    assert!(
+        all_j["data"]["result"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["detail"]["file_path"].as_str().unwrap_or("").starts_with("repo-c/"))
+    );
+
+    // Child-relative `--lines` read.
+    let read_rel = pano_bin()
+        .args(["-C", repo_a.to_str().unwrap(), "find", "src/server.ts", "--lines", "1..4"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(read_rel.status.success());
+    let read_s = String::from_utf8_lossy(&read_rel.stdout);
+    assert!(
+        read_s.contains("READ: repo-a/src/server.ts:1-4") && read_s.contains("handleSharedOrder"),
+        "expected child-relative line read, got:\n{read_s}"
+    );
+
+    // Cross-repo contracts filtered by `--in-repo repo-a` preserve `[Matched]`.
+    let contracts_out = pano_bin()
+        .args(["-C", umbrella.to_str().unwrap(), "--in-repo", "repo-a", "check", "--contracts"])
+        .env("PANO_TELEMETRY", "0")
+        .output()
+        .unwrap();
+    assert!(contracts_out.status.success());
+    let cs = String::from_utf8_lossy(&contracts_out.stdout);
+    assert!(
+        cs.contains("/api/umbrella-orders") && cs.contains("Matched"),
+        "expected cross-repo [Matched] contract scoped to repo-a, got:\n{cs}"
+    );
+
+    // SessionStart hook names umbrella + active repo.
+    let mut hook = pano_bin()
+        .args(["hook", "session-start", "--harness", "claude"])
+        .env("PANO_TELEMETRY", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        hook.stdin
+            .take()
+            .unwrap()
+            .write_all(serde_json::json!({"cwd": repo_a.to_str().unwrap()}).to_string().as_bytes())
+            .unwrap();
+    }
+    let hook_out = hook.wait_with_output().unwrap();
+    let hook_s = String::from_utf8_lossy(&hook_out.stdout);
+    assert!(
+        hook_s.contains("cwd: repo:repo-a") && hook_s.contains("repo:."),
+        "expected umbrella hook hint, got: {hook_s}"
+    );
+
+    // External linked worktree auto-syncs prefix-mapped overlay and reads sibling repo files!
+    fs::write(
+        ext_wt.join("src/server.ts"),
+        "import express from 'express';\nconst app = express();\nexport function extWorktreeAddedSymbol() { return 'wt-ok'; }\nexport function handleSharedOrder() { return 'from-wt'; }\napp.get('/api/umbrella-orders', (_req, res) => res.json(handleSharedOrder()));\n",
+    )
+    .unwrap();
+    let wt_find = pano_bin()
+        .args(["-C", ext_wt.to_str().unwrap(), "find", "extWorktreeAddedSymbol", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .env("XDG_CONFIG_HOME", base.join("xdg"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        wt_find.status.success(),
+        "external worktree find failed:\n{}",
+        String::from_utf8_lossy(&wt_find.stderr)
+    );
+    let wt_j: Value = serde_json::from_slice(&wt_find.stdout).unwrap();
+    assert!(
+        wt_j["data"]["result"]["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["detail"]["name"] == "extWorktreeAddedSymbol"),
+        "expected updated worktree symbol: {wt_j}"
+    );
+
+    let wt_sib = pano_bin()
+        .args(["-C", ext_wt.to_str().unwrap(), "find", "repo-b/src/client.ts", "--lines", "1..2"])
+        .env("PANO_TELEMETRY", "0")
+        .env("XDG_CONFIG_HOME", base.join("xdg"))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(wt_sib.status.success());
+    let wt_sib_s = String::from_utf8_lossy(&wt_sib.stdout);
+    assert!(
+        wt_sib_s.contains("from-b"),
+        "external worktree must read sibling repo-b file via DualRootMapper:\n{wt_sib_s}"
+    );
+}
+
+#[test]
+fn cli_formal_specs_shell_toml_modes_and_local_config_e2e() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("formal")).unwrap();
+    fs::create_dir_all(root.join("proofs")).unwrap();
+    fs::create_dir_all(root.join("scripts")).unwrap();
+
+    fs::write(
+        root.join("formal/Lock.tla"),
+        "---- MODULE Lock ----\nVARIABLE held\nAcquire == held' = TRUE\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("formal/model.spock"),
+        "struct S { x: Int }\nimpl S {\n  fn safe(self) -> Bool { true }\n}\nmodel demo_model { init = S::safe; }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("proofs/Main.lean"),
+        "def doubleIt (n : Nat) : Nat := n + n\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("scripts/build.sh"),
+        "export SECRET_KEY=\"top_secret_cli_val\"\ncompile_step() {\n  echo hi\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("mise.toml"),
+        "[tasks]\ncheck_all = \"echo ok\"\n[env]\nAPI_TOKEN = \"mise_cli_secret_val\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"cli-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    // 1. Default init indexes all 5 new formats including both TOMLs.
+    let init_all = pano_bin()
+        .args(["-C", root.to_str().unwrap(), "init"])
+        .env("PANO_TELEMETRY", "0")
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .output()
+        .unwrap();
+    assert!(
+        init_all.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_all.stderr)
+    );
+
+    for sym in ["Acquire", "demo_model", "doubleIt", "compile_step", "check_all"] {
+        let out = pano_bin()
+            .args(["-C", root.to_str().unwrap(), "find", sym, "--json"])
+            .env("PANO_TELEMETRY", "0")
+            .env("XDG_CONFIG_HOME", root.join("xdg"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "find {sym} failed");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            !v["data"]["result"]["matches"].as_array().unwrap().is_empty(),
+            "expected symbol {sym} in index: {v}"
+        );
+    }
+
+    // Secrets from shell and mise.toml must never be persisted into the index DB or graph.cg.
+    // (Note: `pano find` renders source lines directly from disk; verify storage + contracts.)
+    let db_bytes = fs::read(root.join(".panograph/panograph.db")).unwrap();
+    assert!(
+        !db_bytes
+            .windows(b"top_secret_cli_val".len())
+            .any(|w| w == b"top_secret_cli_val"),
+        "shell secret leaked into panograph.db"
+    );
+    assert!(
+        !db_bytes
+            .windows(b"mise_cli_secret_val".len())
+            .any(|w| w == b"mise_cli_secret_val"),
+        "mise.toml secret leaked into panograph.db"
+    );
+    let env_out = pano_bin()
+        .args(["-C", root.to_str().unwrap(), "check", "--contracts", "env"])
+        .env("PANO_TELEMETRY", "0")
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .output()
+        .unwrap();
+    let env_s = String::from_utf8_lossy(&env_out.stdout);
+    assert!(!env_s.contains("top_secret_cli_val"));
+    assert!(!env_s.contains("mise_cli_secret_val"));
+
+    // 2. `.panograph/config.local.toml` sets `toml = "mise_only"` and shows up in `pano config show`.
+    fs::write(
+        root.join(".panograph/config.local.toml"),
+        "schema_version = 1\n[index]\ntoml = \"mise_only\"\n",
+    )
+    .unwrap();
+    let cfg_out = pano_bin()
+        .args(["-C", root.to_str().unwrap(), "config", "show"])
+        .env("PANO_TELEMETRY", "0")
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .output()
+        .unwrap();
+    assert!(cfg_out.status.success());
+    let cfg_s = String::from_utf8_lossy(&cfg_out.stdout);
+    assert!(
+        cfg_s.contains("config.local.toml") && cfg_s.contains("toml = \"mise_only\""),
+        "unexpected config show output:\n{cfg_s}"
+    );
+
+    let map_mise = pano_bin()
+        .args(["-C", root.to_str().unwrap(), "map", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .output()
+        .unwrap();
+    assert!(map_mise.status.success());
+    let mv: Value = serde_json::from_slice(&map_mise.stdout).unwrap();
+    let files: Vec<&str> = mv["data"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert!(files.contains(&"mise.toml"), "expected mise.toml in {files:?}");
+    assert!(!files.contains(&"Cargo.toml"), "Cargo.toml must be excluded under mise_only: {files:?}");
+
+    // 3. `--toml off` overrides local config and drops `mise.toml`.
+    let map_off = pano_bin()
+        .args(["-C", root.to_str().unwrap(), "--toml", "off", "map", "--json"])
+        .env("PANO_TELEMETRY", "0")
+        .env("XDG_CONFIG_HOME", root.join("xdg"))
+        .output()
+        .unwrap();
+    assert!(map_off.status.success());
+    let mov: Value = serde_json::from_slice(&map_off.stdout).unwrap();
+    let off_files: Vec<&str> = mov["data"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert!(!off_files.contains(&"mise.toml"), "mise.toml must be excluded under --toml off: {off_files:?}");
+    assert!(!off_files.contains(&"Cargo.toml"));
+}

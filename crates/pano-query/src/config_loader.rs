@@ -22,6 +22,8 @@ pub struct LoadedConfig {
     pub schema_version: u32,
     pub user_config_path: Option<String>,
     pub project_config_path: Option<String>,
+    #[serde(default)]
+    pub local_config_path: Option<String>,
     pub effective: EffectiveConfig,
 }
 
@@ -61,6 +63,17 @@ pub fn load_env_overrides() -> Result<EnvOverrides> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+
+    let pano_toml = env::var("PANO_TOML")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env::var("PANO_INDEX_TOML")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
 
     let mcp_transport = match env::var("PANO_MCP_TRANSPORT")
         .ok()
@@ -111,6 +124,7 @@ pub fn load_env_overrides() -> Result<EnvOverrides> {
     Ok(EnvOverrides {
         pano_daemon,
         pano_telemetry,
+        pano_toml,
         mcp_transport,
         mcp_sse_listen,
         remote_url,
@@ -149,12 +163,33 @@ pub fn load_effective_config(
         None
     };
 
-    let effective = EffectiveConfig::resolve(&user, project.as_ref(), env_overrides, cli_overrides)?;
+    let mut local_config_path = None;
+    let local = if let Some(root) = repo_root {
+        let path = root.join(".panograph/config.local.toml");
+        if path.is_file() {
+            let raw = fs::read_to_string(&path)?;
+            local_config_path = Some(path.display().to_string());
+            Some(ProjectConfig::from_toml_str(&raw)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let effective = EffectiveConfig::resolve_with_local(
+        &user,
+        project.as_ref(),
+        local.as_ref(),
+        env_overrides,
+        cli_overrides,
+    )?;
 
     Ok(LoadedConfig {
         schema_version: CURRENT_TOML_SCHEMA_VERSION,
         user_config_path,
         project_config_path,
+        local_config_path,
         effective,
     })
 }

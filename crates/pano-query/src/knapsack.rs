@@ -206,6 +206,8 @@ pub struct KnapsackOptions {
     /// Replace bodies already in the [`SeenSession`] with `@seen` pointers. When false, the
     /// session only records what this call emits.
     pub compress_seen: bool,
+    /// Optional prefix-mapped worktree overlay (`(prefix, wt_root)`) and base root for OSC-8 links.
+    pub osc8_mapper: Option<pano_storage::DualRootMapper>,
 }
 
 impl Default for KnapsackOptions {
@@ -221,6 +223,7 @@ impl Default for KnapsackOptions {
             callsite_context_lines: CALLSITE_CONTEXT_LINES,
             read_hint: ReadHint::Cli,
             compress_seen: true,
+            osc8_mapper: None,
         }
     }
 }
@@ -2948,6 +2951,13 @@ fn render_tier4(
     (out, overflow_count, truncated)
 }
 
+fn resolve_osc8_abs(repo_root: &Path, rel_path: &str, opts: &KnapsackOptions) -> std::path::PathBuf {
+    opts.osc8_mapper
+        .as_ref()
+        .and_then(|m| m.resolve_disk_path(rel_path))
+        .unwrap_or_else(|| repo_root.join(rel_path))
+}
+
 fn format_path_only(
     repo_root: &Path,
     rel_path: &str,
@@ -2959,7 +2969,7 @@ fn format_path_only(
         WireFormat::Raw => rel_path.to_string(),
         WireFormat::Tty => {
             if opts.tty.osc8 {
-                let abs = repo_root.join(rel_path);
+                let abs = resolve_osc8_abs(repo_root, rel_path, opts);
                 format!(
                     "\x1b]8;;file://{}\x1b\\{}\x1b]8;;\x1b\\",
                     abs.display(),
@@ -2985,7 +2995,7 @@ fn format_loc(
         WireFormat::Tty => {
             let label = format!("{rel_path}:{line}");
             if opts.tty.osc8 {
-                let abs = repo_root.join(rel_path);
+                let abs = resolve_osc8_abs(repo_root, rel_path, opts);
                 format!(
                     "\x1b]8;;file://{}#L{line}\x1b\\{label}\x1b]8;;\x1b\\",
                     abs.display()
@@ -3011,7 +3021,7 @@ fn format_span_loc(
         WireFormat::Tty => {
             let label = format!("{rel_path}:{start_line}-{end_line}");
             if opts.tty.osc8 {
-                let abs = repo_root.join(rel_path);
+                let abs = resolve_osc8_abs(repo_root, rel_path, opts);
                 format!(
                     "\x1b]8;;file://{}#L{start_line}\x1b\\{label}\x1b]8;;\x1b\\",
                     abs.display()

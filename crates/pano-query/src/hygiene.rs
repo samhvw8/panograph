@@ -1740,7 +1740,8 @@ fn file_is_config_or_build(path: &str) -> bool {
             | "package.json"
             | "go.mod"
             | "pyproject.toml"
-    ) || base.contains(".config.")
+    ) || lower.ends_with(".toml")
+        || base.contains(".config.")
         || base.ends_with("config.js")
         || base.ends_with("config.ts")
         || base.ends_with("config.mjs")

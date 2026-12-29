@@ -19,7 +19,8 @@ use pano_storage::{
 };
 use pano_workspace::{
     DiscoveredPackage, GitCheckout, IgnoreProvenance, IgnoreSource, IgnoreStack,
-    IgnoreStackOptions, discover_packages, discover_repo,
+    IgnoreStackOptions, NestedRepoEntry, ResolvedIndex, discover_packages, discover_repo,
+    resolve_index_root,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,9 +38,15 @@ impl CliIgnoreOptions {
     /// Extract CLI ignore overrides from an already-resolved [`EffectiveConfig`].
     #[must_use]
     pub fn from_effective_config(config: &EffectiveConfig) -> Self {
+        let mut excludes = config.ignore.excludes.clone();
+        for pat in &config.cli_excludes {
+            if !excludes.contains(pat) {
+                excludes.push(pat.clone());
+            }
+        }
         Self {
             ignore_files: config.cli_ignore_files.iter().map(PathBuf::from).collect(),
-            excludes: config.cli_excludes.clone(),
+            excludes,
             no_ignore: config.no_ignore,
         }
     }
@@ -140,6 +147,15 @@ pub struct PanographIndexStatus {
     /// The worktree has an `overlay.cg` with its own changes on top of the base graph.
     #[serde(default)]
     pub overlay_present: bool,
+    /// Nested git repositories indexed inside an umbrella polyrepo root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_repos: Vec<NestedRepoEntry>,
+    /// Active nested repository prefix when `cwd` is inside an umbrella child or prefix worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_repo_prefix: Option<String>,
+    /// Enclosing umbrella root path when attached via umbrella fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub umbrella_root: Option<String>,
 }
 
 /// Strictly read-only summary for a legacy `v18` `.codegraph/codegraph.db`.
@@ -254,7 +270,8 @@ pub fn why_ignored_report(
 /// (`v18` strictly read-only summary with zero disk writes).
 pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusReport> {
     let start = Instant::now();
-    let discovery = discover_repo(cwd)?;
+    let resolved = resolve_index_root(cwd)?;
+    let discovery = resolved.discovery().clone();
     let repo_root = discovery.root().to_path_buf();
     let repo_fingerprint = discovery.repo_fingerprint_hex();
     let binary_version = VersionEnvelope::current();
@@ -263,27 +280,61 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
     let ignore_fingerprint = hex_encode(&stack.fingerprint_loaded_sources());
     let active_ignore_sources = stack.active_sources();
 
-    // A linked worktree has no index of its own. It reads the one of the main checkout, through an
-    // overlay in its own `.panograph/`.
     let own_dir = repo_root.join(".panograph");
-    let main_dir = match &discovery.checkout {
-        GitCheckout::LinkedWorktree { main_root, .. } => Some(main_root.join(".panograph")),
-        _ => None,
+    let (pano_dir, active_repo_prefix, umbrella_root) = match &resolved {
+        ResolvedIndex::WorktreeOverlay {
+            base_root,
+            base_prefix,
+            ..
+        } => {
+            let base_pano = base_root.join(".panograph");
+            let dir = if !own_dir.join(CURRENT_MANIFEST_FILE).is_file()
+                && base_pano.join(CURRENT_MANIFEST_FILE).is_file()
+            {
+                base_pano
+            } else {
+                own_dir.clone()
+            };
+            let umb = base_prefix
+                .as_ref()
+                .map(|_| base_root.display().to_string());
+            (dir, base_prefix.clone(), umb)
+        }
+        ResolvedIndex::UmbrellaChild {
+            umbrella_root,
+            child_prefix,
+            ..
+        } => (
+            umbrella_root.join(".panograph"),
+            Some(child_prefix.clone()),
+            Some(umbrella_root.display().to_string()),
+        ),
+        ResolvedIndex::LegacyCodegraph {
+            repo_root: idx_root,
+            umbrella_prefix,
+            ..
+        } => (
+            idx_root.join(".panograph"),
+            umbrella_prefix.clone(),
+            umbrella_prefix.as_ref().map(|_| idx_root.display().to_string()),
+        ),
+        _ => (own_dir.clone(), None, None),
     };
-    let pano_dir = main_dir
-        .filter(|main| {
-            !own_dir.join(CURRENT_MANIFEST_FILE).is_file()
-                && main.join(CURRENT_MANIFEST_FILE).is_file()
-        })
-        .unwrap_or_else(|| own_dir.clone());
     let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);
-    let legacy_db_path = repo_root.join(".codegraph/codegraph.db");
+    let legacy_db_path = match &resolved {
+        ResolvedIndex::LegacyCodegraph {
+            repo_root: idx_root, ..
+        } => idx_root.join(".codegraph/codegraph.db"),
+        _ => repo_root.join(".codegraph/codegraph.db"),
+    };
     let ro_opts = RoOpenOptions::default();
 
     let mut read_only = false;
     let mut legacy_compat = false;
-    let mut worktree_overlay = discovery.checkout.is_worktree();
+    let mut worktree_overlay = matches!(resolved, ResolvedIndex::WorktreeOverlay { .. })
+        || discovery.checkout.is_worktree();
     let mut snapshot_epoch = 0u64;
+    let mut nested_repos: Vec<NestedRepoEntry> = Vec::new();
 
     let index = if manifest_path.is_file() {
         let manifest = CurrentManifest::read_from(&manifest_path)?;
@@ -336,6 +387,10 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             }
             db_open_mode = Some(format_open_mode(db.open_mode()));
             db_ignore_fingerprint = db.get_metadata("ignore_fingerprint")?;
+            nested_repos = db
+                .get_metadata(pano_resolve::META_NESTED_REPOS)?
+                .and_then(|raw| serde_json::from_str::<Vec<NestedRepoEntry>>(&raw).ok())
+                .unwrap_or_default();
             // The fingerprint holds source paths, so it differs between two checkouts of one repo.
             if let Some(stored) = db_ignore_fingerprint.as_ref().filter(|_| pano_dir == own_dir) {
                 ignore_fingerprint_matches_db = Some(stored == &ignore_fingerprint);
@@ -366,6 +421,9 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             ignore_fingerprint_matches_db,
             worktree_manifest,
             overlay_present: own_dir.join("overlay.cg").is_file(),
+            nested_repos,
+            active_repo_prefix,
+            umbrella_root,
         }))
     } else if legacy_db_path.is_file() {
         let store = LegacyV18Store::open(&legacy_db_path, &ro_opts)?;

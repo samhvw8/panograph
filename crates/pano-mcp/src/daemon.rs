@@ -675,20 +675,33 @@ fn match_changed_path(
 }
 
 fn is_relevant_repo_path(rel: &Path, project_ignore_name: &str) -> bool {
-    let mut comps = rel.components();
-    let Some(first) = comps.next() else {
+    let mut has_any = false;
+    let comps: Vec<std::borrow::Cow<'_, str>> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    if comps.is_empty() {
         return false;
-    };
-    let first_str = first.as_os_str().to_string_lossy();
-
-    // Ignore internal storage/git/dependency chatter except `.panograph/config.toml`.
-    if first_str == ".panograph" {
-        return rel == Path::new(".panograph/config.toml");
     }
-    if matches!(
-        first_str.as_ref(),
-        ".git" | ".codegraph" | "target" | "node_modules" | ".venv" | "__pycache__"
-    ) {
+
+    // Check EVERY path component so nested `repo-a/.git/index.lock`, `repo-a/target/...`,
+    // `repo-a/node_modules/...`, and nested `repo-a/.panograph/...` never trigger sync storms.
+    for (idx, comp) in comps.iter().enumerate() {
+        has_any = true;
+        if comp == ".panograph" {
+            // Allow root or nested `.panograph/config.toml`, `config.local.toml`, and `frameworks/**`.
+            let tail = &comps[idx + 1..];
+            return matches!(tail, [f] if f == "config.toml" || f == "config.local.toml")
+                || tail.first().is_some_and(|f| f == "frameworks");
+        }
+        if matches!(
+            comp.as_ref(),
+            ".git" | ".codegraph" | "target" | "node_modules" | ".venv" | "__pycache__"
+        ) {
+            return false;
+        }
+    }
+    if !has_any {
         return false;
     }
 

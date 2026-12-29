@@ -31,11 +31,12 @@ use pano_query::{
 use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
 use pano_query::knapsack::ReadHint;
 use pano_resolve::{
-    SyncMode, SyncOptions, has_unsynced_changes, sync_project, sync_worktree_overlay_with_options,
+    SyncMode, SyncOptions, has_unsynced_changes, sync_project,
+    sync_worktree_overlay_prefix_with_options,
 };
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, CurrentManifest, WORKTREE_MANIFEST_FILE, WorktreeManifest};
 use pano_storage::{StorageError, TelemetryBatcher, now_unix_secs, open_db_rw};
-use pano_workspace::{GitCheckout, discover_repo};
+use pano_workspace::{ResolvedIndex, resolve_index_root};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -54,10 +55,11 @@ const DEFAULT_IMPACT_DEPTH: u8 = 3;
 /// line-numbered edit-safe output, and OpenCode `<server>_<tool>` naming.
 pub const SERVER_INSTRUCTIONS: &str = "\
 Panograph provides 3 orthogonal read-only code-graph tools:\n\
-1. pano_query (PRIMARY): retrieve symbols, flows (A ~> B), edit-safe line-numbered source bodies, and repo maps. Pass the `epoch=N` of your own last `PANO:` line to compress unchanged bodies to 1-line @seen refs.\n\
-2. pano_impact (PRE-EDIT): compute blast radius (`action=\"blast\"`), <10ms virtual refactor simulation (`action=\"simulate\"`), and affected tests with passive coverage (`action=\"tests\"`).\n\
-3. pano_audit (HYGIENE): 18-bucket `dead_code`, `unreachable_files`, persisted `contracts`, Tarjan `cycles`, lazy topology (`communities`, `chokepoints`, `bridges`), and index `health`.\n\
-Notes: OpenCode prefixes tools as `<server>_<tool>` (keep `codemode: false`). Never run `pano index` unless the user asks; recoverable states return actionable guidance with `isError: false`.";
+1. pano_query (PRIMARY): retrieve symbols, flows (A ~> B), edit-safe line-numbered source bodies, and repo maps. Pass `epoch=N` of your last `PANO:` line to compress unchanged bodies to @seen refs.\n\
+2. pano_impact (PRE-EDIT): blast radius (`blast`), <10ms virtual refactor simulation (`simulate`), and affected tests (`tests`).\n\
+3. pano_audit (HYGIENE): `dead_code`, `unreachable_files`, persisted `contracts`, `cycles`, topology (`communities`, `chokepoints`, `bridges`), and index `health`.\n\
+Umbrella polyrepos default to querying all nested repos (caller repo boosted); pass `scope=\"repo:<name|glob|.>\"` to narrow (`repo:*` for all).\n\
+Notes: OpenCode prefixes `<server>_<tool>` (keep `codemode: false`). Never run `pano index` unless asked; recoverable states return `isError: false`.";
 
 /// Standard JSON-RPC 2.0 request envelope.
 #[derive(Debug, Clone, Deserialize)]
@@ -313,43 +315,53 @@ impl RepoPool {
     }
 
     /// Acquire or open the shared `QueryEngine` for `repo_root`, optionally syncing dirty files.
+    /// Keys umbrella children by `umbrella_root` so 20 sibling repos reuse one `QueryEngine`.
     pub fn acquire(&self, repo_root: &Path) -> McpResult<AcquiredRepo> {
-        let canonical = std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let resolved = resolve_index_root(repo_root).ok();
+        let canonical = resolved
+            .as_ref()
+            .map(|r| r.index_root().to_path_buf())
+            .unwrap_or_else(|| {
+                std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf())
+            });
         let mut warnings = Vec::new();
         let mut sync_freshness: Option<Freshness> = None;
 
         // Auto-sync ONLY when an existing `.panograph/current.manifest` + `panograph.db` exist
-        // (or a linked worktree whose main checkout has `.panograph/current.manifest`).
+        // (or a linked worktree whose main/umbrella root has `.panograph/current.manifest`).
         // Never auto-index an unindexed repo (indexing is explicitly user-initiated).
         let pano_dir = canonical.join(".panograph");
         let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);
         let wt_manifest_path = pano_dir.join(WORKTREE_MANIFEST_FILE);
         let db_path = pano_dir.join("panograph.db");
-        let linked_main = discover_repo(&canonical)
-            .ok()
-            .and_then(|d| match d.checkout {
-                GitCheckout::LinkedWorktree { main_root, .. }
-                    if main_root
-                        .join(".panograph")
-                        .join(CURRENT_MANIFEST_FILE)
-                        .is_file() =>
-                {
-                    Some(main_root)
-                }
-                _ => None,
-            });
+        let wt_overlay_target = resolved.as_ref().and_then(|r| match r {
+            ResolvedIndex::WorktreeOverlay {
+                wt_root,
+                base_root,
+                base_prefix,
+                ..
+            } if base_root
+                .join(".panograph")
+                .join(CURRENT_MANIFEST_FILE)
+                .is_file() =>
+            {
+                Some((wt_root.clone(), base_root.clone(), base_prefix.clone()))
+            }
+            _ => None,
+        });
         if self.auto_sync {
-            if let Some(main_root) = &linked_main {
+            if let Some((wt_root, base_root, base_prefix)) = &wt_overlay_target {
                 let eff = load_effective_config(
-                    Some(&canonical),
+                    Some(wt_root),
                     &EnvOverrides::default(),
                     &CliOverrides::default(),
                 )
                 .map(|l| l.effective)
                 .unwrap_or_else(|_| self.default_config.clone());
-                match sync_worktree_overlay_with_options(
-                    &canonical,
-                    main_root,
+                match sync_worktree_overlay_prefix_with_options(
+                    wt_root,
+                    base_root,
+                    base_prefix.as_deref(),
                     &eff,
                     Some(std::time::Duration::from_millis(200)),
                 ) {
@@ -695,20 +707,31 @@ impl McpServerState {
 
         // Try discovering enclosing `.panograph`/`.codegraph`/`.git` repo root if path exists.
         if raw.exists() {
-            if let Ok(disc) = discover_repo(&raw) {
-                let disc_root = match &disc.checkout {
-                    pano_workspace::GitCheckout::MainCheckout { root, .. }
-                    | pano_workspace::GitCheckout::LinkedWorktree { root, .. }
-                    | pano_workspace::GitCheckout::BareWorktree { root, .. }
-                    | pano_workspace::GitCheckout::Submodule { root, .. }
-                    | pano_workspace::GitCheckout::NotGitRepo { root } => root.clone(),
-                };
+            if let Ok(resolved) = resolve_index_root(&raw) {
+                let disc_root = resolved.discovery().root().to_path_buf();
                 if validate_not_system_root(&disc_root).is_ok() {
                     return Ok(disc_root);
                 }
             }
         }
         Ok(raw)
+    }
+
+    /// Resolve `(index_root, active_repo_prefix, caller_cwd)` for a tool call so umbrella
+    /// children share one pooled `QueryEngine` while keeping per-call caller-location context.
+    fn resolve_project_context(
+        &self,
+        project_path: Option<&str>,
+    ) -> McpResult<(PathBuf, Option<String>, PathBuf)> {
+        let caller_root = self.resolve_project_root(project_path)?;
+        if let Ok(resolved) = resolve_index_root(&caller_root) {
+            let idx_root = resolved.index_root().to_path_buf();
+            let active_prefix = resolved.active_repo_prefix().map(ToString::to_string);
+            if validate_not_system_root(&idx_root).is_ok() {
+                return Ok((idx_root, active_prefix, caller_root));
+            }
+        }
+        Ok((caller_root.clone(), None, caller_root))
     }
 
     /// Handle a single JSON-RPC 2.0 request synchronously (returns `None` for notifications).
@@ -1075,10 +1098,12 @@ impl McpServerState {
             };
         }
 
-        let repo_root = match self.resolve_project_root(input.project_path.as_deref()) {
-            Ok(r) => r,
-            Err(err) => return map_error_to_tool_result(err),
-        };
+        let (repo_root, active_repo_prefix, caller_cwd) =
+            match self.resolve_project_context(input.project_path.as_deref()) {
+                Ok(v) => v,
+                Err(err) => return map_error_to_tool_result(err),
+            };
+        let (repo_filter, remaining_scope) = extract_repo_scope(input.scope.as_deref());
 
         let (engine_arc, freshness, mut warnings) = match self.pool.acquire(&repo_root) {
             Ok(v) => v,
@@ -1095,7 +1120,8 @@ impl McpServerState {
 
         let mut tool_res = match mode.as_str() {
             "auto" => {
-                let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
+                let effective_query =
+                    combine_scope_and_query(remaining_scope.as_deref(), &input.query);
                 let find_opts = FindOptions {
                     limit: match input.limit {
                         Some(0) => 0,
@@ -1103,6 +1129,9 @@ impl McpServerState {
                         None => 25,
                     },
                     max_chars,
+                    cwd: Some(caller_cwd.clone()),
+                    active_repo_prefix: active_repo_prefix.clone(),
+                    repo_filter: repo_filter.clone(),
                     ..FindOptions::default()
                 };
                 let find_res = match engine.find(&effective_query, &find_opts) {
@@ -1183,8 +1212,9 @@ impl McpServerState {
                 ToolCallResult::success(out)
             }
             "flow" => {
-                let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
-                if let Some((from, to)) = try_split_flow_endpoints(&effective_query) {
+                // Keep `repo:` / `scope` separate from flow endpoints so `try_split_flow_endpoints`
+                // never breaks on `(scope) & (A ~> B)`.
+                if let Some((from, to)) = try_split_flow_endpoints(&input.query) {
                     let flow_res = match engine.flow(&from, &to, &FlowOptions::default()) {
                         Ok(r) => r,
                         Err(err) => return map_error_to_tool_result(McpError::Query(err)),
@@ -1204,6 +1234,8 @@ impl McpServerState {
                         max_chars,
                     ))
                 } else {
+                    let effective_query =
+                        combine_scope_and_query(remaining_scope.as_deref(), &input.query);
                     let find_opts = FindOptions {
                         limit: match input.limit {
                             Some(0) => 0,
@@ -1213,6 +1245,9 @@ impl McpServerState {
                         max_chars,
                         include_flows: true,
                         include_blast: false,
+                        cwd: Some(caller_cwd.clone()),
+                        active_repo_prefix: active_repo_prefix.clone(),
+                        repo_filter: repo_filter.clone(),
                         ..FindOptions::default()
                     };
                     let find_res = match engine.find(&effective_query, &find_opts) {
@@ -1301,11 +1336,19 @@ impl McpServerState {
                         return ToolCallResult::hard_error(err.to_string());
                     }
                 }
-                let (file_path, start_line, end_line) = if engine.file_by_path(rel_or_sym).is_some()
+                let direct_rel = if engine.file_by_path(rel_or_sym).is_some() {
+                    Some(rel_or_sym.to_string())
+                } else if let Some(pfx) = active_repo_prefix.as_deref() {
+                    let cand = format!("{}/{rel_or_sym}", pfx.trim_matches('/'));
+                    engine.file_by_path(&cand).map(|_| cand)
+                } else {
+                    None
+                };
+                let (file_path, start_line, end_line) = if let Some(rel) = direct_rel
                 {
                     let start = input.offset.unwrap_or(1).max(1) as u32;
                     let count = input.limit.unwrap_or(120).clamp(1, 500) as u32;
-                    (rel_or_sym.to_string(), start, start.saturating_add(count).saturating_sub(1))
+                    (rel, start, start.saturating_add(count).saturating_sub(1))
                 } else {
                     let nids = engine.lookup_symbol_nodes(rel_or_sym);
                     let Some(detail) = nids.first().and_then(|&n| engine.get_node_detail(n)) else {
@@ -1329,8 +1372,14 @@ impl McpServerState {
                     return ToolCallResult::hard_error(err.to_string());
                 }
 
-                match engine.read_source_lines(&file_path, start_line, end_line) {
-                    Some(lines) => {
+                match engine.read_source_lines_with_prefix(
+                    &file_path,
+                    start_line,
+                    end_line,
+                    active_repo_prefix.as_deref(),
+                ) {
+                    Some((resolved_path, lines)) => {
+                        let file_path = resolved_path;
                         if lines.is_empty() && start_line > 1 {
                             return ToolCallResult::recoverable(format!(
                                 "Invalid offset={start_line}: exceeds file length of '{file_path}'."
@@ -1370,16 +1419,38 @@ impl McpServerState {
                 }
             }
             "map" => {
-                let filter = if input.query.trim().is_empty() || input.query.trim() == "*" {
+                let raw_filter = if input.query.trim().is_empty() || input.query.trim() == "*" {
                     None
                 } else {
                     Some(input.query.trim())
                 };
-                let map_res = match engine.map(filter) {
-                    Ok(r) => r,
-                    Err(err) => return map_error_to_tool_result(McpError::Query(err)),
+                let (eff_filter, empty_repo_match) = combine_repo_filter_expr(
+                    &engine,
+                    repo_filter.as_deref(),
+                    active_repo_prefix.as_deref(),
+                    raw_filter,
+                );
+                let map_res = if empty_repo_match {
+                    MapResult::default()
+                } else {
+                    match engine.map(eff_filter.as_deref()) {
+                        Ok(r) => r,
+                        Err(err) => return map_error_to_tool_result(McpError::Query(err)),
+                    }
                 };
-                ToolCallResult::success(format_map_text(&map_res, current_epoch, max_chars))
+                let mut text = format_map_text(&map_res, current_epoch, max_chars);
+                if !engine.nested_repos().is_empty() {
+                    let cwd_note = active_repo_prefix
+                        .as_deref()
+                        .map(|p| format!(" · cwd: repo:{p}"))
+                        .unwrap_or_default();
+                    let header_note = format!(
+                        "[umbrella: {} repos{cwd_note}]\n",
+                        engine.nested_repos().len()
+                    );
+                    text = format!("{header_note}{text}");
+                }
+                ToolCallResult::success(text)
             }
             other => ToolCallResult::recoverable(format!(
                 "Unknown pano_query mode '{other}'. Valid modes: auto, flow, read, map."
@@ -1413,7 +1484,9 @@ impl McpServerState {
         session_id: &str,
     ) -> McpResult<PanoEnvelope<Value>> {
         let input: PanoQueryInput = serde_json::from_value(args)?;
-        let repo_root = self.resolve_project_root(input.project_path.as_deref())?;
+        let (repo_root, active_repo_prefix, caller_cwd) =
+            self.resolve_project_context(input.project_path.as_deref())?;
+        let (repo_filter, remaining_scope) = extract_repo_scope(input.scope.as_deref());
         let (engine_arc, mut freshness, mut warnings) = self.pool.acquire(&repo_root)?;
         self.pool
             .maybe_push_legacy_turn1_warning(session_id, &repo_root, &freshness, &mut warnings);
@@ -1433,11 +1506,12 @@ impl McpServerState {
 
         let (cmd, data, is_truncated, extra_warnings) = match mode.as_str() {
             "flow" => {
-                let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
-                if let Some((from, to)) = try_split_flow_endpoints(&effective_query) {
+                if let Some((from, to)) = try_split_flow_endpoints(&input.query) {
                     let res: FlowResult = engine.flow(&from, &to, &FlowOptions::default())?;
                     ("flow", serde_json::to_value(res)?, false, Vec::new())
                 } else {
+                    let effective_query =
+                        combine_scope_and_query(remaining_scope.as_deref(), &input.query);
                     let max_chars = input
                         .max_chars
                         .unwrap_or(DEFAULT_MAX_CHARS)
@@ -1452,6 +1526,9 @@ impl McpServerState {
                         max_chars,
                         include_flows: true,
                         include_blast: false,
+                        cwd: Some(caller_cwd.clone()),
+                        active_repo_prefix: active_repo_prefix.clone(),
+                        repo_filter: repo_filter.clone(),
                         ..FindOptions::default()
                     };
                     let mut res: FindResult = engine.find(&effective_query, &opts)?;
@@ -1478,12 +1555,22 @@ impl McpServerState {
                 }
             }
             "map" => {
-                let filter = if input.query.trim().is_empty() || input.query.trim() == "*" {
+                let raw_filter = if input.query.trim().is_empty() || input.query.trim() == "*" {
                     None
                 } else {
                     Some(input.query.trim())
                 };
-                let res: MapResult = engine.map(filter)?;
+                let (eff_filter, empty_repo_match) = combine_repo_filter_expr(
+                    &engine,
+                    repo_filter.as_deref(),
+                    active_repo_prefix.as_deref(),
+                    raw_filter,
+                );
+                let res: MapResult = if empty_repo_match {
+                    MapResult::default()
+                } else {
+                    engine.map(eff_filter.as_deref())?
+                };
                 ("map", serde_json::to_value(res)?, false, Vec::new())
             }
             "read" => {
@@ -1497,14 +1584,18 @@ impl McpServerState {
                 if looks_like_unsafe_path(rel_or_sym) {
                     validate_repo_rel_path(rel_or_sym)?;
                 }
-                let (file_path, start, end) = if engine.file_by_path(rel_or_sym).is_some() {
+                let direct_rel = if engine.file_by_path(rel_or_sym).is_some() {
+                    Some(rel_or_sym.to_string())
+                } else if let Some(pfx) = active_repo_prefix.as_deref() {
+                    let cand = format!("{}/{rel_or_sym}", pfx.trim_matches('/'));
+                    engine.file_by_path(&cand).map(|_| cand)
+                } else {
+                    None
+                };
+                let (file_path, start, end) = if let Some(rel) = direct_rel {
                     let s = input.offset.unwrap_or(1).max(1) as u32;
                     let c = input.limit.unwrap_or(120).clamp(1, 500) as u32;
-                    (
-                        rel_or_sym.to_string(),
-                        s,
-                        s.saturating_add(c).saturating_sub(1),
-                    )
+                    (rel, s, s.saturating_add(c).saturating_sub(1))
                 } else {
                     let nids = engine.lookup_symbol_nodes(rel_or_sym);
                     let Some(detail) = nids.first().and_then(|&n| engine.get_node_detail(n)) else {
@@ -1523,11 +1614,17 @@ impl McpServerState {
                     (detail.file_path, s, e)
                 };
                 validate_repo_rel_path(&file_path)?;
-                let Some(lines) = engine.read_source_lines(&file_path, start, end) else {
+                let Some((resolved_path, lines)) = engine.read_source_lines_with_prefix(
+                    &file_path,
+                    start,
+                    end,
+                    active_repo_prefix.as_deref(),
+                ) else {
                     return Err(McpError::InvalidParams(format!(
                         "Could not read source lines for '{file_path}:{start}-{end}' on disk."
                     )));
                 };
+                let file_path = resolved_path;
                 if lines.is_empty() && start > 1 {
                     return Err(McpError::InvalidParams(format!(
                         "Invalid offset={start}: exceeds file length of '{file_path}'."
@@ -1542,7 +1639,8 @@ impl McpServerState {
                 )
             }
             _ => {
-                let effective_query = combine_scope_and_query(input.scope.as_deref(), &input.query);
+                let effective_query =
+                    combine_scope_and_query(remaining_scope.as_deref(), &input.query);
                 let max_chars = input
                     .max_chars
                     .unwrap_or(DEFAULT_MAX_CHARS)
@@ -1555,6 +1653,9 @@ impl McpServerState {
                 let opts = FindOptions {
                     limit,
                     max_chars,
+                    cwd: Some(caller_cwd.clone()),
+                    active_repo_prefix: active_repo_prefix.clone(),
+                    repo_filter: repo_filter.clone(),
                     ..FindOptions::default()
                 };
                 let mut res: FindResult = engine.find(&effective_query, &opts)?;
@@ -1637,10 +1738,12 @@ impl McpServerState {
             };
         }
 
-        let repo_root = match self.resolve_project_root(input.project_path.as_deref()) {
-            Ok(r) => r,
-            Err(err) => return map_error_to_tool_result(err),
-        };
+        let (repo_root, active_repo_prefix, _caller_cwd) =
+            match self.resolve_project_context(input.project_path.as_deref()) {
+                Ok(r) => r,
+                Err(err) => return map_error_to_tool_result(err),
+            };
+        let (repo_filter, _remaining_scope) = extract_repo_scope(input.scope.as_deref());
 
         let (engine_arc, freshness, mut warnings) = match self.pool.acquire(&repo_root) {
             Ok(v) => v,
@@ -1665,7 +1768,16 @@ impl McpServerState {
         };
 
         match action.as_str() {
-            "blast" => match engine.blast(&input.target, depth) {
+            "blast" => match engine
+                .blast_scoped(
+                    &input.target,
+                    depth,
+                    0,
+                    repo_filter.as_deref(),
+                    active_repo_prefix.as_deref(),
+                )
+                .map_err(McpError::Query)
+            {
                 Ok(res) => {
                     let mut text = format_blast_text(&res, epoch, row_limit);
                     if engine.is_blast_target_missing(&input.target, &res) {
@@ -1673,7 +1785,7 @@ impl McpServerState {
                     }
                     ToolCallResult::success(with_warnings(text))
                 }
-                Err(err) => map_error_to_tool_result(McpError::Query(err)),
+                Err(err) => map_error_to_tool_result(err),
             },
             "simulate" => {
                 let vedit = match input.into_virtual_edit() {
@@ -1734,9 +1846,21 @@ impl McpServerState {
                         Err(err) => return map_error_to_tool_result(err),
                     };
                     let reloaded = reloaded_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    compute_tia(&reloaded, &input.target, depth)
+                    compute_tia_scoped(
+                        &reloaded,
+                        &input.target,
+                        depth,
+                        repo_filter.as_deref(),
+                        active_repo_prefix.as_deref(),
+                    )
                 } else {
-                    compute_tia(&engine, &input.target, depth)
+                    compute_tia_scoped(
+                        &engine,
+                        &input.target,
+                        depth,
+                        repo_filter.as_deref(),
+                        active_repo_prefix.as_deref(),
+                    )
                 };
 
                 match report {
@@ -1764,7 +1888,9 @@ impl McpServerState {
     ) -> McpResult<PanoEnvelope<Value>> {
         let input: PanoImpactInput = serde_json::from_value(args)?;
         validate_pano_impact_bounds(&input)?;
-        let repo_root = self.resolve_project_root(input.project_path.as_deref())?;
+        let (repo_root, active_repo_prefix, _caller_cwd) =
+            self.resolve_project_context(input.project_path.as_deref())?;
+        let (repo_filter, _remaining_scope) = extract_repo_scope(input.scope.as_deref());
         let (engine_arc, mut freshness, mut warnings) = self.pool.acquire(&repo_root)?;
         self.pool
             .maybe_push_legacy_turn1_warning(session_id, &repo_root, &freshness, &mut warnings);
@@ -1781,7 +1907,13 @@ impl McpServerState {
 
         let (cmd, data) = match action.as_str() {
             "blast" => {
-                let res: BlastResult = engine.blast_with_limit(&target, depth, row_limit)?;
+                let res: BlastResult = engine.blast_scoped(
+                    &target,
+                    depth,
+                    row_limit,
+                    repo_filter.as_deref(),
+                    active_repo_prefix.as_deref(),
+                )?;
                 if res.truncated {
                     is_truncated = true;
                     warnings.extend(res.warnings.iter().cloned());
@@ -1799,7 +1931,13 @@ impl McpServerState {
                 ("simulate", serde_json::to_value(res)?)
             }
             "tests" => {
-                let (res, missing) = compute_tia(&engine, &target, depth)?;
+                let (res, missing) = compute_tia_scoped(
+                    &engine,
+                    &target,
+                    depth,
+                    repo_filter.as_deref(),
+                    active_repo_prefix.as_deref(),
+                )?;
                 if missing {
                     let report = engine.missing_report(&[target.trim().to_string()]);
                     warnings.push(report.trim_end().to_string());
@@ -1861,10 +1999,12 @@ impl McpServerState {
             };
         }
 
-        let repo_root = match self.resolve_project_root(input.project_path.as_deref()) {
-            Ok(r) => r,
-            Err(err) => return map_error_to_tool_result(err),
-        };
+        let (repo_root, active_repo_prefix, caller_cwd) =
+            match self.resolve_project_context(input.project_path.as_deref()) {
+                Ok(r) => r,
+                Err(err) => return map_error_to_tool_result(err),
+            };
+        let (repo_filter, _remaining_scope) = extract_repo_scope(input.scope.as_deref());
 
         let action = input.action.trim().to_ascii_lowercase();
         let limit = input.limit.unwrap_or(50).clamp(1, 500);
@@ -1897,7 +2037,7 @@ impl McpServerState {
             {
                 warnings = acq_warnings;
             }
-            return match status_report(&repo_root, &eff) {
+            return match status_report(&caller_cwd, &eff) {
                 Ok(report) => {
                     if let IndexState::LegacyCodegraph(ref legacy) = report.index {
                         warnings.push(legacy.hint.clone());
@@ -1950,6 +2090,9 @@ impl McpServerState {
             }
             text
         };
+        let scoped_prefixes = repo_filter
+            .as_deref()
+            .map(|pat| engine.match_repo_prefixes(Some(pat), active_repo_prefix.as_deref()));
 
         match action.as_str() {
             "dead_code" => {
@@ -1963,7 +2106,10 @@ impl McpServerState {
                 } else {
                     DeadMode::Private
                 };
-                let report = analyze_dead_code(&engine, mode);
+                let mut report = analyze_dead_code(&engine, mode);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_dead_code_report(&mut report, prefixes);
+                }
                 ToolCallResult::success(with_warnings(format_dead_code_text(&report, epoch, limit)))
             }
             "unreachable_files" => {
@@ -1978,16 +2124,26 @@ impl McpServerState {
                 } else {
                     OrphanMode::Src
                 };
-                let report = find_unreachable_files(&engine, mode);
+                let mut report = find_unreachable_files(&engine, mode);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_unreachable_report(&mut report, prefixes);
+                }
                 ToolCallResult::success(with_warnings(format_unreachable_text(
                     &report, epoch, limit,
                 )))
             }
             "contracts" => {
-                let query = build_contract_query(
+                let mut query = build_contract_query(
                     input.filter.as_deref(),
                     input.orphans_only.unwrap_or(false),
                 );
+                if let Some(ref pat) = repo_filter {
+                    let pkg_ids: HashSet<_> = engine
+                        .package_ids_for_repo_pattern(Some(pat), active_repo_prefix.as_deref())
+                        .into_iter()
+                        .collect();
+                    query.pkg_ids = Some(pkg_ids);
+                }
                 match engine.contracts(&query) {
                     Ok(report) => ToolCallResult::success(with_warnings(format_contracts_text(
                         &report, epoch, limit,
@@ -1995,27 +2151,52 @@ impl McpServerState {
                     Err(err) => map_error_to_tool_result(McpError::Query(err)),
                 }
             }
-            "cycles" => match engine.map(input.filter.as_deref()) {
-                Ok(map_res) => ToolCallResult::success(with_warnings(format_cycles_text(
-                    &map_res, epoch, limit,
-                ))),
-                Err(err) => map_error_to_tool_result(McpError::Query(err)),
-            },
+            "cycles" => {
+                let (eff_filter, empty_repo_match) = combine_repo_filter_expr(
+                    &engine,
+                    repo_filter.as_deref(),
+                    active_repo_prefix.as_deref(),
+                    input.filter.as_deref(),
+                );
+                if empty_repo_match {
+                    ToolCallResult::success(with_warnings(format_cycles_text(
+                        &MapResult::default(),
+                        epoch,
+                        limit,
+                    )))
+                } else {
+                    match engine.map(eff_filter.as_deref()) {
+                        Ok(map_res) => ToolCallResult::success(with_warnings(format_cycles_text(
+                            &map_res, epoch, limit,
+                        ))),
+                        Err(err) => map_error_to_tool_result(McpError::Query(err)),
+                    }
+                }
+            }
             "communities" => {
                 let gamma = input.gamma.unwrap_or(DEFAULT_LEIDEN_GAMMA);
-                let report = detect_communities(&engine, gamma);
+                let mut report = detect_communities(&engine, gamma);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_communities_report(&mut report, prefixes);
+                }
                 ToolCallResult::success(with_warnings(format_communities_text(
                     &report, epoch, limit,
                 )))
             }
             "chokepoints" => {
-                let report = detect_chokepoints(&engine);
+                let mut report = detect_chokepoints(&engine);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_chokepoints_report(&mut report, prefixes);
+                }
                 ToolCallResult::success(with_warnings(format_chokepoints_text(
                     &report, epoch, limit,
                 )))
             }
             "bridges" => {
-                let report = detect_bridges(&engine);
+                let mut report = detect_bridges(&engine);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_bridges_report(&mut report, prefixes);
+                }
                 ToolCallResult::success(with_warnings(format_bridges_text(&report, epoch, limit)))
             }
             other => ToolCallResult::recoverable(format!(
@@ -2031,7 +2212,9 @@ impl McpServerState {
     ) -> McpResult<PanoEnvelope<Value>> {
         let input: PanoAuditInput = serde_json::from_value(args)?;
         validate_pano_audit_bounds(&input)?;
-        let repo_root = self.resolve_project_root(input.project_path.as_deref())?;
+        let (repo_root, active_repo_prefix, caller_cwd) =
+            self.resolve_project_context(input.project_path.as_deref())?;
+        let (repo_filter, _remaining_scope) = extract_repo_scope(input.scope.as_deref());
         let action = input.action.trim().to_ascii_lowercase();
 
         if action == "health" {
@@ -2061,7 +2244,7 @@ impl McpServerState {
                 freshness = acq_freshness;
                 warnings = acq_warnings;
             }
-            let report: StatusReport = status_report(&repo_root, &eff)?;
+            let report: StatusReport = status_report(&caller_cwd, &eff)?;
             if report.read_only {
                 freshness.read_only = true;
             }
@@ -2072,7 +2255,7 @@ impl McpServerState {
                 warnings.push(legacy.hint.clone());
             }
             if freshness.mode == FreshnessMode::Fresh
-                && has_unsynced_changes(&repo_root, &eff).unwrap_or(false)
+                && has_unsynced_changes(&caller_cwd, &eff).unwrap_or(false)
             {
                 freshness.mode = if report.read_only {
                     FreshnessMode::ReadOnly
@@ -2104,6 +2287,9 @@ impl McpServerState {
         }
         let engine = engine_arc.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = engine.snapshot_epoch();
+        let scoped_prefixes = repo_filter
+            .as_deref()
+            .map(|pat| engine.match_repo_prefixes(Some(pat), active_repo_prefix.as_deref()));
 
         let (cmd, data) = match action.as_str() {
             "dead_code" => {
@@ -2112,7 +2298,10 @@ impl McpServerState {
                 } else {
                     DeadMode::Private
                 };
-                let report: DeadCodeReport = analyze_dead_code(&engine, mode);
+                let mut report: DeadCodeReport = analyze_dead_code(&engine, mode);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_dead_code_report(&mut report, prefixes);
+                }
                 ("dead_code", serde_json::to_value(report)?)
             }
             "unreachable_files" => {
@@ -2121,32 +2310,61 @@ impl McpServerState {
                 } else {
                     OrphanMode::Src
                 };
-                let report: UnreachableFilesReport = find_unreachable_files(&engine, mode);
+                let mut report: UnreachableFilesReport = find_unreachable_files(&engine, mode);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_unreachable_report(&mut report, prefixes);
+                }
                 ("unreachable_files", serde_json::to_value(report)?)
             }
             "contracts" => {
-                let query = build_contract_query(
+                let mut query = build_contract_query(
                     input.filter.as_deref(),
                     input.orphans_only.unwrap_or(false),
                 );
+                if let Some(ref pat) = repo_filter {
+                    let pkg_ids: HashSet<_> = engine
+                        .package_ids_for_repo_pattern(Some(pat), active_repo_prefix.as_deref())
+                        .into_iter()
+                        .collect();
+                    query.pkg_ids = Some(pkg_ids);
+                }
                 let report: ContractsReport = engine.contracts(&query)?;
                 ("contracts", serde_json::to_value(report)?)
             }
             "cycles" => {
-                let map_res: MapResult = engine.map(input.filter.as_deref())?;
+                let (eff_filter, empty_repo_match) = combine_repo_filter_expr(
+                    &engine,
+                    repo_filter.as_deref(),
+                    active_repo_prefix.as_deref(),
+                    input.filter.as_deref(),
+                );
+                let map_res: MapResult = if empty_repo_match {
+                    MapResult::default()
+                } else {
+                    engine.map(eff_filter.as_deref())?
+                };
                 ("cycles", serde_json::to_value(map_res.cycles)?)
             }
             "communities" => {
                 let gamma = input.gamma.unwrap_or(DEFAULT_LEIDEN_GAMMA);
-                let report: CommunityReport = detect_communities(&engine, gamma);
+                let mut report: CommunityReport = detect_communities(&engine, gamma);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_communities_report(&mut report, prefixes);
+                }
                 ("communities", serde_json::to_value(report)?)
             }
             "chokepoints" => {
-                let report: ChokepointReport = detect_chokepoints(&engine);
+                let mut report: ChokepointReport = detect_chokepoints(&engine);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_chokepoints_report(&mut report, prefixes);
+                }
                 ("chokepoints", serde_json::to_value(report)?)
             }
             "bridges" => {
-                let report: BridgeReport = detect_bridges(&engine);
+                let mut report: BridgeReport = detect_bridges(&engine);
+                if let Some(ref prefixes) = scoped_prefixes {
+                    filter_bridges_report(&mut report, prefixes);
+                }
                 ("bridges", serde_json::to_value(report)?)
             }
             other => {
@@ -2328,6 +2546,8 @@ struct PanoImpactInput {
     #[serde(default, alias = "crossTier")]
     #[allow(dead_code)]
     cross_tier: Option<bool>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 impl PanoImpactInput {
@@ -2516,6 +2736,8 @@ struct PanoAuditInput {
     orphans_only: Option<bool>,
     #[serde(default)]
     gamma: Option<f64>,
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// Canonical `tools/list` response exposing the exact 3 orthogonal Panograph tools.
@@ -2643,6 +2865,10 @@ pub fn tools_list_payload() -> Value {
                         "project_path": {
                             "type": "string"
                         },
+                        "scope": {
+                            "type": "string",
+                            "description": "Optional repository filter (`repo:<name|glob|.>`) or `repo:*`/`all`."
+                        },
                         "format": {
                             "type": "string",
                             "enum": ["tree", "raw", "json"],
@@ -2687,6 +2913,10 @@ pub fn tools_list_payload() -> Value {
                         },
                         "project_path": {
                             "type": "string"
+                        },
+                        "scope": {
+                            "type": "string",
+                            "description": "Optional repository filter (`repo:<name|glob|.>`) or `repo:*`/`all`."
                         },
                         "repos": {
                             "type": "array",
@@ -3341,10 +3571,46 @@ fn enforce_envelope_json_budget(env: &mut PanoEnvelope<Value>, budget: usize) {
 // Query & Formatting Helpers
 // =============================================================================
 
+fn extract_repo_scope(scope: Option<&str>) -> (Option<String>, Option<String>) {
+    let Some(raw) = scope.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    if raw == "*" || raw.eq_ignore_ascii_case("all") {
+        return (None, None);
+    }
+    let mut repo_parts = Vec::new();
+    let mut rest_parts = Vec::new();
+    for tok in raw.split_whitespace() {
+        if let Some(val) = tok
+            .strip_prefix("repo:")
+            .or_else(|| tok.strip_prefix("REPO:"))
+        {
+            if val != "*" && !val.eq_ignore_ascii_case("all") {
+                repo_parts.push(if val.is_empty() { "." } else { val }.to_string());
+            }
+        } else {
+            rest_parts.push(tok);
+        }
+    }
+    let repo_filter = if repo_parts.is_empty() {
+        None
+    } else {
+        Some(repo_parts.join(","))
+    };
+    let rest = if rest_parts.is_empty() {
+        None
+    } else {
+        Some(rest_parts.join(" "))
+    };
+    (repo_filter, rest)
+}
+
 fn combine_scope_and_query(scope: Option<&str>, query: &str) -> String {
     match scope.map(str::trim) {
         Some(sc) if !sc.is_empty() && !query.contains(sc) => {
-            if query.contains("~>") || query.contains('|') {
+            if query.contains("~>") {
+                query.to_string()
+            } else if query.contains('|') {
                 format!("({sc}) & ({query})")
             } else {
                 format!("{sc} {query}")
@@ -3352,6 +3618,98 @@ fn combine_scope_and_query(scope: Option<&str>, query: &str) -> String {
         }
         _ => query.to_string(),
     }
+}
+
+fn combine_repo_filter_expr(
+    engine: &QueryEngine,
+    repo_filter: Option<&str>,
+    active_prefix: Option<&str>,
+    inner_filter: Option<&str>,
+) -> (Option<String>, bool) {
+    let Some(pat) = repo_filter.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (inner_filter.map(str::to_string), false);
+    };
+    let prefixes = engine.match_repo_prefixes(Some(pat), active_prefix);
+    if prefixes.is_empty() {
+        return (None, true);
+    }
+    let repo_expr = format!("repo:{}", prefixes.join(","));
+    match inner_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(inner) if inner.contains('|') => (Some(format!("({repo_expr}) & ({inner})")), false),
+        Some(inner) => (Some(format!("{repo_expr} {inner}")), false),
+        None => (Some(repo_expr), false),
+    }
+}
+
+fn path_in_prefixes(path: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|pfx| {
+        let p = pfx.trim_matches('/');
+        !p.is_empty()
+            && path
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn filter_dead_code_report(report: &mut DeadCodeReport, prefixes: &[String]) {
+    report
+        .dead_symbols
+        .retain(|s| path_in_prefixes(&s.file_path, prefixes));
+}
+
+fn filter_unreachable_report(report: &mut UnreachableFilesReport, prefixes: &[String]) {
+    report
+        .orphans
+        .retain(|f| path_in_prefixes(&f.path, prefixes));
+}
+
+fn filter_communities_report(report: &mut CommunityReport, prefixes: &[String]) {
+    for c in &mut report.communities {
+        c.files.retain(|f| path_in_prefixes(f, prefixes));
+        c.size = c.files.len();
+    }
+    report.communities.retain(|c| !c.files.is_empty());
+}
+
+fn filter_chokepoints_report(report: &mut ChokepointReport, prefixes: &[String]) {
+    report
+        .chokepoints
+        .retain(|n| path_in_prefixes(&n.file, prefixes));
+}
+
+fn filter_bridges_report(report: &mut BridgeReport, prefixes: &[String]) {
+    report
+        .articulation_points
+        .retain(|n| path_in_prefixes(&n.file, prefixes));
+    report
+        .bridges
+        .retain(|(a, b)| path_in_prefixes(a, prefixes) || path_in_prefixes(b, prefixes));
+}
+
+fn compute_tia_scoped(
+    engine: &QueryEngine,
+    target: &str,
+    depth: u8,
+    repo_filter: Option<&str>,
+    active_prefix: Option<&str>,
+) -> McpResult<(TiaReport, bool)> {
+    let trimmed = target.trim();
+    if let Some(range) = trimmed.strip_prefix("diff:") {
+        let opt_range = if range.trim().is_empty() {
+            None
+        } else {
+            Some(range.trim())
+        };
+        return Ok((tia_for_diff(engine, opt_range, depth)?, false));
+    }
+    let blast = engine.blast_scoped(trimmed, depth, 0, repo_filter, active_prefix)?;
+    let missing = engine.is_blast_target_missing(trimmed, &blast);
+    let nids = if missing {
+        Vec::new()
+    } else {
+        engine.blast_test_seeds(trimmed, &blast)
+    };
+    Ok((tia_for_symbols(engine, &nids, depth), missing))
 }
 
 fn try_split_flow_endpoints(query: &str) -> Option<(String, String)> {
@@ -3386,26 +3744,6 @@ fn try_split_flow_endpoints(query: &str) -> Option<(String, String)> {
         }
     }
     None
-}
-
-fn compute_tia(engine: &QueryEngine, target: &str, depth: u8) -> McpResult<(TiaReport, bool)> {
-    let trimmed = target.trim();
-    if let Some(range) = trimmed.strip_prefix("diff:") {
-        let opt_range = if range.trim().is_empty() {
-            None
-        } else {
-            Some(range.trim())
-        };
-        return Ok((tia_for_diff(engine, opt_range, depth)?, false));
-    }
-    let blast = engine.blast(trimmed, depth)?;
-    let missing = engine.is_blast_target_missing(trimmed, &blast);
-    let nids = if missing {
-        Vec::new()
-    } else {
-        engine.blast_test_seeds(trimmed, &blast)
-    };
-    Ok((tia_for_symbols(engine, &nids, depth), missing))
 }
 
 fn build_contract_query(filter: Option<&str>, orphans_only: bool) -> ContractQuery {

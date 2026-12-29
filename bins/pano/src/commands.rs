@@ -31,11 +31,11 @@ use pano_query::engine::{NO_PATH_PREFIX, SYNTAX_WARNING_PREFIX};
 use pano_query::knapsack::MCP_READ_MAX_LINES;
 use pano_resolve::{
     ResolveError, SyncOptions, has_unsynced_changes, sync_project,
-    sync_worktree_overlay_with_options,
+    sync_worktree_overlay_prefix_with_options,
 };
 use pano_storage::manifest::CURRENT_MANIFEST_FILE;
 use pano_storage::{StorageError, open_db_rw};
-use pano_workspace::{GitCheckout, discover_repo};
+use pano_workspace::{ResolvedIndex, discover_repo, resolve_index_root};
 use serde::Serialize;
 use serde_json::json;
 
@@ -53,9 +53,28 @@ use crate::{emit_json, resolve_remote_token};
 
 struct OpenedRepo {
     repo_root: PathBuf,
+    active_repo_prefix: Option<String>,
     engine: QueryEngine,
     freshness: Freshness,
     warnings: Vec<String>,
+}
+
+fn cli_repo_filter(cli: &Cli) -> Option<String> {
+    if cli.all_repos || cli.in_repo.is_empty() {
+        return None;
+    }
+    let joined: Vec<&str> = cli
+        .in_repo
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if joined.is_empty() || joined.iter().any(|s| *s == "*" || s.eq_ignore_ascii_case("all")) {
+        None
+    } else {
+        Some(joined.join(","))
+    }
 }
 
 const AUTO_SYNC_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
@@ -65,10 +84,16 @@ fn open_repo_engine(
     allow_auto_sync: bool,
 ) -> Result<(OpenedRepo, EffectiveConfig), String> {
     let cwd = resolve_cwd(cli)?;
-    let discovery = discover_repo(&cwd).map_err(|e| e.to_string())?;
+    let resolved = resolve_index_root(&cwd).map_err(|e| e.to_string())?;
+    let active_repo_prefix = resolved.active_repo_prefix().map(ToString::to_string);
+    let open_root = resolved.index_root().to_path_buf();
+    let config_root = match &resolved {
+        ResolvedIndex::UmbrellaChild { umbrella_root, .. } => umbrella_root.as_path(),
+        _ => resolved.discovery().root(),
+    };
     let env_overrides = load_env_overrides().map_err(|e| e.to_string())?;
     let cli_overrides = build_cli_overrides(cli);
-    let loaded = load_effective_config(Some(discovery.root()), &env_overrides, &cli_overrides)
+    let loaded = load_effective_config(Some(config_root), &env_overrides, &cli_overrides)
         .map_err(|e| e.to_string())?;
 
     let mut sync_ms = 0.0f64;
@@ -98,18 +123,23 @@ fn is_read_only_resolve_err(err: &ResolveError) -> bool {
 }
 
     if allow_auto_sync {
-        let panograph_manifest = discovery.root().join(".panograph").join(CURRENT_MANIFEST_FILE);
-        match &discovery.checkout {
-            GitCheckout::LinkedWorktree { main_root, .. }
-                if main_root
-                    .join(".panograph")
-                    .join(CURRENT_MANIFEST_FILE)
-                    .is_file() =>
+        let panograph_manifest = open_root.join(".panograph").join(CURRENT_MANIFEST_FILE);
+        match &resolved {
+            ResolvedIndex::WorktreeOverlay {
+                wt_root,
+                base_root,
+                base_prefix,
+                ..
+            } if base_root
+                .join(".panograph")
+                .join(CURRENT_MANIFEST_FILE)
+                .is_file() =>
             {
                 let t0 = Instant::now();
-                match sync_worktree_overlay_with_options(
-                    discovery.root(),
-                    main_root,
+                match sync_worktree_overlay_prefix_with_options(
+                    wt_root,
+                    base_root,
+                    base_prefix.as_deref(),
                     &loaded.effective,
                     Some(AUTO_SYNC_LOCK_TIMEOUT),
                 ) {
@@ -143,7 +173,7 @@ fn is_read_only_resolve_err(err: &ResolveError) -> bool {
                     lock_timeout: Some(AUTO_SYNC_LOCK_TIMEOUT),
                     ..SyncOptions::default()
                 };
-                match sync_project(discovery.root(), &loaded.effective, &sync_opts) {
+                match sync_project(&open_root, &loaded.effective, &sync_opts) {
                     Ok(rep) => {
                         sync_ms = t0.elapsed().as_secs_f64() * 1000.0;
                         dirty_synced =
@@ -174,7 +204,7 @@ fn is_read_only_resolve_err(err: &ResolveError) -> bool {
     }
 
     let engine = QueryEngine::open_with_options(
-        discovery.root(),
+        &open_root,
         EngineOpenOptions {
             cwd: Some(cwd),
             ..EngineOpenOptions::default()
@@ -200,7 +230,7 @@ fn is_read_only_resolve_err(err: &ResolveError) -> bool {
     if (read_only_err || freshness.read_only)
         && allow_auto_sync
         && !auto_sync_failed
-        && has_unsynced_changes(discovery.root(), &loaded.effective).unwrap_or(false)
+        && has_unsynced_changes(&open_root, &loaded.effective).unwrap_or(false)
     {
         warnings.push(
             "index is read-only with unsynced workspace changes; answering from committed snapshot (read_only)"
@@ -210,7 +240,8 @@ fn is_read_only_resolve_err(err: &ResolveError) -> bool {
 
     Ok((
         OpenedRepo {
-            repo_root: discovery.root().to_path_buf(),
+            repo_root: open_root,
+            active_repo_prefix,
             engine,
             freshness,
             warnings,
@@ -321,6 +352,7 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
             opened.freshness,
             &opened.warnings,
             Some(expr.as_str()),
+            opened.active_repo_prefix.as_deref(),
         );
     }
 
@@ -330,6 +362,9 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
         include_flows: args.mode != FindMode::Read,
         include_blast: args.mode == FindMode::Auto,
         strict_selector: args.strict_selector,
+        cwd: Some(cwd.clone()),
+        active_repo_prefix: opened.active_repo_prefix.clone(),
+        repo_filter: cli_repo_filter(cli),
         ..FindOptions::default()
     };
     let mut res = engine.find(&expr, &find_opts).map_err(|e| e.to_string())?;
@@ -356,11 +391,25 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
     }
 
     let wire_fmt = resolve_wire_format(cli);
-    let tag = freshness_tag(&opened.freshness);
+    let mut tag = freshness_tag(&opened.freshness);
+    if !engine.nested_repos().is_empty() {
+        if let Some(pfx) = opened.active_repo_prefix.as_deref() {
+            tag.push_str(&format!(
+                " · [umbrella: {} repos · cwd: repo:{pfx}]",
+                engine.nested_repos().len()
+            ));
+        } else {
+            tag.push_str(&format!(
+                " · [umbrella: {} repos]",
+                engine.nested_repos().len()
+            ));
+        }
+    }
     let knapsack_opts = KnapsackOptions {
         max_chars: args.max_chars.saturating_sub(tag.len()),
         format: wire_fmt,
         tty: TtyStyle::default(),
+        osc8_mapper: Some(engine.mapper().clone()),
         ..KnapsackOptions::default()
     };
     let mut seen_session = args.epoch.map(SeenSession::new);
@@ -457,16 +506,33 @@ fn emit_line_range(
     max_chars: usize,
 ) -> Result<ExitCode, String> {
     let engine = &opened.engine;
-    let file_path = resolve_indexed_file(engine, &opened.repo_root, cwd, raw_path).ok_or_else(|| {
+    let file_path = resolve_indexed_file(
+        engine,
+        &opened.repo_root,
+        cwd,
+        raw_path,
+        opened.active_repo_prefix.as_deref(),
+    )
+    .ok_or_else(|| {
         format!("`{raw_path}` is not an indexed file; `--lines` needs a file path from the repository root")
     })?;
-    let lines = engine
-        .read_source_lines(&file_path, range.start, range.end)
+    let (file_path, lines) = engine
+        .read_source_lines_with_prefix(
+            &file_path,
+            range.start,
+            range.end,
+            opened.active_repo_prefix.as_deref(),
+        )
         .ok_or_else(|| format!("could not read `{file_path}` from disk"))?;
     let Some(&(last_line, _)) = lines.last() else {
         let total = engine
-            .read_source_lines(&file_path, 1, u32::MAX)
-            .map_or(0, |all| all.len());
+            .read_source_lines_with_prefix(
+                &file_path,
+                1,
+                u32::MAX,
+                opened.active_repo_prefix.as_deref(),
+            )
+            .map_or(0, |(_, all)| all.len());
         return Err(format!(
             "`{file_path}` has {total} line(s); line {} is past the end",
             range.start
@@ -515,10 +581,17 @@ fn resolve_indexed_file(
     repo_root: &Path,
     cwd: &Path,
     raw: &str,
+    active_repo_prefix: Option<&str>,
 ) -> Option<String> {
     let direct = raw.trim().trim_start_matches("./");
     if engine.file_by_path(direct).is_some() {
         return Some(direct.to_string());
+    }
+    if let Some(pfx) = active_repo_prefix.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty()) {
+        let cand = format!("{pfx}/{direct}");
+        if engine.file_by_path(&cand).is_some() {
+            return Some(cand);
+        }
     }
     let root = fs::canonicalize(repo_root).ok()?;
     let full = fs::canonicalize(cwd.join(raw.trim())).ok()?;
@@ -575,7 +648,13 @@ pub fn run_blast(cli: &Cli, args: &BlastArgs) -> Result<ExitCode, String> {
 
     let engine = &opened.engine;
     let mut blast = engine
-        .blast(&expr, args.depth)
+        .blast_scoped(
+            &expr,
+            args.depth,
+            0,
+            cli_repo_filter(cli).as_deref(),
+            opened.active_repo_prefix.as_deref(),
+        )
         .map_err(|e| e.to_string())?;
 
     let simulation = if let Some(sim_spec) = &args.sim {
@@ -1144,29 +1223,90 @@ struct CheckQueryReport {
 pub fn run_check_query(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
     let (opened, _cfg) = open_repo_engine(cli, !args.no_sync)?;
     let engine = &opened.engine;
+    let repo_filter = cli_repo_filter(cli);
+    let active_pfx = opened.active_repo_prefix.as_deref();
+    let scoped_prefixes = repo_filter
+        .as_deref()
+        .map(|pat| engine.match_repo_prefixes(Some(pat), active_pfx));
+    let in_scope = |path: &str| -> bool {
+        let Some(ref prefixes) = scoped_prefixes else {
+            return true;
+        };
+        prefixes.iter().any(|pfx| {
+            let p = pfx.trim_matches('/');
+            !p.is_empty()
+                && path
+                    .strip_prefix(p)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
 
-    let dead = args
-        .dead
-        .then(|| analyze_dead_code(engine, DeadMode::default()));
-    let orphans = args
-        .orphans
-        .then(|| find_unreachable_files(engine, OrphanMode::default()));
+    let dead = args.dead.then(|| {
+        let mut r = analyze_dead_code(engine, DeadMode::default());
+        if scoped_prefixes.is_some() {
+            r.dead_symbols.retain(|s| in_scope(&s.file_path));
+        }
+        r
+    });
+    let orphans = args.orphans.then(|| {
+        let mut r = find_unreachable_files(engine, OrphanMode::default());
+        if scoped_prefixes.is_some() {
+            r.orphans.retain(|f| in_scope(&f.path));
+        }
+        r
+    });
     let contracts = if let Some(filter) = &args.contracts {
-        let cq = parse_contract_query(filter);
+        let mut cq = parse_contract_query(filter);
+        if let Some(ref pat) = repo_filter {
+            cq.pkg_ids = Some(
+                engine
+                    .package_ids_for_repo_pattern(Some(pat), active_pfx)
+                    .into_iter()
+                    .collect(),
+            );
+        }
         Some(engine.contracts(&cq).map_err(|e| e.to_string())?)
     } else {
         None
     };
     let cycles = if args.cycles {
-        Some(engine.map(None).map_err(|e| e.to_string())?.cycles)
+        match &scoped_prefixes {
+            Some(prefixes) if prefixes.is_empty() => Some(Vec::new()),
+            Some(prefixes) => {
+                let expr = format!("repo:{}", prefixes.join(","));
+                Some(engine.map(Some(&expr)).map_err(|e| e.to_string())?.cycles)
+            }
+            None => Some(engine.map(None).map_err(|e| e.to_string())?.cycles),
+        }
     } else {
         None
     };
-    let communities = args
-        .communities
-        .then(|| detect_communities(engine, args.gamma.unwrap_or(DEFAULT_LEIDEN_GAMMA)));
-    let chokepoints = args.chokepoints.then(|| detect_chokepoints(engine));
-    let bridges = args.bridges.then(|| detect_bridges(engine));
+    let communities = args.communities.then(|| {
+        let mut r = detect_communities(engine, args.gamma.unwrap_or(DEFAULT_LEIDEN_GAMMA));
+        if scoped_prefixes.is_some() {
+            for c in &mut r.communities {
+                c.files.retain(|f| in_scope(f));
+                c.size = c.files.len();
+            }
+            r.communities.retain(|c| !c.files.is_empty());
+        }
+        r
+    });
+    let chokepoints = args.chokepoints.then(|| {
+        let mut r = detect_chokepoints(engine);
+        if scoped_prefixes.is_some() {
+            r.chokepoints.retain(|n| in_scope(&n.file));
+        }
+        r
+    });
+    let bridges = args.bridges.then(|| {
+        let mut r = detect_bridges(engine);
+        if scoped_prefixes.is_some() {
+            r.articulation_points.retain(|n| in_scope(&n.file));
+            r.bridges.retain(|(a, b)| in_scope(a) || in_scope(b));
+        }
+        r
+    });
     let implementations = if let Some(sym) = &args.impl_symbol {
         Some(engine.implementations(sym).map_err(|e| e.to_string())?)
     } else {
@@ -1463,6 +1603,7 @@ pub fn run_map(cli: &Cli, args: &MapArgs) -> Result<ExitCode, String> {
         opened.freshness,
         &opened.warnings,
         (!expr.is_empty()).then_some(expr.as_str()),
+        opened.active_repo_prefix.as_deref(),
     )
 }
 
@@ -1473,8 +1614,25 @@ fn emit_map_result(
     freshness: Freshness,
     warnings: &[String],
     filter: Option<&str>,
+    active_repo_prefix: Option<&str>,
 ) -> Result<ExitCode, String> {
-    let map: MapResult = engine.map(filter).map_err(|e| e.to_string())?;
+    let repo_filter = cli_repo_filter(cli);
+    let map: MapResult = if let Some(pat) = repo_filter.as_deref() {
+        let prefixes = engine.match_repo_prefixes(Some(pat), active_repo_prefix);
+        if prefixes.is_empty() {
+            MapResult::default()
+        } else {
+            let repo_expr = format!("repo:{}", prefixes.join(","));
+            let combined = match filter.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(inner) if inner.contains('|') => format!("({repo_expr}) & ({inner})"),
+                Some(inner) => format!("{repo_expr} {inner}"),
+                None => repo_expr,
+            };
+            engine.map(Some(&combined)).map_err(|e| e.to_string())?
+        }
+    } else {
+        engine.map(filter).map_err(|e| e.to_string())?
+    };
     if wants_json(cli) {
         let mut env = PanoEnvelope::new(
             "map",
@@ -1494,13 +1652,27 @@ fn emit_map_result(
         outln!("WARN: {w}");
     }
 
-    outln!(
-        "MAP: {} package(s), {} file(s), {} entrypoint(s), {} cycle(s)",
-        map.packages.len(),
-        map.files.len(),
-        map.entrypoints.len(),
-        map.cycles.len()
-    );
+    if !engine.nested_repos().is_empty() {
+        let cwd_note = active_repo_prefix
+            .map(|p| format!(" · cwd: repo:{p}"))
+            .unwrap_or_default();
+        outln!(
+            "MAP [umbrella: {} repos{cwd_note}]: {} package(s), {} file(s), {} entrypoint(s), {} cycle(s)",
+            engine.nested_repos().len(),
+            map.packages.len(),
+            map.files.len(),
+            map.entrypoints.len(),
+            map.cycles.len()
+        );
+    } else {
+        outln!(
+            "MAP: {} package(s), {} file(s), {} entrypoint(s), {} cycle(s)",
+            map.packages.len(),
+            map.files.len(),
+            map.entrypoints.len(),
+            map.cycles.len()
+        );
+    }
     if !map.packages.is_empty() {
         outln!("PACKAGES:");
         for pkg in &map.packages {

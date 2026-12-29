@@ -3157,3 +3157,217 @@ fn pano_audit_topology_actions_and_strict_3_tool_invariant() {
         bad_gamma.content[0].text
     );
 }
+
+#[test]
+fn umbrella_mcp_repo_pool_reuse_and_scope_across_all_three_tools() {
+    let tmp = TempDir::new().unwrap();
+    let umbrella = fs::canonicalize(tmp.path()).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+
+    // 3 nested repos with shared symbol, cross-repo HTTP contract, and local dead/orphan files.
+    let a = umbrella.join("repo-a");
+    fs::create_dir_all(a.join("src")).unwrap();
+    fs::write(a.join("package.json"), r#"{"name":"repo-a","dependencies":{"express":"^4.18.0"}}"#).unwrap();
+    fs::write(
+        a.join("src/api.ts"),
+        "import express from 'express';\nconst app = express();\nexport function sharedMcpSym() { return 'a'; }\nfunction unusedInA() { return 1; }\napp.get('/api/mcp-items', (_req, res) => res.json(sharedMcpSym()));\n",
+    ).unwrap();
+    fs::write(a.join("src/orphan_a.ts"), "export function orphanA() { return 1; }\n").unwrap();
+    run_git(&a, &["init", "-b", "main"]);
+    run_git(&a, &["add", "."]);
+    run_git(&a, &["commit", "-m", "a"]);
+
+    let b = umbrella.join("repo-b");
+    fs::create_dir_all(b.join("src")).unwrap();
+    fs::write(b.join("package.json"), r#"{"name":"repo-b"}"#).unwrap();
+    fs::write(
+        b.join("src/web.ts"),
+        "export function sharedMcpSym() { return 'b'; }\nfunction unusedInB() { return 2; }\nexport async function loadMcpItems() { return fetch('/api/mcp-items'); }\n",
+    ).unwrap();
+    fs::write(b.join("src/orphan_b.ts"), "export function orphanB() { return 2; }\n").unwrap();
+    run_git(&b, &["init", "-b", "main"]);
+    run_git(&b, &["add", "."]);
+    run_git(&b, &["commit", "-m", "b"]);
+
+    let c = umbrella.join("repo-c");
+    fs::create_dir_all(c.join("src")).unwrap();
+    fs::write(c.join("package.json"), r#"{"name":"repo-c"}"#).unwrap();
+    fs::write(c.join("src/jobs.ts"), "export function runJobC() { return 3; }\n").unwrap();
+    run_git(&c, &["init", "-b", "main"]);
+    run_git(&c, &["add", "."]);
+    run_git(&c, &["commit", "-m", "c"]);
+
+    index_project(&umbrella, &default_effective_config(), &IndexOptions::default())
+        .expect("index umbrella");
+
+    let state = McpServerState::new(McpServerOptions {
+        default_repo_root: Some(umbrella.clone()),
+        max_repos: 8,
+        auto_sync: false,
+        effective_config: default_effective_config(),
+    });
+
+    // 1. Alternating `project_path` across umbrella, repo-a, repo-b reuses ONE pooled engine!
+    let q_all = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "sharedMcpSym", "project_path": a.to_str().unwrap(), "format": "json" }),
+        "u-1",
+    );
+    assert!(!q_all.is_error, "{q_all:?}");
+    let q_all_env: Value = serde_json::from_str(&q_all.content[0].text).unwrap();
+    let q_all_paths: Vec<&str> = q_all_env["data"]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["detail"]["file_path"].as_str())
+        .collect();
+    assert!(
+        q_all_paths.iter().any(|p| p.starts_with("repo-a/"))
+            && q_all_paths.iter().any(|p| p.starts_with("repo-b/")),
+        "expected default all-repo results: {q_all_paths:?}"
+    );
+    assert!(
+        q_all_paths[0].starts_with("repo-a/"),
+        "expected caller-location boost for repo-a: {q_all_paths:?}"
+    );
+
+    let q_dot = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "sharedMcpSym", "scope": "repo:.", "project_path": b.to_str().unwrap(), "format": "json" }),
+        "u-1",
+    );
+    assert!(!q_dot.is_error);
+    let q_dot_env: Value = serde_json::from_str(&q_dot.content[0].text).unwrap();
+    let q_dot_paths: Vec<&str> = q_dot_env["data"]["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["detail"]["file_path"].as_str())
+        .collect();
+    assert!(!q_dot_paths.is_empty() && q_dot_paths.iter().all(|p| p.starts_with("repo-b/")));
+    assert_eq!(
+        state.active_repos().len(),
+        1,
+        "umbrella and children must share exactly one pooled QueryEngine: {:?}",
+        state.active_repos()
+    );
+
+    // `mode="read"` resolves child-relative paths.
+    let q_read = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "src/api.ts", "mode": "read", "project_path": a.to_str().unwrap(), "offset": 1, "limit": 5 }),
+        "u-1",
+    );
+    assert!(!q_read.is_error);
+    assert!(q_read.content[0].text.contains("READ: repo-a/src/api.ts:1-5"));
+
+    // `mode="map"` includes umbrella header and honors `scope="repo:repo-b"`.
+    let q_map = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "*", "mode": "map", "scope": "repo:repo-b", "project_path": a.to_str().unwrap() }),
+        "u-1",
+    );
+    assert!(!q_map.is_error);
+    let map_txt = &q_map.content[0].text;
+    assert!(
+        map_txt.contains("[umbrella: 3 repos · cwd: repo:repo-a]") && map_txt.contains("repo-b"),
+        "unexpected scoped map output:\n{map_txt}"
+    );
+    assert!(!map_txt.contains("repo-a/src/api.ts"));
+
+    // `mode="flow"` works cleanly even when `scope` is passed (never wraps `(scope) & (A ~> B)`).
+    let q_flow = state.dispatch_tool(
+        "pano_query",
+        json!({ "query": "loadMcpItems ~> sharedMcpSym", "mode": "flow", "scope": "repo:repo-b", "project_path": umbrella.to_str().unwrap() }),
+        "u-1",
+    );
+    assert!(!q_flow.is_error, "flow with scope errored: {q_flow:?}");
+
+    // 2. `pano_impact` honors `scope` and caller-location seed disambiguation.
+    let imp_a = state.dispatch_tool(
+        "pano_impact",
+        json!({ "action": "blast", "target": "sharedMcpSym", "scope": "repo:repo-a", "project_path": umbrella.to_str().unwrap(), "format": "json" }),
+        "u-1",
+    );
+    assert!(!imp_a.is_error);
+    let imp_env: Value = serde_json::from_str(&imp_a.content[0].text).unwrap();
+    let seeds = imp_env["data"]["seeds"].as_array().unwrap();
+    assert!(
+        !seeds.is_empty() && seeds.iter().all(|s| s["file_path"].as_str().unwrap_or("").starts_with("repo-a/")),
+        "expected blast seeds scoped to repo-a: {seeds:?}"
+    );
+
+    let imp_cwd = state.dispatch_tool(
+        "pano_impact",
+        json!({ "action": "blast", "target": "sharedMcpSym", "project_path": b.to_str().unwrap(), "format": "json" }),
+        "u-1",
+    );
+    let imp_cwd_env: Value = serde_json::from_str(&imp_cwd.content[0].text).unwrap();
+    let cwd_seeds = imp_cwd_env["data"]["seeds"].as_array().unwrap();
+    assert!(
+        !cwd_seeds.is_empty() && cwd_seeds.iter().all(|s| s["file_path"].as_str().unwrap_or("").starts_with("repo-b/")),
+        "expected caller-location blast seed disambiguation to repo-b: {cwd_seeds:?}"
+    );
+
+    // 3. `pano_audit` honors `scope` across actions and preserves cross-repo `[Matched]`.
+    let aud_contracts = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "contracts", "scope": "repo:repo-a", "project_path": umbrella.to_str().unwrap() }),
+        "u-1",
+    );
+    assert!(!aud_contracts.is_error);
+    assert!(
+        aud_contracts.content[0].text.contains("/api/mcp-items")
+            && aud_contracts.content[0].text.contains("Matched"),
+        "expected cross-repo [Matched] contract: {}",
+        aud_contracts.content[0].text
+    );
+
+    let aud_dead = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "dead_code", "scope": "repo:repo-a", "project_path": umbrella.to_str().unwrap(), "format": "json" }),
+        "u-1",
+    );
+    assert!(!aud_dead.is_error);
+    let dead_env: Value = serde_json::from_str(&aud_dead.content[0].text).unwrap();
+    let dead_syms = dead_env["data"]["dead_symbols"].as_array().unwrap();
+    assert!(
+        dead_syms.iter().all(|s| s["file_path"].as_str().unwrap_or("").starts_with("repo-a/")),
+        "dead_code scope leaked outside repo-a: {dead_syms:?}"
+    );
+
+    let aud_orphans = state.dispatch_tool(
+        "pano_audit",
+        json!({ "action": "unreachable_files", "scope": "repo:repo-b", "project_path": umbrella.to_str().unwrap(), "format": "json" }),
+        "u-1",
+    );
+    assert!(!aud_orphans.is_error);
+    let orp_env: Value = serde_json::from_str(&aud_orphans.content[0].text).unwrap();
+    let orps = orp_env["data"]["orphans"].as_array().unwrap();
+    assert!(
+        orps.iter().all(|o| o["path"].as_str().unwrap_or("").starts_with("repo-b/")),
+        "unreachable_files scope leaked outside repo-b: {orps:?}"
+    );
+
+    for action in ["cycles", "communities", "chokepoints", "bridges", "health"] {
+        let res = state.dispatch_tool(
+            "pano_audit",
+            json!({ "action": action, "scope": "repo:repo-a", "project_path": a.to_str().unwrap() }),
+            "u-1",
+        );
+        assert!(!res.is_error, "pano_audit({action}) failed: {res:?}");
+    }
+    assert_eq!(state.active_repos().len(), 1);
+}

@@ -143,13 +143,63 @@ fn is_excluded_walk_root(
     false
 }
 
-/// Walk up from `start` (`<= 32` levels, stopping at `$HOME`, `/`, `/tmp`, `$TMPDIR`)
-/// looking for `.panograph/` or `.codegraph/`.
+/// Resolve an indexed root (`local-wins, umbrella-fallback`) while respecting `$HOME`, `/`,
+/// `/tmp`, and `$TMPDIR` boundaries so hooks stay silent in home/temp directories.
 fn find_any_indexed_repo_root(start: &Path) -> Option<(PathBuf, IndexKind)> {
     let home = home_dir_opt();
     let home_canon = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
     let tmp_env = tmpdir_opt();
     let tmp_canon = tmp_env.as_deref().and_then(|t| std::fs::canonicalize(t).ok());
+    if is_excluded_walk_root(
+        start,
+        home.as_deref(),
+        home_canon.as_deref(),
+        tmp_env.as_deref(),
+        tmp_canon.as_deref(),
+    ) {
+        return None;
+    }
+    if let Ok(resolved) = pano_workspace::resolve_index_root(start) {
+        let idx_root = resolved.index_root();
+        if !is_excluded_walk_root(
+            idx_root,
+            home.as_deref(),
+            home_canon.as_deref(),
+            tmp_env.as_deref(),
+            tmp_canon.as_deref(),
+        ) {
+            match resolved {
+                pano_workspace::ResolvedIndex::Local { repo_root, .. } => {
+                    return Some((repo_root, IndexKind::Panograph));
+                }
+                pano_workspace::ResolvedIndex::WorktreeOverlay {
+                    wt_root,
+                    base_root,
+                    ..
+                } => {
+                    if wt_root
+                        .join(".panograph")
+                        .join(pano_storage::manifest::WORKTREE_MANIFEST_FILE)
+                        .is_file()
+                    {
+                        return Some((wt_root, IndexKind::Panograph));
+                    }
+                    return Some((base_root, IndexKind::Panograph));
+                }
+                pano_workspace::ResolvedIndex::UmbrellaChild { umbrella_root, .. } => {
+                    return Some((umbrella_root, IndexKind::Panograph));
+                }
+                pano_workspace::ResolvedIndex::LegacyCodegraph { repo_root, .. } => {
+                    return Some((repo_root, IndexKind::LegacyCodegraph));
+                }
+                pano_workspace::ResolvedIndex::Uninitialized { .. } => {}
+            }
+        }
+    }
+
+    // Legacy hook fallback: detect bare `.panograph/` or `.codegraph/` marker directories
+    // (without weakening `resolve_index_root` for queries or indexing), stopping before
+    // `$HOME`, `/`, `/tmp`, and `$TMPDIR`.
     let mut cur = start.to_path_buf();
     for _ in 0..MAX_WALK_UP_DEPTH {
         if is_excluded_walk_root(
@@ -276,9 +326,20 @@ pub fn run_hook_session_start(repo_override: Option<&Path>, harness: HookHarness
     let Some((repo_root, state)) = detect_session_repo_state(&start_dir) else {
         return ExitCode::SUCCESS;
     };
+    let active_repo_prefix = pano_workspace::resolve_index_root(&start_dir)
+        .ok()
+        .and_then(|r| r.active_repo_prefix().map(ToString::to_string));
+    let owned_msg: String;
     let msg = match state {
         SessionRepoState::Panograph => {
-            "Repo is indexed for Panograph (.panograph/) — use pano_query / pano_impact (or pano find / blast / simulate) for symbol and call-graph questions before grepping."
+            if let Some(ref pfx) = active_repo_prefix {
+                owned_msg = format!(
+                    "Repo is indexed in Panograph umbrella (cwd: repo:{pfx}) — default queries all repos, pass scope=\"repo:.\" (or --in-repo .) to narrow."
+                );
+                owned_msg.as_str()
+            } else {
+                "Repo is indexed for Panograph (.panograph/) — use pano_query / pano_impact (or pano find / blast / simulate) for symbol and call-graph questions before grepping."
+            }
         }
         SessionRepoState::LegacyCodegraph => {
             "WARN: Repo uses legacy .codegraph/ (opened strictly read-only by Panograph; new edits do NOT auto-sync and Tree-sitter .scm/worktree overlays are inactive). Use pano_query / pano find now, and tell the user / ask before running 'pano init' (or 'pano migrate') to upgrade to .panograph/."
@@ -825,7 +886,7 @@ pub fn run_hook_direct(
         return ExitCode::SUCCESS;
     };
 
-    let Some(repo_root) = find_indexed_repo_root(&start_dir) else {
+    let Some((repo_root, active_repo_prefix)) = find_indexed_repo_root(&start_dir) else {
         return ExitCode::SUCCESS;
     };
 
@@ -897,10 +958,18 @@ pub fn run_hook_direct(
         }
     }
 
-    // 3. Also inspect live `delta.cg` (pure mmap, `<0.1 ms`) when prompt tokens didn't hit base.
+    // 3. Also inspect live `snapshots/delta.<epoch>.<seq>.cg` or `overlay.cg` (pure mmap, `<0.1 ms`).
     if matched_nids.is_empty() {
-        let delta_path = panograph_dir.join("delta.cg");
-        if delta_path.is_file() {
+        let delta_candidate = CurrentManifest::read_from(&panograph_dir.join(CURRENT_MANIFEST_FILE))
+            .ok()
+            .and_then(|m| m.delta_graph_filename())
+            .map(|name| panograph_dir.join("snapshots").join(name))
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let ov = panograph_dir.join("overlay.cg");
+                ov.is_file().then_some(ov)
+            });
+        if let Some(delta_path) = delta_candidate {
             if let Ok(delta) = DeltaGraph::open(&delta_path) {
                 for &nid in delta.added_nodes.keys().take(4) {
                     if seen_nids.insert(nid) {
@@ -977,6 +1046,28 @@ pub fn run_hook_direct(
     let meta_map = fetch_node_metas(&db, &needed_nids);
     if meta_map.is_empty() {
         return ExitCode::SUCCESS;
+    }
+
+    // Prioritize matches inside the caller's active nested repo when inside an umbrella.
+    let mut seeds = seeds;
+    if let Some(ref pfx) = active_repo_prefix {
+        let pfx_slash = format!("{}/", pfx.trim_matches('/'));
+        let mut order: Vec<usize> = (0..seeds.len()).collect();
+        order.sort_by_key(|&i| {
+            let in_active = meta_map
+                .get(&seeds[i])
+                .is_some_and(|m| m.file_path.starts_with(&pfx_slash));
+            u8::from(!in_active)
+        });
+        seeds = order.iter().map(|&i| seeds[i]).collect();
+        callers_by_seed = order
+            .iter()
+            .map(|&i| callers_by_seed[i].clone())
+            .collect();
+        callees_by_seed = order
+            .iter()
+            .map(|&i| callees_by_seed[i].clone())
+            .collect();
     }
 
     let skeleton = build_skeleton_fast(
@@ -1368,17 +1459,31 @@ fn extract_candidate_tokens(prompt: &str) -> Vec<String> {
     raw_tokens
 }
 
-fn find_indexed_repo_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = start.to_path_buf();
-    for _ in 0..MAX_WALK_UP_DEPTH {
-        if cur.join(".panograph").join(CURRENT_MANIFEST_FILE).is_file() {
-            return Some(cur);
+fn find_indexed_repo_root(start: &Path) -> Option<(PathBuf, Option<String>)> {
+    let resolved = pano_workspace::resolve_index_root(start).ok()?;
+    let active_prefix = resolved.active_repo_prefix().map(ToString::to_string);
+    match resolved {
+        pano_workspace::ResolvedIndex::Local { repo_root, .. } => Some((repo_root, active_prefix)),
+        pano_workspace::ResolvedIndex::WorktreeOverlay {
+            wt_root,
+            base_root,
+            ..
+        } => {
+            if wt_root
+                .join(".panograph")
+                .join(pano_storage::manifest::WORKTREE_MANIFEST_FILE)
+                .is_file()
+            {
+                Some((wt_root, active_prefix))
+            } else {
+                Some((base_root, active_prefix))
+            }
         }
-        if !cur.pop() {
-            break;
+        pano_workspace::ResolvedIndex::UmbrellaChild { umbrella_root, .. } => {
+            Some((umbrella_root, active_prefix))
         }
+        _ => None,
     }
-    None
 }
 
 fn format_harness_output(harness: HookHarness, skeleton: &str) -> String {

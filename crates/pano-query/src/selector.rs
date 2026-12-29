@@ -14,8 +14,8 @@ pub const MAX_TRAVERSAL_DEPTH: u8 = 10;
 
 /// Valid predicate names supported by the Selector Algebra.
 pub const VALID_PREDICATES: &[&str] = &[
-    "sym", "pkg", "file", "kind", "diff", "dead", "orphans", "contract", "test", "observed",
-    "cycles", "impl", "lit", "literal", "gen", "in", "out",
+    "sym", "pkg", "repo", "file", "kind", "diff", "dead", "orphans", "contract", "test",
+    "observed", "cycles", "impl", "lit", "literal", "gen", "in", "out",
 ];
 
 /// Source byte span `[start, end)` within the selector input string.
@@ -150,6 +150,8 @@ pub enum Predicate {
     Sym { name: String, bare: bool },
     /// `pkg:[name]` (`None` resolves to the active package for `cwd`).
     Pkg(Option<String>),
+    /// `repo:[name|glob|.|*|all|a,b]` (`None` or `.` resolves to the active nested repo for `cwd`).
+    Repo(Option<String>),
     /// `file:<path_or_glob>`
     File(String),
     /// `kind:<k1,k2,...>`
@@ -340,6 +342,7 @@ impl SelectorExpr {
             Self::Predicate(
                 Predicate::File(_)
                 | Predicate::Pkg(_)
+                | Predicate::Repo(_)
                 | Predicate::Kind(_)
                 | Predicate::Test(_)
                 | Predicate::Gen,
@@ -1381,6 +1384,7 @@ impl<'a> Parser<'a> {
                 }
             }
             "pkg" => Predicate::Pkg(arg.map(str::to_string)),
+            "repo" => Predicate::Repo(arg.map(str::to_string)),
             "file" => {
                 let val = require_arg(self, "file", arg, span, "file:src/auth/**")?;
                 Predicate::File(val.to_string())
@@ -1735,7 +1739,7 @@ fn is_predicate_shaped(word: &str) -> bool {
 /// query whose remaining text uses no explicit Selector Algebra syntax. Returns the combined
 /// scope expression and the remaining free text.
 fn split_scope_predicates(input: &str) -> Option<(SelectorExpr, String)> {
-    const SCOPE_PREFIXES: &[&str] = &["file:", "pkg:", "kind:", "test:", "gen:"];
+    const SCOPE_PREFIXES: &[&str] = &["file:", "pkg:", "repo:", "kind:", "test:", "gen:"];
     let mut scopes: Vec<SelectorExpr> = Vec::new();
     let mut rest_words: Vec<&str> = Vec::new();
     for word in input.split_whitespace() {
