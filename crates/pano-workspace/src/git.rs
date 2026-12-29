@@ -137,6 +137,287 @@ pub fn discover_repo(start_path: &Path) -> Result<RepoDiscovery, WorkspaceError>
     discover_repo_with_ceiling(start_path, &[])
 }
 
+/// Unified index resolution result for `local-wins, umbrella-fallback` lookup across
+/// CLI, hooks, TUI, and MCP (`pano_workspace::git::resolve_index_root`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedIndex {
+    /// Local index at `repo_root/.panograph/current.manifest`.
+    Local {
+        repo_root: PathBuf,
+        discovery: RepoDiscovery,
+    },
+    /// Linked git worktree overlaying `base_root/.panograph/` (with optional `base_prefix`
+    /// when `main_root` is a nested repo inside an umbrella index).
+    WorktreeOverlay {
+        wt_root: PathBuf,
+        base_root: PathBuf,
+        base_prefix: Option<String>,
+        discovery: RepoDiscovery,
+    },
+    /// Nested repository inside an enclosing umbrella index at `umbrella_root/.panograph/`.
+    UmbrellaChild {
+        umbrella_root: PathBuf,
+        child_prefix: String,
+        child_root: PathBuf,
+        discovery: RepoDiscovery,
+    },
+    /// Legacy read-only `.codegraph/codegraph.db` (`v18`) index.
+    LegacyCodegraph {
+        repo_root: PathBuf,
+        umbrella_prefix: Option<String>,
+        discovery: RepoDiscovery,
+    },
+    /// No `.panograph/` or `.codegraph/codegraph.db` found locally or in any enclosing non-ignored umbrella.
+    Uninitialized {
+        repo_root: PathBuf,
+        discovery: RepoDiscovery,
+    },
+}
+
+impl ResolvedIndex {
+    /// The canonical directory owning the `.panograph/` (or `.codegraph/`) index to open.
+    /// For `WorktreeOverlay`, this is `wt_root` (which holds or will hold `worktree.manifest` + `overlay.cg`).
+    #[must_use]
+    pub fn index_root(&self) -> &Path {
+        match self {
+            Self::Local { repo_root, .. }
+            | Self::LegacyCodegraph { repo_root, .. }
+            | Self::Uninitialized { repo_root, .. } => repo_root,
+            Self::WorktreeOverlay { wt_root, .. } => wt_root,
+            Self::UmbrellaChild { umbrella_root, .. } => umbrella_root,
+        }
+    }
+
+    /// Active nested repository prefix relative to the index root, if the caller is inside
+    /// a nested child repo or a prefix-mapped linked worktree of one.
+    #[must_use]
+    pub fn active_repo_prefix(&self) -> Option<&str> {
+        match self {
+            Self::UmbrellaChild { child_prefix, .. } => Some(child_prefix.as_str()),
+            Self::WorktreeOverlay { base_prefix, .. } => base_prefix.as_deref(),
+            Self::LegacyCodegraph {
+                umbrella_prefix, ..
+            } => umbrella_prefix.as_deref(),
+            Self::Local { .. } | Self::Uninitialized { .. } => None,
+        }
+    }
+
+    /// Underlying pure git checkout discovery for `start_path`.
+    #[must_use]
+    pub fn discovery(&self) -> &RepoDiscovery {
+        match self {
+            Self::Local { discovery, .. }
+            | Self::WorktreeOverlay { discovery, .. }
+            | Self::UmbrellaChild { discovery, .. }
+            | Self::LegacyCodegraph { discovery, .. }
+            | Self::Uninitialized { discovery, .. } => discovery,
+        }
+    }
+}
+
+/// Find the nearest enclosing non-ignored umbrella directory that owns a `.panograph/current.manifest`
+/// strictly above `target_root`, returning `(umbrella_root, rel_posix_prefix)`.
+#[must_use]
+pub fn find_enclosing_umbrella(target_root: &Path) -> Option<(PathBuf, String)> {
+    let canonical = canonicalize_or_keep(target_root);
+    let mut cursor = canonical.parent();
+    while let Some(dir) = cursor {
+        let manifest = dir.join(".panograph").join("current.manifest");
+        if manifest.is_file()
+            && let Some(rel) = rel_posix_prefix(dir, &canonical)
+        {
+            let common_dir = enclosing_git_common_dir(dir);
+            if !crate::ignore_stack::is_dir_ignored_along_ancestors(
+                dir,
+                common_dir.as_deref(),
+                &rel,
+            ) {
+                return Some((dir.to_path_buf(), rel));
+            }
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+/// Find the nearest enclosing non-ignored directory holding `.codegraph/codegraph.db`.
+fn find_enclosing_legacy_umbrella(target_root: &Path) -> Option<(PathBuf, String)> {
+    let canonical = canonicalize_or_keep(target_root);
+    let mut cursor = canonical.parent();
+    while let Some(dir) = cursor {
+        let db = dir.join(".codegraph").join("codegraph.db");
+        if db.is_file()
+            && let Some(rel) = rel_posix_prefix(dir, &canonical)
+        {
+            let common_dir = enclosing_git_common_dir(dir);
+            if !crate::ignore_stack::is_dir_ignored_along_ancestors(
+                dir,
+                common_dir.as_deref(),
+                &rel,
+            ) {
+                return Some((dir.to_path_buf(), rel));
+            }
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+fn enclosing_git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        Some(dot_git)
+    } else if dot_git.is_file() {
+        resolve_gitdir_file(&dot_git).ok().map(|gd| {
+            let cd = gd.join("commondir");
+            if cd.is_file() {
+                resolve_commondir(&gd, &cd).unwrap_or(gd)
+            } else {
+                gd
+            }
+        })
+    } else {
+        None
+    }
+}
+
+fn rel_posix_prefix(base: &Path, child: &Path) -> Option<String> {
+    let rel = child.strip_prefix(base).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn read_worktree_manifest_base(manifest_path: &Path) -> (Option<PathBuf>, Option<String>) {
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return (None, None);
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let base_root = val
+        .get("base_root")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let base_prefix = val
+        .get("base_prefix")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string);
+    (base_root, base_prefix)
+}
+
+/// Resolve the effective Panograph index root using `local-wins, umbrella-fallback` precedence.
+///
+/// Leaves [`discover_repo`] strictly unchanged as the pure git boundary detector.
+pub fn resolve_index_root(start_path: &Path) -> Result<ResolvedIndex, WorkspaceError> {
+    let discovery = discover_repo(start_path)?;
+    let root = discovery.root().to_path_buf();
+    let pano_dir = root.join(".panograph");
+    let wt_manifest = pano_dir.join("worktree.manifest");
+    let cur_manifest = pano_dir.join("current.manifest");
+
+    // 1. Local `.panograph/worktree.manifest` or `.panograph/current.manifest` always wins.
+    if wt_manifest.is_file() {
+        let (manifest_base_root, manifest_base_prefix) = read_worktree_manifest_base(&wt_manifest);
+        let fallback_main = match &discovery.checkout {
+            GitCheckout::LinkedWorktree { main_root, .. } => Some(main_root.clone()),
+            _ => None,
+        };
+        let (base_root, base_prefix) = if let Some(br) = manifest_base_root {
+            (br, manifest_base_prefix)
+        } else if let Some(ref main_root) = fallback_main {
+            if main_root.join(".panograph").join("current.manifest").is_file() {
+                (main_root.clone(), None)
+            } else if let Some((umb, pfx)) = find_enclosing_umbrella(main_root) {
+                (umb, Some(pfx))
+            } else {
+                (main_root.clone(), manifest_base_prefix)
+            }
+        } else {
+            return Ok(ResolvedIndex::Local {
+                repo_root: root,
+                discovery,
+            });
+        };
+        return Ok(ResolvedIndex::WorktreeOverlay {
+            wt_root: root,
+            base_root,
+            base_prefix,
+            discovery,
+        });
+    }
+
+    if cur_manifest.is_file() {
+        return Ok(ResolvedIndex::Local {
+            repo_root: root,
+            discovery,
+        });
+    }
+
+    // 2. Linked git worktree without a local overlay: attach to `main_root/.panograph/` or an
+    //    enclosing non-ignored umbrella above `main_root` (handles external `git worktree add`).
+    if let GitCheckout::LinkedWorktree { ref main_root, .. } = discovery.checkout {
+        if main_root.join(".panograph").join("current.manifest").is_file() {
+            return Ok(ResolvedIndex::WorktreeOverlay {
+                wt_root: root,
+                base_root: main_root.clone(),
+                base_prefix: None,
+                discovery,
+            });
+        }
+        if let Some((umb, pfx)) = find_enclosing_umbrella(main_root) {
+            return Ok(ResolvedIndex::WorktreeOverlay {
+                wt_root: root,
+                base_root: umb,
+                base_prefix: Some(pfx),
+                discovery,
+            });
+        }
+    }
+
+    // 3. Nested repo (or subdir inside a non-git umbrella): attach to nearest non-ignored umbrella.
+    if let Some((umb, pfx)) = find_enclosing_umbrella(&root) {
+        return Ok(ResolvedIndex::UmbrellaChild {
+            umbrella_root: umb,
+            child_prefix: pfx,
+            child_root: root,
+            discovery,
+        });
+    }
+
+    // 4. Legacy `.codegraph/codegraph.db` fallback (local first, then enclosing non-ignored umbrella).
+    if root.join(".codegraph").join("codegraph.db").is_file() {
+        return Ok(ResolvedIndex::LegacyCodegraph {
+            repo_root: root,
+            umbrella_prefix: None,
+            discovery,
+        });
+    }
+    if let Some((umb, pfx)) = find_enclosing_legacy_umbrella(&root) {
+        return Ok(ResolvedIndex::LegacyCodegraph {
+            repo_root: umb,
+            umbrella_prefix: Some(pfx),
+            discovery,
+        });
+    }
+
+    Ok(ResolvedIndex::Uninitialized {
+        repo_root: root,
+        discovery,
+    })
+}
+
 /// Variant of [`discover_repo`] with optional ceiling directories (discovery will not traverse
 /// above any ceiling directory).
 ///
@@ -989,5 +1270,79 @@ mod tests {
                 git_dir: parent_git.join(".git"),
             }
         );
+    }
+
+    #[test]
+    fn resolve_index_root_handles_local_umbrella_ignored_and_worktrees() {
+        let sandbox = TempDir::new().unwrap();
+        let base = fs::canonicalize(sandbox.path()).unwrap();
+
+        let umbrella = base.join("umbrella");
+        fs::create_dir_all(umbrella.join(".panograph")).unwrap();
+        fs::write(umbrella.join(".panograph/current.manifest"), "{}\n").unwrap();
+        fs::write(umbrella.join(".gitignore"), "ignored-repo/\n").unwrap();
+
+        // 1. Nested standalone child repo inside umbrella -> UmbrellaChild.
+        let child_a = umbrella.join("repo-a");
+        fs::create_dir_all(child_a.join("src")).unwrap();
+        run_git(&child_a, &["init", "-b", "main"]);
+        fs::write(child_a.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        run_git(&child_a, &["add", "."]);
+        run_git(&child_a, &["commit", "-m", "init a"]);
+
+        let resolved_a = resolve_index_root(&child_a.join("src")).unwrap();
+        assert_eq!(resolved_a.index_root(), umbrella.as_path());
+        assert_eq!(resolved_a.active_repo_prefix(), Some("repo-a"));
+        assert!(matches!(resolved_a, ResolvedIndex::UmbrellaChild { .. }));
+
+        // 2. Child with its own local `.panograph/` -> Local wins over enclosing umbrella!
+        let child_local = umbrella.join("repo-local");
+        fs::create_dir_all(child_local.join(".panograph")).unwrap();
+        fs::write(child_local.join(".panograph/current.manifest"), "{}\n").unwrap();
+        fs::create_dir_all(child_local.join("src")).unwrap();
+        run_git(&child_local, &["init", "-b", "main"]);
+        let resolved_local = resolve_index_root(&child_local.join("src")).unwrap();
+        assert_eq!(resolved_local.index_root(), child_local.as_path());
+        assert_eq!(resolved_local.active_repo_prefix(), None);
+        assert!(matches!(resolved_local, ResolvedIndex::Local { .. }));
+
+        // 3. Gitignored nested repo inside umbrella -> must NOT fall back to umbrella.
+        let child_ign = umbrella.join("ignored-repo");
+        fs::create_dir_all(child_ign.join("src")).unwrap();
+        run_git(&child_ign, &["init", "-b", "main"]);
+        let resolved_ign = resolve_index_root(&child_ign.join("src")).unwrap();
+        assert!(matches!(resolved_ign, ResolvedIndex::Uninitialized { .. }));
+        assert_eq!(resolved_ign.index_root(), child_ign.as_path());
+
+        // 4. External linked git worktree of `repo-a` -> WorktreeOverlay with umbrella base_root!
+        let ext_wt = base.join("wt-repo-a");
+        run_git(&child_a, &["worktree", "add", "-b", "feat", ext_wt.to_str().unwrap()]);
+        let resolved_wt = resolve_index_root(&ext_wt).unwrap();
+        match resolved_wt {
+            ResolvedIndex::WorktreeOverlay {
+                wt_root,
+                base_root,
+                base_prefix,
+                ..
+            } => {
+                assert_eq!(wt_root, ext_wt);
+                assert_eq!(base_root, umbrella);
+                assert_eq!(base_prefix.as_deref(), Some("repo-a"));
+            }
+            other => panic!("expected WorktreeOverlay for external worktree, got {other:?}"),
+        }
+
+        // 5. Nested linked git worktree inside `repo-a/.claude/worktrees/wt1` -> WorktreeOverlay.
+        let nested_wt = child_a.join(".claude/worktrees/wt1");
+        fs::create_dir_all(nested_wt.parent().unwrap()).unwrap();
+        run_git(&child_a, &["worktree", "add", "-b", "wt1", nested_wt.to_str().unwrap()]);
+        let resolved_nested_wt = resolve_index_root(&nested_wt).unwrap();
+        assert!(matches!(
+            resolved_nested_wt,
+            ResolvedIndex::WorktreeOverlay {
+                base_prefix: Some(ref p),
+                ..
+            } if p == "repo-a"
+        ));
     }
 }

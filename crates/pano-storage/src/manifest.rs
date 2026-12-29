@@ -81,6 +81,116 @@ pub struct WorktreeManifest {
     pub pinned_base_rel: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_delta_rel: Option<String>,
+    /// Optional POSIX prefix of the worktree's main repo inside an enclosing umbrella index
+    /// (e.g. `Some("talotrace-agent-core")` for a prefix-mapped worktree overlay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_prefix: Option<String>,
+    /// Optional canonical path to the base index root (umbrella root when `base_prefix` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_root: Option<String>,
+}
+
+/// Shared single-source-of-truth path mapper for normal indexes, single-repo worktrees,
+/// and prefix-mapped worktree overlays anchored to an enclosing umbrella index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DualRootMapper {
+    base_root: std::path::PathBuf,
+    overlay: Option<(String, std::path::PathBuf)>,
+}
+
+impl DualRootMapper {
+    /// Construct a mapper for a single root directory (no prefix remapping).
+    #[must_use]
+    pub fn single(root: std::path::PathBuf) -> Self {
+        Self {
+            base_root: root,
+            overlay: None,
+        }
+    }
+
+    /// Construct a mapper routing `<prefix>/<rest>` to `wt_root/<rest>` and all other
+    /// umbrella-relative paths to `base_root/<path>`.
+    #[must_use]
+    pub fn with_overlay(
+        base_root: std::path::PathBuf,
+        prefix: Option<String>,
+        wt_root: std::path::PathBuf,
+    ) -> Self {
+        let normalized_prefix = prefix
+            .map(|p| p.trim_matches('/').to_string())
+            .filter(|p| !p.is_empty());
+        Self {
+            base_root,
+            overlay: normalized_prefix.map(|p| (p, wt_root)),
+        }
+    }
+
+    /// Base index root directory (umbrella root for prefix-mapped worktrees).
+    #[must_use]
+    pub fn base_root(&self) -> &Path {
+        &self.base_root
+    }
+
+    /// Active `(prefix, wt_root)` mapping if this is a prefix-mapped worktree overlay.
+    #[must_use]
+    pub fn overlay(&self) -> Option<(&str, &Path)> {
+        self.overlay.as_ref().map(|(p, r)| (p.as_str(), r.as_path()))
+    }
+
+    /// Map a worktree-relative POSIX path to its canonical umbrella-relative POSIX path.
+    #[must_use]
+    pub fn to_umbrella_rel(&self, wt_rel: &str) -> String {
+        let cleaned = wt_rel.trim_start_matches('/');
+        match &self.overlay {
+            Some((prefix, _)) => format!("{prefix}/{cleaned}"),
+            None => cleaned.to_string(),
+        }
+    }
+
+    /// Strip `<prefix>/` from an umbrella-relative path if it belongs to the overlaid worktree.
+    #[must_use]
+    pub fn strip_overlay_prefix<'a>(&self, umb_rel: &'a str) -> Option<&'a str> {
+        let (prefix, _) = self.overlay.as_ref()?;
+        let rest = umb_rel.strip_prefix(prefix.as_str())?;
+        rest.strip_prefix('/')
+    }
+
+    /// Resolve an umbrella-relative POSIX path to a verified on-disk path inside either
+    /// `wt_root` (for overlaid `<prefix>/...` files) or `base_root` (for sibling files).
+    /// Returns `None` on traversal attempts, absolute paths, or symlink escapes outside root.
+    #[must_use]
+    pub fn resolve_disk_path(&self, umb_rel: &str) -> Option<std::path::PathBuf> {
+        if umb_rel.is_empty()
+            || umb_rel.starts_with('/')
+            || umb_rel.contains('\\')
+            || umb_rel.split('/').any(|s| s == "..")
+        {
+            return None;
+        }
+        let (root, rel) = if let Some((prefix, wt_root)) = &self.overlay {
+            if let Some(rest) = umb_rel.strip_prefix(prefix.as_str()).and_then(|s| s.strip_prefix('/')) {
+                (wt_root.as_path(), rest)
+            } else {
+                (self.base_root.as_path(), umb_rel)
+            }
+        } else {
+            (self.base_root.as_path(), umb_rel)
+        };
+        if rel.is_empty() {
+            return None;
+        }
+        let candidate = root.join(rel);
+        let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if let Ok(canon_cand) = fs::canonicalize(&candidate) {
+            if canon_cand.starts_with(&canon_root) {
+                Some(canon_cand)
+            } else {
+                None
+            }
+        } else {
+            Some(candidate)
+        }
+    }
 }
 
 impl WorktreeManifest {

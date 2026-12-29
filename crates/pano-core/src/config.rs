@@ -60,6 +60,9 @@ pub enum ConfigError {
 
     #[error("invalid PANO_DAEMON environment value '{value}' (expected 0|off|false|auto|on|1)")]
     InvalidEnvDaemonValue { value: String },
+
+    #[error("invalid PANO_TOML environment value '{value}' (expected all|mise_only|off)")]
+    InvalidEnvTomlValue { value: String },
 }
 
 /// Validate the mandatory top-level `schema_version = 1` field on any Panograph TOML document
@@ -162,6 +165,55 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Controls which `.toml` files Panograph indexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TomlIndexMode {
+    /// Index all `.toml` files (default).
+    #[default]
+    All,
+    /// Index only `mise` TOML files (`mise.toml`, `.mise.toml`, `mise.*.toml`, `mise/config.toml`).
+    MiseOnly,
+    /// Do not index any `.toml` files.
+    Off,
+}
+
+impl TomlIndexMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::MiseOnly => "mise_only",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Parse a `TomlIndexMode` value from config or environment strings.
+pub fn parse_toml_index_mode(raw: &str) -> Result<TomlIndexMode, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "all" | "1" | "true" | "yes" | "on" => Ok(TomlIndexMode::All),
+        "mise_only" | "mise-only" | "mise" => Ok(TomlIndexMode::MiseOnly),
+        "off" | "0" | "false" | "no" | "none" => Ok(TomlIndexMode::Off),
+        _ => Err(ConfigError::InvalidEnvTomlValue {
+            value: raw.to_string(),
+        }),
+    }
+}
+
+/// `[index]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IndexConfig {
+    pub toml: TomlIndexMode,
+}
+
+/// Optional project/local `[index]` overrides in `.panograph/config.toml` or `config.local.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexOverride {
+    pub toml: Option<TomlIndexMode>,
+}
+
 /// `[ignore]` configuration section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -169,6 +221,8 @@ pub struct IgnoreConfig {
     pub respect_gitignore: bool,
     pub global_file: String,
     pub project_file: String,
+    #[serde(default)]
+    pub excludes: Vec<String>,
 }
 
 impl Default for IgnoreConfig {
@@ -177,6 +231,7 @@ impl Default for IgnoreConfig {
             respect_gitignore: true,
             global_file: DEFAULT_GLOBAL_IGNORE_FILE.to_string(),
             project_file: DEFAULT_PROJECT_IGNORE_FILE.to_string(),
+            excludes: Vec::new(),
         }
     }
 }
@@ -261,6 +316,8 @@ pub struct UserConfig {
     pub remote: RemoteConfig,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    #[serde(default)]
+    pub index: IndexConfig,
 }
 
 impl Default for UserConfig {
@@ -272,6 +329,7 @@ impl Default for UserConfig {
             mcp: McpConfig::default(),
             remote: RemoteConfig::default(),
             telemetry: TelemetryConfig::default(),
+            index: IndexConfig::default(),
         }
     }
 }
@@ -294,12 +352,13 @@ pub struct DaemonOverride {
     pub max_repos: Option<usize>,
 }
 
-/// Optional project-level `[ignore]` overrides in `.panograph/config.toml`.
+/// Optional project-level `[ignore]` overrides in `.panograph/config.toml` or `config.local.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IgnoreOverride {
     pub respect_gitignore: Option<bool>,
     pub global_file: Option<String>,
     pub project_file: Option<String>,
+    pub excludes: Option<Vec<String>>,
 }
 
 /// Optional project-level `[remote]` overrides in `.panograph/config.toml`.
@@ -322,6 +381,8 @@ pub struct ProjectConfig {
     pub remote: Option<RemoteOverride>,
     #[serde(default)]
     pub telemetry: Option<TelemetryOverride>,
+    #[serde(default)]
+    pub index: Option<IndexOverride>,
 }
 
 impl Default for ProjectConfig {
@@ -332,6 +393,7 @@ impl Default for ProjectConfig {
             ignore: None,
             remote: None,
             telemetry: None,
+            index: None,
         }
     }
 }
@@ -353,6 +415,8 @@ pub struct EnvOverrides {
     pub pano_daemon: Option<String>,
     /// Raw value of `PANO_TELEMETRY` (`"0"` / `"off"` disables local telemetry immediately).
     pub pano_telemetry: Option<String>,
+    /// Raw value of `PANO_TOML` / `PANO_INDEX_TOML` (`all` | `mise_only` | `off`).
+    pub pano_toml: Option<String>,
     pub mcp_transport: Option<McpTransport>,
     pub mcp_sse_listen: Option<String>,
     pub remote_url: Option<String>,
@@ -372,6 +436,7 @@ pub struct CliOverrides {
     pub ignore_files: Vec<String>,
     pub excludes: Vec<String>,
     pub no_ignore: bool,
+    pub toml_mode: Option<TomlIndexMode>,
 }
 
 /// Explains why a hard opt-out locked `daemon.mode` to [`DaemonMode::Off`].
@@ -392,6 +457,8 @@ pub struct EffectiveConfig {
     pub remote: RemoteConfig,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
+    #[serde(default)]
+    pub index: IndexConfig,
     pub cli_ignore_files: Vec<String>,
     pub cli_excludes: Vec<String>,
     pub no_ignore: bool,
@@ -421,15 +488,29 @@ impl EffectiveConfig {
         env_overrides: &EnvOverrides,
         cli_overrides: &CliOverrides,
     ) -> Result<Self, ConfigError> {
+        Self::resolve_with_local(user, project, None, env_overrides, cli_overrides)
+    }
+
+    /// Resolve effective configuration with per-repo local overrides
+    /// (`CLI > env > local (.panograph/config.local.toml) > project (.panograph/config.toml) > global > default`),
+    /// preserving hard daemon opt-out precedence across both `project` and `local`.
+    pub fn resolve_with_local(
+        user: &UserConfig,
+        project: Option<&ProjectConfig>,
+        local: Option<&ProjectConfig>,
+        env_overrides: &EnvOverrides,
+        cli_overrides: &CliOverrides,
+    ) -> Result<Self, ConfigError> {
         let mut daemon = user.daemon.clone();
         let mut ignore = user.ignore.clone();
         let mut mcp = user.mcp.clone();
         let mut remote = user.remote.clone();
         let mut telemetry = user.telemetry.clone();
+        let mut index = user.index.clone();
 
-        // Merge project overrides (except daemon.mode when user-global daemon.mode is Off).
-        if let Some(proj) = project {
-            if let Some(d) = &proj.daemon {
+        // Merge project then gitignored local overrides (except daemon.mode when user-global is Off).
+        for layer in [project, local].into_iter().flatten() {
+            if let Some(d) = &layer.daemon {
                 if let Some(ttl) = d.idle_ttl_secs {
                     daemon.idle_ttl_secs = ttl;
                 }
@@ -442,7 +523,7 @@ impl EffectiveConfig {
                     daemon.mode = mode;
                 }
             }
-            if let Some(ig) = &proj.ignore {
+            if let Some(ig) = &layer.ignore {
                 if let Some(rg) = ig.respect_gitignore {
                     ignore.respect_gitignore = rg;
                 }
@@ -452,8 +533,15 @@ impl EffectiveConfig {
                 if let Some(pf) = &ig.project_file {
                     ignore.project_file = pf.clone();
                 }
+                if let Some(ex) = &ig.excludes {
+                    for pat in ex {
+                        if !ignore.excludes.contains(pat) {
+                            ignore.excludes.push(pat.clone());
+                        }
+                    }
+                }
             }
-            if let Some(rem) = &proj.remote {
+            if let Some(rem) = &layer.remote {
                 if let Some(url) = &rem.url {
                     remote.url = Some(url.clone());
                 }
@@ -464,7 +552,7 @@ impl EffectiveConfig {
                     remote.token_env = Some(token_env.clone());
                 }
             }
-            if let Some(tel) = &proj.telemetry {
+            if let Some(tel) = &layer.telemetry {
                 if let Some(enabled) = tel.enabled {
                     // User-global `enabled = false` stays off unless explicitly overridden via env.
                     if user.telemetry.enabled {
@@ -480,6 +568,11 @@ impl EffectiveConfig {
                 if let Some(rq) = tel.record_queries {
                     telemetry.record_queries = rq;
                 }
+            }
+            if let Some(idx) = &layer.index
+                && let Some(toml_mode) = idx.toml
+            {
+                index.toml = toml_mode;
             }
         }
 
@@ -555,12 +648,20 @@ impl EffectiveConfig {
             }
         }
 
+        if let Some(raw_toml) = &env_overrides.pano_toml {
+            index.toml = parse_toml_index_mode(raw_toml)?;
+        }
+        if let Some(cli_toml) = cli_overrides.toml_mode {
+            index.toml = cli_toml;
+        }
+
         Ok(Self {
             daemon,
             ignore,
             mcp,
             remote,
             telemetry,
+            index,
             cli_ignore_files: cli_overrides.ignore_files.clone(),
             cli_excludes: cli_overrides.excludes.clone(),
             no_ignore: cli_overrides.no_ignore,
@@ -747,5 +848,86 @@ token_env = "PANO_REMOTE_TOKEN"
         .unwrap();
         assert_eq!(eff_opt_in.daemon.mode, DaemonMode::On);
         assert_eq!(eff_opt_in.daemon_opt_out_reason, None);
+    }
+
+    #[test]
+    fn toml_index_mode_and_local_config_precedence() {
+        assert_eq!(UserConfig::default().index.toml, TomlIndexMode::All);
+        assert_eq!(parse_toml_index_mode("all").unwrap(), TomlIndexMode::All);
+        assert_eq!(
+            parse_toml_index_mode("mise_only").unwrap(),
+            TomlIndexMode::MiseOnly
+        );
+        assert_eq!(
+            parse_toml_index_mode("mise-only").unwrap(),
+            TomlIndexMode::MiseOnly
+        );
+        assert_eq!(
+            parse_toml_index_mode("mise").unwrap(),
+            TomlIndexMode::MiseOnly
+        );
+        assert_eq!(parse_toml_index_mode("off").unwrap(), TomlIndexMode::Off);
+        assert!(parse_toml_index_mode("bogus").is_err());
+
+        let mut user = UserConfig::default();
+        user.daemon.mode = DaemonMode::Off;
+        user.index.toml = TomlIndexMode::All;
+
+        let project = ProjectConfig::from_toml_str(
+            "schema_version = 1\n[index]\ntoml = \"mise_only\"\n[ignore]\nexcludes = [\"gen/\"]\n",
+        )
+        .unwrap();
+        let local = ProjectConfig::from_toml_str(
+            "schema_version = 1\n[daemon]\nmode = \"on\"\n[index]\ntoml = \"off\"\n[ignore]\nexcludes = [\"scratch/\"]\n",
+        )
+        .unwrap();
+
+        // Local overrides project for index.toml, merges excludes, but user-global daemon Off ALWAYS wins.
+        let eff = EffectiveConfig::resolve_with_local(
+            &user,
+            Some(&project),
+            Some(&local),
+            &EnvOverrides::default(),
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(eff.index.toml, TomlIndexMode::Off);
+        assert_eq!(eff.daemon.mode, DaemonMode::Off);
+        assert_eq!(
+            eff.daemon_opt_out_reason,
+            Some(DaemonOptOutReason::UserGlobalOff)
+        );
+        assert_eq!(eff.ignore.excludes, vec!["gen/", "scratch/"]);
+
+        // PANO_TOML overrides local config.
+        let eff_env = EffectiveConfig::resolve_with_local(
+            &user,
+            Some(&project),
+            Some(&local),
+            &EnvOverrides {
+                pano_toml: Some("mise_only".to_string()),
+                ..Default::default()
+            },
+            &CliOverrides::default(),
+        )
+        .unwrap();
+        assert_eq!(eff_env.index.toml, TomlIndexMode::MiseOnly);
+
+        // CLI --toml overrides env, local, project, and user.
+        let eff_cli = EffectiveConfig::resolve_with_local(
+            &user,
+            Some(&project),
+            Some(&local),
+            &EnvOverrides {
+                pano_toml: Some("mise_only".to_string()),
+                ..Default::default()
+            },
+            &CliOverrides {
+                toml_mode: Some(TomlIndexMode::All),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(eff_cli.index.toml, TomlIndexMode::All);
     }
 }

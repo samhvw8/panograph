@@ -12,14 +12,16 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use git::{
-    GitCheckout, RepoDiscovery, compute_repo_fingerprint, discover_repo,
-    discover_repo_with_ceiling, read_head_oid,
+    GitCheckout, RepoDiscovery, ResolvedIndex, compute_repo_fingerprint, discover_repo,
+    discover_repo_with_ceiling, find_enclosing_umbrella, read_head_oid, resolve_index_root,
 };
 pub use ignore_stack::{
     DEFAULT_IGNORED_DIRS, IMMUTABLE_SAFETY_DIRS, IgnoreLayer, IgnoreProvenance, IgnoreSource,
-    IgnoreStack, IgnoreStackOptions, LEGACY_CODEGRAPH_IGNORE, WalkResult,
+    IgnoreStack, IgnoreStackOptions, LEGACY_CODEGRAPH_IGNORE, NestedRepoEntry, WalkResult,
 };
-pub use packages::{DiscoveredPackage, PackageEcosystem, discover_packages};
+pub use packages::{
+    DiscoveredPackage, PackageEcosystem, discover_packages, discover_packages_for_umbrella,
+};
 
 /// Errors surfaced during repository discovery, package discovery, or ignore evaluation.
 #[derive(Debug, Error)]

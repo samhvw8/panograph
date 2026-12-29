@@ -12,6 +12,7 @@ use pano_core::{PackageId, validate_package_root_path, validate_repo_rel_path};
 use serde::{Deserialize, Serialize};
 
 use crate::WorkspaceError;
+use crate::ignore_stack::{IgnoreStack, NestedGitKind, NestedRepoEntry, classify_nested_dot_git};
 
 /// Supported package ecosystem identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -66,25 +67,57 @@ struct RawPackage {
 /// validated against `E302`, assigning `PackageId(0)` to the root package (if any) and dense
 /// sequential IDs to sorted member packages.
 pub fn discover_packages(repo_root: &Path) -> Result<Vec<DiscoveredPackage>, WorkspaceError> {
+    discover_packages_for_umbrella(repo_root, &[], None)
+}
+
+/// Discover all workspace/monorepo packages under `repo_root`, including full per-ecosystem
+/// discovery inside each non-ignored nested git repository in `nested_repos`.
+///
+/// Always guarantees a package entry rooted at each `NestedRepoEntry.prefix` (using
+/// [`PackageEcosystem::Generic`] when the nested repo has no root manifest) so manifest-less
+/// sibling repositories never collapse into `PackageId::ROOT`.
+pub fn discover_packages_for_umbrella(
+    repo_root: &Path,
+    nested_repos: &[NestedRepoEntry],
+    ignore_stack: Option<&IgnoreStack>,
+) -> Result<Vec<DiscoveredPackage>, WorkspaceError> {
     let root = fs::canonicalize(repo_root)?;
     // Keyed by canonical root_path so duplicate discovery across pnpm + package.json deduplicates
     // deterministically (first-discovered ecosystem wins: Cargo > Pnpm > Npm > Go > Python).
     let mut by_root: BTreeMap<String, RawPackage> = BTreeMap::new();
 
-    let has_cargo_ws = discover_cargo(&root, &mut by_root)?;
-    let has_pnpm_ws = discover_pnpm(&root, &mut by_root)?;
-    let has_npm_ws = discover_npm(&root, &mut by_root)? || has_pnpm_ws;
-    let has_go_ws = discover_go(&root, &mut by_root)?;
-    let has_py_ws = discover_python(&root, &mut by_root)?;
+    discover_packages_at_dir(&root, "", &mut by_root, ignore_stack, Some(nested_repos))?;
 
-    discover_nested_manifests(
-        &root,
-        &mut by_root,
-        has_cargo_ws,
-        has_npm_ws,
-        has_go_ws,
-        has_py_ws,
-    )?;
+    for nested in nested_repos {
+        let nested_abs = root.join(&nested.prefix);
+        if !nested_abs.is_dir() {
+            continue;
+        }
+        let mut sub_by_root: BTreeMap<String, RawPackage> = BTreeMap::new();
+        discover_packages_at_dir(&nested_abs, &nested.prefix, &mut sub_by_root, ignore_stack, None)?;
+
+        for (k, mut pkg) in sub_by_root {
+            let full_root = join_prefix(&nested.prefix, &pkg.root_path);
+            let full_manifest = if pkg.manifest_rel.is_empty() {
+                String::new()
+            } else {
+                join_prefix(&nested.prefix, &pkg.manifest_rel)
+            };
+            pkg.root_path = full_root.clone();
+            pkg.manifest_rel = full_manifest;
+            let _ = k;
+            by_root.entry(full_root).or_insert(pkg);
+        }
+
+        // Guarantee a dedicated package rooted at `<nested.prefix>` so manifest-less
+        // sibling repos never collide in `PackageId::ROOT`.
+        by_root.entry(nested.prefix.clone()).or_insert_with(|| RawPackage {
+            name: nested.name.clone(),
+            root_path: nested.prefix.clone(),
+            ecosystem: PackageEcosystem::Generic,
+            manifest_rel: String::new(),
+        });
+    }
 
     // Validate POSIX invariants and assign deterministic PackageIds (`""` sorts first -> ID 0).
     let mut out = Vec::with_capacity(by_root.len());
@@ -103,6 +136,43 @@ pub fn discover_packages(repo_root: &Path) -> Result<Vec<DiscoveredPackage>, Wor
     }
 
     Ok(out)
+}
+
+fn join_prefix(prefix: &str, rel: &str) -> String {
+    if prefix.is_empty() {
+        rel.to_string()
+    } else if rel.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix}/{rel}")
+    }
+}
+
+fn discover_packages_at_dir(
+    root: &Path,
+    rel_prefix: &str,
+    by_root: &mut BTreeMap<String, RawPackage>,
+    ignore_stack: Option<&IgnoreStack>,
+    skip_nested_repos: Option<&[NestedRepoEntry]>,
+) -> Result<(), WorkspaceError> {
+    let has_cargo_ws = discover_cargo(root, by_root)?;
+    let has_pnpm_ws = discover_pnpm(root, by_root)?;
+    let has_npm_ws = discover_npm(root, by_root)? || has_pnpm_ws;
+    let has_go_ws = discover_go(root, by_root)?;
+    let has_py_ws = discover_python(root, by_root)?;
+
+    discover_nested_manifests_filtered(
+        root,
+        rel_prefix,
+        by_root,
+        has_cargo_ws,
+        has_npm_ws,
+        has_go_ws,
+        has_py_ws,
+        ignore_stack,
+        skip_nested_repos,
+    )?;
+    Ok(())
 }
 
 fn insert_if_absent(map: &mut BTreeMap<String, RawPackage>, pkg: RawPackage) {
@@ -472,24 +542,48 @@ fn discover_python(
 /// Discover standalone manifests in subdirectories (depth 1..=3) for ecosystems without an
 /// explicit root workspace manifest (e.g. split polyglot repos like `frontend/package.json` +
 /// `backend/pyproject.toml` with no root `package.json`).
-fn discover_nested_manifests(
+#[allow(clippy::too_many_arguments)]
+fn discover_nested_manifests_filtered(
     repo_root: &Path,
+    rel_prefix: &str,
     out: &mut BTreeMap<String, RawPackage>,
     has_cargo_ws: bool,
     has_npm_ws: bool,
     has_go_ws: bool,
     has_py_ws: bool,
+    ignore_stack: Option<&IgnoreStack>,
+    skip_nested_repos: Option<&[NestedRepoEntry]>,
 ) -> Result<(), WorkspaceError> {
     if has_cargo_ws && has_npm_ws && has_go_ws && has_py_ws {
         return Ok(());
     }
     const MAX_NESTED_DEPTH: usize = 3;
+    let should_skip_dir = |dir: &Path| -> bool {
+        if matches!(classify_nested_dot_git(dir), NestedGitKind::LinkedWorktree) {
+            return true;
+        }
+        if let Some(rel) = to_repo_rel_posix(repo_root, dir) {
+            let full_rel = join_prefix(rel_prefix, &rel);
+            if let Some(nested) = skip_nested_repos
+                && nested.iter().any(|n| n.prefix == full_rel)
+            {
+                return true;
+            }
+            if let Some(stack) = ignore_stack
+                && stack.why_ignored(&full_rel).is_ok_and(|p| p.ignored)
+            {
+                return true;
+            }
+        }
+        false
+    };
     let mut stack: Vec<(PathBuf, usize)> = Vec::new();
     for child in read_subdirs_sorted(repo_root)? {
         if child
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| !n.starts_with('.'))
+            && !should_skip_dir(&child)
         {
             stack.push((child, 1));
         }
@@ -578,6 +672,7 @@ fn discover_nested_manifests(
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| !n.starts_with('.'))
+                    && !should_skip_dir(&child)
                 {
                     stack.push((child, depth + 1));
                 }
@@ -1082,6 +1177,55 @@ mod tests {
                 ("frontend", "web-app", PackageEcosystem::Npm),
                 ("services/api", "example.com/split/api", PackageEcosystem::Go),
             ]
+        );
+    }
+
+    #[test]
+    fn discover_packages_for_umbrella_handles_manifestless_and_multipackage_repos() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+
+        // Manifest-less nested repo should still get a synthetic Generic package at its prefix.
+        fs::create_dir_all(root.join("scripts-repo")).unwrap();
+        fs::write(root.join("scripts-repo/run.sh"), "#!/bin/sh\n").unwrap();
+
+        // Multi-package nested repo with Cargo workspace inside `services/core`.
+        fs::create_dir_all(root.join("services/core/crates/alpha")).unwrap();
+        fs::write(
+            root.join("services/core/Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("services/core/crates/alpha/Cargo.toml"),
+            "[package]\nname = \"core-alpha\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let nested = vec![
+            NestedRepoEntry {
+                prefix: "scripts-repo".to_string(),
+                name: "scripts-repo".to_string(),
+                is_submodule: false,
+            },
+            NestedRepoEntry {
+                prefix: "services/core".to_string(),
+                name: "core".to_string(),
+                is_submodule: false,
+            },
+        ];
+
+        let pkgs = discover_packages_for_umbrella(root, &nested, None).unwrap();
+        assert!(
+            pkgs.iter()
+                .any(|p| p.root_path == "scripts-repo" && p.ecosystem == PackageEcosystem::Generic),
+            "expected Generic package for manifest-less nested repo: {pkgs:?}"
+        );
+        assert!(
+            pkgs.iter().any(|p| p.root_path == "services/core/crates/alpha"
+                && p.name == "core-alpha"
+                && p.ecosystem == PackageEcosystem::Cargo),
+            "expected nested workspace member package: {pkgs:?}"
         );
     }
 }

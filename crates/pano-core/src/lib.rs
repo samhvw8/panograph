@@ -15,9 +15,10 @@ use thiserror::Error;
 pub use config::{
     CliOverrides, ConfigError, CURRENT_TOML_SCHEMA_VERSION, DEFAULT_TELEMETRY_FLUSH_INTERVAL_SECS,
     DEFAULT_TELEMETRY_MAX_BYTES, DaemonConfig, DaemonMode, DaemonOptOutReason, DaemonOverride,
-    EffectiveConfig, EnvOverrides, IgnoreConfig, IgnoreOverride, McpConfig, McpTransport,
-    ProjectConfig, RemoteConfig, RemoteMode, RemoteOverride, TelemetryConfig, TelemetryOverride,
-    UserConfig, validate_toml_schema_version,
+    EffectiveConfig, EnvOverrides, IgnoreConfig, IgnoreOverride, IndexConfig, IndexOverride,
+    McpConfig, McpTransport, ProjectConfig, RemoteConfig, RemoteMode, RemoteOverride,
+    TelemetryConfig, TelemetryOverride, TomlIndexMode, UserConfig, parse_toml_index_mode,
+    validate_toml_schema_version,
 };
 pub use telemetry::{
     MAX_TELEMETRY_QUERY_CHARS, TELEMETRY_SCHEMA_VERSION, TelemetryEvent, extract_query_predicates,

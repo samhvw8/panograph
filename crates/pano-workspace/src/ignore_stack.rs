@@ -64,6 +64,87 @@ pub struct IgnoreSource {
     pub legacy_fallback: bool,
 }
 
+/// Metadata describing a nested git repository or submodule discovered during walk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NestedRepoEntry {
+    /// Canonical repo-relative POSIX path prefix (e.g. `"talotrace-agent-core"` or `"services/api"`).
+    pub prefix: String,
+    /// Directory basename of the nested repository (e.g. `"talotrace-agent-core"` or `"api"`).
+    pub name: String,
+    /// True when the nested boundary is a verified git submodule (`.git` file pointing to `.../modules/...`).
+    pub is_submodule: bool,
+}
+
+/// Classification of a nested `.git` entry below the walk root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NestedGitKind {
+    /// No `.git` entry exists in `abs_dir`.
+    None,
+    /// Standalone nested git repository (`<dir>/.git/` directory).
+    StandaloneRepo { git_dir: PathBuf },
+    /// Verified git submodule (`<dir>/.git` file pointing to `.../modules/...` without `worktrees` or `commondir`).
+    Submodule { git_dir: PathBuf },
+    /// Linked git worktree (or any non-submodule / unreadable `.git` pointer file) — always prune.
+    LinkedWorktree,
+}
+
+/// Classify `<abs_dir>/.git` consistently across discovery, walk, and `why_ignored`.
+pub(crate) fn classify_nested_dot_git(abs_dir: &Path) -> NestedGitKind {
+    let dot_git = abs_dir.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return NestedGitKind::None;
+    };
+    if meta.file_type().is_symlink() {
+        return NestedGitKind::None;
+    }
+    if meta.is_dir() {
+        return NestedGitKind::StandaloneRepo { git_dir: dot_git };
+    }
+    if !meta.is_file() {
+        return NestedGitKind::None;
+    }
+    let Ok(raw) = fs::read_to_string(&dot_git) else {
+        return NestedGitKind::LinkedWorktree;
+    };
+    let line = raw
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default()
+        .trim();
+    let Some(target) = line.strip_prefix("gitdir:").map(str::trim) else {
+        return NestedGitKind::LinkedWorktree;
+    };
+    if target.is_empty() {
+        return NestedGitKind::LinkedWorktree;
+    }
+    let target_path = PathBuf::from(target);
+    let resolved = if target_path.is_absolute() {
+        target_path
+    } else {
+        abs_dir.join(target_path)
+    };
+    let has_modules = resolved.components().any(|c| c.as_os_str() == "modules");
+    let has_worktrees = resolved.components().any(|c| c.as_os_str() == "worktrees");
+    if has_modules && !has_worktrees && !resolved.join("commondir").is_file() {
+        NestedGitKind::Submodule { git_dir: resolved }
+    } else {
+        NestedGitKind::LinkedWorktree
+    }
+}
+
+fn nested_repo_entry(rel_dir: &str, is_submodule: bool) -> NestedRepoEntry {
+    let name = rel_dir
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_dir)
+        .to_string();
+    NestedRepoEntry {
+        prefix: rel_dir.to_string(),
+        name,
+        is_submodule,
+    }
+}
+
 /// Result of walking a repository through [`IgnoreStack::walk_files`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WalkResult {
@@ -73,6 +154,15 @@ pub struct WalkResult {
     pub excluded_count: u64,
     /// Active ignore sources in deterministic precedence order.
     pub active_sources: Vec<IgnoreSource>,
+    /// Non-ignored nested git repositories and submodules discovered below the walk root.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_repos: Vec<NestedRepoEntry>,
+    /// Number of nested linked git worktrees pruned during traversal.
+    #[serde(default)]
+    pub pruned_worktrees: u64,
+    /// Nested git repositories (at `depth <= 2`) skipped by Layer 2/3/4 ignore rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_nested_repos: Vec<String>,
 }
 
 /// Exact provenance explaining why a path is ignored or included (`pano check --why-ignored`).
@@ -132,7 +222,15 @@ impl IgnoreStackOptions {
             git_excludes_file: None,
             discover_system_git_excludes: true,
             cli_ignore_files: cfg.cli_ignore_files.iter().map(|s| expand_tilde(s)).collect(),
-            cli_excludes: cfg.cli_excludes.clone(),
+            cli_excludes: {
+                let mut ex = cfg.ignore.excludes.clone();
+                for pat in &cfg.cli_excludes {
+                    if !ex.contains(pat) {
+                        ex.push(pat.clone());
+                    }
+                }
+                ex
+            },
             no_ignore: cfg.no_ignore,
         }
     }
@@ -242,12 +340,29 @@ impl IgnoreStack {
         };
         let mut files = Vec::new();
         let mut excluded_count = 0u64;
-        stack.reload_sources_inner(Some((&mut files, &mut excluded_count)), Some(&file_filter))?;
+        let mut nested_repos = Vec::new();
+        let mut pruned_worktrees = 0u64;
+        let mut ignored_nested_repos = Vec::new();
+        let mut walk_meta = WalkMeta {
+            files: &mut files,
+            excluded_count: &mut excluded_count,
+            nested_repos: &mut nested_repos,
+            pruned_worktrees: &mut pruned_worktrees,
+            ignored_nested_repos: &mut ignored_nested_repos,
+        };
+        stack.reload_sources_inner(Some(&mut walk_meta), Some(&file_filter))?;
         files.sort();
+        nested_repos.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+        nested_repos.dedup_by(|a, b| a.prefix == b.prefix);
+        ignored_nested_repos.sort();
+        ignored_nested_repos.dedup();
         let walk = WalkResult {
             files,
             excluded_count,
             active_sources: stack.active_sources(),
+            nested_repos,
+            pruned_worktrees,
+            ignored_nested_repos,
         };
         Ok((stack, walk))
     }
@@ -276,7 +391,7 @@ impl IgnoreStack {
 
     fn reload_sources_inner(
         &mut self,
-        mut collect: Option<(&mut Vec<String>, &mut u64)>,
+        mut collect: Option<&mut WalkMeta<'_>>,
         file_filter: Option<&(dyn Fn(&str) -> bool + Sync)>,
     ) -> Result<(), WorkspaceError> {
         // Layer 1a: Immutable safety metadata dirs (ALWAYS active, even under --no-ignore).
@@ -320,10 +435,18 @@ impl IgnoreStack {
             sources.push(layer1_immutable);
             sources.extend(layer5_cli);
             self.sources = sources;
-            if let Some((files, excluded_count)) = collect {
-                self.walk_dir_recursive(&self.repo_root, "", files, excluded_count)?;
+            if let Some(meta) = collect {
+                self.walk_dir_recursive(
+                    &self.repo_root,
+                    "",
+                    meta.files,
+                    meta.excluded_count,
+                    meta.nested_repos,
+                    meta.pruned_worktrees,
+                    meta.ignored_nested_repos,
+                )?;
                 if let Some(filter) = file_filter {
-                    files.retain(|f| filter(f));
+                    meta.files.retain(|f| filter(f));
                 }
             }
             return Ok(());
@@ -461,36 +584,79 @@ impl IgnoreStack {
     pub fn walk_files(&self) -> Result<WalkResult, WorkspaceError> {
         let mut files = Vec::new();
         let mut excluded_count = 0u64;
+        let mut nested_repos = Vec::new();
+        let mut pruned_worktrees = 0u64;
+        let mut ignored_nested_repos = Vec::new();
 
-        self.walk_dir_recursive(&self.repo_root, "", &mut files, &mut excluded_count)?;
+        self.walk_dir_recursive(
+            &self.repo_root,
+            "",
+            &mut files,
+            &mut excluded_count,
+            &mut nested_repos,
+            &mut pruned_worktrees,
+            &mut ignored_nested_repos,
+        )?;
         files.sort();
+        nested_repos.sort_by(|a, b| a.prefix.cmp(&b.prefix));
+        nested_repos.dedup_by(|a, b| a.prefix == b.prefix);
+        ignored_nested_repos.sort();
+        ignored_nested_repos.dedup();
 
         Ok(WalkResult {
             files,
             excluded_count,
             active_sources: self.active_sources(),
+            nested_repos,
+            pruned_worktrees,
+            ignored_nested_repos,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn walk_dir_recursive(
         &self,
         abs_dir: &Path,
         rel_dir: &str,
         files: &mut Vec<String>,
         excluded_count: &mut u64,
+        nested_repos: &mut Vec<NestedRepoEntry>,
+        pruned_worktrees: &mut u64,
+        ignored_nested_repos: &mut Vec<String>,
     ) -> Result<(), WorkspaceError> {
+        if !rel_dir.is_empty() {
+            match classify_nested_dot_git(abs_dir) {
+                NestedGitKind::LinkedWorktree => {
+                    *excluded_count += 1;
+                    *pruned_worktrees += 1;
+                    return Ok(());
+                }
+                NestedGitKind::StandaloneRepo { .. } => {
+                    nested_repos.push(nested_repo_entry(rel_dir, false));
+                }
+                NestedGitKind::Submodule { .. } => {
+                    nested_repos.push(nested_repo_entry(rel_dir, true));
+                }
+                NestedGitKind::None => {}
+            }
+        }
+
         let mut entries: Vec<fs::DirEntry> = Vec::new();
         for entry in fs::read_dir(abs_dir)? {
             let entry = entry?;
-            // A nested directory that owns its own `.git` (directory or worktree/submodule
-            // pointer file) is a separate repository boundary — prune the whole subtree.
             if !rel_dir.is_empty() && entry.file_name() == ".git" {
                 *excluded_count += 1;
-                return Ok(());
+                continue;
             }
             entries.push(entry);
         }
         entries.sort_by_key(|e| e.file_name());
+
+        let depth = if rel_dir.is_empty() {
+            0
+        } else {
+            rel_dir.split('/').count()
+        };
 
         for entry in entries {
             let file_type = entry.file_type()?;
@@ -514,6 +680,19 @@ impl IgnoreStack {
                 }
                 let verdict = self.evaluate_path(&rel_path, true, false)?;
                 if verdict.ignored {
+                    if depth < 2
+                        && matches!(
+                            verdict.layer,
+                            Some(
+                                IgnoreLayer::GitIgnore
+                                    | IgnoreLayer::GlobalIgnore
+                                    | IgnoreLayer::ProjectIgnore
+                            )
+                        )
+                        && entry.path().join(".git").symlink_metadata().is_ok()
+                    {
+                        ignored_nested_repos.push(rel_path.clone());
+                    }
                     // Only descend into an ignored directory if an applicable layer contains
                     // a `!` negation rule that can actually target a descendant of `rel_path`.
                     if self.higher_layer_has_whitelist_for_dir(&rel_path, verdict.layer) {
@@ -522,12 +701,23 @@ impl IgnoreStack {
                             &rel_path,
                             files,
                             excluded_count,
+                            nested_repos,
+                            pruned_worktrees,
+                            ignored_nested_repos,
                         )?;
                     } else {
                         *excluded_count += 1;
                     }
                 } else {
-                    self.walk_dir_recursive(&entry.path(), &rel_path, files, excluded_count)?;
+                    self.walk_dir_recursive(
+                        &entry.path(),
+                        &rel_path,
+                        files,
+                        excluded_count,
+                        nested_repos,
+                        pruned_worktrees,
+                        ignored_nested_repos,
+                    )?;
                 }
             } else if file_type.is_file() {
                 let verdict = self.evaluate_path(&rel_path, false, false)?;
@@ -649,13 +839,14 @@ impl IgnoreStack {
             }
         }
 
-        // Prune nested separate git repositories / linked git worktrees (any ancestor
-        // directory below `repo_root` that owns its own `.git` file or directory).
+        // Prune nested linked git worktrees (any ancestor directory below `repo_root`
+        // whose `.git` is a non-submodule pointer file). Standalone nested repos and
+        // verified submodules descend cleanly.
         if need_line_no && has_nested_git_boundary(&self.repo_root, rel_path, is_dir) {
             return Ok(IgnoreProvenance {
                 ignored: true,
                 layer: Some(IgnoreLayer::SafetyDefaults),
-                source_file: Some("<builtin:nested-git-boundary>".to_string()),
+                source_file: Some("<builtin:nested-worktree-boundary>".to_string()),
                 line_no: None,
                 pattern: Some(".git".to_string()),
                 negated: false,
@@ -895,7 +1086,7 @@ fn has_nested_git_boundary(repo_root: &Path, rel_path: &str, is_dir: bool) -> bo
     let mut cur = repo_root.to_path_buf();
     for part in parts {
         cur.push(part);
-        if cur.join(".git").exists() {
+        if matches!(classify_nested_dot_git(&cur), NestedGitKind::LinkedWorktree) {
             return true;
         }
     }
@@ -1014,6 +1205,14 @@ fn compile_file_source(
     })
 }
 
+struct WalkMeta<'a> {
+    files: &'a mut Vec<String>,
+    excluded_count: &'a mut u64,
+    nested_repos: &'a mut Vec<NestedRepoEntry>,
+    pruned_worktrees: &'a mut u64,
+    ignored_nested_repos: &'a mut Vec<String>,
+}
+
 struct ActiveDiscoveryLayers<'a> {
     respect_gitignore: bool,
     project_file: &'a str,
@@ -1025,7 +1224,7 @@ struct ActiveDiscoveryLayers<'a> {
     layer4_root: &'a [CompiledSource],
     layer4_ancestors: Vec<CompiledSource>,
     layer5_cli: &'a [CompiledSource],
-    discovered_l2: BTreeMap<(usize, String), CompiledSource>,
+    discovered_l2: BTreeMap<(usize, String, u8), CompiledSource>,
     discovered_l4: BTreeMap<(usize, String), CompiledSource>,
 }
 
@@ -1091,9 +1290,39 @@ impl ActiveDiscoveryLayers<'_> {
         rel_dir: &str,
         abs_dir: &Path,
         in_ignored_dir: bool,
-        collect: &mut Option<(&mut Vec<String>, &mut u64)>,
+        collect: &mut Option<&mut WalkMeta<'_>>,
         file_filter: Option<&(dyn Fn(&str) -> bool + Sync)>,
     ) -> Result<(), WorkspaceError> {
+        let mut nested_git_dir: Option<PathBuf> = None;
+        if depth > 0 {
+            match classify_nested_dot_git(abs_dir) {
+                NestedGitKind::LinkedWorktree => {
+                    if let Some(meta) = collect.as_mut() {
+                        *meta.excluded_count += 1;
+                        *meta.pruned_worktrees += 1;
+                    }
+                    return Ok(());
+                }
+                NestedGitKind::StandaloneRepo { git_dir } => {
+                    if !in_ignored_dir {
+                        nested_git_dir = Some(git_dir);
+                        if let Some(meta) = collect.as_mut() {
+                            meta.nested_repos.push(nested_repo_entry(rel_dir, false));
+                        }
+                    }
+                }
+                NestedGitKind::Submodule { git_dir } => {
+                    if !in_ignored_dir {
+                        nested_git_dir = Some(git_dir);
+                        if let Some(meta) = collect.as_mut() {
+                            meta.nested_repos.push(nested_repo_entry(rel_dir, true));
+                        }
+                    }
+                }
+                NestedGitKind::None => {}
+            }
+        }
+
         let entries = match fs::read_dir(abs_dir) {
             Ok(rd) => rd,
             Err(_) => return Ok(()),
@@ -1115,19 +1344,17 @@ impl ActiveDiscoveryLayers<'_> {
             let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
                 continue;
             };
-            // A nested directory at `depth > 0` that owns its own `.git` (directory or
-            // worktree/submodule pointer file) is a separate repository boundary — prune it.
             if depth > 0 && name == ".git" {
-                if let Some((_, excluded)) = collect.as_mut() {
-                    **excluded += 1;
+                if let Some(meta) = collect.as_mut() {
+                    *meta.excluded_count += 1;
                 }
-                return Ok(());
+                continue;
             }
             if ft.is_dir() {
                 // Fast-path immutable metadata dirs (never negated).
                 if matches!(name.as_str(), ".git" | ".panograph" | ".codegraph") {
-                    if let Some((_, excluded)) = collect.as_mut() {
-                        **excluded += 1;
+                    if let Some(meta) = collect.as_mut() {
+                        *meta.excluded_count += 1;
                     }
                     continue;
                 }
@@ -1150,9 +1377,30 @@ impl ActiveDiscoveryLayers<'_> {
             }
         }
 
-        // Load nested ignore files discovered in `abs_dir` from this single `read_dir` pass
-        // (zero extra `stat()` syscalls for directories without ignore files).
-        let mut pushed_l2 = false;
+        // Load nested `<child>/.git/info/exclude` (sub_order=0) and `<child>/.gitignore`
+        // (sub_order=1) without colliding in `discovered_l2`.
+        let mut pushed_l2_count = 0usize;
+        if depth > 0
+            && !in_ignored_dir
+            && self.respect_gitignore
+            && let Some(ref child_git_dir) = nested_git_dir
+        {
+            let exclude_path = child_git_dir.join("info").join("exclude");
+            if exclude_path.is_file() {
+                let src = compile_file_source(
+                    IgnoreLayer::GitIgnore,
+                    &exclude_path,
+                    format!("{rel_dir}/.git/info/exclude"),
+                    rel_dir,
+                    abs_dir,
+                    false,
+                )?;
+                self.discovered_l2
+                    .insert((depth, rel_dir.to_string(), 0), src.clone());
+                self.layer2_ancestors.push(src);
+                pushed_l2_count += 1;
+            }
+        }
         if depth > 0 && !in_ignored_dir && self.respect_gitignore && has_gitignore {
             let gi = abs_dir.join(".gitignore");
             let src = compile_file_source(
@@ -1164,9 +1412,9 @@ impl ActiveDiscoveryLayers<'_> {
                 false,
             )?;
             self.discovered_l2
-                .insert((depth, rel_dir.to_string()), src.clone());
+                .insert((depth, rel_dir.to_string(), 1), src.clone());
             self.layer2_ancestors.push(src);
-            pushed_l2 = true;
+            pushed_l2_count += 1;
         }
 
         let mut pushed_l4 = false;
@@ -1198,7 +1446,7 @@ impl ActiveDiscoveryLayers<'_> {
             pushed_l4 = true;
         }
 
-        if let Some((files, excluded)) = collect.as_mut() {
+        if let Some(meta) = collect.as_mut() {
             for (name, file_abs) in child_files {
                 let rel_path = if rel_dir.is_empty() {
                     name
@@ -1206,17 +1454,15 @@ impl ActiveDiscoveryLayers<'_> {
                     format!("{rel_dir}/{name}")
                 };
                 let ignored = if in_ignored_dir {
-                    // Inside an ignored ancestor directory: must check full ancestor prefixes
-                    // across all active layers so only explicitly whitelisted descendants pass.
                     self.eval_entry_with_ancestors(&rel_path, false)
                 } else {
                     self.eval_entry(&file_abs, &rel_path, false).0
                 };
                 if ignored {
-                    **excluded += 1;
+                    *meta.excluded_count += 1;
                 } else {
                     validate_repo_rel_path(&rel_path)?;
-                    files.push(rel_path);
+                    meta.files.push(rel_path);
                 }
             }
         }
@@ -1225,9 +1471,6 @@ impl ActiveDiscoveryLayers<'_> {
 
         if depth <= 1 && child_dirs.len() >= 2 {
             let want_files = collect.is_some();
-            // Pre-evaluate child dirs and fan out active subtrees across rayon threads
-            // (depth 0 and depth 1 so monorepos with 2-3 large top-level dirs like `web/`
-            // and `bot/` saturate all CPU cores!).
             let mut work_items: Vec<(String, PathBuf, bool)> = Vec::with_capacity(child_dirs.len());
             for (name, child_abs) in child_dirs {
                 let child_rel = if rel_dir.is_empty() {
@@ -1237,10 +1480,24 @@ impl ActiveDiscoveryLayers<'_> {
                 };
                 let (ignored, layer) = self.eval_entry(&child_abs, &child_rel, true);
                 if ignored {
+                    if depth < 2
+                        && matches!(
+                            layer,
+                            Some(
+                                IgnoreLayer::GitIgnore
+                                    | IgnoreLayer::GlobalIgnore
+                                    | IgnoreLayer::ProjectIgnore
+                            )
+                        )
+                        && child_abs.join(".git").symlink_metadata().is_ok()
+                        && let Some(meta) = collect.as_mut()
+                    {
+                        meta.ignored_nested_repos.push(child_rel.clone());
+                    }
                     if want_files && self.has_whitelist_for_dir(&child_rel, layer) {
                         work_items.push((child_rel, child_abs, true));
-                    } else if let Some((_, excluded)) = collect.as_mut() {
-                        **excluded += 1;
+                    } else if let Some(meta) = collect.as_mut() {
+                        *meta.excluded_count += 1;
                     }
                 } else {
                     work_items.push((child_rel, child_abs, in_ignored_dir));
@@ -1259,8 +1516,17 @@ impl ActiveDiscoveryLayers<'_> {
             let project_file = self.project_file;
             let next_depth = depth + 1;
 
-            type DiscoveredMap = BTreeMap<(usize, String), CompiledSource>;
-            type SubWalkOutput = (DiscoveredMap, DiscoveredMap, Vec<String>, u64);
+            type DiscoveredL2Map = BTreeMap<(usize, String, u8), CompiledSource>;
+            type DiscoveredL4Map = BTreeMap<(usize, String), CompiledSource>;
+            type SubWalkOutput = (
+                DiscoveredL2Map,
+                DiscoveredL4Map,
+                Vec<String>,
+                u64,
+                Vec<NestedRepoEntry>,
+                u64,
+                Vec<String>,
+            );
 
             let sub_results: Vec<Result<SubWalkOutput, WorkspaceError>> = work_items
                 .into_par_iter()
@@ -1281,8 +1547,18 @@ impl ActiveDiscoveryLayers<'_> {
                     };
                     let mut sub_files = Vec::new();
                     let mut sub_excluded = 0u64;
+                    let mut sub_nested = Vec::new();
+                    let mut sub_pruned_wt = 0u64;
+                    let mut sub_ignored_nested = Vec::new();
+                    let mut sub_meta = WalkMeta {
+                        files: &mut sub_files,
+                        excluded_count: &mut sub_excluded,
+                        nested_repos: &mut sub_nested,
+                        pruned_worktrees: &mut sub_pruned_wt,
+                        ignored_nested_repos: &mut sub_ignored_nested,
+                    };
                     let mut sub_collect = if want_files {
-                        Some((&mut sub_files, &mut sub_excluded))
+                        Some(&mut sub_meta)
                     } else {
                         None
                     };
@@ -1294,17 +1570,28 @@ impl ActiveDiscoveryLayers<'_> {
                         &mut sub_collect,
                         file_filter,
                     )?;
-                    Ok((sub.discovered_l2, sub.discovered_l4, sub_files, sub_excluded))
+                    Ok((
+                        sub.discovered_l2,
+                        sub.discovered_l4,
+                        sub_files,
+                        sub_excluded,
+                        sub_nested,
+                        sub_pruned_wt,
+                        sub_ignored_nested,
+                    ))
                 })
                 .collect();
 
             for res in sub_results {
-                let (l2, l4, sub_files, sub_excluded) = res?;
+                let (l2, l4, sub_files, sub_excluded, sub_nested, sub_pruned_wt, sub_ignored_nested) = res?;
                 self.discovered_l2.extend(l2);
                 self.discovered_l4.extend(l4);
-                if let Some((files, excluded)) = collect.as_mut() {
-                    files.extend(sub_files);
-                    **excluded += sub_excluded;
+                if let Some(meta) = collect.as_mut() {
+                    meta.files.extend(sub_files);
+                    *meta.excluded_count += sub_excluded;
+                    meta.nested_repos.extend(sub_nested);
+                    *meta.pruned_worktrees += sub_pruned_wt;
+                    meta.ignored_nested_repos.extend(sub_ignored_nested);
                 }
             }
         } else {
@@ -1316,6 +1603,20 @@ impl ActiveDiscoveryLayers<'_> {
                 };
                 let (ignored, layer) = self.eval_entry(&child_abs, &child_rel, true);
                 if ignored {
+                    if depth < 2
+                        && matches!(
+                            layer,
+                            Some(
+                                IgnoreLayer::GitIgnore
+                                    | IgnoreLayer::GlobalIgnore
+                                    | IgnoreLayer::ProjectIgnore
+                            )
+                        )
+                        && child_abs.join(".git").symlink_metadata().is_ok()
+                        && let Some(meta) = collect.as_mut()
+                    {
+                        meta.ignored_nested_repos.push(child_rel.clone());
+                    }
                     if collect.is_some() && self.has_whitelist_for_dir(&child_rel, layer) {
                         self.walk(
                             depth + 1,
@@ -1325,8 +1626,8 @@ impl ActiveDiscoveryLayers<'_> {
                             collect,
                             file_filter,
                         )?;
-                    } else if let Some((_, excluded)) = collect.as_mut() {
-                        **excluded += 1;
+                    } else if let Some(meta) = collect.as_mut() {
+                        *meta.excluded_count += 1;
                     }
                     continue;
                 }
@@ -1341,7 +1642,7 @@ impl ActiveDiscoveryLayers<'_> {
             }
         }
 
-        if pushed_l2 {
+        for _ in 0..pushed_l2_count {
             self.layer2_ancestors.pop();
         }
         if pushed_l4 {
@@ -2069,6 +2370,8 @@ mod tests {
                 ignore_ext in prop_oneof![Just("*.log"), Just("*.tmp"), Just("sub/")],
                 negate_first in any::<bool>(),
                 include_cli_exclude in any::<bool>(),
+                include_nested_git in any::<bool>(),
+                include_child_exclude in any::<bool>(),
             ) {
                 let sandbox = TempDir::new().unwrap();
                 let repo = sandbox.path().join("repo");
@@ -2080,6 +2383,43 @@ mod tests {
                 ];
                 for f in sample_files {
                     write_file(&repo.join(f), "x\n");
+                }
+
+                let mut extra_files: Vec<&str> = Vec::new();
+                if include_nested_git {
+                    // Nested standalone repo (`.git/` dir) -> included.
+                    fs::create_dir_all(repo.join("child-repo/.git/info")).unwrap();
+                    write_file(&repo.join("child-repo/src/lib.rs"), "pub fn c() {}\n");
+                    extra_files.push("child-repo/src/lib.rs");
+                    if include_child_exclude {
+                        write_file(&repo.join("child-repo/.git/info/exclude"), "secret.rs\n");
+                        write_file(&repo.join("child-repo/secret.rs"), "pub fn s() {}\n");
+                        write_file(&repo.join("child-repo/.gitignore"), "*.ign\n");
+                        write_file(&repo.join("child-repo/skip.ign"), "x\n");
+                        extra_files.push("child-repo/secret.rs");
+                        extra_files.push("child-repo/skip.ign");
+                    }
+
+                    // Verified submodule `.git` file -> included.
+                    write_file(
+                        &repo.join("submod/.git"),
+                        "gitdir: ../.git/modules/submod\n",
+                    );
+                    write_file(&repo.join("submod/mod.rs"), "pub fn m() {}\n");
+                    extra_files.push("submod/mod.rs");
+
+                    // Linked worktree `.git` file -> always pruned.
+                    write_file(
+                        &repo.join("wt-good/.git"),
+                        "gitdir: /tmp/main/.git/worktrees/wt-good\n",
+                    );
+                    write_file(&repo.join("wt-good/dup.rs"), "pub fn d() {}\n");
+                    extra_files.push("wt-good/dup.rs");
+
+                    // Broken/unparseable `.git` file -> always pruned (fail closed as worktree).
+                    write_file(&repo.join("wt-bad/.git"), "not-a-gitdir-line\n");
+                    write_file(&repo.join("wt-bad/bad.rs"), "pub fn b() {}\n");
+                    extra_files.push("wt-bad/bad.rs");
                 }
 
                 let mut gi = format!("{ignore_ext}\n");
@@ -2111,7 +2451,7 @@ mod tests {
                 .unwrap();
 
                 let walk = stack.walk_files().unwrap();
-                for f in sample_files {
+                for f in sample_files.into_iter().chain(extra_files.into_iter()) {
                     let prov = stack.why_ignored(f).unwrap();
                     let in_walk = walk.files.iter().any(|p| p == f);
                     prop_assert_eq!(
@@ -2122,6 +2462,11 @@ mod tests {
                         in_walk,
                         prov
                     );
+                }
+                if include_nested_git {
+                    prop_assert!(walk.nested_repos.iter().any(|r| r.prefix == "child-repo" && !r.is_submodule));
+                    prop_assert!(walk.nested_repos.iter().any(|r| r.prefix == "submod" && r.is_submodule));
+                    prop_assert!(walk.pruned_worktrees >= 2, "expected wt-good and wt-bad pruned, got {}", walk.pruned_worktrees);
                 }
             }
         }
