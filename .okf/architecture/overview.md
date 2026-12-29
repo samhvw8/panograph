@@ -16,6 +16,7 @@ Panograph replaces a Node.js/TypeScript runtime, standing daemon, and browser-ba
 Framework support is described in [Framework Packs and Dynamic Dispatch](framework-packs.md).
 
 Related decisions:
+- [Umbrella Polyrepo Indexing and Prefix-Mapped Bit-31 Worktree Overlays](../decisions/2026-12-29-umbrella-polyrepo-and-prefix-worktrees.md)
 - [v0.2 Wave 1 Non-Embedding Semantic Upgrades (W1.1–W1.5)](../decisions/2026-12-27-wave1-non-embedding-semantics.md)
 - [D1 Storage and Daemon Policy](../decisions/2026-12-23-d1-storage-and-daemon-policy.md)
 - [CLI, MCP, Ignore, Version-Lock, and Portable Snapshots](../decisions/2026-12-23-cli-mcp-ignore-and-version-lock.md)
@@ -30,7 +31,7 @@ The Cargo workspace contains 11 library crates plus the thin binary package `bin
 | 1 | `pano-grammars` | `crates/pano-grammars` | 31 code grammars + CFML tags + lean guest grammars (`html`, `graphql`, `yaml`), patched scanners, bundled upstream `.scm` query registry (`upstream_queries_for`), `require_signed_char()` build guard. |
 | 1 | `pano-storage` | `crates/pano-storage` | D1 hybrid store: bundled SQLite Schema v3 (`panograph.db` with `file_surfaces`, `file_deps`, `edges.confidence`, `file_bm25_stats`, and `file_content_vocab`), immutable `mmap` CSR v2 `graph.cg` (backward-compatible v1 RO reader), `delta.cg`, worktree `overlay.{db,cg}`, `0444`/`0555` RO fallback, `v18` `.codegraph/` RO adapter, migrations, portable `.tar.zst` snapshots. |
 | 1 | `pano-workspace` | `crates/pano-workspace` | Monorepo manifest discovery, 5-layer BurntSushi `ignore` walker, `blake3` `ignore_fingerprint`, `--why-ignored` provenance, `gix` plumbing. |
-| 2 | `pano-extract` | `crates/pano-extract` | Single-pass AST walkers, Tree-sitter 0.25 CST facts (`cst_facts.rs`), byte-range `ScopeTree` (`scope_tree.rs`), unified `WrapperFlowSummary` (`wrapper_flow.rs`), native `Parser::set_included_ranges` `InjectionEngine` (`injection.rs`), document extractors, and `.scm` `ts_query` execution in one pass. |
+| 2 | `pano-extract` | `crates/pano-extract` | Single-pass AST walkers, Tree-sitter 0.25 CST facts (`cst_facts.rs`), byte-range `ScopeTree` (`scope_tree.rs`), unified `WrapperFlowSummary` (`wrapper_flow.rs`), native `Parser::set_included_ranges` `InjectionEngine` (`injection.rs`), document extractors, pure-Rust extractors for TLA+ (`.tla`), Spock (`.spock`), Lean 4 (`.lean`), shell scripts (`.sh`/`.bash`/`.zsh`, heredoc-safe + `EnvKeyOnly` secret stripping), and TOML (`.toml`, with `mise.toml` task/depends/env extraction controlled by `[index] toml = "all" \| "mise_only" \| "off"`), and `.scm` `ts_query` execution in one pass. |
 | 2 | `pano-contracts` | `crates/pano-contracts` | 7 declarative rule primitives (including `ts_query` Overlay Engine v2: `flow`, `guard`, `orm`/`schema`, `env`, `inject`), 37 built-in framework packs, the `.panograph/frameworks/*.toml` loader, and stateful escape hatches. |
 | 3 | `pano-resolve` | `crates/pano-resolve` | 5-pass typed resolver, zstd `PersistedFileSurface` (`surface_codec.rs`), Pass 1–5 recorded Salsa `file_deps` (`read_deps.rs`) with transitive fixpoint wakeup (`impact.rs`), Roaring package gating, Salsa interface-hash early cutoff, DBSP incremental synthesis, 7 dynamic-dispatch synthesizers. |
 | 4 | `pano-query` | `crates/pano-query` | Selector algebra parser, `mmap` CSR traversal, branch guards, Body-First 4-tier knapsack, FTS5+FST hybrid, dead-code, virtual `simulate`, output formatters. |
@@ -60,7 +61,7 @@ D1 pairs `panograph.db` (bundled SQLite WAL + FTS5 + canonical metadata, contrac
 
 ## What git sees
 
-`index`, `sync`, a worktree sync and `migrate` write `.panograph/.gitignore` when it is absent (`ensure_index_dir` in `pano-storage`). It hides every index file. Git still sees `config.toml`, `frameworks/` and the ignore file itself, because a team commits them. So the first index of a repository shows **one** new file, `.panograph/.gitignore`. An ignore file that exists is **never** changed.
+`index`, `sync`, a worktree sync and `migrate` write `.panograph/.gitignore` when it is absent (`ensure_index_dir` in `pano-storage`). It hides every index file (including per-machine `.panograph/config.local.toml`). Git still sees `config.toml`, `frameworks/` and the ignore file itself, because a team commits them. Configuration resolves in strict precedence `CLI (--toml, --no-daemon, ...) > env (PANO_TOML / PANO_INDEX_TOML, PANO_DAEMON, ...) > local (.panograph/config.local.toml) > project (.panograph/config.toml) > global (~/.config/panograph/config.toml) > default`, with hard daemon opt-out always winning over both project and local overrides. So the first index of a repository shows **one** new file, `.panograph/.gitignore`. An ignore file that exists is **never** changed.
 
 ## Repeat sync of a worktree
 
