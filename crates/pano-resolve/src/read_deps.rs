@@ -433,7 +433,8 @@ fn strip_ext(path: &str) -> &str {
     for ext in [
         ".d.ts", ".d.mts", ".d.cts", ".tsx", ".ts", ".mts", ".cts", ".jsx", ".js", ".mjs", ".cjs",
         ".py", ".pyi", ".rs", ".go", ".java", ".kt", ".kts", ".cs", ".rb", ".php", ".swift", ".c",
-        ".cc", ".cpp", ".h", ".hpp", ".vue", ".svelte", ".astro",
+        ".cc", ".cpp", ".h", ".hpp", ".vue", ".svelte", ".astro", ".tla", ".spock", ".lean", ".sh",
+        ".bash", ".zsh",
     ] {
         if let Some(stripped) = path.strip_suffix(ext) {
             return stripped;

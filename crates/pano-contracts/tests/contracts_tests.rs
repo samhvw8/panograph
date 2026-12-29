@@ -1271,3 +1271,107 @@ fn ts_query_rules_are_checked_when_the_pack_is_parsed() {
         assert!(err.contains(reason), "{err}");
     }
 }
+
+#[test]
+fn umbrella_repo_prefixes_isolate_nestjs_global_prefix_and_sql_migration_timelines() {
+    let mut engine = ContractEngine::with_defaults().expect("default engine");
+    engine.set_repo_prefixes(vec!["repo-a".to_owned(), "repo-b".to_owned()]);
+
+    // NestJS `setGlobalPrefix("/v1")` in `repo-a` must NOT leak onto `repo-b` routes.
+    let mut a_main = FileFacts::new(FileId(10), "repo-a/src/main.ts", "typescript");
+    a_main.mounts.push(pano_contracts::RouterMount {
+        pack_id: "nestjs".to_owned(),
+        rule_id: "nest_global_prefix".to_owned(),
+        owner: None,
+        owner_scope: None,
+        target: "*".to_owned(),
+        target_is_module: false,
+        prefix: "/v1".to_owned(),
+        prefix_symbol: None,
+        default_method: None,
+        line: 3,
+    });
+    let mut a_ctrl = FileFacts::new(FileId(11), "repo-a/src/orders.controller.ts", "typescript");
+    a_ctrl.routes.push(pano_contracts::ExtractedRoute {
+        pack_id: "nestjs".to_owned(),
+        rule_id: "nest_get".to_owned(),
+        method: "GET".to_owned(),
+        path: "/orders".to_owned(),
+        handler: Some("listOrders".to_owned()),
+        owner: Some("OrdersController".to_owned()),
+        owner_scope: None,
+        role: ContractRole::Producer,
+        line: 5,
+    });
+    let mut b_ctrl = FileFacts::new(FileId(12), "repo-b/src/orders.controller.ts", "typescript");
+    b_ctrl.routes.push(pano_contracts::ExtractedRoute {
+        pack_id: "nestjs".to_owned(),
+        rule_id: "nest_get".to_owned(),
+        method: "GET".to_owned(),
+        path: "/orders".to_owned(),
+        handler: Some("listOrders".to_owned()),
+        owner: Some("OrdersController".to_owned()),
+        owner_scope: None,
+        role: ContractRole::Producer,
+        line: 5,
+    });
+
+    // SQL `DROP TABLE sessions` in `repo-a` must NOT cause `MigrationAfterDropTable` in `repo-b`.
+    let mut a_m1 = FileFacts::new(FileId(20), "repo-a/migrations/001_create_sessions.sql", "sql");
+    a_m1.schemas.push(SchemaFact {
+        kind: SchemaFactKind::SqlCreateTable,
+        name: "sessions".to_owned(),
+        parent: None,
+        detail: None,
+        seq_order: Some(1),
+        line: 1,
+    });
+    let mut a_m2 = FileFacts::new(FileId(21), "repo-a/migrations/002_drop_sessions.sql", "sql");
+    a_m2.schemas.push(SchemaFact {
+        kind: SchemaFactKind::SqlDropTable,
+        name: "sessions".to_owned(),
+        parent: None,
+        detail: None,
+        seq_order: Some(2),
+        line: 1,
+    });
+    let mut b_m3 = FileFacts::new(FileId(22), "repo-b/migrations/003_alter_sessions.sql", "sql");
+    b_m3.schemas.push(SchemaFact {
+        kind: SchemaFactKind::SqlAlterTable,
+        name: "sessions".to_owned(),
+        parent: None,
+        detail: Some("ADD COLUMN ttl INT".to_owned()),
+        seq_order: Some(3),
+        line: 1,
+    });
+
+    let deps = DependencySet::from_deps(["@nestjs/core"]);
+    let res = engine.evaluate(&[a_main, a_ctrl, b_ctrl, a_m1, a_m2, b_m3], &deps);
+    let a_routes: Vec<&str> = res
+        .contracts
+        .iter()
+        .filter(|c| c.contract_type == ContractKind::Http && c.file_id == FileId(11))
+        .map(|c| c.key.as_str())
+        .collect();
+    let b_routes: Vec<&str> = res
+        .contracts
+        .iter()
+        .filter(|c| c.contract_type == ContractKind::Http && c.file_id == FileId(12))
+        .map(|c| c.key.as_str())
+        .collect();
+    assert!(
+        a_routes.contains(&"http::GET::/v1/orders"),
+        "expected /v1 prefix in repo-a, got {a_routes:?}"
+    );
+    assert!(
+        !b_routes.contains(&"http::GET::/v1/orders"),
+        "repo-a global prefix leaked into repo-b: {b_routes:?}"
+    );
+    assert!(
+        !res.drift_warnings
+            .iter()
+            .any(|w| w.kind == DriftKind::MigrationAfterDropTable && w.key == "table::sessions"),
+        "repo-a DROP TABLE leaked into repo-b timeline: {:?}",
+        res.drift_warnings
+    );
+}

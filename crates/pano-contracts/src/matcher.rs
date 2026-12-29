@@ -2419,6 +2419,7 @@ fn grpc_keys_match(p_key: &str, c_key: &str) -> bool {
 pub struct ContractEngine {
     registry: PackRegistry,
     escape_hatches: Vec<Box<dyn CustomFrameworkPack>>,
+    repo_prefixes: Vec<String>,
 }
 
 impl ContractEngine {
@@ -2427,6 +2428,7 @@ impl ContractEngine {
         Ok(Self {
             registry: PackRegistry::with_builtins()?,
             escape_hatches: default_escape_hatches(),
+            repo_prefixes: Vec::new(),
         })
     }
 
@@ -2439,7 +2441,21 @@ impl ContractEngine {
         Self {
             registry,
             escape_hatches,
+            repo_prefixes: Vec::new(),
         }
+    }
+
+    /// Scope stateful escape hatches (NestJS global prefix, SQL migration timelines) by nested
+    /// repository prefixes in umbrella polyrepo indexes.
+    #[must_use]
+    pub fn with_repo_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.repo_prefixes = prefixes;
+        self
+    }
+
+    /// Update nested repository prefixes in place.
+    pub fn set_repo_prefixes(&mut self, prefixes: Vec<String>) {
+        self.repo_prefixes = prefixes;
     }
 
     /// Load custom `.panograph/frameworks/*.toml` packs from a repository root.
@@ -2484,7 +2500,7 @@ impl ContractEngine {
                 continue;
             }
             active_pack_ids.push(hatch.id().to_owned());
-            let out = hatch.evaluate(files, &contracts);
+            let out = hatch.evaluate_scoped(files, &contracts, &self.repo_prefixes);
             all_rewrites.extend(out.key_rewrites);
             extra_emitted.extend(out.emitted);
             migration_timelines.extend(out.migration_timelines);

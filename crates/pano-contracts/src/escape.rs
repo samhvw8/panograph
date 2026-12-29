@@ -92,6 +92,37 @@ pub trait CustomFrameworkPack: Send + Sync {
         files: &[FileFacts],
         existing_contracts: &[EmittedContract],
     ) -> EscapeHatchOutput;
+
+    /// Repo-prefix-scoped variant used by umbrella polyrepo indexes so per-repo invariants
+    /// (such as NestJS `setGlobalPrefix` and SQL migration timelines) never leak across siblings.
+    fn evaluate_scoped(
+        &self,
+        files: &[FileFacts],
+        existing_contracts: &[EmittedContract],
+        _repo_prefixes: &[String],
+    ) -> EscapeHatchOutput {
+        self.evaluate(files, existing_contracts)
+    }
+}
+
+/// Return the longest matching nested repository prefix for `rel_path`, or `""` for root.
+fn repo_scope_for_path<'a>(rel_path: &str, repo_prefixes: &'a [String]) -> &'a str {
+    let mut best: &'a str = "";
+    for prefix in repo_prefixes {
+        let p = prefix.trim_matches('/');
+        if p.is_empty() {
+            continue;
+        }
+        if (rel_path == p
+            || rel_path
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('/')))
+            && p.len() > best.len()
+        {
+            best = p;
+        }
+    }
+    best
 }
 
 /// Return the default suite of built-in stateful escape hatches.
@@ -1002,6 +1033,15 @@ impl CustomFrameworkPack for RouterMountPack {
         files: &[FileFacts],
         existing_contracts: &[EmittedContract],
     ) -> EscapeHatchOutput {
+        self.evaluate_scoped(files, existing_contracts, &[])
+    }
+
+    fn evaluate_scoped(
+        &self,
+        files: &[FileFacts],
+        existing_contracts: &[EmittedContract],
+        repo_prefixes: &[String],
+    ) -> EscapeHatchOutput {
         let mut out = EscapeHatchOutput::default();
         let mut graph = MountGraph::new(files);
         let mounts = graph.stated_mounts();
@@ -1064,19 +1104,32 @@ impl CustomFrameworkPack for RouterMountPack {
         };
 
         // Two applications of one repository may set different global prefixes; then neither is
-        // known to apply.
-        let mut global_prefixes: Vec<&str> = mounts
-            .iter()
-            .flatten()
-            .filter(|m| m.target == GLOBAL_MOUNT_TARGET)
-            .map(|m| m.prefix.as_str())
-            .collect();
-        global_prefixes.sort_unstable();
-        global_prefixes.dedup();
+        // known to apply. Scope per nested repository so sibling NestJS apps never leak or cancel.
+        let mut global_prefixes_by_repo: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (fi, list) in mounts.iter().enumerate() {
+            let scope = repo_scope_for_path(&files[fi].rel_path, repo_prefixes);
+            for m in list {
+                if m.target == GLOBAL_MOUNT_TARGET {
+                    global_prefixes_by_repo
+                        .entry(scope)
+                        .or_default()
+                        .push(m.prefix.as_str());
+                }
+            }
+        }
+        for list in global_prefixes_by_repo.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
         for (fi, contract, owner, scope) in &producers {
             let node = (*fi, owner_name(owner.as_deref(), scope.as_deref()));
             let mut prefixes = graph.prefixes(&node, &mut Vec::new());
-            if let ([global], NEST_PACK_ID) = (&global_prefixes[..], contract.framework_id.as_str()) {
+            let repo_scope = repo_scope_for_path(&files[*fi].rel_path, repo_prefixes);
+            if let (Some(globals), NEST_PACK_ID) = (
+                global_prefixes_by_repo.get(repo_scope),
+                contract.framework_id.as_str(),
+            ) && let [global] = globals.as_slice()
+            {
                 for prefix in &mut prefixes {
                     *prefix = join_prefix(global, prefix);
                 }
@@ -1206,10 +1259,20 @@ impl CustomFrameworkPack for SqlMigrationTimelinePack {
         files: &[FileFacts],
         existing_contracts: &[EmittedContract],
     ) -> EscapeHatchOutput {
+        self.evaluate_scoped(files, existing_contracts, &[])
+    }
+
+    fn evaluate_scoped(
+        &self,
+        files: &[FileFacts],
+        existing_contracts: &[EmittedContract],
+        repo_prefixes: &[String],
+    ) -> EscapeHatchOutput {
         let mut out = EscapeHatchOutput::default();
-        let mut by_table: BTreeMap<String, Vec<MigrationStep>> = BTreeMap::new();
+        let mut by_table: BTreeMap<(&str, String), Vec<MigrationStep>> = BTreeMap::new();
 
         for f in files {
+            let repo_scope = repo_scope_for_path(&f.rel_path, repo_prefixes);
             let file_seq = extract_migration_seq(&f.rel_path);
             for schema in &f.schemas {
                 let step_kind = match schema.kind {
@@ -1223,14 +1286,17 @@ impl CustomFrameworkPack for SqlMigrationTimelinePack {
                     continue;
                 }
                 let seq_order = schema.seq_order.or(file_seq).unwrap_or(0);
-                by_table.entry(table_name).or_default().push(MigrationStep {
-                    seq_order,
-                    kind: step_kind,
-                    file_id: f.file_id,
-                    rel_path: f.rel_path.clone(),
-                    line: schema.line,
-                    detail: schema.detail.clone(),
-                });
+                by_table
+                    .entry((repo_scope, table_name))
+                    .or_default()
+                    .push(MigrationStep {
+                        seq_order,
+                        kind: step_kind,
+                        file_id: f.file_id,
+                        rel_path: f.rel_path.clone(),
+                        line: schema.line,
+                        detail: schema.detail.clone(),
+                    });
             }
         }
 
@@ -1240,7 +1306,7 @@ impl CustomFrameworkPack for SqlMigrationTimelinePack {
             .map(|c| (c.file_id, c.line, c.key.clone(), c.role))
             .collect();
 
-        for (table_name, mut steps) in by_table {
+        for ((_repo_scope, table_name), mut steps) in by_table {
             steps.sort_by(|a, b| {
                 a.seq_order
                     .cmp(&b.seq_order)

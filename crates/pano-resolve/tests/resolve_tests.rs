@@ -1897,3 +1897,230 @@ fn w14_bm25_stats_and_full_fts_body_match_between_full_index_and_incremental_syn
         "file_bm25_stats must be 100% identical between incremental sync and fresh full index"
     );
 }
+
+#[test]
+fn umbrella_external_worktree_prefix_mapped_overlay_preserves_siblings_and_rewires_cross_repo_edges() {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = fs::canonicalize(tmp.path()).expect("canonical base");
+    let umbrella = base.join("umbrella");
+    fs::create_dir_all(&umbrella).expect("create umbrella");
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let repo_a = umbrella.join("repo-a");
+    write_file(&repo_a, "package.json", r#"{"name":"repo-a","dependencies":{"express":"^4.18.0"}}"#);
+    write_file(
+        &repo_a,
+        "src/server.ts",
+        "import express from 'express';\nconst app = express();\nexport function oldOrderHandler() { return 1; }\napp.get('/api/items', (_req, res) => res.json(oldOrderHandler()));\n",
+    );
+    run_git(&repo_a, &["init", "-b", "main"]);
+    run_git(&repo_a, &["add", "."]);
+    run_git(&repo_a, &["commit", "-m", "init a"]);
+
+    let repo_b = umbrella.join("repo-b");
+    write_file(&repo_b, "package.json", r#"{"name":"repo-b"}"#);
+    write_file(
+        &repo_b,
+        "src/client.ts",
+        "export async function fetchItems() { return fetch('/api/items'); }\n",
+    );
+    run_git(&repo_b, &["init", "-b", "main"]);
+    run_git(&repo_b, &["add", "."]);
+    run_git(&repo_b, &["commit", "-m", "init b"]);
+
+    let repo_c = umbrella.join("repo-c");
+    write_file(&repo_c, "package.json", r#"{"name":"repo-c"}"#);
+    write_file(&repo_c, "src/worker.ts", "export function workerPing() { return 'c'; }\n");
+    run_git(&repo_c, &["init", "-b", "main"]);
+    run_git(&repo_c, &["add", "."]);
+    run_git(&repo_c, &["commit", "-m", "init c"]);
+
+    let cfg = test_config();
+    let idx = index_project(&umbrella, &cfg, &IndexOptions::default()).expect("index umbrella");
+    assert_eq!(idx.nested_repos.len(), 3);
+
+    // Create external linked git worktree of `repo-a` and edit ONLY `src/server.ts`.
+    let ext_wt = base.join("wt-ext-repo-a");
+    run_git(&repo_a, &["worktree", "add", "-b", "feat-a", ext_wt.to_str().unwrap()]);
+    write_file(
+        &ext_wt,
+        "src/server.ts",
+        "import express from 'express';\nconst app = express();\nexport function newOrderHandler() { return 2; }\napp.get('/api/items', (_req, res) => res.json(newOrderHandler()));\n",
+    );
+
+    let report = pano_resolve::sync_worktree_overlay_prefix_with_options(
+        &ext_wt,
+        &umbrella,
+        Some("repo-a"),
+        &cfg,
+        None,
+    )
+    .expect("prefix-mapped overlay sync");
+
+    // Zero sibling files (repo-b/repo-c) re-extracted: only the 1 edited file in repo-a.
+    assert_eq!(report.changed_files, 1, "expected only 1 changed file, got {report:?}");
+
+    let manifest = pano_storage::WorktreeManifest::read_from(
+        &ext_wt
+            .join(".panograph")
+            .join(pano_storage::manifest::WORKTREE_MANIFEST_FILE),
+    )
+    .expect("read worktree manifest");
+    assert_eq!(manifest.base_prefix.as_deref(), Some("repo-a"));
+    assert_eq!(
+        fs::canonicalize(manifest.base_root.as_deref().expect("base_root set")).unwrap(),
+        umbrella
+    );
+
+    // DualRootMapper routes repo-a to worktree and sibling repos to umbrella.
+    let mapper = pano_storage::DualRootMapper::with_overlay(
+        umbrella.clone(),
+        Some("repo-a".to_owned()),
+        ext_wt.clone(),
+    );
+    let a_disk = mapper
+        .resolve_disk_path("repo-a/src/server.ts")
+        .expect("resolve repo-a path");
+    assert!(a_disk.starts_with(&ext_wt), "expected worktree path, got {a_disk:?}");
+    let b_disk = mapper
+        .resolve_disk_path("repo-b/src/client.ts")
+        .expect("resolve repo-b path");
+    assert!(b_disk.starts_with(&umbrella), "expected umbrella path, got {b_disk:?}");
+
+    // Stacked graph on external worktree sees new handler, tombstones old handler, keeps siblings.
+    let sg = open_stacked_graph(&ext_wt).expect("open stacked graph");
+    let names: BTreeSet<String> = sg
+        .all_live_node_ids()
+        .into_iter()
+        .filter_map(|nid| sg.get_node(nid).map(|n| n.name))
+        .collect();
+    assert!(names.contains("newOrderHandler"), "missing newOrderHandler in overlay");
+    assert!(!names.contains("oldOrderHandler"), "oldOrderHandler should be tombstoned");
+    assert!(names.contains("fetchItems"), "sibling repo-b symbol missing");
+    assert!(names.contains("workerPing"), "sibling repo-c symbol missing");
+}
+
+#[test]
+fn formal_specs_shell_and_toml_modes_with_local_config_override() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path();
+
+    // TLA+ cross-file EXTENDS
+    write_file(
+        root,
+        "formal/Helper.tla",
+        "---- MODULE Helper ----\nHelperOp(x) == x + 1\n====\n",
+    );
+    write_file(
+        root,
+        "formal/Main.tla",
+        "---- MODULE Main ----\nEXTENDS Helper\nNext == HelperOp(1)\n====\n",
+    );
+    // Spock
+    write_file(
+        root,
+        "formal/proto.spock",
+        "struct S { x: Int }\nimpl S {\n  fn safe(self) -> Bool { true }\n}\nmodel m { init = S::safe; }\n",
+    );
+    // Lean 4 cross-file import
+    write_file(
+        root,
+        "Proofs/Base.lean",
+        "def baseVal : Nat := 1\n",
+    );
+    write_file(
+        root,
+        "Proofs/Top.lean",
+        "import Proofs.Base\ntheorem topOk : Nat := baseVal\n",
+    );
+    // Shell cross-file source
+    write_file(
+        root,
+        "scripts/common.sh",
+        "log_info() { echo ok; }\n",
+    );
+    write_file(
+        root,
+        "scripts/run.sh",
+        "source ./common.sh\nexport RUN_SECRET=\"never_store_this_secret\"\nlog_info\n",
+    );
+    // TOML: mise.toml + Cargo.toml
+    write_file(
+        root,
+        "mise.toml",
+        "[tasks]\nbuild = \"cargo build\"\n[tasks.verify]\ndepends = [\"build\"]\nrun = \"spock check formal/proto.spock\"\n[env]\nMISE_SECRET = \"never_store_mise_secret\"\n",
+    );
+    write_file(
+        root,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+
+    let load_paths = |dir: &Path| -> BTreeSet<String> {
+        let db = open_db_ro(&dir.join(".panograph/panograph.db"), &RoOpenOptions::default())
+            .expect("open db");
+        let mut stmt = db.conn().prepare("SELECT path FROM files").expect("prep");
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .expect("query")
+            .map(|r| r.expect("row"))
+            .collect()
+    };
+
+    // 1. Default `all` indexes TLA+, Spock, Lean 4, Shell, mise.toml, AND Cargo.toml.
+    let cfg_all = test_config();
+    assert_eq!(cfg_all.index.toml, pano_core::TomlIndexMode::All);
+    let _idx = index_project(root, &cfg_all, &IndexOptions::default()).expect("index all");
+    let paths_all = load_paths(root);
+    for expected in [
+        "formal/Helper.tla",
+        "formal/Main.tla",
+        "formal/proto.spock",
+        "Proofs/Base.lean",
+        "Proofs/Top.lean",
+        "scripts/common.sh",
+        "scripts/run.sh",
+        "mise.toml",
+        "Cargo.toml",
+    ] {
+        assert!(paths_all.contains(expected), "missing {expected} in {paths_all:?}");
+    }
+
+    // 2. Switch to `mise_only` via `.panograph/config.local.toml` (gitignored per-repo override).
+    write_file(
+        root,
+        ".panograph/config.local.toml",
+        "schema_version = 1\n[index]\ntoml = \"mise_only\"\n",
+    );
+    let mut cfg_mise = test_config();
+    cfg_mise.index.toml = pano_core::TomlIndexMode::MiseOnly;
+    let _sync_mise = sync_project(root, &cfg_mise, &SyncOptions::default()).expect("sync mise_only");
+    let paths_mise = load_paths(root);
+    assert!(paths_mise.contains("mise.toml"), "mise.toml must stay under mise_only");
+    assert!(!paths_mise.contains("Cargo.toml"), "Cargo.toml must be dropped under mise_only");
+
+    // 3. Switch to `off` -> all `.toml` files dropped cleanly.
+    let mut cfg_off = test_config();
+    cfg_off.index.toml = pano_core::TomlIndexMode::Off;
+    let _sync_off = sync_project(root, &cfg_off, &SyncOptions::default()).expect("sync off");
+    let paths_off = load_paths(root);
+    assert!(!paths_off.contains("mise.toml"), "mise.toml must be dropped under off");
+    assert!(!paths_off.contains("Cargo.toml"), "Cargo.toml must be dropped under off");
+    assert!(paths_off.contains("formal/proto.spock"), "non-TOML files stay indexed under off");
+}

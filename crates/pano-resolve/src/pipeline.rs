@@ -27,20 +27,20 @@ use pano_core::{
 };
 use pano_extract::{
     ExtractError, ExtractedFile, ExtractedRef, TsQuerySet, extract_batch_parallel_with_queries,
-    extract_file_with_queries, is_supported_path,
+    extract_file_with_queries, is_supported_path, is_supported_path_with_toml,
 };
 use pano_storage::cg_format::{NODE_FLAG_DEFAULT_EXPORT, NODE_FLAG_EXPORTED, NODE_FLAG_TEST};
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, OVERLAY_META_FILE, WORKTREE_MANIFEST_FILE};
 use pano_storage::{
     CgSnapshot, CgSnapshotBuilder, CsrEdgeInput, CurrentManifest, DeltaGraph, DeltaGraphBuilder,
-    EdgeRow, FileBm25Stats, FileRecord, NodeRecord, NodeRow, OverlayMeta, PackageRecord, PanoDb,
-    PortablePackOptions, RoOpenOptions, StackedGraph, WorktreeManifest, WriteLock,
-    ensure_index_dir, gc_old_snapshots, guard_write_access, open_db_ro, open_db_rw,
+    DualRootMapper, EdgeRow, FileBm25Stats, FileRecord, NodeRecord, NodeRow, OverlayMeta,
+    PackageRecord, PanoDb, PortablePackOptions, RoOpenOptions, StackedGraph, WorktreeManifest,
+    WriteLock, ensure_index_dir, gc_old_snapshots, guard_write_access, open_db_ro, open_db_rw,
     pack_portable_snapshot, pin_worktree_base, pin_worktree_delta,
 };
 use pano_workspace::{
-    DiscoveredPackage, IgnoreStack, IgnoreStackOptions, PackageEcosystem, discover_packages,
-    discover_repo,
+    DiscoveredPackage, IgnoreStack, IgnoreStackOptions, NestedRepoEntry, PackageEcosystem,
+    ResolvedIndex, discover_packages_for_umbrella, discover_repo, resolve_index_root,
 };
 use rayon::prelude::*;
 use rusqlite::params;
@@ -91,6 +91,12 @@ const META_WORKSPACE_CONFIG: &str = "workspace_config_fingerprint";
 /// Framework packs that the workspace activates. Written together with the rows of
 /// [`route_keys`]; an index without it is from a version that did not track them.
 const META_ACTIVE_PACKS: &str = "active_packs";
+/// JSON array of [`NestedRepoEntry`] discovered under an umbrella polyrepo root.
+pub const META_NESTED_REPOS: &str = "nested_repos";
+pub const META_TOML_INDEX_MODE: &str = "toml_index_mode";
+/// JSON map of `nested_prefix -> config_fingerprint` so prefix-mapped worktree overlays
+/// detect child config changes without re-extracting untouched sibling repositories.
+const META_REPO_CONFIG_FPS: &str = "repo_config_fingerprints";
 /// Inputs of the last worktree overlay, so that a sync without changes can stop early.
 const OVERLAY_STATE_FILE: &str = "overlay.state";
 
@@ -147,6 +153,12 @@ pub struct IndexReport {
     pub repo_fingerprint: String,
     pub base_commit_oid: String,
     pub portable_bundle: Option<PortableBundleSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nested_repos: Vec<NestedRepoEntry>,
+    #[serde(default)]
+    pub pruned_worktrees: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_nested_repos: Vec<String>,
     pub elapsed_ms: u64,
 }
 
@@ -258,12 +270,20 @@ pub fn index_project(
     };
     let new_epoch = prev_epoch.saturating_add(1);
 
-    // 1. Discover git checkout, monorepo packages, and single-pass 5-layer ignore walk.
+    // 1. Discover git checkout, single-pass 5-layer ignore walk, and umbrella-aware packages.
     let discovery = discover_repo(&canonical_root)?;
-    let packages = normalize_packages(&canonical_root, discover_packages(&canonical_root)?);
     let ignore_opts = IgnoreStackOptions::from_effective_config(config);
-    let (ignore_stack, walk) =
+    let (ignore_stack, mut walk) =
         IgnoreStack::build_and_walk(&canonical_root, discovery.common_dir(), ignore_opts)?;
+    let nested_repo_prefixes: Vec<String> = walk
+        .nested_repos
+        .iter()
+        .map(|r| r.prefix.clone())
+        .collect();
+    let packages = normalize_packages(
+        &canonical_root,
+        discover_packages_for_umbrella(&canonical_root, &walk.nested_repos, Some(&ignore_stack))?,
+    );
     let ignore_fp = ignore_stack.fingerprint_loaded_sources();
     let ignore_fp_hex = hex_encode(&ignore_fp);
 
@@ -271,8 +291,9 @@ pub fn index_project(
     // using `rayon` (zero `bytes.clone()`, zero I/O on unsupported assets!).
     let mut supported_paths: Vec<&str> = Vec::with_capacity(walk.files.len());
     let mut files_skipped: usize = 0;
+    let toml_mode = config.index.toml;
     for rel_path in &walk.files {
-        if is_supported_path(rel_path) {
+        if is_supported_path_with_toml(rel_path, toml_mode) {
             supported_paths.push(rel_path.as_str());
         } else {
             files_skipped += 1;
@@ -291,7 +312,7 @@ pub fn index_project(
         IgnoreNonFile,
     }
 
-    let queries = project_queries(&canonical_root)?;
+    let queries = project_queries_with_repos(&canonical_root, &nested_repo_prefixes)?;
     let parallel_outcomes: Vec<ReadExtractOutcome> = supported_paths
         .par_iter()
         .map(|&rel_path| {
@@ -410,7 +431,10 @@ pub fn index_project(
         &packages,
         &resolved_inputs,
         &opts.extra_deps,
-        &ResolveScope::default(),
+        &ResolveScope {
+            repo_prefixes: &nested_repo_prefixes,
+            ..ResolveScope::default()
+        },
         &mut allocator,
     )?;
 
@@ -542,13 +566,27 @@ pub fn index_project(
         db.set_metadata("base_commit_oid", &commit_oid_str)?;
         db.set_metadata(META_INTERFACE_HASHES, &serde_json::to_string(&iface_map)?)?;
         db.set_metadata(META_DELTA_TOUCHED_FILES, "[]")?;
-        let (_ws_pkgs, ws_cfg_fp) =
-            compute_workspace_config_fingerprint(&canonical_root, &walk.files, &opts.extra_deps)?;
+        let (_ws_pkgs, ws_cfg_fp) = compute_workspace_config_fingerprint_with_repos(
+            &canonical_root,
+            &walk.files,
+            &opts.extra_deps,
+            &walk.nested_repos,
+            Some(&ignore_stack),
+        )?;
+        let repo_cfg_fps = compute_per_repo_config_fps(
+            &canonical_root,
+            &walk.files,
+            &walk.nested_repos,
+            Some(&ignore_stack),
+        );
         db.set_metadata(
             META_PACKAGE_LINKS,
             &PackageLinks::load(&canonical_root, &packages).fingerprint(),
         )?;
         db.set_metadata(META_WORKSPACE_CONFIG, &ws_cfg_fp)?;
+        db.set_metadata(META_TOML_INDEX_MODE, config.index.toml.as_str())?;
+        db.set_metadata(META_NESTED_REPOS, &serde_json::to_string(&walk.nested_repos)?)?;
+        db.set_metadata(META_REPO_CONFIG_FPS, &serde_json::to_string(&repo_cfg_fps)?)?;
         keys::persist(
             &db,
             resolved_inputs.iter().map(|f| (f.file_id, f.source.synth.as_slice())),
@@ -575,6 +613,9 @@ pub fn index_project(
     drop(resolved_inputs);
     drop(resolution);
     drop(allocator);
+    let nested_repos_out = std::mem::take(&mut walk.nested_repos);
+    let pruned_worktrees_out = walk.pruned_worktrees;
+    let ignored_nested_repos_out = std::mem::take(&mut walk.ignored_nested_repos);
     drop(walk);
     drop(packages);
 
@@ -644,6 +685,9 @@ pub fn index_project(
         repo_fingerprint: repo_fp_hex,
         base_commit_oid: commit_oid_str,
         portable_bundle,
+        nested_repos: nested_repos_out,
+        pruned_worktrees: pruned_worktrees_out,
+        ignored_nested_repos: ignored_nested_repos_out,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
@@ -722,11 +766,12 @@ pub fn sync_project(
     };
     let discovery = discover_repo(&canonical_root)?;
     let ignore_opts = IgnoreStackOptions::from_effective_config(config);
+    let toml_mode = config.index.toml;
     let (ignore_stack, walk) = IgnoreStack::build_and_walk_filtered(
         &canonical_root,
         discovery.common_dir(),
         ignore_opts,
-        is_supported_path,
+        |p| is_supported_path_with_toml(p, toml_mode),
     )?;
     let new_ignore_fp = ignore_stack.fingerprint_loaded_sources();
     let new_ignore_fp_hex = hex_encode(&new_ignore_fp);
@@ -805,7 +850,7 @@ pub fn sync_project(
         .files
         .iter()
         .map(String::as_str)
-        .filter(|p| is_supported_path(p))
+        .filter(|p| is_supported_path_with_toml(p, toml_mode))
         .collect();
 
     let stat_outcomes: Vec<StatDiffOutcome> = supported_walk_files
@@ -870,9 +915,21 @@ pub fn sync_project(
     // Config/manifest/alias/pack edits (`tsconfig.json`, `jsconfig.json`, `package.json`,
     // `Cargo.toml`, `pyproject.toml`, `.panograph/frameworks/*.toml`) can change module aliases,
     // package labels, or active framework packs even when zero indexed source files changed.
-    let (packages, ws_cfg_fp) =
-        compute_workspace_config_fingerprint(&canonical_root, &walk.files, &opts.extra_deps)?;
-    if db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(ws_cfg_fp.as_str()) {
+    let nested_repo_prefixes: Vec<String> = walk
+        .nested_repos
+        .iter()
+        .map(|r| r.prefix.clone())
+        .collect();
+    let (packages, ws_cfg_fp) = compute_workspace_config_fingerprint_with_repos(
+        &canonical_root,
+        &walk.files,
+        &opts.extra_deps,
+        &walk.nested_repos,
+        Some(&ignore_stack),
+    )?;
+    if db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(ws_cfg_fp.as_str())
+        || db.get_metadata(META_TOML_INDEX_MODE)?.as_deref() != Some(config.index.toml.as_str())
+    {
         drop(db);
         drop(lock);
         return full_index();
@@ -914,7 +971,7 @@ pub fn sync_project(
 
     // Extract added + modified files (fast inline path for 1 file without cloning bytes;
     // rayon parallel batch for >1 files).
-    let queries = project_queries(&canonical_root)?;
+    let queries = project_queries_with_repos(&canonical_root, &nested_repo_prefixes)?;
     let total_pending = pending_added.len() + pending_modified.len();
     let split_idx = pending_added.len();
     let batch_extracted: Vec<std::result::Result<ExtractedFile, ExtractError>> =
@@ -1296,6 +1353,7 @@ pub fn sync_project(
                 oversized_keys: Some(&synth_plan.oversized),
                 active_packs: &active_packs,
                 namesakes: &route_plan.namesakes,
+                repo_prefixes: &nested_repo_prefixes,
             },
             &mut allocator,
         )?;
@@ -1342,6 +1400,7 @@ pub fn sync_project(
                 oversized_keys: Some(&synth_plan.oversized),
                 active_packs: &active_packs,
                 namesakes: &route_plan.namesakes,
+                repo_prefixes: &nested_repo_prefixes,
             },
             &mut allocator,
         )?;
@@ -1749,9 +1808,35 @@ pub fn sync_worktree_overlay_with_options(
     config: &EffectiveConfig,
     lock_timeout: Option<std::time::Duration>,
 ) -> Result<OverlayReport> {
+    sync_worktree_overlay_prefix_with_options(wt_root, main_root, None, config, lock_timeout)
+}
+
+/// Synchronize a linked git worktree overlay against either a main checkout's `.panograph/`
+/// (`base_prefix = None`) or an enclosing umbrella polyrepo's `.panograph/` (`base_prefix =
+/// Some("<child_prefix>")`), mapping `<wt_rel>` <-> `<prefix>/<wt_rel>` via [`DualRootMapper`].
+pub fn sync_worktree_overlay_prefix_with_options(
+    wt_root: &Path,
+    main_root: &Path,
+    base_prefix: Option<&str>,
+    config: &EffectiveConfig,
+    lock_timeout: Option<std::time::Duration>,
+) -> Result<OverlayReport> {
     let started = Instant::now();
     let canonical_wt = fs::canonicalize(wt_root)?;
     let canonical_main = fs::canonicalize(main_root)?;
+    let normalized_prefix: Option<String> = base_prefix
+        .map(|p| p.trim_matches('/').to_string())
+        .filter(|p| !p.is_empty());
+    let mapper = if normalized_prefix.is_some() {
+        DualRootMapper::with_overlay(
+            canonical_main.clone(),
+            normalized_prefix.clone(),
+            canonical_wt.clone(),
+        )
+    } else {
+        DualRootMapper::single(canonical_wt.clone())
+    };
+    let prefix_slash = normalized_prefix.as_ref().map(|p| format!("{p}/"));
 
     let main_pano = canonical_main.join(".panograph");
     let wt_pano = canonical_wt.join(".panograph");
@@ -1775,15 +1860,21 @@ pub fn sync_worktree_overlay_with_options(
 
     // Open main's `panograph.db` strictly read-only.
     let main_db = open_db_ro(&main_pano.join("panograph.db"), &RoOpenOptions::default())?;
+    let main_nested_repos = load_nested_repos(&main_db);
+    let main_repo_prefixes: Vec<String> = main_nested_repos
+        .iter()
+        .map(|r| r.prefix.clone())
+        .collect();
 
     // Discover worktree checkout and single-pass filtered walk of supported worktree files.
     let wt_discovery = discover_repo(&canonical_wt)?;
     let ignore_opts = IgnoreStackOptions::from_effective_config(config);
+    let toml_mode = config.index.toml;
     let (ignore_stack, walk) = IgnoreStack::build_and_walk_filtered(
         &canonical_wt,
         wt_discovery.common_dir(),
         ignore_opts,
-        is_supported_path,
+        |p| is_supported_path_with_toml(p, toml_mode),
     )?;
 
     // Read main's tracked file metadata from read-only `main_db`.
@@ -1821,35 +1912,69 @@ pub fn sync_worktree_overlay_with_options(
         }
     }
 
-    let walked_set: HashSet<&str> = walk.files.iter().map(String::as_str).collect();
+    // Map every walked worktree-relative path to its canonical umbrella-relative path so
+    // deletion checks ONLY sweep `main_files` inside `prefix_slash` (never sibling repos!).
+    let walked_umb_paths: Vec<String> = walk
+        .files
+        .iter()
+        .map(|rel| mapper.to_umbrella_rel(rel))
+        .collect();
+    let walked_set: HashSet<&str> = walked_umb_paths.iter().map(String::as_str).collect();
     let mut wt_deleted_fids: HashSet<FileId> = HashSet::new();
     for (path, info) in &main_files {
+        if let Some(ref pfx_slash) = prefix_slash
+            && !path.starts_with(pfx_slash.as_str())
+        {
+            continue;
+        }
         if !walked_set.contains(path.as_str()) {
             wt_deleted_fids.insert(info.file_id);
         }
     }
 
-    let (packages, wt_ws_cfg_fp) =
-        compute_workspace_config_fingerprint(&canonical_wt, &walk.files, &[])?;
+    let (packages, wt_ws_cfg_fp, config_changed) = if let Some(ref pfx) = normalized_prefix {
+        let main_packages = load_packages_from_db(&main_db);
+        let spliced = splice_packages_for_prefix(&canonical_wt, pfx, &main_packages, &ignore_stack)?;
+        let child_fp = child_config_fingerprint(&canonical_wt, &walk.files, pfx, &[], &ignore_stack)?;
+        let stored_map = load_repo_config_fps(&main_db);
+        let changed = stored_map
+            .get(pfx)
+            .is_none_or(|prev| prev.as_str() != child_fp.as_str());
+        (spliced, child_fp, changed)
+    } else {
+        let (pkgs, fp) = compute_workspace_config_fingerprint_with_repos(
+            &canonical_wt,
+            &walk.files,
+            &[],
+            &walk.nested_repos,
+            Some(&ignore_stack),
+        )?;
+        let changed =
+            main_db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(fp.as_str());
+        (pkgs, fp, changed)
+    };
 
     // Stat every supported file once. The files that match main's record need no more work, and
     // the others decide, without a read, whether anything changed since the last overlay.
-    let supported_wt_paths: Vec<&str> = walk
+    let supported_wt_paths: Vec<(&str, &str)> = walk
         .files
         .iter()
-        .map(String::as_str)
-        .filter(|p| is_supported_path(p))
+        .zip(walked_umb_paths.iter())
+        .filter(|(rel, _)| is_supported_path_with_toml(rel.as_str(), toml_mode))
+        .map(|(rel, umb)| (rel.as_str(), umb.as_str()))
         .collect();
     let mut wt_stats: Vec<(&str, i64, i64)> = supported_wt_paths
         .par_iter()
-        .filter_map(|&rel_path| {
-            let meta = fs::metadata(canonical_wt.join(rel_path)).ok().filter(fs::Metadata::is_file)?;
+        .filter_map(|&(wt_rel, umb_rel)| {
+            let meta = fs::metadata(canonical_wt.join(wt_rel))
+                .ok()
+                .filter(fs::Metadata::is_file)?;
             let mtime_ns = metadata_mtime_ns(&meta);
             let size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
             let is_mains = main_files
-                .get(rel_path)
+                .get(umb_rel)
                 .is_some_and(|info| mtime_ns == info.modified_at && size == info.size);
-            (!is_mains).then_some((rel_path, size, mtime_ns))
+            (!is_mains).then_some((umb_rel, size, mtime_ns))
         })
         .collect();
     wt_stats.sort_unstable();
@@ -1917,9 +2042,11 @@ pub fn sync_worktree_overlay_with_options(
     }
     let scan_outcomes: Vec<WtScanOutcome> = wt_stats
         .par_iter()
-        .map(|&(rel_path, file_size, _)| {
-            let abs = canonical_wt.join(rel_path);
-            match main_files.get(rel_path) {
+        .map(|&(umb_rel, file_size, _)| {
+            let Some(abs) = mapper.resolve_disk_path(umb_rel) else {
+                return WtScanOutcome::Unchanged;
+            };
+            match main_files.get(umb_rel) {
                 Some(info) => {
                     let Ok(bytes) = fs::read(&abs) else {
                         return WtScanOutcome::Unchanged;
@@ -1927,7 +2054,7 @@ pub fn sync_worktree_overlay_with_options(
                     if file_size != info.size
                         || blake3::hash(&bytes).as_bytes().as_slice() != info.content_hash.as_slice()
                     {
-                        WtScanOutcome::Modified(rel_path.to_owned(), info.file_id, bytes)
+                        WtScanOutcome::Modified(umb_rel.to_owned(), info.file_id, bytes)
                     } else {
                         WtScanOutcome::Unchanged
                     }
@@ -1936,7 +2063,7 @@ pub fn sync_worktree_overlay_with_options(
                     let Ok(bytes) = fs::read(&abs) else {
                         return WtScanOutcome::Unchanged;
                     };
-                    WtScanOutcome::Added(rel_path.to_owned(), bytes)
+                    WtScanOutcome::Added(umb_rel.to_owned(), bytes)
                 }
             }
         })
@@ -1960,11 +2087,22 @@ pub fn sync_worktree_overlay_with_options(
     }
 
     // Extract ONLY changed/added worktree files in parallel!
-    let queries = project_queries(&canonical_wt)?;
+    let queries = if normalized_prefix.is_some() {
+        let mut reg = PackRegistry::with_builtins()?;
+        let mut loaded = reg.load_from_repo(&canonical_main)?;
+        loaded += reg.load_from_repo(&canonical_wt)?;
+        if loaded == 0 {
+            Arc::clone(TsQuerySet::builtin())
+        } else {
+            Arc::new(TsQuerySet::for_project(&reg)?)
+        }
+    } else {
+        project_queries_with_repos(&canonical_wt, &[])?
+    };
     let mut wt_extracted: Vec<(FileId, PackageId, ExtractedFile, Vec<u8>)> = wt_changed_raw
         .into_par_iter()
-        .filter_map(|(rel_path, fid, bytes)| {
-            let ext = extract_file_with_queries(&rel_path, &bytes, &queries).ok()?;
+        .filter_map(|(umb_rel, fid, bytes)| {
+            let ext = extract_file_with_queries(&umb_rel, &bytes, &queries).ok()?;
             let pkg_id = assign_package_id(&packages, &ext.rel_path);
             Some((fid, pkg_id, ext, bytes))
         })
@@ -1973,8 +2111,6 @@ pub fn sync_worktree_overlay_with_options(
     let changed_files = wt_extracted.len();
 
     let main_packs = load_active_packs(&main_db)?;
-    let config_changed =
-        main_db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(wt_ws_cfg_fp.as_str());
     let deleted_vec: Vec<FileId> = wt_deleted_fids.iter().copied().collect();
     let changed_facts_check: Vec<FileFacts> = wt_extracted
         .iter()
@@ -2003,19 +2139,22 @@ pub fn sync_worktree_overlay_with_options(
         .map(|(path, info)| (info.file_id, (path.as_str(), info.pkg_id, info.language)))
         .chain(changed_paths.iter().map(|(f, pkg, path, lang)| (*f, (path.as_str(), *pkg, *lang))))
         .collect();
-    let mut reader = FileReader::new(&canonical_wt, &queries, &live_files);
+    let mut reader = FileReader::with_mapper(&mapper, &queries, &live_files);
 
     let (route_plan, effective_packs): (RoutePlan, Vec<String>) = if config_changed || packs_changed
     {
-        // Workspace config (`tsconfig`/`jsconfig`, `package.json`, `Cargo.toml`, `pyproject.toml`)
-        // or active framework packs (`import 'next/server'`, etc.) changed in this worktree:
-        // re-extract and re-resolve all live worktree files into `overlay.cg` so aliases, package
-        // labels, and framework contracts match a fresh `pano index` while `main` stays read-only.
+        // When `base_prefix` is set, re-extract ONLY the overlaid child repo's files (never the
+        // 19 untouched sibling repos!). Cross-repo dependents still resolve via `main_db`.
         let already_in_wt: HashSet<FileId> = wt_extracted.iter().map(|f| f.0).collect();
         let remaining_fids: Vec<FileId> = live_files
-            .keys()
-            .copied()
-            .filter(|f| !already_in_wt.contains(f))
+            .iter()
+            .filter(|(f, (path, _, _))| {
+                !already_in_wt.contains(f)
+                    && prefix_slash
+                        .as_deref()
+                        .is_none_or(|pfx_slash| path.starts_with(pfx_slash))
+            })
+            .map(|(f, _)| *f)
             .collect();
         reader.read(&remaining_fids);
         for fid in remaining_fids {
@@ -2275,6 +2414,7 @@ pub fn sync_worktree_overlay_with_options(
             oversized_keys: Some(&synth_plan.oversized),
             active_packs: &effective_packs,
             namesakes: &route_plan.namesakes,
+            repo_prefixes: &main_repo_prefixes,
         },
         &mut overlay_alloc,
     )?;
@@ -2589,6 +2729,10 @@ pub fn sync_worktree_overlay_with_options(
             .unwrap_or_else(|| main_manifest.base_commit_oid.clone()),
         pinned_base_rel: format!("base/graph.{}.cg", main_manifest.epoch),
         pinned_delta_rel: expected_delta_rel,
+        base_prefix: normalized_prefix.clone(),
+        base_root: normalized_prefix
+            .as_ref()
+            .map(|_| canonical_main.display().to_string()),
     };
     wt_manifest.write_atomic(&wt_manifest_path)?;
     let state = OverlayState {
@@ -2701,33 +2845,79 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
         Ok(out)
     };
 
-    let discovery = discover_repo(cwd)?;
-    let repo_root = discovery.root();
+    let resolved = resolve_index_root(cwd)?;
+    let discovery = resolved.discovery();
+    let repo_root = resolved.index_root();
     let canonical_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
 
-    if let pano_workspace::GitCheckout::LinkedWorktree { main_root, .. } = &discovery.checkout {
-        let canonical_main = fs::canonicalize(main_root).unwrap_or_else(|_| main_root.clone());
+    if let ResolvedIndex::WorktreeOverlay {
+        wt_root,
+        base_root,
+        base_prefix,
+        ..
+    } = &resolved
+    {
+        let canonical_wt = fs::canonicalize(wt_root).unwrap_or_else(|_| wt_root.clone());
+        let canonical_main = fs::canonicalize(base_root).unwrap_or_else(|_| base_root.clone());
         let main_pano = canonical_main.join(".panograph");
-        let wt_pano = canonical_root.join(".panograph");
+        let wt_pano = canonical_wt.join(".panograph");
         let main_manifest_path = main_pano.join(CURRENT_MANIFEST_FILE);
         if !main_manifest_path.is_file() {
             return Ok(true);
         }
+        let mapper = if base_prefix.is_some() {
+            DualRootMapper::with_overlay(
+                canonical_main.clone(),
+                base_prefix.clone(),
+                canonical_wt.clone(),
+            )
+        } else {
+            DualRootMapper::single(canonical_wt.clone())
+        };
+        let prefix_slash = base_prefix
+            .as_ref()
+            .map(|p| format!("{}/", p.trim_matches('/')));
         let main_manifest = CurrentManifest::read_from(&main_manifest_path)?;
         let main_db = open_db_ro(&main_pano.join("panograph.db"), &RoOpenOptions::default())?;
         let main_files = load_files(&main_db)?;
 
         let ignore_stack =
-            IgnoreStack::from_effective_config(&canonical_root, discovery.common_dir(), config)?;
+            IgnoreStack::from_effective_config(&canonical_wt, discovery.common_dir(), config)?;
         let walk = ignore_stack.walk_files()?;
-        let (_packages, wt_ws_cfg_fp) =
-            compute_workspace_config_fingerprint(&canonical_root, &walk.files, &[])?;
+        let (wt_ws_cfg_fp, config_changed) = if let Some(pfx) = base_prefix {
+            let child_fp =
+                child_config_fingerprint(&canonical_wt, &walk.files, pfx, &[], &ignore_stack)?;
+            let stored = load_repo_config_fps(&main_db);
+            let changed = stored.get(pfx).is_none_or(|prev| prev != &child_fp);
+            (child_fp, changed)
+        } else {
+            let (_packages, fp) = compute_workspace_config_fingerprint_with_repos(
+                &canonical_wt,
+                &walk.files,
+                &[],
+                &walk.nested_repos,
+                Some(&ignore_stack),
+            )?;
+            let changed =
+                main_db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(fp.as_str());
+            (fp, changed)
+        };
 
-        let mut wt_seen_paths: HashSet<&str> = HashSet::with_capacity(walk.files.len());
+        let walked_umb: Vec<String> = walk
+            .files
+            .iter()
+            .map(|rel| mapper.to_umbrella_rel(rel))
+            .collect();
+        let mut wt_seen_paths: HashSet<&str> = HashSet::with_capacity(walked_umb.len());
         let mut wt_stats: Vec<(&str, i64, i64)> = Vec::new();
-        for rel_path in walk.files.iter().map(String::as_str).filter(|p| is_supported_path(p)) {
-            wt_seen_paths.insert(rel_path);
-            let abs = canonical_root.join(rel_path);
+        for (wt_rel, umb_rel) in walk
+            .files
+            .iter()
+            .zip(walked_umb.iter())
+            .filter(|(rel, _)| is_supported_path_with_toml(rel.as_str(), config.index.toml))
+        {
+            wt_seen_paths.insert(umb_rel.as_str());
+            let abs = canonical_wt.join(wt_rel);
             let Ok(meta) = fs::metadata(&abs) else {
                 continue;
             };
@@ -2736,15 +2926,20 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
             }
             let mtime_ns = metadata_mtime_ns(&meta);
             let file_size = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-            match main_files.get(rel_path) {
+            match main_files.get(umb_rel.as_str()) {
                 Some(info) if info.size == file_size && info.modified_at == mtime_ns => {}
-                _ => wt_stats.push((rel_path, file_size, mtime_ns)),
+                _ => wt_stats.push((umb_rel.as_str(), file_size, mtime_ns)),
             }
         }
         wt_stats.sort_unstable();
         let mut deleted: Vec<u32> = main_files
             .iter()
-            .filter(|(rel, _)| !wt_seen_paths.contains(rel.as_str()))
+            .filter(|(rel, _)| {
+                prefix_slash
+                    .as_deref()
+                    .is_none_or(|p| rel.starts_with(p))
+                    && !wt_seen_paths.contains(rel.as_str())
+            })
             .map(|(_, info)| info.file_id.raw())
             .collect();
         deleted.sort_unstable();
@@ -2755,20 +2950,20 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
         let wt_manifest_path = wt_pano.join(WORKTREE_MANIFEST_FILE);
         let state_path = wt_pano.join(OVERLAY_STATE_FILE);
         if !overlay_path.is_file() {
-            if main_db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref()
-                != Some(wt_ws_cfg_fp.as_str())
-            {
+            if config_changed {
                 return Ok(true);
             }
             if !deleted.is_empty() {
                 return Ok(true);
             }
-            for &(rel_path, file_size, _) in &wt_stats {
-                let abs = canonical_root.join(rel_path);
+            for &(umb_rel, file_size, _) in &wt_stats {
+                let Some(abs) = mapper.resolve_disk_path(umb_rel) else {
+                    continue;
+                };
                 let Ok(bytes) = fs::read(&abs) else {
                     continue;
                 };
-                match main_files.get(rel_path) {
+                match main_files.get(umb_rel) {
                     None => return Ok(true),
                     Some(info)
                         if file_size != info.size
@@ -2825,15 +3020,27 @@ pub fn has_unsynced_changes(cwd: &Path, config: &EffectiveConfig) -> Result<bool
         return Ok(true);
     }
     let walk = ignore_stack.walk_files()?;
-    let (_packages, ws_cfg_fp) =
-        compute_workspace_config_fingerprint(&canonical_root, &walk.files, &[])?;
-    if db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(ws_cfg_fp.as_str()) {
+    let (_packages, ws_cfg_fp) = compute_workspace_config_fingerprint_with_repos(
+        &canonical_root,
+        &walk.files,
+        &[],
+        &walk.nested_repos,
+        Some(&ignore_stack),
+    )?;
+    if db.get_metadata(META_WORKSPACE_CONFIG)?.as_deref() != Some(ws_cfg_fp.as_str())
+        || db.get_metadata(META_TOML_INDEX_MODE)?.as_deref() != Some(config.index.toml.as_str())
+    {
         return Ok(true);
     }
     let tracked_by_path = load_files(&db)?;
 
     let mut seen_count = 0usize;
-    for rel_path in walk.files.iter().map(String::as_str).filter(|p| is_supported_path(p)) {
+    for rel_path in walk
+        .files
+        .iter()
+        .map(String::as_str)
+        .filter(|p| is_supported_path_with_toml(p, config.index.toml))
+    {
         let abs = canonical_root.join(rel_path);
         let Ok(meta) = fs::metadata(&abs) else {
             continue;
@@ -2894,12 +3101,190 @@ fn to_package_records(packages: &[DiscoveredPackage]) -> Vec<PackageRecord> {
 /// discovered packages (`Cargo.toml`/`package.json`/`pyproject.toml`/`go.mod`), inter-package
 /// links, resolved `tsconfig.json`/`jsconfig.json` path aliases (including transitive `extends`),
 /// manifest-declared framework packs, and repo-local `.panograph/frameworks/*.toml`.
-fn compute_workspace_config_fingerprint(
+fn load_nested_repos(db: &PanoDb) -> Vec<NestedRepoEntry> {
+    db.get_metadata(META_NESTED_REPOS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Vec<NestedRepoEntry>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn load_repo_config_fps(db: &PanoDb) -> BTreeMap<String, String> {
+    db.get_metadata(META_REPO_CONFIG_FPS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn load_packages_from_db(db: &PanoDb) -> Vec<DiscoveredPackage> {
+    let mut out = Vec::new();
+    let Ok(mut stmt) = db
+        .conn()
+        .prepare("SELECT pkg_id, name, root_path, ecosystem, manifest_rel FROM packages ORDER BY pkg_id")
+    else {
+        return out;
+    };
+    let rows = stmt.query_map([], |r| {
+        let eco_str: String = r.get(3)?;
+        let ecosystem = match eco_str.as_str() {
+            "cargo" => PackageEcosystem::Cargo,
+            "pnpm" => PackageEcosystem::Pnpm,
+            "npm" => PackageEcosystem::Npm,
+            "go" => PackageEcosystem::Go,
+            "python" => PackageEcosystem::Python,
+            _ => PackageEcosystem::Generic,
+        };
+        Ok(DiscoveredPackage {
+            id: PackageId(r.get::<_, u32>(0)?),
+            name: r.get(1)?,
+            root_path: r.get(2)?,
+            ecosystem,
+            manifest_rel: r.get(4)?,
+        })
+    });
+    if let Ok(rows) = rows {
+        for pkg in rows.flatten() {
+            out.push(pkg);
+        }
+    }
+    out
+}
+
+fn splice_packages_for_prefix(
+    wt_root: &Path,
+    prefix: &str,
+    main_packages: &[DiscoveredPackage],
+    ignore_stack: &IgnoreStack,
+) -> Result<Vec<DiscoveredPackage>> {
+    let prefix_slash = format!("{prefix}/");
+    let mut kept: Vec<DiscoveredPackage> = Vec::new();
+    let mut main_under_prefix: BTreeMap<(String, String, PackageEcosystem, String), PackageId> =
+        BTreeMap::new();
+    let mut max_id: u32 = 0;
+
+    for pkg in main_packages {
+        max_id = max_id.max(pkg.id.raw());
+        if pkg.root_path == prefix || pkg.root_path.starts_with(&prefix_slash) {
+            let stable_name = if pkg.manifest_rel.is_empty() && pkg.ecosystem == PackageEcosystem::Generic {
+                "<generic-root>".to_string()
+            } else {
+                pkg.name.clone()
+            };
+            main_under_prefix.insert(
+                (pkg.root_path.clone(), stable_name, pkg.ecosystem, pkg.manifest_rel.clone()),
+                pkg.id,
+            );
+        } else {
+            kept.push(pkg.clone());
+        }
+    }
+
+    let wt_pkgs = normalize_packages(
+        wt_root,
+        discover_packages_for_umbrella(wt_root, &[], Some(ignore_stack))?,
+    );
+    let mut next_id = max_id.saturating_add(1);
+    for mut pkg in wt_pkgs {
+        pkg.root_path = if pkg.root_path.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}/{}", pkg.root_path)
+        };
+        if !pkg.manifest_rel.is_empty() {
+            pkg.manifest_rel = format!("{prefix}/{}", pkg.manifest_rel);
+        }
+        let stable_name = if pkg.manifest_rel.is_empty() && pkg.ecosystem == PackageEcosystem::Generic {
+            "<generic-root>".to_string()
+        } else {
+            pkg.name.clone()
+        };
+        let key = (
+            pkg.root_path.clone(),
+            stable_name,
+            pkg.ecosystem,
+            pkg.manifest_rel.clone(),
+        );
+        if let Some(&existing_id) = main_under_prefix.get(&key) {
+            pkg.id = existing_id;
+        } else {
+            pkg.id = PackageId(next_id);
+            next_id = next_id.saturating_add(1);
+        }
+        kept.push(pkg);
+    }
+    kept.sort_by_key(|p| p.id.raw());
+    Ok(kept)
+}
+
+fn child_config_fingerprint(
+    child_root: &Path,
+    child_files: &[String],
+    prefix: &str,
+    extra_deps: &[String],
+    ignore_stack: &IgnoreStack,
+) -> Result<String> {
+    let (_pkgs, fp) = compute_workspace_config_fingerprint_with_repos(
+        child_root,
+        child_files,
+        extra_deps,
+        &[],
+        Some(ignore_stack),
+    )?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"child-cfg-v1\0");
+    hasher.update(prefix.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(fp.as_bytes());
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+fn compute_per_repo_config_fps(
+    umbrella_root: &Path,
+    umbrella_files: &[String],
+    nested_repos: &[NestedRepoEntry],
+    ignore_stack: Option<&IgnoreStack>,
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for nested in nested_repos {
+        let child_root = umbrella_root.join(&nested.prefix);
+        if !child_root.is_dir() {
+            continue;
+        }
+        let prefix_slash = format!("{}/", nested.prefix);
+        let child_files: Vec<String> = umbrella_files
+            .iter()
+            .filter_map(|p| p.strip_prefix(&prefix_slash).map(ToString::to_string))
+            .collect();
+        if let Ok((_pkgs, fp)) = compute_workspace_config_fingerprint_with_repos(
+            &child_root,
+            &child_files,
+            &[],
+            &[],
+            ignore_stack,
+        ) {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"child-cfg-v1\0");
+            hasher.update(nested.prefix.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(fp.as_bytes());
+            out.insert(nested.prefix.clone(), hasher.finalize().to_hex().to_string());
+        }
+    }
+    out
+}
+
+fn compute_workspace_config_fingerprint_with_repos(
     repo_root: &Path,
     walked_files: &[String],
     extra_deps: &[String],
+    nested_repos: &[NestedRepoEntry],
+    ignore_stack: Option<&IgnoreStack>,
 ) -> Result<(Vec<DiscoveredPackage>, String)> {
-    let packages = normalize_packages(repo_root, discover_packages(repo_root)?);
+    let packages = normalize_packages(
+        repo_root,
+        discover_packages_for_umbrella(repo_root, nested_repos, ignore_stack)?,
+    );
     let links_fp = PackageLinks::load(repo_root, &packages).fingerprint();
     let aliases_fp = WorkspaceTsAliases::load(
         repo_root,
@@ -2910,6 +3295,9 @@ fn compute_workspace_config_fingerprint(
 
     let mut registry = PackRegistry::with_builtins()?;
     let _ = registry.load_from_repo(repo_root)?;
+    for nested in nested_repos {
+        let _ = registry.load_from_repo(&repo_root.join(&nested.prefix));
+    }
     let deps = discover_dependencies(repo_root, &packages, &[], extra_deps);
     let mut active_pack_ids: Vec<String> = registry
         .active_packs(&deps)
@@ -2921,6 +3309,11 @@ fn compute_workspace_config_fingerprint(
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"workspace-config-v1");
+    for nested in nested_repos {
+        hasher.update(b"\x1a");
+        hasher.update(nested.prefix.as_bytes());
+        hasher.update(if nested.is_submodule { b"\x01" } else { b"\x00" });
+    }
     for pkg in &packages {
         hasher.update(b"\x1e");
         hasher.update(&pkg.id.raw().to_le_bytes());
@@ -2950,14 +3343,27 @@ fn compute_workspace_config_fingerprint(
         hasher.update(pid.as_bytes());
         hasher.update(b"\x1f");
     }
-    let mut pack_files: Vec<(String, Vec<u8>)> = fs::read_dir(repo_root.join(".panograph/frameworks"))
+    let mut pack_dirs: Vec<(String, PathBuf)> =
+        vec![(String::new(), repo_root.join(".panograph/frameworks"))];
+    for nested in nested_repos {
+        pack_dirs.push((
+            format!("{}/", nested.prefix),
+            repo_root.join(&nested.prefix).join(".panograph/frameworks"),
+        ));
+    }
+    let mut pack_files: Vec<(String, Vec<u8>)> = pack_dirs
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let bytes = fs::read(&path).ok()?;
-            Some((entry.file_name().to_string_lossy().into_owned(), bytes))
+        .flat_map(|(pfx, dir)| {
+            fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(move |entry| {
+                    let path = entry.path();
+                    let bytes = fs::read(&path).ok()?;
+                    Some((format!("{pfx}{}", entry.file_name().to_string_lossy()), bytes))
+                })
+                .collect::<Vec<_>>()
         })
         .collect();
     pack_files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -3474,6 +3880,74 @@ pub(crate) fn classify_file_kind(rel_path: &str, is_test: bool, source_text: &st
     2
 }
 
+fn redact_fts_body_if_needed<'a>(rel_path: &str, source_text: &'a str) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    let base = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .to_ascii_lowercase();
+    if base == ".env" || base.starts_with(".env.") || base.ends_with(".env") {
+        return Cow::Borrowed("");
+    }
+    let is_shell = base.ends_with(".sh") || base.ends_with(".bash") || base.ends_with(".zsh");
+    let is_toml = base.ends_with(".toml");
+    if !is_shell && !is_toml {
+        return Cow::Borrowed(source_text);
+    }
+    let mut out = String::with_capacity(source_text.len());
+    let mut in_env_section = false;
+    for line in source_text.lines() {
+        let trimmed = line.trim();
+        if is_toml {
+            if let Some(sec) = trimmed
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .map(|s| s.trim_matches(['[', ']', ' ']))
+            {
+                in_env_section = sec.eq_ignore_ascii_case("env");
+                out.push_str(line);
+                out.push('\n');
+                continue;
+            }
+            if let Some((lhs, _)) = line.split_once('=') {
+                let upper = lhs.to_ascii_uppercase();
+                let is_secret = in_env_section
+                    || [
+                        "TOKEN",
+                        "SECRET",
+                        "PASSWORD",
+                        "PASSWD",
+                        "PASS",
+                        "AUTH",
+                        "CREDENTIAL",
+                        "PRIVATE",
+                        "KEY",
+                    ]
+                    .iter()
+                    .any(|n| upper.contains(n));
+                if is_secret {
+                    out.push_str(lhs);
+                    out.push('=');
+                    out.push('\n');
+                    continue;
+                }
+            }
+        } else if is_shell
+            && (trimmed.starts_with("export ") || trimmed.starts_with("readonly "))
+            && let Some((lhs, _)) = line.split_once('=')
+        {
+            out.push_str(lhs);
+            out.push('=');
+            out.push('\n');
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Cow::Owned(out)
+}
+
 fn insert_file_fts_and_bm25_stats<'n>(
     db: &PanoDb,
     file: FileId,
@@ -3519,7 +3993,8 @@ fn insert_file_fts_and_bm25_stats<'n>(
         .collect::<Vec<_>>()
         .join(" ");
     let source_text = std::str::from_utf8(source_bytes).unwrap_or("");
-    let body_tokens = truncate_utf8_bytes(source_text, MAX_FTS_BODY_BYTES);
+    let safe_text = redact_fts_body_if_needed(rel_path, source_text);
+    let body_tokens = truncate_utf8_bytes(&safe_text, MAX_FTS_BODY_BYTES);
     db.insert_file_content_fts_with_id(
         file,
         rel_path,
@@ -4759,6 +5234,7 @@ struct DependentFile {
 /// Reads and extracts unchanged files, each at most once.
 struct FileReader<'a> {
     repo_root: &'a Path,
+    mapper: DualRootMapper,
     queries: &'a Arc<TsQuerySet>,
     files: &'a HashMap<FileId, (&'a str, PackageId, u8)>,
     read: HashMap<FileId, (Vec<u8>, ExtractedFile)>,
@@ -4770,7 +5246,31 @@ impl<'a> FileReader<'a> {
         queries: &'a Arc<TsQuerySet>,
         files: &'a HashMap<FileId, (&'a str, PackageId, u8)>,
     ) -> Self {
-        Self { repo_root, queries, files, read: HashMap::new() }
+        Self {
+            repo_root,
+            mapper: DualRootMapper::single(repo_root.to_path_buf()),
+            queries,
+            files,
+            read: HashMap::new(),
+        }
+    }
+
+    fn with_mapper(
+        mapper: &'a DualRootMapper,
+        queries: &'a Arc<TsQuerySet>,
+        files: &'a HashMap<FileId, (&'a str, PackageId, u8)>,
+    ) -> Self {
+        let root = mapper
+            .overlay()
+            .map(|(_, wt)| wt)
+            .unwrap_or_else(|| mapper.base_root());
+        Self {
+            repo_root: root,
+            mapper: mapper.clone(),
+            queries,
+            files,
+            read: HashMap::new(),
+        }
     }
 
     fn read(&mut self, wanted: &[FileId]) {
@@ -4782,7 +5282,8 @@ impl<'a> FileReader<'a> {
         let read: Vec<_> = missing
             .into_par_iter()
             .filter_map(|(file, rel_path)| {
-                let source = fs::read(self.repo_root.join(rel_path)).ok()?;
+                let abs = self.mapper.resolve_disk_path(rel_path)?;
+                let source = fs::read(&abs).ok()?;
                 let extracted = extract_file_with_queries(rel_path, &source, self.queries).ok()?;
                 Some((file, (source, extracted)))
             })
@@ -4898,10 +5399,20 @@ fn plan_routes(
     )
 }
 
-/// The `ts_query` rules for `repo_root`: the built-in packs and `.panograph/frameworks/*.toml`.
+/// The `ts_query` rules for `repo_root`: built-in packs plus root & nested `.panograph/frameworks/*.toml`.
 fn project_queries(repo_root: &Path) -> Result<Arc<TsQuerySet>> {
+    project_queries_with_repos(repo_root, &[])
+}
+
+fn project_queries_with_repos(repo_root: &Path, nested_prefixes: &[String]) -> Result<Arc<TsQuerySet>> {
     let mut registry = PackRegistry::with_builtins()?;
-    if registry.load_from_repo(repo_root)? == 0 {
+    let mut loaded = registry.load_from_repo(repo_root)?;
+    for pfx in nested_prefixes {
+        if let Ok(n) = registry.load_from_repo(&repo_root.join(pfx)) {
+            loaded += n;
+        }
+    }
+    if loaded == 0 {
         return Ok(Arc::clone(TsQuerySet::builtin()));
     }
     Ok(Arc::new(TsQuerySet::for_project(&registry)?))

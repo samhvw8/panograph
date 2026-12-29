@@ -473,6 +473,9 @@ pub(crate) struct ResolveScope<'a> {
     pub(crate) active_packs: &'a [String],
     /// Files, known by path only, that a module path in a router mount could mean.
     pub(crate) namesakes: &'a [FileFacts],
+    /// Nested repository prefixes for scoping stateful escape hatches (NestJS global prefix,
+    /// SQL migration timelines) inside umbrella polyrepo indexes.
+    pub(crate) repo_prefixes: &'a [String],
 }
 
 pub(crate) fn resolve_workspace_with_allocator(
@@ -490,6 +493,7 @@ pub(crate) fn resolve_workspace_with_allocator(
         oversized_keys,
         active_packs,
         namesakes,
+        repo_prefixes,
     } = scope;
     let idx = WorkspaceIndex::build(repo_root, packages, files);
     let mut out = ResolutionOutput::default();
@@ -1332,6 +1336,10 @@ pub(crate) fn resolve_workspace_with_allocator(
     }
     let mut engine = ContractEngine::with_defaults()?;
     let _ = engine.load_project_packs(repo_root)?;
+    for pfx in repo_prefixes {
+        let _ = engine.load_project_packs(&repo_root.join(pfx));
+    }
+    engine.set_repo_prefixes(repo_prefixes.to_vec());
 
     let (all_emitted, contract_links, drift_warnings, active_packs) =
         if let (Some(dirty), Some(preserved)) = (target_files, preserved_contracts) {
@@ -2782,7 +2790,7 @@ pub(crate) fn register_file_stems<'a>(
     const EXTS: &[&str] = &[
         ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".svelte", ".vue", ".astro",
         ".rs", ".py", ".go", ".java", ".cs", ".kt", ".rb", ".php", ".swift", ".h", ".hpp", ".c",
-        ".cpp",
+        ".cpp", ".tla", ".spock", ".lean", ".sh", ".bash", ".zsh",
     ];
     for (idx, ext) in EXTS.iter().enumerate() {
         if let Some(stem) = rel_path.strip_suffix(ext) {
@@ -4532,6 +4540,28 @@ fn resolve_import_specifier(
                 if let Some(fids) = probe_file_candidates(idx, &candidate, &caller.language) {
                     return Some(fids);
                 }
+            }
+            if dir.is_empty() {
+                break;
+            }
+            dir = parent_posix_dir(dir);
+        }
+    }
+
+    // 5c. Formal spec (`tla`/`spock`/`lean`) & shell sibling/ancestor imports.
+    if matches!(caller.language.as_str(), "tla" | "spock" | "lean" | "shell")
+        && !spec.contains('/')
+    {
+        let slashed = if caller.language == "lean" {
+            spec.replace('.', "/")
+        } else {
+            spec.to_owned()
+        };
+        let mut dir = caller_dir;
+        loop {
+            let candidate = join_prefix(dir, &slashed);
+            if let Some(fids) = probe_file_candidates(idx, &candidate, &caller.language) {
+                return Some(fids);
             }
             if dir.is_empty() {
                 break;

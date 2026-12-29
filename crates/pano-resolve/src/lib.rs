@@ -43,10 +43,11 @@ pub use passes::{
     UnresolvedOutcome, discover_dependencies, is_hard_negative_ref, resolve_workspace,
 };
 pub use pipeline::{
-    IndexOptions, IndexReport, MAX_DELTA_BYTES, MAX_INCREMENTAL_DIRTY_FILES, OverlayReport,
-    PortableBundleSummary, SymbolTexts, SyncMode, SyncOptions, SyncReport, deterministic_file_id,
-    has_unsynced_changes, index_project, open_stacked_graph, symbol_texts, sync_project,
-    sync_worktree_overlay, sync_worktree_overlay_with_options,
+    IndexOptions, IndexReport, MAX_DELTA_BYTES, MAX_INCREMENTAL_DIRTY_FILES, META_NESTED_REPOS,
+    OverlayReport, PortableBundleSummary, SymbolTexts, SyncMode, SyncOptions, SyncReport,
+    deterministic_file_id, has_unsynced_changes, index_project, open_stacked_graph, symbol_texts,
+    sync_project, sync_worktree_overlay, sync_worktree_overlay_prefix_with_options,
+    sync_worktree_overlay_with_options,
 };
 pub use slicer::{
     DEFAULT_SLICE_BUDGET, MAX_SLICE_BUDGET, SliceCandidate, SliceProvenance, SliceResult,

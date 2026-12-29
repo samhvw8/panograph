@@ -54,8 +54,13 @@ impl WorkspaceTsAliases {
         for pkg in packages {
             candidate_roots.insert(pkg.root_path.trim_matches('/').to_owned());
         }
-        // Also inspect 1- and 2-segment prefixes of JS/TS/Svelte/Vue files (e.g. `web/`, `apps/web/`)
-        // in case a sub-app has `tsconfig.json` without being registered as a separate package.
+        // Also inspect 1- and 2-segment prefixes relative to root AND relative to every
+        // discovered package root (e.g. `<nested-repo>/apps/web/tsconfig.json`).
+        let pkg_roots: Vec<String> = packages
+            .iter()
+            .map(|p| p.root_path.trim_matches('/').to_owned())
+            .filter(|r| !r.is_empty())
+            .collect();
         for rel in file_paths {
             let is_js = rel.ends_with(".ts")
                 || rel.ends_with(".tsx")
@@ -77,6 +82,23 @@ impl WorkspaceTsAliases {
                     && segs.next().is_some()
                 {
                     candidate_roots.insert(format!("{s1}/{s2}"));
+                }
+            }
+            for base in &pkg_roots {
+                let Some(sub) = rel.strip_prefix(base.as_str()).and_then(|s| s.strip_prefix('/'))
+                else {
+                    continue;
+                };
+                let mut sub_segs = sub.split('/');
+                if let Some(s1) = sub_segs.next()
+                    && sub_segs.clone().next().is_some()
+                {
+                    candidate_roots.insert(format!("{base}/{s1}"));
+                    if let Some(s2) = sub_segs.next()
+                        && sub_segs.next().is_some()
+                    {
+                        candidate_roots.insert(format!("{base}/{s1}/{s2}"));
+                    }
                 }
             }
         }
