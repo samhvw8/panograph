@@ -1,6 +1,7 @@
 # Update Log
 
 ## 2026-12-29
+* 17:06 **Update**: Release v0.3.0: bump workspace version and plugin manifests (min_reader_ver stays 0.2.0)
 * 16:33 **Update**: Redact secret values from file_content_fts for .env, shell scripts, and TOML in pipeline.rs
 * 16:30 **Update**: Support TLA+, Spock, Lean 4, Shell, TOML ([index] toml=all|mise_only|off), and .panograph/config.local.toml
 * 15:02 **Update**: Preserve bare .panograph/.codegraph dir fallback in hooks.rs::find_any_indexed_repo_root

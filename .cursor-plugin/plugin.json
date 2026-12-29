@@ -1,7 +1,7 @@
 {
   "name": "panograph",
   "displayName": "Panograph",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Single-binary Rust code-intelligence kernel with Tree-sitter CST overlays, <2ms hooks, lossless MCP, and worktree parity.",
   "author": {
     "name": "sam hoang"

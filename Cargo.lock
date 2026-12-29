@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "pano-contracts"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pano-core",
  "serde",
@@ -1576,7 +1576,7 @@ dependencies = [
 
 [[package]]
 name = "pano-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "proptest",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "pano-extract"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "libc",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "pano-grammars"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cc",
  "thiserror",
@@ -1635,7 +1635,7 @@ dependencies = [
 
 [[package]]
 name = "pano-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "blake3",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "pano-query"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "pano-contracts",
@@ -1675,7 +1675,7 @@ dependencies = [
 
 [[package]]
 name = "pano-resolve"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "pano-contracts",
@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "pano-storage"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "fs4",
@@ -1722,7 +1722,7 @@ dependencies = [
 
 [[package]]
 name = "pano-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "crossterm",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "pano-viz"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pano-core",
  "serde",
@@ -1752,7 +1752,7 @@ dependencies = [
 
 [[package]]
 name = "pano-workspace"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "blake3",
  "gix-discover",
@@ -1769,7 +1769,7 @@ dependencies = [
 
 [[package]]
 name = "panograph"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "pano-core",
