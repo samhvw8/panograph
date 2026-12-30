@@ -1,5 +1,10 @@
 # Update Log
 
+## 2026-12-30
+* 16:40 **Update**: Release v0.3.1: bump panograph and plugin manifests (min_reader_ver stays 0.2.0)
+* 15:31 **Update**: Document vendored Spock/TLA+/Lean 4 Tree-sitter grammars, ts_query formal support, and fix architecture/index.md pack count (34->37)
+* 09:16 **Update**: Vendor Tree-sitter grammars for Spock, TLA+, and Lean 4 (31->34 code languages) with CST extraction, ts_query support, and Lean 4 error fallback
+
 ## 2026-12-29
 * 17:06 **Update**: Release v0.3.0: bump workspace version and plugin manifests (min_reader_ver stays 0.2.0)
 * 16:33 **Update**: Redact secret values from file_content_fts for .env, shell scripts, and TOML in pipeline.rs

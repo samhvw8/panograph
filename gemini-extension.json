@@ -1,6 +1,6 @@
 {
   "name": "panograph",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Single-binary Rust code-intelligence kernel: lossless MCP server, <2ms hooks, and 14-predicate selector algebra.",
   "contextFileName": "rules/panograph.md",
   "mcpServers": {

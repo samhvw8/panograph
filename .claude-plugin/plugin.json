@@ -1,6 +1,6 @@
 {
   "name": "panograph",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Single-binary Rust code-intelligence kernel plugin: the panograph skill and <2ms hooks (session-start pointer, mmap prompt skeleton, and PreToolUse symbol-search reminder) for .panograph/ and legacy .codegraph/ repositories. Needs the pano binary on PATH.",
   "homepage": "https://github.com/samhvw8/panograph",
   "repository": "https://github.com/samhvw8/panograph",
