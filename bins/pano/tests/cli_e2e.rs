@@ -880,7 +880,7 @@ fn cli_status_prunes_gitignored_trees_from_active_sources_and_fingerprint() {
 }
 
 #[test]
-fn cli_check_self_test_verifies_all_31_grammars_and_graph_cg_roundtrip() {
+fn cli_check_self_test_verifies_all_34_grammars_and_graph_cg_roundtrip() {
     let json_out = pano_bin()
         .args(["check", "--self-test", "--json"])
         .output()
@@ -895,14 +895,14 @@ fn cli_check_self_test_verifies_all_31_grammars_and_graph_cg_roundtrip() {
     assert_eq!(env["command"], "check");
     assert_eq!(env["selector"], "self-test");
     assert_eq!(env["data"]["passed"], true);
-    assert_eq!(env["data"]["grammars_passed"], 31);
-    assert_eq!(env["data"]["grammars_total"], 31);
+    assert_eq!(env["data"]["grammars_passed"], 34);
+    assert_eq!(env["data"]["grammars_total"], 34);
     assert_eq!(env["data"]["cfml_tags_ok"], true);
     assert_eq!(env["data"]["graph_cg_roundtrip_ok"], true);
     assert!(env["data"]["graph_cg_bytes"].as_u64().unwrap() > 0);
 
     let grammars = env["data"]["grammars"].as_array().unwrap();
-    assert_eq!(grammars.len(), 31);
+    assert_eq!(grammars.len(), 34);
     for required in [
         "ruby",
         "swift",
@@ -912,6 +912,9 @@ fn cli_check_self_test_verifies_all_31_grammars_and_graph_cg_roundtrip() {
         "cfquery",
         "typescript",
         "rust",
+        "tla",
+        "spock",
+        "lean",
     ] {
         assert!(
             grammars.iter().any(|g| {
@@ -926,7 +929,7 @@ fn cli_check_self_test_verifies_all_31_grammars_and_graph_cg_roundtrip() {
     let plain_out = pano_bin().args(["check", "--self-test"]).output().unwrap();
     assert!(plain_out.status.success());
     let stdout = String::from_utf8_lossy(&plain_out.stdout);
-    assert!(stdout.contains("self_test: PASS (31/31 grammars"));
+    assert!(stdout.contains("self_test: PASS (34/34 grammars"));
     assert!(stdout.contains("graph_cg_roundtrip=ok"));
 }
 

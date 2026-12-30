@@ -212,10 +212,10 @@ pub struct ExtractedFile {
     pub warnings: Vec<String>,
 }
 
-/// Canonical names of all 31 supported tree-sitter code languages.
-pub const SUPPORTED_LANGUAGES: &[&str; 31] = &langs::LANGUAGES;
+/// Canonical names of all 34 supported tree-sitter code languages.
+pub const SUPPORTED_LANGUAGES: &[&str; 34] = &langs::LANGUAGES;
 
-/// Returns the number of supported tree-sitter code languages (`31`).
+/// Returns the number of supported tree-sitter code languages (`34`).
 #[must_use]
 pub const fn supported_language_count() -> usize {
     pano_grammars::registered_language_count()
@@ -236,9 +236,6 @@ enum FileTarget {
     Sql,
     Proto,
     GraphQl,
-    Tla,
-    Spock,
-    Lean,
     Shell,
     Toml,
     RouteFile(routes::RouteFileKind),
@@ -253,9 +250,6 @@ impl FileTarget {
             Self::Sql => "sql",
             Self::Proto => "proto",
             Self::GraphQl => "graphql",
-            Self::Tla => "tla",
-            Self::Spock => "spock",
-            Self::Lean => "lean",
             Self::Shell => "shell",
             Self::Toml => "toml",
             Self::RouteFile(kind) => kind.language(),
@@ -323,9 +317,6 @@ fn classify_path(rel_path: &str) -> Option<FileTarget> {
         "sql" => return Some(FileTarget::Sql),
         "proto" => return Some(FileTarget::Proto),
         "graphql" | "gql" => return Some(FileTarget::GraphQl),
-        "tla" => return Some(FileTarget::Tla),
-        "spock" => return Some(FileTarget::Spock),
-        "lean" => return Some(FileTarget::Lean),
         "sh" | "bash" | "zsh" => return Some(FileTarget::Shell),
         "toml" => {
             if is_panograph_metadata_toml(rel_path) {
@@ -366,7 +357,7 @@ fn classify_path(rel_path: &str) -> Option<FileTarget> {
 /// Extract AST symbols, unresolved references, and [`FileFacts`] from a single
 /// repository file in one in-memory pass.
 ///
-/// Auto-detects all 31 tree-sitter code languages, all 9 composite document
+/// Auto-detects all 34 tree-sitter code languages, all 9 composite document
 /// formats (`svelte`, `vue`, `astro`, `cfml`, `mybatis`, `liquid`, `dfm`,
 /// `razor`, `objcpp`), and declarative contract files (`.env`, `.sql`,
 /// `.proto`, `.graphql`/`.gql`).
@@ -445,9 +436,6 @@ pub fn extract_file_with_queries(
             text,
             facts_extract::extract_graphql_facts(rel_path, text),
         )),
-        FileTarget::Tla => Ok(formal_specs::extract_tla(rel_path, text, content_hash)),
-        FileTarget::Spock => Ok(formal_specs::extract_spock(rel_path, text, content_hash)),
-        FileTarget::Lean => Ok(formal_specs::extract_lean(rel_path, text, content_hash)),
         FileTarget::Shell => Ok(shell::extract_shell(rel_path, text, content_hash)),
         FileTarget::Toml => Ok(toml_extract::extract_toml(rel_path, text, content_hash)),
         FileTarget::Document(doc_fmt, lang_tag) => {
@@ -459,7 +447,7 @@ pub fn extract_file_with_queries(
     }
 }
 
-/// Extract a file using an explicit canonical language name (all 31 code
+/// Extract a file using an explicit canonical language name (all 34 code
 /// languages) or document format name (all 9 document formats).
 pub fn extract_file_with_language(
     rel_path: &str,
@@ -534,9 +522,6 @@ pub fn extract_file_with_language(
             text,
             facts_extract::extract_graphql_facts(rel_path, text),
         )),
-        "tla" => Ok(formal_specs::extract_tla(rel_path, text, content_hash)),
-        "spock" => Ok(formal_specs::extract_spock(rel_path, text, content_hash)),
-        "lean" => Ok(formal_specs::extract_lean(rel_path, text, content_hash)),
         "shell" | "sh" | "bash" | "zsh" => Ok(shell::extract_shell(rel_path, text, content_hash)),
         "toml" => Ok(toml_extract::extract_toml(rel_path, text, content_hash)),
         _ => Err(ExtractError::UnsupportedLanguage {
@@ -747,6 +732,53 @@ pub(crate) fn extract_as_written(
     })
 }
 
+fn extract_formal_spec_inner(
+    rel_path: &str,
+    content: &str,
+    content_hash: [u8; 32],
+    language: &str,
+    queries: &Arc<TsQuerySet>,
+) -> Result<ExtractedFile, ExtractError> {
+    let budget = Some(scaled_parse_budget_ms(
+        DEFAULT_PARSE_BUDGET_BASE_MS,
+        content.len(),
+    ));
+    let (res, mut found) = ts_query::collecting(queries, rel_path, None, || {
+        guarded(budget, content.len(), || {
+            formal_specs::extract_with_tree(rel_path, content, content_hash, language)
+        })
+    });
+    let mut file = res.map_err(|detail| ExtractError::ExtractionFailed {
+        rel_path: rel_path.to_owned(),
+        language: language.to_owned(),
+        detail,
+    })?;
+    file.warnings.append(&mut found.warnings);
+    found.append_to(&mut file.file_facts);
+    append_synthesized_refs(&file.file_facts, &file.nodes, &mut file.refs);
+    let mut seen_imports: HashSet<(u32, String)> = file
+        .file_facts
+        .imports
+        .iter()
+        .map(|i| (i.line, i.module_path.clone()))
+        .collect();
+    for r in &file.refs {
+        if r.edge_kind == EdgeKind::Imports
+            && !r.target_name.is_empty()
+            && seen_imports.insert((r.line, r.target_name.clone()))
+        {
+            file.file_facts.imports.push(pano_contracts::ImportFact {
+                module_path: r.target_name.clone(),
+                imported_names: Vec::new(),
+                alias: None,
+                is_default: false,
+                line: r.line,
+            });
+        }
+    }
+    Ok(file)
+}
+
 fn extract_language_inner(
     rel_path: &str,
     content: &str,
@@ -754,6 +786,9 @@ fn extract_language_inner(
     language: &str,
     queries: &Arc<TsQuerySet>,
 ) -> Result<ExtractedFile, ExtractError> {
+    if matches!(language, "tla" | "spock" | "lean") {
+        return extract_formal_spec_inner(rel_path, content, content_hash, language, queries);
+    }
     let has_preparse = preparse::PRE_PARSE.contains(&language);
     let (prepared_text, re_exports_as_written) = if has_preparse {
         let prepared = panic_guard::catch(|| preparse::apply(language, rel_path, content))

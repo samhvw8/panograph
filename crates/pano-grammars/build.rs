@@ -225,4 +225,45 @@ fn main() {
         cf.compile(&format!("tree-sitter-{lang}"));
     }
     println!("cargo:rerun-if-changed=grammars/cfml");
+
+    // Spock — leostera/spock @ a742328f (editors/tree-sitter-spock, ABI 15).
+    let mut spock = c_build();
+    spock.std("c11");
+    spock.include("grammars/spock");
+    spock.file("grammars/spock/parser.c");
+    spock.file("grammars/spock/scanner.c");
+    spock.flag_if_supported("-Wno-unused-parameter");
+    spock.flag_if_supported("-Wno-unused-but-set-variable");
+    spock.flag_if_supported("-Wno-trigraphs");
+    spock.flag_if_supported("-Wno-unused-function");
+    spock.compile("tree-sitter-spock");
+    println!("cargo:rerun-if-changed=grammars/spock");
+
+    // TLA+ & PlusCal — tlaplus-community/tree-sitter-tlaplus @ add40814 (ABI 14).
+    let mut tlaplus = c_build();
+    tlaplus.std("c11");
+    tlaplus.include("grammars/tlaplus");
+    tlaplus.file("grammars/tlaplus/parser.c");
+    tlaplus.file("grammars/tlaplus/scanner.c");
+    tlaplus.flag_if_supported("-Wno-unused-parameter");
+    tlaplus.flag_if_supported("-Wno-unused-but-set-variable");
+    tlaplus.flag_if_supported("-Wno-trigraphs");
+    tlaplus.flag_if_supported("-Wno-unused-function");
+    tlaplus.flag_if_supported("-Wno-sign-compare");
+    tlaplus.compile("tree-sitter-tlaplus");
+    println!("cargo:rerun-if-changed=grammars/tlaplus");
+
+    // Lean 4 — Julian/tree-sitter-lean @ c7642ea8 (ABI 15).
+    let mut lean = c_build();
+    lean.std("c11");
+    lean.include("grammars/lean");
+    lean.file("grammars/lean/parser.c");
+    lean.file("grammars/lean/scanner.c");
+    lean.flag_if_supported("-Wno-unused-parameter");
+    lean.flag_if_supported("-Wno-unused-but-set-variable");
+    lean.flag_if_supported("-Wno-trigraphs");
+    lean.flag_if_supported("-Wno-unused-function");
+    lean.flag_if_supported("-Wno-sign-compare");
+    lean.compile("tree-sitter-lean");
+    println!("cargo:rerun-if-changed=grammars/lean");
 }

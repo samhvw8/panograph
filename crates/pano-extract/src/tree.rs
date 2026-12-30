@@ -108,6 +108,9 @@ pub fn policy_for(language: &str) -> Policy {
         "cobol" => Policy::All,        // wasm's tables; walker at parity on error trees
         "cfscript" => Policy::All,     // wasm's tables; walker at parity on error trees
         "cfquery" => Policy::All,      // wasm's tables; walker at parity on error trees
+        "tla" => Policy::All,          // never defer on error trees; hybrid fallback recovers declarations
+        "spock" => Policy::All,        // never defer on error trees; hybrid fallback recovers declarations
+        "lean" => Policy::All,         // never defer on error trees; hybrid fallback handles macro syntax
         _ => Policy::Defer,
     }
 }

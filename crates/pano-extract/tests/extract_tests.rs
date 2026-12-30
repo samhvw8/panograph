@@ -242,6 +242,27 @@ fn all_31_language_fixtures() -> Vec<LanguageFixture> {
             expected_symbol: "find_users.cfq",
             expected_kind: NodeKind::File,
         },
+        LanguageFixture {
+            lang: LanguageId::Tla,
+            rel_path: "formal/Adder.tla",
+            source: "---- MODULE Adder ----\nEXTENDS Naturals\nAdd(a, b) == a + b\n====\n",
+            expected_symbol: "Add",
+            expected_kind: NodeKind::Function,
+        },
+        LanguageFixture {
+            lang: LanguageId::Spock,
+            rel_path: "formal/adder.spock",
+            source: "const N: Int = 1;\nfn add(a: Int, b: Int) -> Int { a + b }\n",
+            expected_symbol: "add",
+            expected_kind: NodeKind::Function,
+        },
+        LanguageFixture {
+            lang: LanguageId::Lean,
+            rel_path: "proofs/Adder.lean",
+            source: "import Init\ndef add (a b : Nat) : Nat := a + b\n",
+            expected_symbol: "add",
+            expected_kind: NodeKind::Function,
+        },
     ]
 }
 
@@ -312,8 +333,8 @@ fn all_9_doc_fixtures() -> Vec<DocFixture> {
 }
 
 #[test]
-fn extracts_all_31_code_languages() {
-    assert_eq!(supported_language_count(), 31);
+fn extracts_all_34_code_languages() {
+    assert_eq!(supported_language_count(), 34);
     let fixtures = all_31_language_fixtures();
     assert_eq!(fixtures.len(), ALL_LANGUAGES.len());
 

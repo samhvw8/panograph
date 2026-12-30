@@ -128,7 +128,8 @@ pub fn language_to_u8(language: &str) -> u8 {
 
 /// Language name behind a [`language_to_u8`] code.
 pub(crate) fn language_name(code: u8) -> &'static str {
-    if (1..=31).contains(&code)
+    if code >= 1
+        && (code as usize) <= pano_grammars::ALL_LANGUAGES.len()
         && let Some(lang) = pano_grammars::ALL_LANGUAGES.get((code - 1) as usize)
     {
         return lang.as_str();

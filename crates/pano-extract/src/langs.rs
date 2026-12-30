@@ -6,8 +6,8 @@
 
 use tree_sitter::Language;
 
-/// All 31 tree-sitter code languages supported by `pano-extract`.
-pub const LANGUAGES: [&str; 31] = [
+/// All 34 tree-sitter code languages supported by `pano-extract`.
+pub const LANGUAGES: [&str; 34] = [
     "typescript",
     "tsx",
     "javascript",
@@ -39,9 +39,12 @@ pub const LANGUAGES: [&str; 31] = [
     "cobol",
     "cfscript",
     "cfquery",
+    "tla",
+    "spock",
+    "lean",
 ];
 
-/// Resolves a canonical language name (all 31 [`pano_grammars::LanguageId`] names
+/// Resolves a canonical language name (all 34 [`pano_grammars::LanguageId`] names
 /// plus `"cfml"`, `"html"`, `"graphql"`/`"gql"`, and `"yaml"`/`"yml"`) to its compiled
 /// tree-sitter [`Language`].
 #[must_use]

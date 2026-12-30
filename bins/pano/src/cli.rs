@@ -380,7 +380,7 @@ pub struct CheckArgs {
     )]
     pub status: bool,
 
-    /// Verify all 31 tree-sitter grammars (plus CFML tags) and `graph.cg` round-trip.
+    /// Verify all 34 tree-sitter grammars (plus CFML tags) and `graph.cg` round-trip.
     #[arg(
         long = "self-test",
         conflicts_with_all = ["worktree", "why_ignored", "status", "dead", "orphans", "contracts", "cycles", "impl_symbol", "communities", "chokepoints", "bridges", "gamma"]

@@ -453,3 +453,95 @@ protect(requireAuth, runOrder);
         tf.file_facts.literals
     );
 }
+
+#[test]
+fn repo_local_ts_query_rules_run_on_spock_tla_and_lean() {
+    let spock_toml = r#"
+schema_version = 1
+id = "custom-spock"
+name = "Custom Spock"
+languages = ["spock"]
+
+[[rules]]
+id = "model-link"
+primitive = "ts_query"
+emit = "edge"
+label = "call"
+query = "(model_declaration name: (identifier) @edge.from (model_body (setting value: (scoped_identifier name: (identifier) @edge.to))))"
+"#;
+    let tla_toml = r#"
+schema_version = 1
+id = "custom-tla"
+name = "Custom TLA+"
+languages = ["tla"]
+
+[[rules]]
+id = "thm-ref"
+primitive = "ts_query"
+emit = "edge"
+label = "call"
+query = "(theorem name: (identifier) @edge.from statement: (identifier_ref) @edge.to)"
+"#;
+    let lean_toml = r#"
+schema_version = 1
+id = "custom-lean"
+name = "Custom Lean"
+languages = ["lean"]
+
+[[rules]]
+id = "thm-body"
+primitive = "ts_query"
+emit = "edge"
+label = "call"
+query = "(theorem name: (identifier) @edge.from body: (by stmt: (identifier) @edge.to))"
+"#;
+
+    let mut registry = PackRegistry::empty();
+    for toml in [spock_toml, tla_toml, lean_toml] {
+        registry.register(parse_framework_pack(toml, None).expect("pack parses"));
+    }
+    let set = Arc::new(TsQuerySet::for_project(&registry).expect("queries compile"));
+
+    let spock = extract_file_with_queries(
+        "formal/m.spock",
+        b"model MyModel {\n  init = State::safe_init;\n}\n",
+        &set,
+    )
+    .expect("spock extracts");
+    assert!(
+        spock
+            .refs
+            .iter()
+            .any(|r| r.target_name == "safe_init" && r.edge_kind == EdgeKind::Calls),
+        "missing spock ts_query edge: {:?}",
+        spock.refs
+    );
+
+    let tla = extract_file_with_queries(
+        "formal/m.tla",
+        b"---- MODULE M ----\nSafe == TRUE\nTHEOREM Inv == Safe\n====\n",
+        &set,
+    )
+    .expect("tla extracts");
+    assert!(
+        tla.refs
+            .iter()
+            .any(|r| r.target_name == "Safe" && r.edge_kind == EdgeKind::Calls),
+        "missing tla ts_query edge: {:?}",
+        tla.refs
+    );
+
+    let lean = extract_file_with_queries(
+        "proofs/m.lean",
+        b"theorem t : True := by\n  trivial\n",
+        &set,
+    )
+    .expect("lean extracts");
+    assert!(
+        lean.refs
+            .iter()
+            .any(|r| r.target_name == "trivial" && r.edge_kind == EdgeKind::Calls),
+        "missing lean ts_query edge: {:?}",
+        lean.refs
+    );
+}

@@ -1,8 +1,9 @@
 //! Tree-sitter grammar registry and patched native scanners for Panograph (`pano-grammars`).
 //!
-//! Provides deterministic bindings to all 31 tree-sitter code languages (17 languages
-//! across 15 pinned grammar crates + 14 languages across 13 vendored C grammar directories
-//! including patched scanners for Ruby, Swift, VB.NET, COBOL, and CFML/CFQuery), plus the
+//! Provides deterministic bindings to all 34 tree-sitter code languages (17 languages
+//! across 15 pinned grammar crates + 17 languages across 16 vendored C grammar directories
+//! including patched scanners for Ruby, Swift, VB.NET, COBOL, and CFML/CFQuery, plus
+//! upstream TLA+, Spock, and Lean 4 grammars), plus the
 //! CFML tag grammar used by the CFML document extractor and the 9-format `DocFormat` enum.
 
 use std::fmt;
@@ -28,6 +29,9 @@ unsafe extern "C" {
     fn tree_sitter_cfscript() -> *const ();
     fn tree_sitter_cfquery() -> *const ();
     fn tree_sitter_cfml() -> *const ();
+    fn tree_sitter_tlaplus() -> *const ();
+    fn tree_sitter_spock() -> *const ();
+    fn tree_sitter_lean() -> *const ();
 }
 
 /// Errors returned while configuring a tree-sitter parser or parsing source text.
@@ -57,7 +61,7 @@ pub enum GrammarError {
     },
 }
 
-/// All 31 tree-sitter code languages supported by Panograph.
+/// All 34 tree-sitter code languages supported by Panograph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LanguageId {
     TypeScript,
@@ -91,10 +95,14 @@ pub enum LanguageId {
     Cobol,
     CfScript,
     CfQuery,
+    Tla,
+    Spock,
+    Lean,
 }
 
-/// Canonical ordered list of all 31 supported code languages.
-pub const ALL_LANGUAGES: [LanguageId; 31] = [
+/// Canonical ordered list of all 34 supported code languages.
+/// Append-only so compact `u8` codes (`1..=31`, `32..=34`) remain stable across indexes.
+pub const ALL_LANGUAGES: [LanguageId; 34] = [
     LanguageId::TypeScript,
     LanguageId::Tsx,
     LanguageId::JavaScript,
@@ -126,6 +134,9 @@ pub const ALL_LANGUAGES: [LanguageId; 31] = [
     LanguageId::Cobol,
     LanguageId::CfScript,
     LanguageId::CfQuery,
+    LanguageId::Tla,
+    LanguageId::Spock,
+    LanguageId::Lean,
 ];
 
 impl LanguageId {
@@ -164,6 +175,9 @@ impl LanguageId {
             Self::Cobol => "cobol",
             Self::CfScript => "cfscript",
             Self::CfQuery => "cfquery",
+            Self::Tla => "tla",
+            Self::Spock => "spock",
+            Self::Lean => "lean",
         }
     }
 
@@ -202,6 +216,9 @@ impl LanguageId {
             "cobol" => Some(Self::Cobol),
             "cfscript" => Some(Self::CfScript),
             "cfquery" => Some(Self::CfQuery),
+            "tla" | "tlaplus" => Some(Self::Tla),
+            "spock" => Some(Self::Spock),
+            "lean" | "lean4" => Some(Self::Lean),
             _ => None,
         }
     }
@@ -281,13 +298,13 @@ impl fmt::Display for DocFormat {
     }
 }
 
-/// Returns the number of tree-sitter code languages registered in this build (`31`).
+/// Returns the number of tree-sitter code languages registered in this build (`34`).
 #[must_use]
 pub const fn registered_language_count() -> usize {
     ALL_LANGUAGES.len()
 }
 
-/// Returns the static slice of all 31 registered tree-sitter code languages.
+/// Returns the static slice of all 34 registered tree-sitter code languages.
 #[must_use]
 pub fn all_languages() -> &'static [LanguageId] {
     &ALL_LANGUAGES
@@ -362,17 +379,26 @@ pub fn language_for(lang: LanguageId) -> Language {
         LanguageId::CfQuery => {
             unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_cfquery) }.into()
         }
+        LanguageId::Tla => {
+            unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_tlaplus) }.into()
+        }
+        LanguageId::Spock => {
+            unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_spock) }.into()
+        }
+        LanguageId::Lean => {
+            unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_lean) }.into()
+        }
     }
 }
 
 /// Returns the CFML tag grammar (`tree_sitter_cfml`), used exclusively by the CFML
-/// document reader (`DocFormat::Cfml`) and not counted in the 31 code languages.
+/// document reader (`DocFormat::Cfml`) and not counted in the 34 code languages.
 #[must_use]
 pub fn cfml_tag_language() -> Language {
     unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_cfml) }.into()
 }
 
-/// Resolves a canonical grammar name (all 31 [`LanguageId`] names plus `"cfml"`, `"html"`,
+/// Resolves a canonical grammar name (all 34 [`LanguageId`] names plus `"cfml"`, `"html"`,
 /// `"graphql"` / `"gql"`, and `"yaml"` / `"yml"`) directly to its compiled tree-sitter [`Language`].
 #[must_use]
 pub fn grammar_for_name(name: &str) -> Option<Language> {
@@ -516,6 +542,9 @@ pub fn detect_language(path: &str) -> Option<LanguageId> {
         "vb" => Some(LanguageId::VbNet),
         "erl" | "hrl" | "escript" => Some(LanguageId::Erlang),
         "tf" | "tfvars" | "tofu" => Some(LanguageId::Terraform),
+        "tla" => Some(LanguageId::Tla),
+        "spock" => Some(LanguageId::Spock),
+        "lean" => Some(LanguageId::Lean),
         _ => None,
     }
 }
@@ -643,10 +672,13 @@ fn smoke_snippet(lang: LanguageId) -> String {
         .to_owned(),
         LanguageId::CfScript => "component {\n  public numeric function add(numeric a, numeric b) {\n    return a + b;\n  }\n}\n".to_owned(),
         LanguageId::CfQuery => "SELECT id, name FROM users WHERE active = 1\n".to_owned(),
+        LanguageId::Tla => "---- MODULE Adder ----\nEXTENDS Naturals\nAdd(a, b) == a + b\n====\n".to_owned(),
+        LanguageId::Spock => "const N: Int = 1;\nstruct State { count: Int }\nfn add(a: Int, b: Int) -> Int { a + b }\n".to_owned(),
+        LanguageId::Lean => "import Init\ndef add (a b : Nat) : Nat := a + b\ntheorem add_zero (n : Nat) : n + 0 = n := by simp\n".to_owned(),
     }
 }
 
-/// Parses a representative smoke snippet with every one of the 31 registered
+/// Parses a representative smoke snippet with every one of the 34 registered
 /// grammars and verifies every parse tree completes cleanly without syntax errors.
 pub fn self_test_all() -> Result<SelfTestReport, GrammarError> {
     let mut entries = Vec::with_capacity(ALL_LANGUAGES.len());
@@ -688,15 +720,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registers_all_31_code_languages_and_9_doc_formats() {
-        assert_eq!(registered_language_count(), 31);
-        assert_eq!(all_languages().len(), 31);
+    fn registers_all_34_code_languages_and_9_doc_formats() {
+        assert_eq!(registered_language_count(), 34);
+        assert_eq!(all_languages().len(), 34);
         assert_eq!(all_doc_formats().len(), 9);
 
         for &lang in all_languages() {
             assert_eq!(LanguageId::from_name(lang.as_str()), Some(lang));
             assert!(grammar_for_name(lang.as_str()).is_some());
         }
+        assert_eq!(LanguageId::from_name("tlaplus"), Some(LanguageId::Tla));
+        assert_eq!(LanguageId::from_name("lean4"), Some(LanguageId::Lean));
         assert!(grammar_for_name("cfml").is_some());
 
         for &doc in all_doc_formats() {
@@ -705,12 +739,27 @@ mod tests {
     }
 
     #[test]
-    fn self_test_all_31_grammars_parse_cleanly() {
-        let report = self_test_all().expect("all 31 tree-sitter grammars must parse cleanly");
-        assert_eq!(report.total, 31);
-        assert_eq!(report.passed, 31);
-        assert_eq!(report.entries.len(), 31);
+    fn self_test_all_34_grammars_parse_cleanly() {
+        let report = self_test_all().expect("all 34 tree-sitter grammars must parse cleanly");
+        assert_eq!(report.total, 34);
+        assert_eq!(report.passed, 34);
+        assert_eq!(report.entries.len(), 34);
         assert!(report.entries.iter().all(|e| !e.has_error && e.node_count > 1));
+    }
+
+    #[test]
+    fn spock_grammar_parses_real_storage_concurrency_spec_cleanly() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../formal/storage_concurrency.spock"
+        );
+        let src = std::fs::read(path).expect("read formal/storage_concurrency.spock");
+        let tree = parse_source(LanguageId::Spock, &src).expect("parse storage_concurrency.spock");
+        assert!(
+            !tree.root_node().has_error(),
+            "spock spec had parse error: {}",
+            tree.root_node().to_sexp()
+        );
     }
 
     #[test]
@@ -771,6 +820,9 @@ mod tests {
         assert_eq!(detect_language("legacy/PAYROLL.CBL"), Some(LanguageId::Cobol));
         assert_eq!(detect_language("src/Service.cfs"), Some(LanguageId::CfScript));
         assert_eq!(detect_language("windows\\path\\Main.vb"), Some(LanguageId::VbNet));
+        assert_eq!(detect_language("formal/Lock.tla"), Some(LanguageId::Tla));
+        assert_eq!(detect_language("formal/model.spock"), Some(LanguageId::Spock));
+        assert_eq!(detect_language("proofs/Main.lean"), Some(LanguageId::Lean));
         assert_eq!(detect_language("README.md"), None);
         assert_eq!(detect_language("Makefile"), None);
 
