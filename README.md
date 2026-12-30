@@ -2,7 +2,7 @@
 
 Single-binary, local-first Rust code-intelligence kernel for multi-language repositories.
 
-Panograph indexes 31 code languages, 9 document formats, and 3 embedded guest grammars (`html`, `yaml`, `graphql`) into a D1 hybrid store (bundled SQLite v2 + 64-byte-aligned read-only `mmap` `graph.cg` + `<6 ms` `delta.cg` + bit-31 linked git worktree overlays). Local CLI queries and `<2 ms` hooks run synchronously with zero idle RAM (`daemon.mode = "off"` by default), and legacy `.codegraph/codegraph.db` (`v18`) indexes open strictly read-only.
+Panograph indexes 34 code languages, 9 document formats, and 3 embedded guest grammars (`html`, `yaml`, `graphql`) into a D1 hybrid store (bundled SQLite v2 + 64-byte-aligned read-only `mmap` `graph.cg` + `<6 ms` `delta.cg` + bit-31 linked git worktree overlays). Local CLI queries and `<2 ms` hooks run synchronously with zero idle RAM (`daemon.mode = "off"` by default), and legacy `.codegraph/codegraph.db` (`v18`) indexes open strictly read-only.
 
 ## Install
 
