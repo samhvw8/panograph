@@ -162,6 +162,7 @@ fn a_worktree_overlay_runs_the_packs_of_its_checkout() {
     git(&["config", "user.email", "test@panograph.dev"]);
     git(&["config", "user.name", "Panograph Test"]);
     git(&["add", "."]);
+    git(&["add", "-f", ".panograph/frameworks/custom.toml"]);
     git(&["commit", "-q", "-m", "initial"]);
     index_project(&main, &test_config(), &IndexOptions::default()).expect("index main");
     git(&["worktree", "add", "-q", "-b", "feat/routes", wt.to_str().expect("utf-8 path")]);
@@ -334,6 +335,7 @@ query = '''(call_expression
     git(&["config", "user.email", "test@panograph.dev"]);
     git(&["config", "user.name", "Panograph Test"]);
     git(&["add", "."]);
+    git(&["add", "-f", ".panograph/frameworks/team-overlay.toml"]);
     git(&["commit", "-q", "-m", "initial"]);
 
     index_project(&main, &test_config(), &IndexOptions::default()).expect("index main");
