@@ -3,14 +3,12 @@
 //! Combines bundled SQLite (`panograph.db`) with immutable 64-byte-aligned
 //! `mmap` snapshots (`graph.cg`), incremental deltas (`delta.cg`), stacked
 //! worktree overlays (`overlay.{db,cg}`), `0444`/`0555` read-only fallback,
-//! legacy `v18` `.codegraph/codegraph.db` read-only compatibility, portable
-//! commit-keyed snapshot bundles, and versioned migrations.
+//! portable commit-keyed snapshot bundles, and versioned migrations.
 //!
 //! Architectural invariant: strictly synchronous — zero `tokio`, `hyper`, or `axum`.
 
 pub mod cg_format;
 pub mod db;
-pub mod legacy_v18;
 pub mod manifest;
 pub mod migrate;
 pub mod overlay;
@@ -32,10 +30,6 @@ pub use db::{
     CANONICAL_META_KEYS, ContractRecord, DbOpenMode, EdgeMetaRecord, EdgeRow, FileBm25Stats,
     FileRecord, NodeRow, ObservedEdgeRecord, PackageRecord, PanoDb, RoOpenOptions,
     UnresolvedRefRecord, open_db_ro, open_db_rw,
-};
-pub use legacy_v18::{
-    LegacyEdgeRecord, LegacyFileRecord, LegacyIndexSummary, LegacyNodeRecord, LegacyV18Store,
-    is_legacy_v18_db,
 };
 pub use manifest::{
     CurrentManifest, DualRootMapper, OVERLAY_META_FILE, OverlayEdgeMeta, OverlayMeta,

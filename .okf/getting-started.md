@@ -10,7 +10,7 @@ generated: { by: process:panograph-bootstrap, at: "2026-12-23T17:00:00Z" }
 
 # Overview
 
-Panograph (`pano`) is a local-first, single-binary Rust code intelligence CLI, TUI, and MCP server (`panograph` Cargo package, `pano` executable, `.panograph/` index directory). Its workspace lives at `/Users/samhv/workspace/tools/panograph`, while `/Users/samhv/workspace/oss/codegraph` remains a frozen read-only differential oracle.
+Panograph (`pano`) is a local-first, single-binary Rust code intelligence CLI, TUI, and MCP server (`panograph` Cargo package, `pano` executable, `.panograph/` index directory). Its workspace lives at `/Users/samhv/workspace/tools/panograph`.
 
 See [Architecture Overview](architecture/overview.md) for the 11-crate workspace layout and [Decisions](decisions/index.md) for the locked design contracts.
 

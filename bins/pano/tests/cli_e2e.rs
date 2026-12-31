@@ -4,7 +4,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -12,7 +11,7 @@ mod support;
 use support::ChildGuard;
 
 #[cfg(unix)]
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 
 fn pano_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_pano"))
@@ -126,79 +125,6 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn create_legacy_v18_db(db_path: &Path) {
-    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let conn = Connection::open(db_path).unwrap();
-    conn.execute_batch(
-        r#"
-        CREATE TABLE schema_versions (
-            version INTEGER PRIMARY KEY,
-            applied_at INTEGER NOT NULL,
-            description TEXT NOT NULL
-        );
-        INSERT INTO schema_versions VALUES (18, 1700000000, 'legacy v18');
-
-        CREATE TABLE files (
-            path TEXT PRIMARY KEY,
-            content_hash TEXT NOT NULL,
-            language TEXT NOT NULL,
-            size INTEGER NOT NULL,
-            modified_at INTEGER NOT NULL,
-            indexed_at INTEGER NOT NULL
-        );
-        INSERT INTO files VALUES ('src/main.ts', 'abc123', 'typescript', 420, 1700000000, 1700000001);
-        INSERT INTO files VALUES ('src/service.ts', 'def456', 'typescript', 880, 1700000000, 1700000001);
-
-        CREATE TABLE nodes (
-            id TEXT PRIMARY KEY,
-            kind TEXT NOT NULL,
-            name TEXT NOT NULL,
-            qualified_name TEXT NOT NULL,
-            file_path TEXT NOT NULL,
-            language TEXT NOT NULL,
-            start_line INTEGER NOT NULL,
-            end_line INTEGER NOT NULL,
-            start_column INTEGER NOT NULL DEFAULT 0,
-            end_column INTEGER NOT NULL DEFAULT 0,
-            docstring TEXT,
-            signature TEXT,
-            is_exported INTEGER NOT NULL DEFAULT 0,
-            is_async INTEGER NOT NULL DEFAULT 0,
-            is_static INTEGER NOT NULL DEFAULT 0
-        );
-        INSERT INTO nodes VALUES (
-            'function:src/main.ts:bootstrap:1', 'function', 'bootstrap', 'main.bootstrap',
-            'src/main.ts', 'typescript', 1, 20, 0, 1, 'Starts app', 'async function bootstrap()',
-            1, 1, 0
-        );
-        INSERT INTO nodes VALUES (
-            'method:src/service.ts:UserService.load:10', 'method', 'load', 'UserService.load',
-            'src/service.ts', 'typescript', 10, 35, 2, 3, 'Loads user', 'load(id: string)',
-            1, 0, 0
-        );
-
-        CREATE TABLE edges (
-            source TEXT NOT NULL,
-            target TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            line INTEGER,
-            metadata TEXT
-        );
-        INSERT INTO edges VALUES (
-            'function:src/main.ts:bootstrap:1',
-            'method:src/service.ts:UserService.load:10',
-            'calls',
-            12,
-            '{"synthBy":"router"}'
-        );
-
-        CREATE VIRTUAL TABLE nodes_fts USING fts5(name, qualified_name, docstring);
-        CREATE VIRTUAL TABLE object_members_fts USING fts5(names);
-        CREATE VIRTUAL TABLE file_content_fts USING fts5(file_path, body_tokens);
-        "#,
-    )
-    .unwrap();
-}
 
 #[test]
 fn cli_version_plain_and_strict_pano_v1_json() {
@@ -322,7 +248,7 @@ fn cli_check_worktree_main_linked_and_subdirectory() {
 }
 
 #[test]
-fn cli_check_why_ignored_global_negation_panographignore_and_legacy_fallback() {
+fn cli_check_why_ignored_global_negation_and_panographignore() {
     let tmp = TempDir::new().unwrap();
     let fake_home = tmp.path().join("home");
     let global_ignore_dir = fake_home.join(".config/panograph");
@@ -405,157 +331,6 @@ fn cli_check_why_ignored_global_negation_panographignore_and_legacy_fallback() {
     assert_eq!(v["data"]["provenance"]["source_file"], ".panographignore");
     assert_eq!(v["data"]["provenance"]["line_no"], 2);
 
-    // Case B: Repo WITHOUT `.panographignore`, WITH legacy `.codegraphignore` RO fallback
-    let repo_b = tmp.path().join("repo-b");
-    fs::create_dir_all(repo_b.join("gen")).unwrap();
-    fs::write(repo_b.join(".codegraphignore"), "gen/**\n").unwrap();
-    fs::write(repo_b.join("gen/out.ts"), "export const x = 1;\n").unwrap();
-
-    let out_legacy = pano_bin()
-        .env("HOME", &fake_home)
-        .env_remove("XDG_CONFIG_HOME")
-        .args([
-            "-C",
-            repo_b.to_str().unwrap(),
-            "check",
-            "--why-ignored",
-            "gen/out.ts",
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(out_legacy.status.success());
-    let v: Value = serde_json::from_slice(&out_legacy.stdout).unwrap();
-    assert_eq!(v["data"]["provenance"]["ignored"], true);
-    assert_eq!(v["data"]["provenance"]["layer"], "ProjectIgnore");
-    assert_eq!(v["data"]["provenance"]["source_file"], ".codegraphignore");
-    assert_eq!(v["data"]["provenance"]["line_no"], 1);
-    assert_eq!(v["data"]["provenance"]["pattern"], "gen/**");
-    let sources = v["data"]["active_sources"].as_array().unwrap();
-    assert!(sources.iter().any(|s| {
-        s["source_file"] == ".codegraphignore" && s["legacy_fallback"] == true
-    }));
-}
-
-#[test]
-#[cfg(unix)]
-fn cli_status_on_0444_legacy_v18_zero_writes_then_dry_run_migrate_and_idempotent_check() {
-    let tmp = TempDir::new().unwrap();
-    let repo = tmp.path().join("legacy-repo");
-    let fake_home = tmp.path().join("home");
-    let cache_dir = tmp.path().join("xdg-cache");
-    fs::create_dir_all(&repo).unwrap();
-    fs::create_dir_all(&fake_home).unwrap();
-    fs::create_dir_all(&cache_dir).unwrap();
-
-    let legacy_dir = repo.join(".codegraph");
-    let legacy_db = legacy_dir.join("codegraph.db");
-    create_legacy_v18_db(&legacy_db);
-
-    // Snapshot SHA-256 before making strictly read-only (`0444` file + `0555` dir).
-    let before_bytes = fs::read(&legacy_db).unwrap();
-    let sha_before = sha256_hex(&before_bytes);
-    fs::set_permissions(&legacy_db, fs::Permissions::from_mode(0o444)).unwrap();
-    fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o555)).unwrap();
-
-    // 1. `pano check --status --json` on 0444 legacy DB -> strictly RO, zero bytes modified
-    let status_out = pano_bin()
-        .env("HOME", &fake_home)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .env_remove("XDG_CONFIG_HOME")
-        .args(["-C", repo.to_str().unwrap(), "check", "--status", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        status_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&status_out.stderr)
-    );
-    let status_env: Value = serde_json::from_slice(&status_out.stdout).unwrap();
-    assert_eq!(status_env["schema_version"], "pano.v1");
-    assert_eq!(status_env["freshness"]["read_only"], true);
-    assert_eq!(status_env["freshness"]["legacy_compat"], true);
-    assert_eq!(status_env["data"]["index"]["kind"], "legacy_codegraph");
-    assert_eq!(status_env["data"]["index"]["schema_version"], 18);
-    assert_eq!(status_env["data"]["index"]["file_count"], 2);
-    assert_eq!(status_env["data"]["index"]["node_count"], 2);
-    assert_eq!(status_env["data"]["index"]["edge_count"], 1);
-    assert_eq!(
-        sha256_hex(&fs::read(&legacy_db).unwrap()),
-        sha_before,
-        "legacy v18 DB must remain byte-for-byte SHA-256 identical after `pano check --status`"
-    );
-
-    // 2. `pano migrate --dry-run --json` -> exits 0, zero writes, .panograph/ NOT created
-    let dry_out = pano_bin()
-        .env("HOME", &fake_home)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .env_remove("XDG_CONFIG_HOME")
-        .args(["-C", repo.to_str().unwrap(), "migrate", "--dry-run", "--json"])
-        .output()
-        .unwrap();
-    assert!(dry_out.status.success());
-    let dry_env: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
-    assert_eq!(dry_env["schema_version"], "pano.v1");
-    assert_eq!(dry_env["data"]["status"], "pending");
-    assert!(!repo.join(".panograph").exists());
-    assert_eq!(sha256_hex(&fs::read(&legacy_db).unwrap()), sha_before);
-
-    // 3. `pano migrate --json` -> migrates into `.panograph/` cleanly while keeping legacy DB intact
-    let mig_out = pano_bin()
-        .env("HOME", &fake_home)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .env_remove("XDG_CONFIG_HOME")
-        .args(["-C", repo.to_str().unwrap(), "migrate", "--json"])
-        .output()
-        .unwrap();
-    assert!(
-        mig_out.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&mig_out.stderr)
-    );
-    let mig_env: Value = serde_json::from_slice(&mig_out.stdout).unwrap();
-    assert_eq!(mig_env["schema_version"], "pano.v1");
-    assert_eq!(mig_env["data"]["status"], "migrated");
-    assert_eq!(mig_env["data"]["migrated_files"], 2);
-    assert_eq!(mig_env["data"]["migrated_nodes"], 2);
-    assert_eq!(mig_env["data"]["migrated_edges"], 1);
-    assert_eq!(mig_env["data"]["pruned_legacy"], false);
-    assert!(repo.join(".panograph/current.manifest").is_file());
-    assert!(repo.join(".panograph/panograph.db").is_file());
-    assert!(repo.join(".panograph/snapshots/graph.1.cg").is_file());
-    assert_eq!(sha256_hex(&fs::read(&legacy_db).unwrap()), sha_before);
-
-    // 4. `pano check --status --json` after migration -> detects native D1 `.panograph/` + graph.cg stats
-    let post_status = pano_bin()
-        .env("HOME", &fake_home)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .env_remove("XDG_CONFIG_HOME")
-        .args(["-C", repo.to_str().unwrap(), "check", "--status", "--json"])
-        .output()
-        .unwrap();
-    assert!(post_status.status.success());
-    let post_env: Value = serde_json::from_slice(&post_status.stdout).unwrap();
-    assert_eq!(post_env["data"]["index"]["kind"], "panograph");
-    assert_eq!(post_env["data"]["index"]["upgrade_class"]["class"], "up_to_date");
-    assert_eq!(post_env["data"]["index"]["graph_stats"]["node_count"], 2);
-    assert_eq!(post_env["data"]["index"]["graph_stats"]["edge_count"], 1);
-
-    // 5. Second `pano migrate --check --json` -> exits 0 and reports `up_to_date`
-    let check_out = pano_bin()
-        .env("HOME", &fake_home)
-        .env("XDG_CACHE_HOME", &cache_dir)
-        .env_remove("XDG_CONFIG_HOME")
-        .args(["-C", repo.to_str().unwrap(), "migrate", "--check", "--json"])
-        .output()
-        .unwrap();
-    assert!(check_out.status.success());
-    let check_env: Value = serde_json::from_slice(&check_out.stdout).unwrap();
-    assert_eq!(check_env["data"]["status"], "up_to_date");
-
-    // Restore permissions so TempDir cleans up cleanly.
-    fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&legacy_db, fs::Permissions::from_mode(0o644)).unwrap();
 }
 
 #[test]
@@ -701,41 +476,6 @@ fn cli_non_git_indexed_and_gitignored_dirs_do_not_climb_into_enclosing_git_repo(
     run_git(&enclosing, &["add", "."]);
     run_git(&enclosing, &["commit", "-m", "initial"]);
     let enclosing_canon = fs::canonicalize(&enclosing).unwrap();
-
-    // Bug 1a: Non-git directory with `.codegraph/codegraph.db` nested inside gitignored `data/`.
-    let voxtract = enclosing.join("data/stage2-bench/voxtract");
-    let voxtract_sub = voxtract.join("bot/src");
-    fs::create_dir_all(&voxtract_sub).unwrap();
-    let legacy_db = voxtract.join(".codegraph/codegraph.db");
-    create_legacy_v18_db(&legacy_db);
-    let sha_before = sha256_hex(&fs::read(&legacy_db).unwrap());
-    let voxtract_canon = fs::canonicalize(&voxtract).unwrap();
-
-    for target in [&voxtract, &voxtract_sub] {
-        let out = pano_bin()
-            .env("HOME", &fake_home)
-            .env("XDG_CACHE_HOME", &cache_dir)
-            .env_remove("XDG_CONFIG_HOME")
-            .args(["-C", target.to_str().unwrap(), "check", "--status", "--json"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let env: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(env["schema_version"], "pano.v1");
-        assert_eq!(env["repo_root"], voxtract_canon.display().to_string());
-        assert_eq!(env["data"]["repo_root"], voxtract_canon.display().to_string());
-        assert_eq!(env["data"]["checkout"]["kind"], "not_git_repo");
-        assert_eq!(env["data"]["legacy_compat"], true);
-        assert_eq!(env["data"]["read_only"], true);
-        assert_eq!(env["data"]["index"]["kind"], "legacy_codegraph");
-        assert_eq!(env["data"]["index"]["schema_version"], 18);
-        assert_eq!(env["data"]["index"]["node_count"], 2);
-    }
-    assert_eq!(sha256_hex(&fs::read(&legacy_db).unwrap()), sha_before);
 
     // Bug 1b: Non-git directory with `.panograph/` nested inside enclosing git repo (not gitignored).
     let sub_pano = enclosing.join("nested-pano");
@@ -2694,16 +2434,10 @@ fn cli_hook_pre_tool_session_start_zero_noop_disk_writes_and_telemetry_cli() {
     let fake_home = tmp.path().join("home");
     let tel_dir = tmp.path().join("telemetry");
     let plain = tmp.path().join("plain-repo");
-    let cg_repo = tmp.path().join("legacy-cg-repo");
-    let cg_sub = cg_repo.join("src/pkg");
     let pano_repo = tmp.path().join("pano-repo");
     fs::create_dir_all(&fake_home).unwrap();
     fs::create_dir_all(&plain).unwrap();
-    fs::create_dir_all(cg_repo.join(".codegraph")).unwrap();
-    fs::create_dir_all(&cg_sub).unwrap();
     fs::create_dir_all(pano_repo.join(".panograph")).unwrap();
-    // $HOME/.codegraph is global state dir, NEVER a project index!
-    fs::create_dir_all(fake_home.join(".codegraph")).unwrap();
 
     let run_hook = |args: &[&str], stdin_json: &str| {
         let mut cmd = pano_bin();
@@ -2725,7 +2459,7 @@ fn cli_hook_pre_tool_session_start_zero_noop_disk_writes_and_telemetry_cli() {
         child.wait_with_output().unwrap()
     };
 
-    // --- 1. Every silent case from test-codegraph-remind.sh + $HOME + pano bypass ---
+    // --- 1. Every silent case + $HOME + pano bypass ---
     // MUST exit 0, emit empty stdout, AND write ZERO telemetry bytes!
     let silent_cases: Vec<(&str, Value)> = vec![
         (
@@ -2733,36 +2467,28 @@ fn cli_hook_pre_tool_session_start_zero_noop_disk_writes_and_telemetry_cli() {
             serde_json::json!({"tool_name":"Grep","cwd":plain,"tool_input":{"pattern":"handleRequest"}}),
         ),
         (
-            "$HOME/.codegraph must never trigger",
-            serde_json::json!({"tool_name":"Grep","cwd":fake_home,"tool_input":{"pattern":"handleRequest"}}),
-        ),
-        (
             "indexed dir + Bash ls",
-            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"ls -la"}}),
+            serde_json::json!({"tool_name":"Bash","cwd":pano_repo,"tool_input":{"command":"ls -la"}}),
         ),
         (
             "indexed dir + Bash git status",
-            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"git status"}}),
+            serde_json::json!({"tool_name":"Bash","cwd":pano_repo,"tool_input":{"command":"git status"}}),
         ),
         (
             "indexed dir + Grep log phrase",
-            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"failed to connect to database"}}),
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"failed to connect to database"}}),
         ),
         (
             "indexed dir + Grep config key server.port",
-            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"server.port"}}),
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"server.port"}}),
         ),
         (
             "indexed dir + Grep file path",
-            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"src/auth/login.ts"}}),
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"src/auth/login.ts"}}),
         ),
         (
             "indexed dir + Bash rg log phrase",
-            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"rg \"failed to connect to database\""}}),
-        ),
-        (
-            "indexed dir + Bash codegraph explore Foo",
-            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"codegraph explore Foo"}}),
+            serde_json::json!({"tool_name":"Bash","cwd":pano_repo,"tool_input":{"command":"rg \"failed to connect to database\""}}),
         ),
         (
             "indexed dir + Bash pano find handleRequest",
@@ -2793,35 +2519,35 @@ fn cli_hook_pre_tool_session_start_zero_noop_disk_writes_and_telemetry_cli() {
         "no-op hooks MUST NOT create or touch usage.jsonl!"
     );
 
-    // --- 2. Every firing case (legacy .codegraph/ + .panograph/ + agy run_command) ---
+    // --- 2. Every firing case (.panograph/ + agy run_command) ---
     let firing_cases: Vec<(&str, Value)> = vec![
         (
-            "legacy .codegraph Grep camelCase",
-            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"handleRequest"}}),
+            ".panograph Grep camelCase",
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"handleRequest"}}),
         ),
         (
-            "legacy .codegraph Grep class Foo",
-            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"class Foo"}}),
+            ".panograph Grep class Foo",
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"class Foo"}}),
         ),
         (
-            "legacy .codegraph subdir Grep snake_case",
-            serde_json::json!({"tool_name":"Grep","cwd":cg_sub,"tool_input":{"pattern":"validate_token"}}),
+            ".panograph subdir Grep snake_case",
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"validate_token"}}),
         ),
         (
-            "legacy .codegraph Grep func main",
-            serde_json::json!({"tool_name":"Grep","cwd":cg_repo,"tool_input":{"pattern":"func main"}}),
+            ".panograph Grep func main",
+            serde_json::json!({"tool_name":"Grep","cwd":pano_repo,"tool_input":{"pattern":"func main"}}),
         ),
         (
-            "legacy .codegraph Bash rg validateToken",
-            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"rg \"validateToken\""}}),
+            ".panograph Bash rg validateToken",
+            serde_json::json!({"tool_name":"Bash","cwd":pano_repo,"tool_input":{"command":"rg \"validateToken\""}}),
         ),
         (
-            "legacy .codegraph Bash grep -rn handleRequest src/",
-            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"grep -rn handleRequest src/"}}),
+            ".panograph Bash grep -rn handleRequest src/",
+            serde_json::json!({"tool_name":"Bash","cwd":pano_repo,"tool_input":{"command":"grep -rn handleRequest src/"}}),
         ),
         (
-            "legacy .codegraph Bash rg -e class Foo",
-            serde_json::json!({"tool_name":"Bash","cwd":cg_repo,"tool_input":{"command":"rg -e \"class Foo\" ."}}),
+            ".panograph Bash rg -e class Foo",
+            serde_json::json!({"tool_name":"Bash","cwd":pano_repo,"tool_input":{"command":"rg -e \"class Foo\" ."}}),
         ),
         (
             ".panograph Grep SCREAMING_SNAKE",
@@ -2865,8 +2591,9 @@ fn cli_hook_pre_tool_session_start_zero_noop_disk_writes_and_telemetry_cli() {
     assert_eq!(agy_v["decision"], "allow");
     assert!(agy_v["reason"].as_str().unwrap().contains("pano_query"));
 
-    // SessionStart fires on both `.panograph/` and legacy `.codegraph/`
-    for (dir, expected_frag) in [(&pano_repo, ".panograph/"), (&cg_repo, "legacy .codegraph/")] {
+    // SessionStart fires on `.panograph/`
+    {
+        let (dir, expected_frag) = (&pano_repo, ".panograph/");
         let out = run_hook(
             &["hook", "session-start"],
             &serde_json::json!({"cwd": dir}).to_string(),
@@ -2891,8 +2618,8 @@ fn cli_hook_pre_tool_session_start_zero_noop_disk_writes_and_telemetry_cli() {
         .unwrap();
     assert!(sum_out.status.success());
     let sum_v: Value = serde_json::from_slice(&sum_out.stdout).unwrap();
-    assert_eq!(sum_v["data"]["total_events"], 13);
-    assert_eq!(sum_v["data"]["hook_steer_events"], 13);
+    assert_eq!(sum_v["data"]["total_events"], 12);
+    assert_eq!(sum_v["data"]["hook_steer_events"], 12);
 
     let off_out = pano_bin()
         .env("HOME", &fake_home)
@@ -2923,28 +2650,11 @@ fn cli_hook_pre_tool_session_start_zero_noop_disk_writes_and_telemetry_cli() {
 }
 
 #[test]
-fn cli_install_alias_check_replace_codegraph_and_install_sh_checksum_verified() {
+fn cli_install_alias_check_and_install_sh_checksum_verified() {
     let tmp = TempDir::new().unwrap();
     let fake_home = tmp.path().join("home");
     fs::create_dir_all(fake_home.join(".omp/agent/extensions")).unwrap();
     fs::create_dir_all(fake_home.join(".gemini/config/hooks")).unwrap();
-    // Seed legacy codegraph MCP & hook adapters to test `--replace-codegraph`
-    fs::write(
-        fake_home.join(".claude.json"),
-        "{\"mcpServers\":{\"codegraph\":{\"command\":\"codegraph\",\"args\":[\"serve\",\"--mcp\"]}}}\n",
-    )
-    .unwrap();
-    fs::write(
-        fake_home.join(".omp/agent/extensions/codegraph-remind.ts"),
-        "// legacy\n",
-    )
-    .unwrap();
-    fs::write(
-        fake_home.join(".gemini/config/hooks/agy-codegraph-remind.sh"),
-        "#!/bin/sh\n",
-    )
-    .unwrap();
-
     // 1. `pano install --check` exits 1 when drift is detected and writes nothing.
     let chk1 = pano_bin()
         .args([
@@ -2961,7 +2671,7 @@ fn cli_install_alias_check_replace_codegraph_and_install_sh_checksum_verified() 
     assert_eq!(chk1.status.code(), Some(1));
     assert!(!fake_home.join(".omp/agent/extensions/panograph.ts").exists());
 
-    // 2. Apply with `--yes --force --replace-codegraph` across all harnesses.
+    // 2. Apply with `--yes --force` across all harnesses.
     let apply = pano_bin()
         .args([
             "install",
@@ -2969,7 +2679,6 @@ fn cli_install_alias_check_replace_codegraph_and_install_sh_checksum_verified() 
             "all",
             "--home",
             fake_home.to_str().unwrap(),
-            "--replace-codegraph",
             "--yes",
             "--force",
         ])
@@ -2981,9 +2690,7 @@ fn cli_install_alias_check_replace_codegraph_and_install_sh_checksum_verified() 
         String::from_utf8_lossy(&apply.stderr)
     );
     let claude_json = fs::read_to_string(fake_home.join(".claude.json")).unwrap();
-    assert!(claude_json.contains("panograph") && !claude_json.contains("codegraph"));
-    assert!(!fake_home.join(".omp/agent/extensions/codegraph-remind.ts").exists());
-    assert!(!fake_home.join(".gemini/config/hooks/agy-codegraph-remind.sh").exists());
+    assert!(claude_json.contains("panograph"));
     assert!(fake_home.join(".omp/agent/extensions/panograph.ts").is_file());
     assert!(fake_home.join(".config/opencode/plugins/panograph.ts").is_file());
     assert!(fake_home.join(".pi/agent/extensions/panograph.ts").is_file());
@@ -3284,7 +2991,7 @@ fn committed_all_harness_plugin_manifests_are_valid_and_schema_conformant() {
 }
 
 #[test]
-fn cli_init_alias_session_start_four_states_and_legacy_status_warnings() {
+fn cli_init_alias_and_session_start_states() {
     let tmp = TempDir::new().unwrap();
     let tel_dir = tmp.path().join("telemetry");
 
@@ -3346,20 +3053,6 @@ fn cli_init_alias_session_start_four_states_and_legacy_status_warnings() {
         "expected NOTICE naming pano init, got: {uninit_out}"
     );
 
-    // 4. State 2 (legacy .codegraph/ only): WARN naming read-only, no auto-sync, pano init/migrate.
-    let legacy_repo = tmp.path().join("legacy-repo");
-    fs::create_dir_all(legacy_repo.join("src")).unwrap();
-    fs::write(legacy_repo.join("src/main.ts"), "export async function bootstrap() {}\n").unwrap();
-    create_legacy_v18_db(&legacy_repo.join(".codegraph/codegraph.db"));
-    let legacy_out = run_session_start(&legacy_repo);
-    assert!(
-        legacy_out.contains("WARN:")
-            && legacy_out.contains("legacy .codegraph/")
-            && legacy_out.contains("do NOT auto-sync")
-            && legacy_out.contains("pano init"),
-        "expected legacy WARN, got: {legacy_out}"
-    );
-
     // 5. State 1 (.panograph/ indexed): terse pointer.
     let pano_out = run_session_start(&init_repo);
     assert!(
@@ -3367,34 +3060,6 @@ fn cli_init_alias_session_start_four_states_and_legacy_status_warnings() {
         "expected terse .panograph/ pointer, got: {pano_out}"
     );
 
-    // 6. `pano status` text & JSON on legacy .codegraph/ emit explicit WARN.
-    let st_txt = pano_bin()
-        .args(["-C", legacy_repo.to_str().unwrap(), "status"])
-        .env("PANO_TELEMETRY", "0")
-        .output()
-        .unwrap();
-    assert!(st_txt.status.success());
-    let st_txt_s = String::from_utf8_lossy(&st_txt.stdout);
-    assert!(
-        st_txt_s.contains("WARN: legacy .codegraph/ index is strictly read-only")
-            && st_txt_s.contains("pano init"),
-        "expected legacy status WARN, got:\n{st_txt_s}"
-    );
-
-    let st_json = pano_bin()
-        .args(["-C", legacy_repo.to_str().unwrap(), "status", "--json"])
-        .env("PANO_TELEMETRY", "0")
-        .output()
-        .unwrap();
-    assert!(st_json.status.success());
-    let st_env: Value = serde_json::from_slice(&st_json.stdout).unwrap();
-    let warns = st_env["warnings"].as_array().unwrap();
-    assert!(
-        warns
-            .iter()
-            .any(|w| w.as_str().unwrap_or("").contains("legacy .codegraph/ index is strictly read-only")),
-        "expected legacy warning in status JSON warnings: {warns:?}"
-    );
 }
 
 #[test]

@@ -10,7 +10,7 @@
     {
       "name": "panograph",
       "source": "./",
-      "description": "Single-binary Rust code-intelligence kernel plugin for .panograph/ and legacy .codegraph/ repositories."
+      "description": "Single-binary Rust code-intelligence kernel plugin for .panograph/ repositories (including polyrepo umbrellas, monorepos, and linked worktrees)."
     }
   ]
 }

@@ -2,7 +2,7 @@
 //!
 //! Opens either a D1 `.panograph/` index (`StackedGraph` mmap + `delta.cg` +
 //! worktree `overlay.cg` + strictly read-only `panograph.db` FTS5) **or**
-//! seamlessly falls back to a strictly read-only legacy `.codegraph/codegraph.db`
+//! over the D1 hybrid storage engine.
 //! (`v18`, zero bytes written!).
 
 use std::borrow::Cow;
@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use pano_contracts::ContractRole;
@@ -29,7 +29,7 @@ use pano_storage::cg_format::{
 use pano_storage::manifest::{CURRENT_MANIFEST_FILE, OVERLAY_META_FILE, WORKTREE_MANIFEST_FILE};
 use pano_storage::{
     AdjacentEdge, BitmapTag, CgSnapshot, CurrentManifest, DbOpenMode, DeltaGraph, DualRootMapper,
-    LegacyNodeRecord, LegacyV18Store, NodeRecord, OverlayMeta, PanoDb, RoOpenOptions,
+    NodeRecord, OverlayMeta, PanoDb, RoOpenOptions,
     StackedGraph, WorktreeManifest, open_db_ro,
 };
 use pano_workspace::NestedRepoEntry;
@@ -717,7 +717,7 @@ pub struct SelectorEvalResult {
 }
 
 // ============================================================================
-// Internal Backend Abstraction (D1 StackedGraph+SQLite vs Legacy v18 RO)
+// Internal D1 Backend (StackedGraph + SQLite)
 // ============================================================================
 
 struct D1Backend {
@@ -762,52 +762,11 @@ impl D1Backend {
     }
 }
 
-/// Read-only legacy `v18` backend. Opening loads only `files` metadata; nodes, edges and
-/// name lookups are answered by indexed SQL on demand and memoized in `cache`.
-struct LegacyBackend {
-    store: LegacyV18Store,
-    db_path: PathBuf,
-    cache: Mutex<LegacyCache>,
-}
-
-struct LegacyMeta {
-    signature: Option<String>,
-    docstring: Option<String>,
-    is_exported: bool,
-}
-
-#[derive(Clone)]
-struct LegacyNode {
-    rec: NodeRecord,
-    meta: Arc<LegacyMeta>,
-}
-
-/// Memoized legacy lookups (`None` caches a miss).
-#[derive(Default)]
-struct LegacyCache {
-    nodes: HashMap<NodeId, Option<LegacyNode>>,
-    /// Set once every node row has been cached (full-scan callers only).
-    all_nids: Option<Vec<NodeId>>,
-    fwd: HashMap<NodeId, Vec<AdjacentEdge>>,
-    rev: HashMap<NodeId, Vec<AdjacentEdge>>,
-    edge_meta: HashMap<(NodeId, NodeId, EdgeKind), EdgeAnnotation>,
-    exact: HashMap<String, Vec<NodeId>>,
-    segment: HashMap<String, Vec<NodeId>>,
-}
-
-/// Max nodes kept per segment / substring-fallback lookup on large legacy databases.
-const LEGACY_LOOKUP_CAP: usize = 2000;
-
 /// Query phrases (`notification bell` -> `NotificationBell`) whose best definition takes a leading
 /// slot ahead of the per-word champions.
 const MAX_PHRASE_CHAMPIONS: usize = 3;
 
-enum EngineBackend {
-    D1(Box<D1Backend>),
-    Legacy(Box<LegacyBackend>),
-}
-
-/// Unified synchronous query engine over D1 `.panograph/` or RO legacy `.codegraph/` (`v18`).
+/// Unified synchronous query engine over D1 `.panograph/`.
 pub struct QueryEngine {
     repo_root: PathBuf,
     cwd: Option<PathBuf>,
@@ -815,7 +774,7 @@ pub struct QueryEngine {
     nested_repos: Vec<NestedRepoEntry>,
     active_call_repo: RefCell<Option<String>>,
     active_call_cwd: RefCell<Option<PathBuf>>,
-    backend: EngineBackend,
+    backend: Box<D1Backend>,
     files: HashMap<FileId, FileEntry>,
     file_path_to_id: HashMap<String, FileId>,
     packages: HashMap<PackageId, PackageEntry>,
@@ -834,8 +793,7 @@ pub struct QueryEngine {
 }
 
 impl QueryEngine {
-    /// Open the index under `repo_root` (prefers D1 `.panograph/`, falls back to RO legacy
-    /// `.codegraph/codegraph.db` `v18` with zero bytes written).
+    /// Open the D1 `.panograph/` index under `repo_root`.
     pub fn open(repo_root: impl AsRef<Path>) -> Result<Self> {
         Self::open_with_options(repo_root, EngineOpenOptions::default())
     }
@@ -864,11 +822,6 @@ impl QueryEngine {
             && main_root.join(".panograph").join(CURRENT_MANIFEST_FILE).is_file()
         {
             return Self::open_d1(root, pano_dir, true, opts);
-        }
-
-        let legacy_db = root.join(".codegraph").join("codegraph.db");
-        if let Some(store) = LegacyV18Store::open_if_legacy(&legacy_db, &opts.ro_options)? {
-            return Self::open_legacy_v18(root, legacy_db, store, opts);
         }
 
         Err(QueryError::NotIndexed {
@@ -1221,7 +1174,7 @@ impl QueryEngine {
             nested_repos,
             active_call_repo: RefCell::new(None),
             active_call_cwd: RefCell::new(None),
-            backend: EngineBackend::D1(Box::new(D1Backend {
+            backend: Box::new(D1Backend {
                 stacked,
                 db,
                 db_path: db_path.to_path_buf(),
@@ -1235,7 +1188,7 @@ impl QueryEngine {
                 overlay_tombstoned_files,
                 overlay_added_files,
                 base_file_ids,
-            })),
+            }),
             files,
             file_path_to_id,
             packages,
@@ -1249,475 +1202,15 @@ impl QueryEngine {
         })
     }
 
-    fn open_legacy_v18(
-        root: PathBuf,
-        legacy_db: PathBuf,
-        store: LegacyV18Store,
-        opts: EngineOpenOptions,
-    ) -> Result<Self> {
-        // Only `files` metadata + one covering-index `GROUP BY file_path` load on open;
-        // nodes and edges stay in SQLite and are fetched lazily by indexed lookups.
-        let legacy_files = store.read_files()?;
-        let node_counts = store.file_node_counts()?;
-
-        let mut packages = HashMap::new();
-        packages.insert(
-            PackageId::ROOT,
-            PackageEntry {
-                pkg_id: PackageId::ROOT,
-                name: root
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("root")
-                    .to_string(),
-                root_path: String::new(),
-                ecosystem: "legacy".to_string(),
-                manifest_rel: String::new(),
-                flags: 0,
-            },
-        );
-
-        let mut files = HashMap::new();
-        let mut file_path_to_id = HashMap::new();
-        for (i, lf) in legacy_files.iter().enumerate() {
-            let fid = FileId((i as u32) + 1);
-            let is_test = path_looks_like_test(&lf.path);
-            let is_generated = path_looks_like_generated(&lf.path);
-            let lang_code = pano_resolve::language_to_u8(&lf.language);
-            let mut flags = 0u32;
-            if is_generated {
-                flags |= 1;
-            }
-            if is_test {
-                flags |= 2;
-            }
-            file_path_to_id.insert(lf.path.clone(), fid);
-            files.insert(
-                fid,
-                FileEntry {
-                    file_id: fid,
-                    path: lf.path.clone(),
-                    pkg_id: PackageId::ROOT,
-                    language: lang_code,
-                    language_name: lf.language.clone(),
-                    size: lf.size,
-                    node_count: 0,
-                    flags,
-                    is_test,
-                    is_generated,
-                },
-            );
-        }
-
-        // Per-file node counts, plus entries for node `file_path`s missing from `files`.
-        for (path, count) in node_counts {
-            let fid = match file_path_to_id.get(&path).copied() {
-                Some(f) => f,
-                None => {
-                    let next = FileId((files.len() as u32) + 1);
-                    let language = store
-                        .first_language_for_path(&path)?
-                        .unwrap_or_else(|| "unknown".to_string());
-                    let is_test = path_looks_like_test(&path);
-                    let is_generated = path_looks_like_generated(&path);
-                    file_path_to_id.insert(path.clone(), next);
-                    files.insert(
-                        next,
-                        FileEntry {
-                            file_id: next,
-                            path: path.clone(),
-                            pkg_id: PackageId::ROOT,
-                            language: pano_resolve::language_to_u8(&language),
-                            language_name: language,
-                            size: 0,
-                            node_count: 0,
-                            flags: 0,
-                            is_test,
-                            is_generated,
-                        },
-                    );
-                    next
-                }
-            };
-            if let Some(fe) = files.get_mut(&fid) {
-                fe.node_count = u32::try_from(count).unwrap_or(u32::MAX);
-            }
-        }
-
-        Ok(Self {
-            repo_root: root.clone(),
-            cwd: opts.cwd,
-            mapper: DualRootMapper::single(root),
-            nested_repos: Vec::new(),
-            active_call_repo: RefCell::new(None),
-            active_call_cwd: RefCell::new(None),
-            backend: EngineBackend::Legacy(Box::new(LegacyBackend {
-                store,
-                db_path: legacy_db,
-                cache: Mutex::new(LegacyCache::default()),
-            })),
-            files,
-            file_path_to_id,
-            packages,
-            observed_edges: Vec::new(),
-            observed_by_src: HashMap::new(),
-            observed_by_dst: HashMap::new(),
-            contract_groups: OnceCell::new(),
-            sources: RefCell::new(HashMap::new()),
-            overlay_texts: RefCell::new(HashMap::new()),
-            ronin_vocab: OnceCell::new(),
-        })
-    }
-
-    // ========================================================================
-    // Lazy Legacy v18 Lookups (indexed SQL + memoization)
-    // ========================================================================
-
-    fn legacy_cache(leg: &LegacyBackend) -> MutexGuard<'_, LegacyCache> {
-        leg.cache.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Map a legacy row to a [`NodeRecord`] exactly like the former eager loader did.
-    fn legacy_convert(&self, ln: LegacyNodeRecord) -> LegacyNode {
-        // A row whose file appeared after open (live WAL) maps to `FileId(0)`.
-        let fid = self
-            .file_path_to_id
-            .get(&ln.file_path)
-            .copied()
-            .unwrap_or(FileId(0));
-        let file = self.files.get(&fid);
-        let is_test = file.is_some_and(|f| f.is_test);
-        let is_generated = file.is_some_and(|f| f.is_generated);
-        let mut flags = 0u32;
-        if ln.is_exported {
-            flags |= NODE_FLAG_EXPORTED;
-        }
-        if is_test {
-            flags |= NODE_FLAG_TEST;
-        }
-        if is_generated {
-            flags |= NODE_FLAG_GENERATED;
-        }
-        if ln.kind == NodeKind::Route || (ln.kind == NodeKind::Function && ln.name == "main") {
-            flags |= NODE_FLAG_ENTRYPOINT;
-        }
-        let arity = ln
-            .signature
-            .as_deref()
-            .map(estimate_arity_from_signature)
-            .unwrap_or(255);
-        LegacyNode {
-            rec: NodeRecord {
-                nid: NodeId(ln.rowid.max(1)),
-                file_id: fid,
-                pkg_id: PackageId::ROOT,
-                kind: ln.kind,
-                lang: pano_resolve::language_to_u8(&ln.language),
-                flags,
-                arity,
-                start_line: ln.start_line,
-                end_line: ln.end_line,
-                name: ln.name,
-                qualified_name: ln.qualified_name,
-            },
-            meta: Arc::new(LegacyMeta {
-                signature: ln.signature,
-                docstring: ln.docstring,
-                is_exported: ln.is_exported,
-            }),
-        }
-    }
-
-    /// Cache fetched rows; returns their `NodeId`s in row order.
-    fn legacy_cache_rows(&self, leg: &LegacyBackend, rows: Vec<LegacyNodeRecord>) -> Vec<NodeId> {
-        let converted: Vec<LegacyNode> = rows.into_iter().map(|r| self.legacy_convert(r)).collect();
-        let mut cache = Self::legacy_cache(leg);
-        converted
-            .into_iter()
-            .map(|n| {
-                let nid = n.rec.nid;
-                cache.nodes.insert(nid, Some(n));
-                nid
-            })
-            .collect()
-    }
-
-    fn legacy_node(&self, leg: &LegacyBackend, nid: NodeId) -> Option<LegacyNode> {
-        if let Some(hit) = Self::legacy_cache(leg).nodes.get(&nid) {
-            return hit.clone();
-        }
-        let node = leg
-            .store
-            .node_by_rowid(nid.raw())
-            .ok()
-            .flatten()
-            .map(|r| self.legacy_convert(r));
-        Self::legacy_cache(leg).nodes.insert(nid, node.clone());
-        node
-    }
-
-    /// Every node id; caches every row once (only full-scan callers pay this).
-    fn legacy_all_nids(&self, leg: &LegacyBackend) -> Vec<NodeId> {
-        if let Some(all) = &Self::legacy_cache(leg).all_nids {
-            return all.clone();
-        }
-        let rows = leg.store.read_nodes().unwrap_or_default();
-        let mut nids = self.legacy_cache_rows(leg, rows);
-        nids.sort_unstable();
-        nids.dedup();
-        Self::legacy_cache(leg).all_nids = Some(nids.clone());
-        nids
-    }
-
-    /// Every node id without materializing rows.
-    fn legacy_universe(leg: &LegacyBackend) -> Vec<NodeId> {
-        leg.store
-            .all_node_rowids()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|r| NodeId(r.max(1)))
-            .collect()
-    }
-
-    fn legacy_neighbors(&self, leg: &LegacyBackend, nid: NodeId, forward: bool) -> Vec<AdjacentEdge> {
-        {
-            let cache = Self::legacy_cache(leg);
-            let map = if forward { &cache.fwd } else { &cache.rev };
-            if let Some(edges) = map.get(&nid) {
-                return edges.clone();
-            }
-        }
-        let rows = if forward {
-            leg.store.edges_from(nid.raw())
-        } else {
-            leg.store.edges_to(nid.raw())
-        }
-        .unwrap_or_default();
-        let mut edges = Vec::with_capacity(rows.len());
-        let mut metas = Vec::new();
-        for row in rows {
-            let peer = NodeId(row.peer_rowid.max(1));
-            edges.push(AdjacentEdge {
-                peer,
-                kind: row.kind,
-                flags: row.flags,
-                callsite_line: row.line,
-                confidence: row.flags.provenance().default_confidence_u8(),
-            });
-            if let Some(meta_json) = row.metadata_json {
-                let key = if forward {
-                    (nid, peer, row.kind)
-                } else {
-                    (peer, nid, row.kind)
-                };
-                metas.push((key, parse_edge_annotation(None, Some(meta_json), None)));
-            }
-        }
-        let mut cache = Self::legacy_cache(leg);
-        for (key, ann) in metas {
-            cache.edge_meta.insert(key, ann);
-        }
-        if forward {
-            cache.fwd.insert(nid, edges.clone());
-        } else {
-            cache.rev.insert(nid, edges.clone());
-        }
-        edges
-    }
-
-    /// Exact `lower(name)` / `lower(qualified_name)` match (former `exact_index`).
-    fn legacy_exact(&self, leg: &LegacyBackend, lower: &str) -> Vec<NodeId> {
-        if lower.is_empty() {
-            return Vec::new();
-        }
-        if let Some(hit) = Self::legacy_cache(leg).exact.get(lower) {
-            return hit.clone();
-        }
-        let mut rows = leg.store.nodes_by_lower_name(lower).unwrap_or_default();
-        if lower.contains(['/', ':', '.', '#', '\\']) {
-            rows.extend(leg.store.nodes_by_lower_qualified(lower).unwrap_or_default());
-        }
-        let mut nids = self.legacy_cache_rows(leg, rows);
-        nids.sort_unstable();
-        nids.dedup();
-        Self::legacy_cache(leg)
-            .exact
-            .insert(lower.to_string(), nids.clone());
-        nids
-    }
-
-    /// Nodes whose `qualified_name` splits into segment `lower` (former `segment_index`).
-    fn legacy_segment(&self, leg: &LegacyBackend, lower: &str) -> Vec<NodeId> {
-        if lower.is_empty() {
-            return Vec::new();
-        }
-        if let Some(hit) = Self::legacy_cache(leg).segment.get(lower) {
-            return hit.clone();
-        }
-        let rows: Vec<LegacyNodeRecord> = leg
-            .store
-            .segment_candidates(lower, LEGACY_LOOKUP_CAP)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| {
-                split_identifier_segments(&r.qualified_name)
-                    .iter()
-                    .any(|s| s == lower)
-            })
-            .collect();
-        let mut nids = self.legacy_cache_rows(leg, rows);
-        nids.sort_unstable();
-        nids.dedup();
-        Self::legacy_cache(leg)
-            .segment
-            .insert(lower.to_string(), nids.clone());
-        nids
-    }
-
-    /// Nodes whose lowercase `name` contains a `name_needles` entry or whose lowercase
-    /// `qualified_name` contains a `qualified_needles` entry. Large databases try a
-    /// `nodes_fts` prefix pass first, then an index-only `LIKE` scan for the remainder.
-    fn legacy_substring(
-        &self,
-        leg: &LegacyBackend,
-        name_needles: &[&str],
-        qualified_needles: &[&str],
-        limit: usize,
-    ) -> Vec<NodeId> {
-        let matches = |r: &LegacyNodeRecord| {
-            let n = r.name.to_ascii_lowercase();
-            let q = r.qualified_name.to_ascii_lowercase();
-            name_needles.iter().any(|x| !x.is_empty() && n.contains(x))
-                || qualified_needles.iter().any(|x| !x.is_empty() && q.contains(x))
-        };
-        let mut rows: Vec<LegacyNodeRecord> = Vec::new();
-        if !leg.store.prefers_exact_scan() {
-            let mut terms: Vec<&str> = name_needles
-                .iter()
-                .chain(qualified_needles)
-                .copied()
-                .filter(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_alphanumeric()))
-                .collect();
-            terms.sort_unstable();
-            terms.dedup();
-            let mut ids = Vec::new();
-            for t in terms {
-                ids.extend(
-                    leg.store
-                        .fts_rowids(&format!("{{name qualified_name}}: \"{t}\"*"), limit.saturating_mul(4))
-                        .unwrap_or_default(),
-                );
-            }
-            ids.sort_unstable();
-            ids.dedup();
-            rows = leg
-                .store
-                .nodes_by_rowids(&ids)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|r| matches(r))
-                .take(limit)
-                .collect();
-        }
-        if rows.len() < limit {
-            let exclude: Vec<u32> = rows.iter().map(|r| r.rowid).collect();
-            rows.extend(
-                leg.store
-                    .nodes_containing(name_needles, qualified_needles, &exclude, limit - rows.len())
-                    .unwrap_or_default(),
-            );
-        }
-        self.legacy_cache_rows(leg, rows)
-    }
-
-    /// Every node of `fids`, pushed down to `nodes WHERE file_path = ?` on legacy.
+    /// Every live node belonging to any file in `fids`.
     fn node_ids_in_files(&self, fids: &HashSet<FileId>) -> Vec<NodeId> {
-        match &self.backend {
-            EngineBackend::Legacy(leg) => {
-                let mut out = Vec::new();
-                for fid in fids {
-                    if let Some(fe) = self.files.get(fid) {
-                        let rows = leg.store.nodes_in_file(&fe.path, None).unwrap_or_default();
-                        out.extend(self.legacy_cache_rows(leg, rows));
-                    }
-                }
-                out.sort_unstable();
-                out.dedup();
-                out
-            }
-            EngineBackend::D1(_) => self
-                .all_live_node_ids()
-                .into_iter()
-                .filter(|&nid| {
-                    self.get_node(nid)
-                        .is_some_and(|rec| fids.contains(&rec.file_id))
-                })
-                .collect(),
-        }
-    }
-
-    /// Legacy arm of `file_content_bm25`: `(FileId, bm25)` from `file_content_fts`
-    /// (best, i.e. lowest, bm25 first; FTS rowids are not file ids, so map by `file_path`).
-    fn legacy_file_content_bm25(&self, fts_query: &str, limit: usize) -> Vec<(FileId, f64)> {
-        let EngineBackend::Legacy(leg) = &self.backend else {
-            return Vec::new();
-        };
-        leg.store
-            .file_content_search(fts_query, limit)
-            .unwrap_or_default()
+        self.all_live_node_ids()
             .into_iter()
-            .filter_map(|(path, score)| self.file_path_to_id.get(&path).map(|&fid| (fid, score)))
+            .filter(|&nid| {
+                self.get_node(nid)
+                    .is_some_and(|rec| fids.contains(&rec.file_id))
+            })
             .collect()
-    }
-
-    /// Enclosing owner type names for candidate members, resolved per candidate file.
-    fn legacy_enclosing_types(&self, leg: &LegacyBackend, cands: &[NodeId]) -> HashMap<NodeId, String> {
-        let mut owners = HashMap::new();
-        let mut containers_by_file: HashMap<FileId, Vec<NodeRecord>> = HashMap::new();
-        for &nid in cands {
-            let Some(rec) = self.get_node(nid) else {
-                continue;
-            };
-            if !matches!(
-                rec.kind,
-                NodeKind::Method | NodeKind::Function | NodeKind::Field | NodeKind::Property
-            ) {
-                continue;
-            }
-            let containers = containers_by_file.entry(rec.file_id).or_insert_with(|| {
-                let Some(fe) = self.files.get(&rec.file_id) else {
-                    return Vec::new();
-                };
-                let rows = leg.store.containers_in_file(&fe.path).unwrap_or_default();
-                rows.into_iter()
-                    .map(|r| self.legacy_convert(r).rec)
-                    .filter(|r| {
-                        matches!(
-                            r.kind,
-                            NodeKind::Class
-                                | NodeKind::Struct
-                                | NodeKind::Interface
-                                | NodeKind::Trait
-                                | NodeKind::Protocol
-                                | NodeKind::Enum
-                        )
-                    })
-                    .collect()
-            });
-            let mut best: Option<(u32, &str)> = None;
-            for c in containers.iter() {
-                if c.nid != rec.nid && c.start_line <= rec.start_line && rec.end_line <= c.end_line {
-                    let span = c.end_line.saturating_sub(c.start_line);
-                    if best.is_none_or(|(bs, _)| span < bs) {
-                        best = Some((span, c.name.as_str()));
-                    }
-                }
-            }
-            if let Some((_, owner_name)) = best {
-                owners.insert(nid, owner_name.to_string());
-            }
-        }
-        owners
     }
 
     // ========================================================================
@@ -1731,45 +1224,28 @@ impl QueryEngine {
 
     #[must_use]
     pub fn db_path(&self) -> &Path {
-        match &self.backend {
-            EngineBackend::D1(d1) => &d1.db_path,
-            EngineBackend::Legacy(leg) => &leg.db_path,
-        }
+        &self.backend.db_path
     }
 
     #[must_use]
     pub fn snapshot_epoch(&self) -> u64 {
-        match &self.backend {
-            EngineBackend::D1(d1) => d1.epoch,
-            EngineBackend::Legacy(_) => 0,
-        }
-    }
-
-    #[must_use]
-    pub fn is_legacy_v18(&self) -> bool {
-        matches!(self.backend, EngineBackend::Legacy(_))
+        self.backend.epoch
     }
 
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        match &self.backend {
-            EngineBackend::D1(d1) => d1.is_read_only,
-            EngineBackend::Legacy(_) => true,
-        }
+        self.backend.is_read_only
     }
 
     #[must_use]
     pub fn is_worktree_overlay(&self) -> bool {
-        match &self.backend {
-            EngineBackend::D1(d1) => d1.is_worktree_overlay,
-            EngineBackend::Legacy(_) => false,
-        }
+        self.backend.is_worktree_overlay
     }
 
     #[must_use]
     pub fn freshness(&self) -> Freshness {
         Freshness {
-            mode: if self.is_legacy_v18() || self.is_read_only() {
+            mode: if self.is_read_only() {
                 FreshnessMode::ReadOnly
             } else {
                 FreshnessMode::Fresh
@@ -1777,33 +1253,18 @@ impl QueryEngine {
             sync_ms: 0.0,
             dirty_files_synced: 0,
             read_only: self.is_read_only(),
-            legacy_compat: self.is_legacy_v18(),
             worktree_overlay: self.is_worktree_overlay(),
         }
     }
 
     #[must_use]
     pub fn stacked_graph(&self) -> Option<&StackedGraph> {
-        match &self.backend {
-            EngineBackend::D1(d1) => Some(&d1.stacked),
-            EngineBackend::Legacy(_) => None,
-        }
-    }
-
-    #[must_use]
-    pub fn legacy_schema_version(&self) -> Option<u32> {
-        match &self.backend {
-            EngineBackend::D1(_) => None,
-            EngineBackend::Legacy(leg) => Some(leg.store.schema_version()),
-        }
+        Some(&self.backend.stacked)
     }
 
     #[must_use]
     pub fn node_count(&self) -> usize {
-        match &self.backend {
-            EngineBackend::D1(_) => self.all_live_node_ids().len(),
-            EngineBackend::Legacy(leg) => leg.store.node_count() as usize,
-        }
+        self.all_live_node_ids().len()
     }
 
     #[must_use]
@@ -1818,18 +1279,12 @@ impl QueryEngine {
 
     #[must_use]
     pub fn all_live_node_ids(&self) -> Vec<NodeId> {
-        match &self.backend {
-            EngineBackend::D1(d1) => d1.stacked.all_live_node_ids(),
-            EngineBackend::Legacy(leg) => self.legacy_all_nids(leg),
-        }
+        self.backend.stacked.all_live_node_ids()
     }
 
     #[must_use]
     pub fn get_node(&self, nid: NodeId) -> Option<NodeRecord> {
-        match &self.backend {
-            EngineBackend::D1(d1) => d1.stacked.get_node(nid),
-            EngineBackend::Legacy(leg) => self.legacy_node(leg, nid).map(|n| n.rec),
-        }
+        self.backend.stacked.get_node(nid)
     }
 
     #[must_use]
@@ -1844,8 +1299,9 @@ impl QueryEngine {
 
     #[must_use]
     pub fn file_node_id(&self, fid: FileId) -> Option<NodeId> {
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 if let Some(rec) = d1.delta_nodes.iter().find(|r| {
                     r.file_id == fid
                         && r.kind == NodeKind::File
@@ -1877,15 +1333,7 @@ impl QueryEngine {
                     }
                 }
                 None
-            }
-            EngineBackend::Legacy(_) => {
-                for nid in self.nodes_in_file_fast(fid, usize::MAX) {
-                    if self.get_node(nid).is_some_and(|r| r.kind == NodeKind::File) {
-                        return Some(nid);
-                    }
-                }
-                None
-            }
+            
         }
     }
 
@@ -1943,8 +1391,9 @@ impl QueryEngine {
             }
             return;
         }
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 let texts = d1
                     .db
                     .conn()
@@ -1959,13 +1408,7 @@ impl QueryEngine {
                 if let Ok(texts) = texts {
                     (detail.signature, detail.docstring, detail.decorators, detail.return_type) = texts;
                 }
-            }
-            EngineBackend::Legacy(leg) => {
-                if let Some(n) = self.legacy_node(leg, nid) {
-                    detail.signature = n.meta.signature.clone();
-                    detail.docstring = n.meta.docstring.clone();
-                }
-            }
+            
         }
     }
 
@@ -1997,11 +1440,9 @@ impl QueryEngine {
         texts
     }
 
-    /// The decorators of every node that has some, in one scan. Legacy indexes store none.
+    /// The decorators of every node that has some, in one scan.
     pub(crate) fn decorators_by_node(&self) -> HashMap<NodeId, String> {
-        let EngineBackend::D1(d1) = &self.backend else {
-            return HashMap::new();
-        };
+        let d1 = &self.backend;
         d1.db
             .conn()
             .prepare("SELECT nid, decorators FROM nodes WHERE decorators IS NOT NULL")
@@ -2031,7 +1472,7 @@ impl QueryEngine {
         let is_generated = (rec.flags & NODE_FLAG_GENERATED) != 0
             || self.files.get(&rec.file_id).is_some_and(|f| f.is_generated);
         let is_exported = (rec.flags & NODE_FLAG_EXPORTED) != 0
-            || matches!(&self.backend, EngineBackend::Legacy(l) if self.legacy_node(l, nid).is_some_and(|n| n.meta.is_exported));
+            ;
         let is_entrypoint = (rec.flags & NODE_FLAG_ENTRYPOINT) != 0
             || rec.kind == NodeKind::Route
             || (rec.kind == NodeKind::Function && rec.name == "main");
@@ -2061,12 +1502,12 @@ impl QueryEngine {
         })
     }
 
-    /// Forward neighbors combining CSR (`StackedGraph` or legacy) with persisted `observed_edges`.
+    /// Forward neighbors combining CSR (`StackedGraph`) with persisted `observed_edges`.
     #[must_use]
     pub fn forward_neighbors(&self, nid: NodeId) -> Vec<AdjacentEdge> {
-        let mut edges = match &self.backend {
-            EngineBackend::D1(d1) => d1.stacked.forward_neighbors(nid),
-            EngineBackend::Legacy(leg) => self.legacy_neighbors(leg, nid, true),
+        let mut edges = {
+            let d1 = &self.backend;
+            d1.stacked.forward_neighbors(nid)
         };
         if let Some(obs_list) = self.observed_by_src.get(&nid) {
             for obs in obs_list {
@@ -2089,12 +1530,12 @@ impl QueryEngine {
         edges
     }
 
-    /// Reverse neighbors combining CSR (`StackedGraph` or legacy) with persisted `observed_edges`.
+    /// Reverse neighbors combining CSR (`StackedGraph`) with persisted `observed_edges`.
     #[must_use]
     pub fn reverse_neighbors(&self, nid: NodeId) -> Vec<AdjacentEdge> {
-        let mut edges = match &self.backend {
-            EngineBackend::D1(d1) => d1.stacked.reverse_neighbors(nid),
-            EngineBackend::Legacy(leg) => self.legacy_neighbors(leg, nid, false),
+        let mut edges = {
+            let d1 = &self.backend;
+            d1.stacked.reverse_neighbors(nid)
         };
         if let Some(obs_list) = self.observed_by_dst.get(&nid) {
             for obs in obs_list {
@@ -2125,8 +1566,9 @@ impl QueryEngine {
         dst: NodeId,
         kind: EdgeKind,
     ) -> Option<EdgeAnnotation> {
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 if let Some(ann) = d1.overlay_edge_annotations.get(&(src, dst, kind)) {
                     return Some(ann.clone());
                 }
@@ -2157,19 +1599,7 @@ impl QueryEngine {
                         .map(|f| f.path.clone());
                     parse_edge_annotation(synth_by, Some(meta_json), reg_path)
                 })
-            }
-            EngineBackend::Legacy(leg) => {
-                if let Some(ann) = Self::legacy_cache(leg).edge_meta.get(&(src, dst, kind)) {
-                    return Some(ann.clone());
-                }
-                if !Self::legacy_cache(leg).fwd.contains_key(&src) {
-                    let _ = self.legacy_neighbors(leg, src, true);
-                }
-                Self::legacy_cache(leg)
-                    .edge_meta
-                    .get(&(src, dst, kind))
-                    .cloned()
-            }
+            
         }
     }
 
@@ -2188,9 +1618,7 @@ impl QueryEngine {
     /// Unresolved references originating from `from_nid`.
     #[must_use]
     pub fn unresolved_refs_for_node(&self, from_nid: NodeId) -> Vec<UnresolvedRefInfo> {
-        let EngineBackend::D1(d1) = &self.backend else {
-            return Vec::new();
-        };
+        let d1 = &self.backend;
         let Ok(mut stmt) = d1.db.conn().prepare(
             "SELECT from_nid, file_id, reference_kind, line, reference_name, candidates
              FROM unresolved_refs WHERE from_nid = ?1",
@@ -2233,9 +1661,7 @@ impl QueryEngine {
     /// Load all persisted contracts directly from `panograph.db` (zero disk scans).
     #[must_use]
     pub fn persisted_contracts(&self) -> Vec<PersistedContract> {
-        let EngineBackend::D1(d1) = &self.backend else {
-            return self.legacy_route_contracts();
-        };
+        let d1 = &self.backend;
         let Ok(mut stmt) = d1.db.conn().prepare(
             "SELECT contract_pk, file_id, contract_type, key, role, seq_order, line,
                     pkg_id, nid, confidence, flags, source_tag, meta_json
@@ -2320,42 +1746,6 @@ impl QueryEngine {
         out
     }
 
-    fn legacy_route_contracts(&self) -> Vec<PersistedContract> {
-        let mut out = Vec::new();
-        let mut pk = 1i64;
-        for nid in self.route_node_ids() {
-            if let Some(rec) = self.get_node(nid) {
-                if rec.kind == NodeKind::Route {
-                    let file_path = self
-                        .files
-                        .get(&rec.file_id)
-                        .map(|f| f.path.clone())
-                        .unwrap_or_default();
-                    out.push(PersistedContract {
-                        contract_pk: pk,
-                        file_id: rec.file_id,
-                        file_path,
-                        contract_type: ContractKind::Http,
-                        key: rec.name.clone(),
-                        role: ContractRole::Producer,
-                        seq_order: None,
-                        line: rec.start_line,
-                        pkg_id: rec.pkg_id,
-                        nid: Some(rec.nid),
-                        confidence: 90,
-                        flags: 0,
-                        source_tag: Some("legacy-route".to_string()),
-                        meta_json: None,
-                    });
-                    pk += 1;
-                }
-            }
-        }
-        out
-    }
-
-    /// Compute a Roaring bitmap of live `NodeId`s for a [`BitmapTag`] & key.
-    #[must_use]
     pub fn bitmap_for_tag(&self, tag: BitmapTag, key: u32) -> RoaringBitmap {
         let storage_key = match tag {
             BitmapTag::IsTest
@@ -2364,8 +1754,9 @@ impl QueryEngine {
             | BitmapTag::IsEntrypoint => 0,
             _ => key,
         };
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 let mut bm = d1
                     .stacked
                     .base()
@@ -2388,86 +1779,7 @@ impl QueryEngine {
                     bm = live_bm;
                 }
                 bm
-            }
-            EngineBackend::Legacy(leg) => {
-                let mut bm = RoaringBitmap::new();
-                match tag {
-                    BitmapTag::NodeKind => {
-                        if let Some(target_kind) = u8::try_from(storage_key)
-                            .ok()
-                            .and_then(NodeKind::from_u8)
-                        {
-                            let s = target_kind.as_str();
-                            let cap = {
-                                let mut chars = s.chars();
-                                match chars.next() {
-                                    Some(c) => {
-                                        let mut out = c.to_ascii_uppercase().to_string();
-                                        out.push_str(chars.as_str());
-                                        out
-                                    }
-                                    None => String::new(),
-                                }
-                            };
-                            let rowids = leg
-                                .store
-                                .rowids_by_kind(&[s, cap.as_str()])
-                                .unwrap_or_default();
-                            for r in rowids {
-                                bm.insert(r.max(1));
-                            }
-                        }
-                    }
-                    BitmapTag::PackageId => {
-                        if storage_key == PackageId::ROOT.raw() {
-                            for nid in Self::legacy_universe(leg) {
-                                bm.insert(nid.raw());
-                            }
-                        }
-                    }
-                    BitmapTag::Language => {
-                        if let Ok(code) = u8::try_from(storage_key) {
-                            let lang_name = language_code_to_name(code);
-                            for r in leg.store.rowids_by_language(lang_name).unwrap_or_default() {
-                                bm.insert(r.max(1));
-                            }
-                        }
-                    }
-                    BitmapTag::IsTest => {
-                        let paths: HashSet<String> = self
-                            .files
-                            .values()
-                            .filter(|f| f.is_test)
-                            .map(|f| f.path.clone())
-                            .collect();
-                        for r in leg.store.rowids_in_file_paths(&paths).unwrap_or_default() {
-                            bm.insert(r.max(1));
-                        }
-                    }
-                    BitmapTag::IsGenerated => {
-                        let paths: HashSet<String> = self
-                            .files
-                            .values()
-                            .filter(|f| f.is_generated)
-                            .map(|f| f.path.clone())
-                            .collect();
-                        for r in leg.store.rowids_in_file_paths(&paths).unwrap_or_default() {
-                            bm.insert(r.max(1));
-                        }
-                    }
-                    BitmapTag::IsExported => {
-                        for r in leg.store.rowids_by_exported().unwrap_or_default() {
-                            bm.insert(r.max(1));
-                        }
-                    }
-                    BitmapTag::IsEntrypoint => {
-                        for r in leg.store.rowids_by_entrypoint().unwrap_or_default() {
-                            bm.insert(r.max(1));
-                        }
-                    }
-                }
-                bm
-            }
+            
         }
     }
 
@@ -2475,18 +1787,11 @@ impl QueryEngine {
     #[must_use]
     pub fn universe_bitmap(&self) -> RoaringBitmap {
         let mut bm = RoaringBitmap::new();
-        match &self.backend {
-            EngineBackend::D1(_) => {
+        {
                 for nid in self.all_live_node_ids() {
                     bm.insert(nid.raw());
                 }
             }
-            EngineBackend::Legacy(leg) => {
-                for nid in Self::legacy_universe(leg) {
-                    bm.insert(nid.raw());
-                }
-            }
-        }
         bm
     }
 
@@ -2510,12 +1815,9 @@ impl QueryEngine {
             s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect()
         };
         let wanted = fold(name);
-        match &self.backend {
-            EngineBackend::Legacy(leg) => {
-                let lower = name.to_ascii_lowercase();
-                !self.legacy_substring(leg, &[&lower, &wanted], &[&lower], 1).is_empty()
-            }
-            EngineBackend::D1(d1) => d1.stacked.has_live_name_containing_folded(&wanted),
+        {
+            let d1 = &self.backend;
+            d1.stacked.has_live_name_containing_folded(&wanted)
         }
     }
 
@@ -2785,7 +2087,8 @@ impl QueryEngine {
 
         // Also include any files modified in delta/overlay if git returned nothing.
         if paths.is_empty() && range.is_none() {
-            if let EngineBackend::D1(d1) = &self.backend {
+            {
+let d1 = &self.backend;
                 for rec in &d1.delta_nodes {
                     if let Some(fe) = self.files.get(&rec.file_id) {
                         paths.insert(fe.path.clone());
@@ -2843,8 +2146,9 @@ impl QueryEngine {
         }
 
         let effective_budget = budget.min(DEFAULT_SLICE_BUDGET);
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 let slice = demand_slice(&d1.stacked, &dynamic_seeds, effective_budget);
                 let mut by_seed: BTreeMap<NodeId, Vec<SliceCandidate>> = BTreeMap::new();
                 for cand in slice.candidates {
@@ -2873,57 +2177,7 @@ impl QueryEngine {
                     });
                 }
                 out
-            }
-            EngineBackend::Legacy(_) => {
-                let start = Instant::now();
-                let mut out = Vec::new();
-                for nid in dynamic_seeds {
-                    if start.elapsed() >= effective_budget {
-                        break;
-                    }
-                    let Some(rec) = self.get_node(nid) else {
-                        continue;
-                    };
-                    let file_path = self
-                        .files
-                        .get(&rec.file_id)
-                        .map(|f| f.path.clone())
-                        .unwrap_or_default();
-                    let mut cands = Vec::new();
-                    for e in self.reverse_neighbors(nid) {
-                        if matches!(
-                            e.kind,
-                            EdgeKind::Implements | EdgeKind::Extends | EdgeKind::Overrides
-                        ) {
-                            if let Some(sub) = self.get_node(e.peer) {
-                                cands.push(SliceCandidate {
-                                    nid: sub.nid,
-                                    seed: nid,
-                                    confidence: 85,
-                                    name: sub.name,
-                                    qualified_name: sub.qualified_name,
-                                    provenance: pano_resolve::SliceProvenance::SubtypeDispatch {
-                                        interface_nid: nid,
-                                        impl_type_nid: sub.nid,
-                                        depth: 1,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    out.push(DynamicBoundary {
-                        at_nid: nid,
-                        at_symbol: rec.qualified_name,
-                        file_path,
-                        line: rec.start_line,
-                        reason: seed_reasons.remove(&nid).unwrap_or_default(),
-                        candidates: cands,
-                        elapsed_us: start.elapsed().as_micros() as u64,
-                        budget_exhausted: start.elapsed() >= effective_budget,
-                    });
-                }
-                out
-            }
+            
         }
     }
 
@@ -2942,8 +2196,7 @@ impl QueryEngine {
         let mut seen = BTreeSet::new();
 
         if trimmed.contains('*') || trimmed.contains('?') {
-            match &self.backend {
-                EngineBackend::D1(_) => {
+            {
                     for nid in self.all_live_node_ids() {
                         if let Some(rec) = self.get_node(nid) {
                             if glob_match(&lower, &rec.name.to_ascii_lowercase())
@@ -2954,20 +2207,6 @@ impl QueryEngine {
                         }
                     }
                 }
-                EngineBackend::Legacy(leg) => {
-                    let rows = leg.store.nodes_matching_glob(&lower).unwrap_or_default();
-                    let filtered: Vec<LegacyNodeRecord> = rows
-                        .into_iter()
-                        .filter(|r| {
-                            glob_match(&lower, &r.name.to_ascii_lowercase())
-                                || glob_match(&lower, &r.qualified_name.to_ascii_lowercase())
-                        })
-                        .collect();
-                    for nid in self.legacy_cache_rows(leg, filtered) {
-                        seen.insert(nid);
-                    }
-                }
-            }
             return seen.into_iter().collect();
         }
 
@@ -2975,8 +2214,9 @@ impl QueryEngine {
         let snake = words.join("_");
         let compact = words.concat();
 
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 for nid in d1.stacked.base().lookup_exact(&lower) {
                     if d1.stacked.contains_node(nid) {
                         seen.insert(nid);
@@ -3089,36 +2329,7 @@ impl QueryEngine {
                         }
                     }
                 }
-            }
-            EngineBackend::Legacy(leg) => {
-                for nid in self.legacy_exact(leg, &lower) {
-                    seen.insert(nid);
-                }
-                for variant in [&snake, &compact] {
-                    if !variant.is_empty() && variant != &lower {
-                        for nid in self.legacy_exact(leg, variant) {
-                            seen.insert(nid);
-                        }
-                    }
-                }
-                for nid in self.legacy_segment(leg, &lower) {
-                    seen.insert(nid);
-                }
-                if seen.is_empty() {
-                    let norm_dot = lower.replace("::", ".");
-                    let norm_colon = lower.replace('.', "::");
-                    let name_needles = [lower.as_str(), snake.as_str(), compact.as_str()];
-                    let qual_needles = [norm_dot.as_str(), norm_colon.as_str()];
-                    for nid in self.legacy_substring(
-                        leg,
-                        &name_needles,
-                        &qual_needles,
-                        LEGACY_LOOKUP_CAP,
-                    ) {
-                        seen.insert(nid);
-                    }
-                }
-            }
+            
         }
 
         seen.into_iter().collect()
@@ -3192,8 +2403,9 @@ impl QueryEngine {
         let mut seen_files: HashSet<FileId> = HashSet::new();
 
         let mut base_indexed_hit = false;
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
             let fts_q = sanitize_fts_query(needle);
             if !fts_q.is_empty() {
                 if let Ok(mut stmt) = d1.db.conn().prepare(
@@ -3345,60 +2557,11 @@ impl QueryEngine {
                     }
                 }
             }
-            }
-            EngineBackend::Legacy(leg) => {
-                let fts_q = sanitize_fts_query(needle);
-                if leg.store.has_file_content_fts() && !fts_q.is_empty() {
-                    for (file_path, _bm25) in
-                        leg.store.file_content_search(&fts_q, limit).unwrap_or_default()
-                    {
-                        if hits.len() >= limit {
-                            break;
-                        }
-                        let Some(&fid) = self.file_path_to_id.get(&file_path) else {
-                            continue;
-                        };
-                        if !seen_files.insert(fid) {
-                            continue;
-                        }
-                        base_indexed_hit = true;
-                        if let Some((ln, snippet, enclosing)) =
-                            self.resolve_literal_in_file(fid, needle)
-                        {
-                            let nid = enclosing
-                                .as_ref()
-                                .map(|r| r.nid)
-                                .or_else(|| self.file_node_id_for_file(fid));
-                            hits.push(LiteralHit {
-                                file_id: fid,
-                                file_path,
-                                nid,
-                                symbol_name: enclosing.map(|r| r.qualified_name),
-                                line: ln,
-                                snippet,
-                            });
-                        } else {
-                            hits.push(LiteralHit {
-                                file_id: fid,
-                                file_path,
-                                nid: self.file_node_id_for_file(fid),
-                                symbol_name: None,
-                                line: 1,
-                                snippet: needle.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
+            
         }
 
         // Fallback: substring scan on indexed source files if FTS returned nothing
-        // (skip full disk scan on large legacy repos that already have `file_content_fts`).
-        let skip_disk_scan = matches!(
-            &self.backend,
-            EngineBackend::Legacy(leg) if leg.store.has_file_content_fts() && self.files.len() > 256
-        );
-        if !base_indexed_hit && !skip_disk_scan {
+        if !base_indexed_hit {
             // Infix / non-FTS fallback: scan all live files in canonical sorted path order so
             // linked worktrees return the exact same files and order as a fresh index rather than
             // stopping after only overlay-modified files.
@@ -3445,8 +2608,9 @@ impl QueryEngine {
         limit: usize,
     ) -> Vec<NodeId> {
         let mut out = Vec::new();
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 if let Some(prefix) = path_prefix {
                     let like_pat = format!("{prefix}%");
                     let Ok(mut stmt) = d1.db.conn().prepare_cached(
@@ -3499,18 +2663,7 @@ impl QueryEngine {
                         }
                     }
                 }
-            }
-            EngineBackend::Legacy(leg) => {
-                let res = match path_prefix {
-                    Some(prefix) => leg.store.fts_rowids_with_path_prefix(fts_query, prefix, limit),
-                    None => leg.store.fts_rowids(fts_query, limit),
-                };
-                if let Ok(rids) = res {
-                    for rid in rids {
-                        out.push(NodeId(rid));
-                    }
-                }
-            }
+            
         }
         out
     }
@@ -3566,8 +2719,9 @@ impl QueryEngine {
     #[must_use]
     pub fn file_content_bm25(&self, fts_query: &str, limit: usize) -> Vec<(FileId, f64)> {
         let mut out = Vec::new();
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 let Ok(mut stmt) = d1.db.conn().prepare_cached(
                     "SELECT rowid, bm25(file_content_fts, 0.0, 0.5, 2.0, 1.0, 1.0) AS r
                      FROM file_content_fts WHERE file_content_fts MATCH ?1
@@ -3589,10 +2743,7 @@ impl QueryEngine {
                         out.push((fid, score));
                     }
                 }
-            }
-            EngineBackend::Legacy(_) => {
-                return self.legacy_file_content_bm25(fts_query, limit);
-            }
+            
         }
         out
     }
@@ -3660,31 +2811,7 @@ impl QueryEngine {
     }
 
     pub(crate) fn find_enclosing_node(&self, fid: FileId, line: u32) -> Option<NodeRecord> {
-        if let EngineBackend::Legacy(leg) = &self.backend {
-            let fe = self.files.get(&fid)?;
-            if let Some(row) = leg.store.enclosing_node(&fe.path, line).ok().flatten() {
-                let node = self.legacy_convert(row);
-                let nid = node.rec.nid;
-                let rec = node.rec.clone();
-                Self::legacy_cache(leg).nodes.insert(nid, Some(node));
-                return Some(rec);
-            }
-            // Doc-comment lookahead: when a literal match falls on a comment immediately
-            // above a symbol declaration, attach it to that following symbol.
-            for delta in 1..=4u32 {
-                if let Some(row) = leg.store.enclosing_node(&fe.path, line + delta).ok().flatten() {
-                    let node = self.legacy_convert(row);
-                    if node.rec.kind != NodeKind::File {
-                        let nid = node.rec.nid;
-                        let rec = node.rec.clone();
-                        Self::legacy_cache(leg).nodes.insert(nid, Some(node));
-                        return Some(rec);
-                    }
-                }
-            }
-            return None;
-        }
-        let mut best: Option<NodeRecord> = None;
+                let mut best: Option<NodeRecord> = None;
         let mut nearest_after: Option<NodeRecord> = None;
         for nid in self.nodes_in_file_fast(fid, 400) {
             let Some(rec) = self.get_node(nid) else {
@@ -3850,7 +2977,7 @@ impl QueryEngine {
                     bm = self.universe_bitmap();
                 } else {
                     let pkg_ids = self.package_ids_for_repo_pattern(opt_pat.as_deref(), active);
-                    if !pkg_ids.is_empty() && matches!(self.backend, EngineBackend::D1(_)) {
+                    if !pkg_ids.is_empty() {
                         for pkg_id in pkg_ids {
                             bm |= self.bitmap_for_tag(BitmapTag::PackageId, pkg_id.raw());
                         }
@@ -3983,7 +3110,7 @@ impl QueryEngine {
                     }
                 }
                 // Also include CSR edges flagged EdgeFlags::OBSERVED (D1 only).
-                if matches!(self.backend, EngineBackend::D1(_)) {
+                {
                     for nid in self.all_live_node_ids() {
                         for e in self.forward_neighbors(nid) {
                             if e.flags.contains(EdgeFlags::OBSERVED) {
@@ -4073,7 +3200,8 @@ impl QueryEngine {
 
         // Fast suffix lookup via FST_REV_PATHS on D1 when pattern has no globs.
         if !norm.contains('*') && !norm.contains('?') {
-            if let EngineBackend::D1(d1) = &self.backend {
+            {
+let d1 = &self.backend;
                 for fid in d1.stacked.base().lookup_path_suffix(&norm) {
                     if self.files.contains_key(&fid) {
                         out.insert(fid);
@@ -6424,7 +5552,8 @@ impl QueryEngine {
     #[must_use]
     pub fn query_terms_df_sorted(&self, terms: &[String]) -> BTreeMap<String, usize> {
         let mut out = BTreeMap::new();
-        if let EngineBackend::D1(d1) = &self.backend {
+        {
+let d1 = &self.backend;
             let raw = d1.db.query_terms_df(terms);
             for (k, v) in raw {
                 if v > 0 {
@@ -6439,7 +5568,8 @@ impl QueryEngine {
     /// falling back deterministically to path-based classification.
     #[must_use]
     pub fn file_kind_for(&self, fid: FileId) -> crate::bm25f::FileKind {
-        if let EngineBackend::D1(d1) = &self.backend {
+        {
+let d1 = &self.backend;
             let stats = d1.db.load_file_bm25_stats(&[fid]);
             if let Some(st) = stats.get(&fid) {
                 return crate::bm25f::FileKind::from_u8(st.file_kind);
@@ -6528,8 +5658,9 @@ impl QueryEngine {
             return (Vec::new(), Vec::new(), pq);
         }
 
-        let (corpus_override, stats_by_fid, ext_df) = match &self.backend {
-            EngineBackend::D1(d1) => {
+        let (corpus_override, stats_by_fid, ext_df) = {
+            let d1 = &self.backend;
+
                 let avgs = d1.db.bm25_corpus_averages();
                 let stats = d1.db.load_file_bm25_stats(&ordered_fids);
                 let df = self.query_terms_df_sorted(&pq.all_sorted_terms);
@@ -6538,8 +5669,7 @@ impl QueryEngine {
                     stats,
                     df,
                 )
-            }
-            EngineBackend::Legacy(_) => (None, HashMap::new(), BTreeMap::new()),
+            
         };
 
         // Stage 1: build file-level BM25F documents in ascending `FileId` order.
@@ -7073,9 +6203,10 @@ impl QueryEngine {
                 }
             }
 
-            // 7. SQLite `nodes_fts` + `object_members_fts` (D1) / delta_nodes + Legacy substring (+35)
-            match &self.backend {
-                EngineBackend::D1(d1) => {
+            // 7. SQLite `nodes_fts` + `object_members_fts` + delta_nodes
+            {
+            let d1 = &self.backend;
+
                     let mut fts_terms = Vec::new();
                     // One identifier that names a symbol: the lexicon has the answer, and the edges
                     // give its users. A text search only adds symbols that mention the name.
@@ -7157,84 +6288,8 @@ impl QueryEngine {
                             }
                         }
                     }
-                }
-                EngineBackend::Legacy(leg) => {
-                    if tok_best.len() < 8 && lower.len() >= 3 {
-                        let mut added = 0usize;
-                        let mut seen_sub: HashSet<NodeId> = HashSet::new();
-                        // Indexed path: `nodes_fts` prefix query + `idx_nodes_lower_name` range seek.
-                        let mut terms: Vec<&str> = vec![lower.as_str()];
-                        for variant in [&snake, &compact] {
-                            if !variant.is_empty() && variant != &lower {
-                                terms.push(variant.as_str());
-                            }
-                        }
-                        let mut fts_ids = Vec::new();
-                        for t in &terms {
-                            let fq = sanitize_fts_query(t);
-                            if !fq.is_empty() {
-                                fts_ids.extend(
-                                    leg.store
-                                        .fts_rowids(&format!("{{name qualified_name}}: {fq}*"), 60)
-                                        .unwrap_or_default(),
-                                );
-                            }
-                        }
-                        fts_ids.sort_unstable();
-                        fts_ids.dedup();
-                        if !fts_ids.is_empty() {
-                            let rows = leg.store.nodes_by_rowids(&fts_ids).unwrap_or_default();
-                            for nid in self.legacy_cache_rows(leg, rows) {
-                                if seen_sub.insert(nid) {
-                                    record_tok(&mut tok_best, nid, 35, "legacy-substr");
-                                    added += 1;
-                                    if added >= 60 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if added < 60 {
-                            for t in &terms {
-                                let rows = leg
-                                    .store
-                                    .nodes_by_lower_name_prefix(t, 60 - added)
-                                    .unwrap_or_default();
-                                for nid in self.legacy_cache_rows(leg, rows) {
-                                    if seen_sub.insert(nid) {
-                                        record_tok(&mut tok_best, nid, 35, "legacy-substr");
-                                        added += 1;
-                                        if added >= 60 {
-                                            break;
-                                        }
-                                    }
-                                }
-                                if added >= 60 {
-                                    break;
-                                }
-                            }
-                        }
-                        // Exact `LIKE` fallback only on small DBs (or DBs without `nodes_fts`).
-                        if added < 60 && leg.store.prefers_exact_scan() {
-                            let exclude: Vec<u32> = seen_sub.iter().map(|n| n.raw()).collect();
-                            let rows = leg
-                                .store
-                                .nodes_containing(
-                                    &[lower.as_str(), snake.as_str(), compact.as_str()],
-                                    &[lower.as_str()],
-                                    &exclude,
-                                    60 - added,
-                                )
-                                .unwrap_or_default();
-                            for nid in self.legacy_cache_rows(leg, rows) {
-                                if seen_sub.insert(nid) {
-                                    record_tok(&mut tok_best, nid, 35, "legacy-substr");
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                
+        }
 
             let has_scoped_direct_hit = tok_best.iter().any(|(&nid, &(pts, _))| {
                 pts >= 55
@@ -7996,21 +7051,7 @@ impl QueryEngine {
 
         // Build enclosing type map for PascalCase overload bias only when needed.
         let enclosing_types = if !pascal_tokens.is_empty() && tokens.len() >= 2 {
-            match &self.backend {
-                EngineBackend::D1(_) => self.build_enclosing_type_index(),
-                EngineBackend::Legacy(leg) => {
-                    let cand_nids: Vec<NodeId> = cand_map
-                        .keys()
-                        .copied()
-                        .filter(|&nid| {
-                            scope_files.is_none_or(|sf| {
-                                self.get_node(nid).is_some_and(|r| sf.contains(&r.file_id))
-                            })
-                        })
-                        .collect();
-                    self.legacy_enclosing_types(leg, &cand_nids)
-                }
-            }
+            self.build_enclosing_type_index()
         } else {
             HashMap::new()
         };
@@ -8077,7 +7118,7 @@ impl QueryEngine {
                 continue;
             }
             let is_exported = (rec.flags & NODE_FLAG_EXPORTED) != 0
-                || matches!(&self.backend, EngineBackend::Legacy(l) if self.legacy_node(l, nid).is_some_and(|n| n.meta.is_exported));
+                ;
             let file_path = file_entry.map(|f| f.path.clone()).unwrap_or_default();
 
             let name_low = rec.name.to_ascii_lowercase();
@@ -9278,8 +8319,9 @@ impl QueryEngine {
     }
 
     fn route_node_ids(&self) -> Vec<NodeId> {
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 let mut out: Vec<NodeId> = d1
                     .stacked
                     .base()
@@ -9297,14 +8339,7 @@ impl QueryEngine {
                 out.sort_unstable();
                 out.dedup();
                 out
-            }
-            EngineBackend::Legacy(leg) => leg
-                .store
-                .rowids_by_kind(&["route", "Route"])
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| NodeId(r.max(1)))
-                .collect(),
+            
         }
     }
 
@@ -9335,8 +8370,9 @@ impl QueryEngine {
     }
 
     pub(crate) fn nodes_in_file_fast(&self, fid: FileId, cap: usize) -> Vec<NodeId> {
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 let mut out = Vec::new();
                 for rec in &d1.delta_nodes {
                     if rec.file_id == fid && d1.stacked.contains_node(rec.nid) {
@@ -9365,21 +8401,15 @@ impl QueryEngine {
                 out.sort_unstable();
                 out.dedup();
                 out
-            }
-            EngineBackend::Legacy(leg) => {
-                let Some(fe) = self.files.get(&fid) else {
-                    return Vec::new();
-                };
-                let rows = leg.store.nodes_in_file(&fe.path, Some(cap)).unwrap_or_default();
-                self.legacy_cache_rows(leg, rows)
-            }
+            
         }
     }
 
     fn lookup_exact_only(&self, lower: &str) -> Vec<NodeId> {
         let mut out = Vec::new();
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 for nid in d1.stacked.base().lookup_exact(lower) {
                     if d1.stacked.contains_node(nid) {
                         out.push(nid);
@@ -9395,10 +8425,7 @@ impl QueryEngine {
                         out.push(rec.nid);
                     }
                 }
-            }
-            EngineBackend::Legacy(leg) => {
-                out.extend(self.legacy_exact(leg, lower));
-            }
+            
         }
         out.sort_unstable();
         out.dedup();
@@ -9407,8 +8434,9 @@ impl QueryEngine {
 
     fn lookup_segment_only(&self, lower: &str) -> Vec<NodeId> {
         let mut out = Vec::new();
-        match &self.backend {
-            EngineBackend::D1(d1) => {
+        {
+            let d1 = &self.backend;
+
                 for nid in d1.stacked.base().lookup_segment(lower) {
                     if d1.stacked.contains_node(nid) {
                         out.push(nid);
@@ -9428,10 +8456,7 @@ impl QueryEngine {
                         out.push(rec.nid);
                     }
                 }
-            }
-            EngineBackend::Legacy(leg) => {
-                out.extend(self.legacy_segment(leg, lower));
-            }
+            
         }
         out.sort_unstable();
         out.dedup();

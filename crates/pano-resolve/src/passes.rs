@@ -4982,7 +4982,7 @@ pub(crate) struct FileTypeHints {
     pub(crate) declared: HashSet<String>,
     /// Python module variables of a known type, such as `router = APIRouter()`.
     pub(crate) globals: HashSet<String>,
-    /// `(variable, type)` of `cg = CodeGraph.init()`.
+    /// `(variable, type)` of `pg = PanoGraph.init()`.
     pub(crate) factories: HashSet<(String, String)>,
     /// Every name and receiver that the file refers to.
     pub(crate) mentions: HashSet<String>,

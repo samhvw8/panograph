@@ -692,8 +692,6 @@ impl IgnoreSummary {
             }
             let display = if src.source_file.contains("/.config/panograph/ignore") {
                 "~/.config/panograph/ignore".to_string()
-            } else if src.legacy_fallback {
-                format!("{} (RO)", src.source_file)
             } else {
                 src.source_file.clone()
             };
@@ -2309,7 +2307,6 @@ impl AppState {
             .as_ref()
             .and_then(|st| match &st.index {
                 IndexState::Panograph(p) => p.graph_stats.as_ref().map(|g| g.edge_count as usize),
-                IndexState::LegacyCodegraph(l) => Some(l.edge_count as usize),
                 IndexState::NotIndexed => None,
             })
             .unwrap_or(self.map_result.file_edges.len());

@@ -12,11 +12,9 @@
 //! 8. 18-bucket honest `dead_code` + standalone `unreachable_files` (`orphans:`).
 //! 9. `<10 ms` `simulate_edit` across all 5 `VirtualEdit` variants without touching disk.
 //! 10. Passive V8 / Go coverprofile / coverage.py / LCOV ingestion + TIA (`[OBS]` + static).
-//! 11. Strict read-only `0444`/`0555` legacy `v18` `.codegraph/codegraph.db` fallback (SHA-256 unchanged).
 
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -41,8 +39,6 @@ use pano_storage::{
     EdgeMetaRecord, EdgeRow, FileRecord, NodeRecord, NodeRow, PackageRecord, SnapshotBuildInput,
     open_db_rw,
 };
-use rusqlite::Connection;
-use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 // ============================================================================
@@ -1133,139 +1129,6 @@ fn passive_coverage_ingestion_all_formats_and_tia() {
 }
 
 // ============================================================================
-// 8. Strict Read-Only `0444`/`0555` Legacy `v18` `.codegraph/codegraph.db` Fallback
-// ============================================================================
-
-#[test]
-fn legacy_v18_read_only_0444_db_queries_with_zero_writes_and_identical_sha256() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    let cg_dir = root.join(".codegraph");
-    fs::create_dir_all(&cg_dir).unwrap();
-    write_file(
-        root,
-        "src/app.ts",
-        "export function startApp() { return runWorker(); }\n\
-         export function runWorker() { return 42; }\n",
-    );
-    write_file(
-        root,
-        "src/app.test.ts",
-        "test('runs', () => { startApp(); });\n",
-    );
-
-    let db_path = cg_dir.join("codegraph.db");
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
-             INSERT INTO schema_versions VALUES (18, 1000, 'v18 legacy');
-             CREATE TABLE files (
-                path TEXT PRIMARY KEY,
-                content_hash TEXT,
-                language TEXT,
-                size INTEGER,
-                modified_at INTEGER,
-                indexed_at INTEGER
-             );
-             CREATE TABLE nodes (
-                id TEXT PRIMARY KEY,
-                kind TEXT NOT NULL,
-                name TEXT NOT NULL,
-                qualified_name TEXT NOT NULL,
-                file_path TEXT NOT NULL,
-                language TEXT NOT NULL,
-                start_line INTEGER NOT NULL,
-                end_line INTEGER NOT NULL,
-                start_column INTEGER DEFAULT 0,
-                end_column INTEGER DEFAULT 0,
-                docstring TEXT,
-                signature TEXT,
-                is_exported INTEGER DEFAULT 0,
-                is_async INTEGER DEFAULT 0,
-                is_static INTEGER DEFAULT 0
-             );
-             CREATE TABLE edges (
-                source TEXT NOT NULL,
-                target TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                line INTEGER DEFAULT 0,
-                metadata TEXT
-             );
-             INSERT INTO files VALUES ('src/app.ts', 'h1', 'typescript', 90, 1000, 1000);
-             INSERT INTO files VALUES ('src/app.test.ts', 'h2', 'typescript', 40, 1000, 1000);
-             INSERT INTO nodes VALUES ('n1', 'function', 'startApp', 'startApp', 'src/app.ts', 'typescript', 1, 1, 0, 0, NULL, 'function startApp()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n2', 'function', 'runWorker', 'runWorker', 'src/app.ts', 'typescript', 2, 2, 0, 0, NULL, 'function runWorker()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n3', 'function', 'test_runs', 'test_runs', 'src/app.test.ts', 'typescript', 1, 1, 0, 0, NULL, 'function test_runs()', 0, 0, 0);
-             INSERT INTO edges VALUES ('n1', 'n2', 'calls', 1, NULL);
-             INSERT INTO edges VALUES ('n3', 'n1', 'calls', 1, NULL);",
-        )
-        .unwrap();
-    }
-
-    let sha_before = sha256_file(&db_path);
-
-    // Lock DB file to 0444 and `.codegraph/` directory to 0555!
-    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
-    fs::set_permissions(&cg_dir, fs::Permissions::from_mode(0o555)).unwrap();
-
-    let engine = QueryEngine::open(root).expect("must open 0444 legacy v18 RO");
-    assert!(engine.is_legacy_v18());
-    assert!(engine.is_read_only());
-    assert_eq!(engine.legacy_schema_version(), Some(18));
-
-    // Verify find, flow, blast, map, hygiene, knapsack, and simulate all work over RO legacy v18!
-    let found = engine.find("startApp", &FindOptions::default()).unwrap();
-    assert_eq!(found.matches.len(), 1);
-    assert_eq!(found.matches[0].detail.name, "startApp");
-
-    let flow = engine
-        .flow("startApp", "runWorker", &FlowOptions::default())
-        .unwrap();
-    assert_eq!(flow.paths.len(), 1);
-
-    let blast = engine.blast("runWorker", 2).unwrap();
-    assert!(blast.direct_callers.iter().any(|c| c.name == "startApp"));
-    assert!(blast
-        .affected_tests
-        .iter()
-        .any(|t| t.test_name == "test_runs"));
-
-    let map = engine.map(None).unwrap();
-    assert_eq!(map.files.len(), 2);
-
-    let packed = pack_find_result(&engine, &found, &KnapsackOptions::default(), None);
-    assert!(packed.text.contains("startApp"));
-    assert!(packed.bodies_included >= 1);
-
-    let sim = simulate_edit(
-        &engine,
-        VirtualEdit::Remove {
-            symbol: "runWorker".to_string(),
-        },
-    )
-    .unwrap();
-    assert!(sim.is_breaking);
-    assert!(sim.elapsed_us < 10_000);
-
-    // Restore permissions for TempDir cleanup AFTER verifying SHA-256 & zero sidecar files!
-    assert!(!cg_dir.join("codegraph.db-wal").exists());
-    assert!(!cg_dir.join("codegraph.db-shm").exists());
-    let sha_after = sha256_file(&db_path);
-    assert_eq!(sha_before, sha_after, "legacy v18 DB SHA-256 must be unchanged");
-
-    fs::set_permissions(&cg_dir, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
-}
-
-fn sha256_file(path: &Path) -> [u8; 32] {
-    let bytes = fs::read(path).unwrap();
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher.finalize().into()
-}
-
-// ============================================================================
 // 9. End-to-End Evaluation of All Remaining Selector Predicates & Operators
 // ============================================================================
 
@@ -1932,257 +1795,230 @@ fn p2_1_worktree_overlay_new_symbol_found_and_tombstone_excluded() {
     );
 }
 
-#[test]
-fn legacy_v18_lazy_indexed_lookups_file_scope_fts_and_ro_sha256() {
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    let cg_dir = root.join(".codegraph");
-    fs::create_dir_all(&cg_dir).unwrap();
-    write_file(
-        root,
-        "pkg/report/model.ts",
-        "export class ReportWarning {\n\
-           formatViewport(code: string) { return 'VIEWPORT_WARN_' + code; }\n\
-         }\n",
-    );
-    write_file(
-        root,
-        "pkg/other/helper.ts",
-        "export function helperWarn() { return 1; }\n",
-    );
-
-    let db_path = cg_dir.join("codegraph.db");
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
-             INSERT INTO schema_versions VALUES (18, 1000, 'v18 full indexes');
-             CREATE TABLE files (
-                path TEXT PRIMARY KEY,
-                content_hash TEXT,
-                language TEXT,
-                size INTEGER,
-                modified_at INTEGER,
-                indexed_at INTEGER
-             );
-             CREATE TABLE nodes (
-                id TEXT PRIMARY KEY,
-                kind TEXT NOT NULL,
-                name TEXT NOT NULL,
-                qualified_name TEXT NOT NULL,
-                file_path TEXT NOT NULL,
-                language TEXT NOT NULL,
-                start_line INTEGER NOT NULL,
-                end_line INTEGER NOT NULL,
-                start_column INTEGER DEFAULT 0,
-                end_column INTEGER DEFAULT 0,
-                docstring TEXT,
-                signature TEXT,
-                is_exported INTEGER DEFAULT 0,
-                is_async INTEGER DEFAULT 0,
-                is_static INTEGER DEFAULT 0
-             );
-             CREATE INDEX idx_nodes_kind ON nodes(kind, file_path, start_line, id);
-             CREATE INDEX idx_nodes_name ON nodes(name);
-             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
-             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
-             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
-             CREATE TABLE edges (
-                source TEXT NOT NULL,
-                target TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                line INTEGER DEFAULT 0,
-                metadata TEXT
-             );
-             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
-             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
-             CREATE VIRTUAL TABLE nodes_fts USING fts5(
-                id, name, qualified_name, docstring, signature,
-                content='nodes', content_rowid='rowid'
-             );
-             CREATE TABLE name_segment_vocab (
-                segment TEXT NOT NULL,
-                name TEXT NOT NULL,
-                PRIMARY KEY (segment, name)
-             ) WITHOUT ROWID;
-             CREATE VIRTUAL TABLE file_content_fts USING fts5(
-                file_path UNINDEXED, imports, split_names, body_tokens
-             );
-             INSERT INTO files VALUES ('pkg/report/model.ts', 'h1', 'typescript', 110.0, 1000.0, 1000.0);
-             INSERT INTO files VALUES ('pkg/other/helper.ts', 'h2', 'typescript', 45.0, 1000.0, 1000.0);
-             -- Deliberately store REAL numbers in integer columns to verify CAST(COALESCE(...,0) AS INTEGER).
-             INSERT INTO nodes VALUES ('c1', 'class', 'ReportWarning', 'ReportWarning', 'pkg/report/model.ts', 'typescript', 1.0, 3.0, 0.0, 0.0, 'Warning model', 'class ReportWarning', 1.0, 0.0, 0.0);
-             INSERT INTO nodes VALUES ('m1', 'method', 'formatViewport', 'ReportWarning.formatViewport', 'pkg/report/model.ts', 'typescript', 2.0, 2.0, 2.0, 60.0, NULL, 'formatViewport(code: string)', 1.0, 0.0, 0.0);
-             INSERT INTO nodes VALUES ('f1', 'function', 'helperWarn', 'helperWarn', 'pkg/other/helper.ts', 'typescript', 1.0, 1.0, 0.0, 0.0, NULL, 'function helperWarn()', 1.0, 0.0, 0.0);
-             INSERT INTO nodes VALUES ('r1', 'route', 'GET /api/warnings', 'GET /api/warnings', 'pkg/report/model.ts', 'typescript', 1.0, 3.0, 0.0, 0.0, NULL, NULL, 1.0, 0.0, 0.0);
-             INSERT INTO edges VALUES ('f1', 'm1', 'calls', 1.0, '{\"channel\":\"http\",\"when\":\"ok\"}');
-             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
-                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;
-             INSERT INTO name_segment_vocab VALUES
-                ('report', 'ReportWarning'),
-                ('warning', 'ReportWarning'),
-                ('format', 'formatViewport'),
-                ('viewport', 'formatViewport'),
-                ('helper', 'helperWarn'),
-                ('warn', 'helperWarn');
-             INSERT INTO file_content_fts(file_path, imports, split_names, body_tokens) VALUES
-                ('pkg/report/model.ts', '', 'report warning format viewport', 'VIEWPORT_WARN_ formatViewport ReportWarning'),
-                ('pkg/other/helper.ts', '', 'helper warn', 'helperWarn');",
-        )
-        .unwrap();
-    }
-
-    let sha_before = sha256_file(&db_path);
-    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o444)).unwrap();
-    fs::set_permissions(&cg_dir, fs::Permissions::from_mode(0o555)).unwrap();
-
-    let engine = QueryEngine::open(root).expect("must open lazy legacy v18 RO");
-    assert!(engine.is_legacy_v18());
-    assert_eq!(engine.node_count(), 4);
-
-    // 1. Lazy symbol bag lookup with PascalCase + method + segment
-    let found = engine
-        .find("ReportWarning formatViewport", &FindOptions::default())
-        .unwrap();
-    let names: Vec<&str> = found.matches.iter().map(|m| m.detail.name.as_str()).collect();
-    assert!(names.contains(&"ReportWarning"), "got {names:?}");
-    assert!(names.contains(&"formatViewport"), "got {names:?}");
-
-    // 2. `file:` scoped selector pushdown
-    let scoped = engine
-        .find("file:pkg/report/model.ts", &FindOptions::default())
-        .unwrap();
-    assert!(
-        !scoped.matches.is_empty()
-            && scoped
-                .matches
-                .iter()
-                .all(|m| m.detail.file_path == "pkg/report/model.ts"),
-        "file: scope leaked other files: {:?}",
-        scoped
-            .matches
-            .iter()
-            .map(|m| &m.detail.file_path)
-            .collect::<Vec<_>>()
-    );
-
-    // 3. `file_content_bm25` + `search_literals` + SQL enclosing node resolution
-    let bm25_hits = engine.file_content_bm25("\"VIEWPORT_WARN_\"", 5);
-    assert_eq!(bm25_hits.len(), 1);
-    let model_fid = engine.file_by_path("pkg/report/model.ts").unwrap().file_id;
-    assert_eq!(bm25_hits[0].0, model_fid);
-
-    let lit_hits = engine.search_literals("VIEWPORT_WARN_", 5);
-    assert_eq!(lit_hits.len(), 1);
-    assert_eq!(lit_hits[0].file_path, "pkg/report/model.ts");
-    assert_eq!(lit_hits[0].line, 2);
-    assert_eq!(
-        lit_hits[0].symbol_name.as_deref(),
-        Some("ReportWarning.formatViewport")
-    );
-
-    // 4. Lazy edge + annotation lookup (before any full scan)
-    let helper_id = found
-        .matches
-        .iter()
-        .find(|m| m.detail.name == "formatViewport")
-        .unwrap()
-        .detail
-        .nid;
-    let rev = engine.reverse_neighbors(helper_id);
-    assert_eq!(rev.len(), 1);
-    let ann = engine
-        .edge_annotation(rev[0].peer, helper_id, EdgeKind::Calls)
-        .expect("edge annotation must load lazily");
-    assert_eq!(ann.channel.as_deref(), Some("http"));
-    assert_eq!(ann.guard.as_deref(), Some("ok"));
-
-    // 5. SQL-backed `bitmap_for_tag`
-    let routes = engine.bitmap_for_tag(
-        pano_storage::BitmapTag::NodeKind,
-        u32::from(NodeKind::Route as u8),
-    );
-    assert_eq!(routes.len(), 1);
-    let exported = engine.bitmap_for_tag(pano_storage::BitmapTag::IsExported, 0);
-    assert_eq!(exported.len(), 4);
-
-    // 6. Strict RO guarantee: SHA-256 unchanged, zero sidecars
-    assert!(!cg_dir.join("codegraph.db-wal").exists());
-    assert!(!cg_dir.join("codegraph.db-shm").exists());
-    let sha_after = sha256_file(&db_path);
-    assert_eq!(sha_before, sha_after, "legacy v18 DB SHA-256 must be unchanged");
-
-    fs::set_permissions(&cg_dir, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
-}
-
 // ============================================================================
 // 11. P3 Ranking Regression Tests (Centrality, NL Body BM25 + 1-Hop, Scoped Bag)
 // ============================================================================
 
-#[test]
-fn p3_centrality_and_hierarchy_rank_canonical_definition_first() {
-    let dir = tempfile::tempdir().unwrap();
+struct D1FileSpec<'a> {
+    fid: u32,
+    path: &'a str,
+    lang: u8,
+    is_test: bool,
+    source: &'a str,
+    split_names: &'a str,
+    body_tokens: &'a str,
+}
+
+struct D1NodeSpec<'a> {
+    nid: u32,
+    fid: u32,
+    lang: u8,
+    kind: NodeKind,
+    name: &'a str,
+    qname: &'a str,
+    sl: u32,
+    el: u32,
+    doc: Option<&'a str>,
+    sig: Option<&'a str>,
+    exported: bool,
+    is_test: bool,
+}
+
+struct D1EdgeSpec<'a> {
+    src: u32,
+    dst: u32,
+    kind: EdgeKind,
+    line: u32,
+    flags: EdgeFlags,
+    meta: Option<&'a str>,
+}
+
+fn build_ranking_d1_fixture(
+    files: &[D1FileSpec<'_>],
+    nodes: &[D1NodeSpec<'_>],
+    edges: &[D1EdgeSpec<'_>],
+) -> TempDir {
+    let dir = TempDir::new().unwrap();
     let root = dir.path();
-    let cg_dir = root.join(".codegraph");
-    fs::create_dir_all(&cg_dir).unwrap();
-    fs::create_dir_all(root.join("src/core")).unwrap();
-    fs::create_dir_all(root.join("src/helpers")).unwrap();
-    fs::create_dir_all(root.join("docs_src/intro")).unwrap();
-
-    fs::write(root.join("src/core/engine.py"), "class Scheduler:\n    pass\n").unwrap();
-    fs::write(
-        root.join("src/helpers/shim.py"),
-        "def scheduler():\n    return Scheduler()\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("docs_src/intro/demo.py"),
-        "class Scheduler:\n    pass\n",
-    )
+    let pano_dir = root.join(".panograph");
+    let snap_dir = pano_dir.join("snapshots");
+    fs::create_dir_all(&snap_dir).unwrap();
+    let db = open_db_rw(&pano_dir.join("panograph.db")).unwrap();
+    db.upsert_package(&PackageRecord {
+        pkg_id: PackageId(1),
+        name: "app".to_string(),
+        root_path: "app".to_string(),
+        ecosystem: "mixed".to_string(),
+        manifest_rel: String::new(),
+        flags: 0,
+    })
     .unwrap();
 
-    let db_path = cg_dir.join("codegraph.db");
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
-             INSERT INTO schema_versions VALUES (18, 1000, 'v18');
-             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, language TEXT, size INTEGER, modified_at INTEGER, indexed_at INTEGER);
-             CREATE TABLE nodes (
-                id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT,
-                file_path TEXT, language TEXT, start_line INTEGER, end_line INTEGER,
-                start_column INTEGER, end_column INTEGER, docstring TEXT, signature TEXT,
-                is_exported INTEGER, is_async INTEGER, is_static INTEGER
-             );
-             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
-             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
-             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
-             CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, line INTEGER, metadata TEXT);
-             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
-             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
-             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
-             INSERT INTO files VALUES ('src/core/engine.py', 'h1', 'python', 30, 1000, 1000);
-             INSERT INTO files VALUES ('src/helpers/shim.py', 'h2', 'python', 40, 1000, 1000);
-             INSERT INTO files VALUES ('docs_src/intro/demo.py', 'h3', 'python', 30, 1000, 1000);
-             INSERT INTO nodes VALUES ('canon', 'class', 'Scheduler', 'Scheduler', 'src/core/engine.py', 'python', 1, 2, 0, 0, NULL, 'class Scheduler', 1, 0, 0);
-             INSERT INTO nodes VALUES ('shim', 'function', 'scheduler', 'scheduler', 'src/helpers/shim.py', 'python', 1, 2, 0, 0, NULL, 'def scheduler()', 0, 0, 0);
-             INSERT INTO nodes VALUES ('imp', 'import', 'Scheduler', 'Scheduler', 'src/helpers/shim.py', 'python', 1, 1, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('doc_stub', 'class', 'Scheduler', 'Scheduler', 'docs_src/intro/demo.py', 'python', 1, 2, 0, 0, NULL, 'class Scheduler', 1, 0, 0);
-             INSERT INTO nodes VALUES ('c1', 'function', 'caller_a', 'caller_a', 'src/core/engine.py', 'python', 2, 2, 0, 0, NULL, NULL, 1, 0, 0);
-             INSERT INTO nodes VALUES ('c2', 'function', 'caller_b', 'caller_b', 'src/core/engine.py', 'python', 2, 2, 0, 0, NULL, NULL, 1, 0, 0);
-             INSERT INTO nodes VALUES ('c3', 'function', 'caller_c', 'caller_c', 'src/core/engine.py', 'python', 2, 2, 0, 0, NULL, NULL, 1, 0, 0);
-             INSERT INTO edges VALUES ('c1', 'canon', 'calls', 2, NULL);
-             INSERT INTO edges VALUES ('c2', 'canon', 'calls', 2, NULL);
-             INSERT INTO edges VALUES ('c3', 'canon', 'calls', 2, NULL);
-             INSERT INTO edges VALUES ('shim', 'canon', 'instantiates', 2, NULL);
-             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
-                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;",
-        )
+    let mut snap_files = Vec::new();
+    for f in files {
+        write_file(root, f.path, f.source);
+        let flags = u32::from(f.is_test);
+        db.upsert_file(&FileRecord {
+            file_id: FileId(f.fid),
+            path: f.path.to_string(),
+            pkg_id: PackageId(1),
+            content_hash: vec![f.fid as u8; 16],
+            git_blob_oid: None,
+            language: f.lang,
+            size: f.source.len() as i64,
+            modified_at: 1,
+            indexed_at: 1,
+            node_count: nodes.iter().filter(|n| n.fid == f.fid).count() as u32,
+            flags,
+            errors: None,
+            scip_doc_hash: None,
+        })
         .unwrap();
+        if !f.split_names.is_empty() || !f.body_tokens.is_empty() {
+            db.insert_file_content_fts_with_id(
+                FileId(f.fid),
+                f.path,
+                "",
+                f.split_names,
+                f.body_tokens,
+                "",
+            )
+            .unwrap();
+        }
+        snap_files.push((FileId(f.fid), f.path.to_string()));
     }
 
-    let engine = QueryEngine::open(root).unwrap();
+    let mut cg_nodes = Vec::new();
+    for n in nodes {
+        let mut flags = 0u32;
+        if n.exported {
+            flags |= NODE_FLAG_EXPORTED;
+        }
+        if n.is_test {
+            flags |= NODE_FLAG_TEST;
+        }
+        db.upsert_node(&NodeRow {
+            nid: NodeId(n.nid),
+            semantic_hash: [n.nid as u8; 16],
+            file_id: FileId(n.fid),
+            pkg_id: PackageId(1),
+            kind: n.kind,
+            language: n.lang,
+            flags,
+            arity: 0,
+            start_line: n.sl,
+            end_line: n.el,
+            start_col: 0,
+            end_col: 1,
+            sig_hash: n.nid as u64,
+            name: n.name.to_string(),
+            qualified_name: n.qname.to_string(),
+            docstring: n.doc.map(ToString::to_string),
+            signature: n.sig.map(ToString::to_string),
+            decorators: None,
+            type_params: None,
+            return_type: None,
+        })
+        .unwrap();
+        cg_nodes.push(NodeRecord {
+            nid: NodeId(n.nid),
+            file_id: FileId(n.fid),
+            pkg_id: PackageId(1),
+            kind: n.kind,
+            lang: n.lang,
+            flags,
+            arity: 0,
+            start_line: n.sl,
+            end_line: n.el,
+            name: n.name.to_string(),
+            qualified_name: n.qname.to_string(),
+        });
+    }
+
+    let mut cg_edges = Vec::new();
+    for e in edges {
+        let meta_id = e.meta.map(|m| {
+            db.intern_edge_meta(&EdgeMetaRecord {
+                metadata_json: m.to_string(),
+                synth_by: None,
+                registered_at: None,
+            })
+            .unwrap()
+        });
+        db.upsert_edge(&EdgeRow {
+            src: NodeId(e.src),
+            dst: NodeId(e.dst),
+            kind: e.kind,
+            callsite_line: e.line,
+            col: 0,
+            flags: e.flags,
+            meta_id,
+            confidence: 95,
+        })
+        .unwrap();
+        cg_edges.push(CsrEdgeInput {
+            src: NodeId(e.src),
+            dst: NodeId(e.dst),
+            kind: e.kind,
+            flags: e.flags,
+            callsite_line: e.line,
+            confidence: 95,
+        });
+    }
+
+    let snap = SnapshotBuildInput {
+        epoch: 1,
+        nonce: 42,
+        repo_fingerprint: [0x11; 32],
+        base_commit_oid: [0x22; 20],
+        pkg_count: 1,
+        files: snap_files,
+        nodes: cg_nodes,
+        edges: cg_edges,
+        contracts: Vec::new(),
+        is_portable: true,
+    };
+    CgSnapshotBuilder::write_atomic(&snap, &snap_dir.join("graph.1.cg")).unwrap();
+    CurrentManifest {
+        version_envelope: VersionEnvelope::current(),
+        repo_fingerprint: "11".repeat(32),
+        base_commit_oid: "22".repeat(20),
+        epoch: 1,
+        nonce: 42,
+        delta_seq: 0,
+        db_wal_gen: 1,
+    }
+    .write_atomic(&pano_dir.join("current.manifest"))
+    .unwrap();
+    dir
+}
+
+#[test]
+fn p3_centrality_and_hierarchy_rank_canonical_definition_first() {
+    let dir = build_ranking_d1_fixture(
+        &[
+            D1FileSpec { fid: 1, path: "src/core/engine.py", lang: 2, is_test: false, source: "class Scheduler:\n    pass\n", split_names: "scheduler", body_tokens: "class Scheduler" },
+            D1FileSpec { fid: 2, path: "src/helpers/shim.py", lang: 2, is_test: false, source: "def scheduler():\n    return Scheduler()\n", split_names: "scheduler", body_tokens: "def scheduler" },
+            D1FileSpec { fid: 3, path: "docs_src/intro/demo.py", lang: 2, is_test: false, source: "class Scheduler:\n    pass\n", split_names: "scheduler", body_tokens: "class Scheduler" },
+        ],
+        &[
+            D1NodeSpec { nid: 1, fid: 1, lang: 2, kind: NodeKind::Class, name: "Scheduler", qname: "Scheduler", sl: 1, el: 2, doc: None, sig: Some("class Scheduler"), exported: true, is_test: false },
+            D1NodeSpec { nid: 2, fid: 2, lang: 2, kind: NodeKind::Function, name: "scheduler", qname: "scheduler", sl: 1, el: 2, doc: None, sig: Some("def scheduler()"), exported: false, is_test: false },
+            D1NodeSpec { nid: 3, fid: 2, lang: 2, kind: NodeKind::Import, name: "Scheduler", qname: "Scheduler", sl: 1, el: 1, doc: None, sig: None, exported: false, is_test: false },
+            D1NodeSpec { nid: 4, fid: 3, lang: 2, kind: NodeKind::Class, name: "Scheduler", qname: "Scheduler", sl: 1, el: 2, doc: None, sig: Some("class Scheduler"), exported: true, is_test: false },
+            D1NodeSpec { nid: 5, fid: 1, lang: 2, kind: NodeKind::Function, name: "caller_a", qname: "caller_a", sl: 2, el: 2, doc: None, sig: None, exported: true, is_test: false },
+            D1NodeSpec { nid: 6, fid: 1, lang: 2, kind: NodeKind::Function, name: "caller_b", qname: "caller_b", sl: 2, el: 2, doc: None, sig: None, exported: true, is_test: false },
+            D1NodeSpec { nid: 7, fid: 1, lang: 2, kind: NodeKind::Function, name: "caller_c", qname: "caller_c", sl: 2, el: 2, doc: None, sig: None, exported: true, is_test: false },
+        ],
+        &[
+            D1EdgeSpec { src: 5, dst: 1, kind: EdgeKind::Calls, line: 2, flags: EdgeFlags::NONE, meta: None },
+            D1EdgeSpec { src: 6, dst: 1, kind: EdgeKind::Calls, line: 2, flags: EdgeFlags::NONE, meta: None },
+            D1EdgeSpec { src: 7, dst: 1, kind: EdgeKind::Calls, line: 2, flags: EdgeFlags::NONE, meta: None },
+            D1EdgeSpec { src: 2, dst: 1, kind: EdgeKind::Instantiates, line: 2, flags: EdgeFlags::NONE, meta: None },
+        ],
+    );
+
+    let engine = QueryEngine::open(dir.path()).unwrap();
     let res = engine.find("Scheduler", &FindOptions::default()).unwrap();
     assert!(!res.matches.is_empty());
     let top = &res.matches[0].detail;
@@ -2201,68 +2037,23 @@ fn p3_centrality_and_hierarchy_rank_canonical_definition_first() {
 
 #[test]
 fn p3_nl_file_content_fts_1hop_expansion_and_scoped_bag() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let cg_dir = root.join(".codegraph");
-    fs::create_dir_all(&cg_dir).unwrap();
-    fs::create_dir_all(root.join("svc_a")).unwrap();
-    fs::create_dir_all(root.join("svc_b")).unwrap();
+    let dir = build_ranking_d1_fixture(
+        &[
+            D1FileSpec { fid: 1, path: "svc_a/metering.py", lang: 2, is_test: false, source: "def count_budget(text):\n    # uses bpe_tokenizer internally\n    return compute_bpe_cost(text)\n", split_names: "count budget compute bpe cost", body_tokens: "uses bpe_tokenizer internally count_budget compute_bpe_cost" },
+            D1FileSpec { fid: 2, path: "svc_a/pricing.py", lang: 2, is_test: false, source: "def compute_bpe_cost(text):\n    return len(text)\n", split_names: "compute bpe cost", body_tokens: "compute_bpe_cost return len" },
+            D1FileSpec { fid: 3, path: "svc_b/other.py", lang: 2, is_test: false, source: "def count_budget(text):\n    return 0\n", split_names: "count budget", body_tokens: "count_budget return" },
+        ],
+        &[
+            D1NodeSpec { nid: 1, fid: 1, lang: 2, kind: NodeKind::Function, name: "count_budget", qname: "count_budget", sl: 1, el: 3, doc: None, sig: Some("def count_budget(text)"), exported: true, is_test: false },
+            D1NodeSpec { nid: 2, fid: 2, lang: 2, kind: NodeKind::Function, name: "compute_bpe_cost", qname: "compute_bpe_cost", sl: 1, el: 2, doc: None, sig: Some("def compute_bpe_cost(text)"), exported: true, is_test: false },
+            D1NodeSpec { nid: 3, fid: 3, lang: 2, kind: NodeKind::Function, name: "count_budget", qname: "count_budget", sl: 1, el: 2, doc: None, sig: Some("def count_budget(text)"), exported: true, is_test: false },
+        ],
+        &[
+            D1EdgeSpec { src: 1, dst: 2, kind: EdgeKind::Calls, line: 3, flags: EdgeFlags::NONE, meta: None },
+        ],
+    );
 
-    fs::write(
-        root.join("svc_a/metering.py"),
-        "def count_budget(text):\n    # uses bpe_tokenizer internally\n    return compute_bpe_cost(text)\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("svc_a/pricing.py"),
-        "def compute_bpe_cost(text):\n    return len(text)\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("svc_b/other.py"),
-        "def count_budget(text):\n    return 0\n",
-    )
-    .unwrap();
-
-    let db_path = cg_dir.join("codegraph.db");
-    {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
-             INSERT INTO schema_versions VALUES (18, 1000, 'v18');
-             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, language TEXT, size INTEGER, modified_at INTEGER, indexed_at INTEGER);
-             CREATE TABLE nodes (
-                id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT,
-                file_path TEXT, language TEXT, start_line INTEGER, end_line INTEGER,
-                start_column INTEGER, end_column INTEGER, docstring TEXT, signature TEXT,
-                is_exported INTEGER, is_async INTEGER, is_static INTEGER
-             );
-             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
-             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
-             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
-             CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, line INTEGER, metadata TEXT);
-             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
-             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
-             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
-             CREATE VIRTUAL TABLE file_content_fts USING fts5(file_path UNINDEXED, imports, split_names, body_tokens);
-             INSERT INTO files VALUES ('svc_a/metering.py', 'h1', 'python', 95, 1000, 1000);
-             INSERT INTO files VALUES ('svc_a/pricing.py', 'h2', 'python', 50, 1000, 1000);
-             INSERT INTO files VALUES ('svc_b/other.py', 'h3', 'python', 40, 1000, 1000);
-             INSERT INTO nodes VALUES ('n1', 'function', 'count_budget', 'count_budget', 'svc_a/metering.py', 'python', 1, 3, 0, 0, NULL, 'def count_budget(text)', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n2', 'function', 'compute_bpe_cost', 'compute_bpe_cost', 'svc_a/pricing.py', 'python', 1, 2, 0, 0, NULL, 'def compute_bpe_cost(text)', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n3', 'function', 'count_budget', 'count_budget', 'svc_b/other.py', 'python', 1, 2, 0, 0, NULL, 'def count_budget(text)', 1, 0, 0);
-             INSERT INTO edges VALUES ('n1', 'n2', 'calls', 3, NULL);
-             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
-                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;
-             INSERT INTO file_content_fts(file_path, imports, split_names, body_tokens) VALUES
-                ('svc_a/metering.py', '', 'count budget compute bpe cost', 'uses bpe_tokenizer internally count_budget compute_bpe_cost'),
-                ('svc_a/pricing.py', '', 'compute bpe cost', 'compute_bpe_cost return len'),
-                ('svc_b/other.py', '', 'count budget', 'count_budget return');",
-        )
-        .unwrap();
-    }
-
-    let engine = QueryEngine::open(root).unwrap();
+    let engine = QueryEngine::open(dir.path()).unwrap();
 
     // 1. NL question mentioning a body-only concept (`bpe_tokenizer`) must surface both
     // `count_budget` (via `file_content_fts`) and its 1-hop callee `compute_bpe_cost`.
@@ -2300,103 +2091,34 @@ fn p3_nl_file_content_fts_1hop_expansion_and_scoped_bag() {
 
 #[test]
 fn v31_scoped_flow_dynamic_dispatch_suffix_glob_idf_and_missing_symbols() {
-    // 1. Legacy v18 fixture verifying:
-    //    - Synthesized/dynamic-dispatch FLOW: links emitted on BOTH bare and scoped
-    //      `file:<p>* & ~test: & (...)` queries with `[dynamic: ...]` and `@registeredAt`
-    //    - Compound `file:<p>* & ~test:` SQL pushdown + `~test:` polarity exclusion
-    //    - `file:` suffix/segment globbing (`file:scraper/social/*` matching nested paths)
-    //    - File/dir exact stem boost (`savings.go` + `internal/savings/events.go`)
-    //    - `MISSING:` reporting for absent identifier-shaped query tokens
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    let cg_dir = root.join(".codegraph");
-    fs::create_dir_all(&cg_dir).unwrap();
-    write_file(
-        root,
-        "webapp/src/notifications/NotificationBell.tsx",
-        "export function NotificationBell() { return <Row />; }\nexport function Row() { return null; }\n",
-    );
-    write_file(
-        root,
-        "webapp/src/notifications/NotificationBell.test.tsx",
-        "export function testNotificationBell() { return NotificationBell(); }\n",
-    );
-    write_file(
-        root,
-        "webapp/src/proxy.ts",
-        "export function proxy() { return true; }\n",
-    );
-    write_file(
-        root,
-        "internal/scraper/social/social_thread.go",
-        "package social\nfunc FormatThread() string { return \"\" }\n",
-    );
-    write_file(
-        root,
-        "cmd/app/savings.go",
-        "package main\nfunc renderSavings() {}\n",
-    );
-    write_file(
-        root,
-        "internal/savings/events.go",
-        "package savings\nfunc RecordEvent() {}\n",
-    );
-    write_file(
-        root,
-        "internal/persistence/sidecar_savings.go",
-        "package persistence\nfunc loadSidecarSavings() {}\n",
+    let dir = build_ranking_d1_fixture(
+        &[
+            D1FileSpec { fid: 1, path: "webapp/src/notifications/NotificationBell.tsx", lang: 1, is_test: false, source: "export function NotificationBell() { return <Row />; }\nexport function Row() { return null; }\n", split_names: "notification bell row", body_tokens: "notification bell unread view live update" },
+            D1FileSpec { fid: 2, path: "webapp/src/notifications/NotificationBell.test.tsx", lang: 1, is_test: true, source: "export function testNotificationBell() { return NotificationBell(); }\n", split_names: "", body_tokens: "" },
+            D1FileSpec { fid: 3, path: "webapp/src/proxy.ts", lang: 1, is_test: false, source: "export function proxy() { return true; }\n", split_names: "", body_tokens: "" },
+            D1FileSpec { fid: 4, path: "internal/scraper/social/social_thread.go", lang: 3, is_test: false, source: "package social\nfunc FormatThread() string { return \"\" }\n", split_names: "", body_tokens: "" },
+            D1FileSpec { fid: 5, path: "cmd/app/savings.go", lang: 3, is_test: false, source: "package main\nfunc renderSavings() {}\n", split_names: "render savings", body_tokens: "savings dashboard rendering" },
+            D1FileSpec { fid: 6, path: "internal/savings/events.go", lang: 3, is_test: false, source: "package savings\nfunc RecordEvent() {}\n", split_names: "record event", body_tokens: "savings dashboard events" },
+            D1FileSpec { fid: 7, path: "internal/persistence/sidecar_savings.go", lang: 3, is_test: false, source: "package persistence\nfunc loadSidecarSavings() {}\n", split_names: "load sidecar savings", body_tokens: "sidecar savings" },
+        ],
+        &[
+            D1NodeSpec { nid: 1, fid: 1, lang: 1, kind: NodeKind::Component, name: "NotificationBell", qname: "NotificationBell", sl: 1, el: 1, doc: None, sig: Some("export function NotificationBell()"), exported: true, is_test: false },
+            D1NodeSpec { nid: 2, fid: 1, lang: 1, kind: NodeKind::Component, name: "Row", qname: "Row", sl: 2, el: 2, doc: None, sig: Some("export function Row()"), exported: true, is_test: false },
+            D1NodeSpec { nid: 3, fid: 2, lang: 1, kind: NodeKind::Function, name: "testNotificationBell", qname: "testNotificationBell", sl: 1, el: 1, doc: None, sig: Some("export function testNotificationBell()"), exported: true, is_test: true },
+            D1NodeSpec { nid: 4, fid: 1, lang: 1, kind: NodeKind::Route, name: "/notifications", qname: "/notifications", sl: 1, el: 1, doc: None, sig: None, exported: true, is_test: false },
+            D1NodeSpec { nid: 5, fid: 3, lang: 1, kind: NodeKind::Function, name: "proxy", qname: "proxy", sl: 1, el: 1, doc: None, sig: Some("export function proxy()"), exported: true, is_test: false },
+            D1NodeSpec { nid: 6, fid: 4, lang: 3, kind: NodeKind::Function, name: "FormatThread", qname: "FormatThread", sl: 2, el: 2, doc: None, sig: Some("func FormatThread() string"), exported: true, is_test: false },
+            D1NodeSpec { nid: 7, fid: 5, lang: 3, kind: NodeKind::Function, name: "renderSavings", qname: "renderSavings", sl: 2, el: 2, doc: None, sig: Some("func renderSavings()"), exported: true, is_test: false },
+            D1NodeSpec { nid: 8, fid: 6, lang: 3, kind: NodeKind::Function, name: "RecordEvent", qname: "RecordEvent", sl: 2, el: 2, doc: None, sig: Some("func RecordEvent()"), exported: true, is_test: false },
+            D1NodeSpec { nid: 9, fid: 7, lang: 3, kind: NodeKind::Function, name: "loadSidecarSavings", qname: "loadSidecarSavings", sl: 2, el: 2, doc: None, sig: Some("func loadSidecarSavings()"), exported: true, is_test: false },
+        ],
+        &[
+            D1EdgeSpec { src: 1, dst: 2, kind: EdgeKind::Calls, line: 1, flags: EdgeFlags::SYNTHESIZED, meta: Some(r#"{"synthesizedBy":"jsx-render","via":"Row"}"#) },
+            D1EdgeSpec { src: 4, dst: 5, kind: EdgeKind::Calls, line: 1, flags: EdgeFlags::SYNTHESIZED, meta: Some(r#"{"synthesizedBy":"next-proxy","matcher":"/(.*)","registeredAt":"webapp/src/proxy.ts:1"}"#) },
+        ],
     );
 
-    let db_path = cg_dir.join("codegraph.db");
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
-             INSERT INTO schema_versions VALUES (18, 1000, 'v18 v3.1 test');
-             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, language TEXT, size INTEGER, modified_at INTEGER, indexed_at INTEGER);
-             CREATE TABLE nodes (
-                id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT,
-                language TEXT, start_line INTEGER, end_line INTEGER, start_column INTEGER, end_column INTEGER,
-                docstring TEXT, signature TEXT, is_exported INTEGER, is_async INTEGER, is_static INTEGER
-             );
-             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
-             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
-             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
-             CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, line INTEGER, metadata TEXT);
-             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
-             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
-             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
-             CREATE VIRTUAL TABLE file_content_fts USING fts5(file_path UNINDEXED, imports, split_names, body_tokens);
-             INSERT INTO files VALUES ('webapp/src/notifications/NotificationBell.tsx', 'h1', 'tsx', 100, 1, 1);
-             INSERT INTO files VALUES ('webapp/src/notifications/NotificationBell.test.tsx', 'h2', 'tsx', 100, 1, 1);
-             INSERT INTO files VALUES ('webapp/src/proxy.ts', 'h3', 'typescript', 50, 1, 1);
-             INSERT INTO files VALUES ('internal/scraper/social/social_thread.go', 'h4', 'go', 80, 1, 1);
-             INSERT INTO files VALUES ('cmd/app/savings.go', 'h5', 'go', 60, 1, 1);
-             INSERT INTO files VALUES ('internal/savings/events.go', 'h6', 'go', 60, 1, 1);
-             INSERT INTO files VALUES ('internal/persistence/sidecar_savings.go', 'h7', 'go', 60, 1, 1);
-             INSERT INTO nodes VALUES ('n_bell', 'component', 'NotificationBell', 'NotificationBell', 'webapp/src/notifications/NotificationBell.tsx', 'tsx', 1, 1, 0, 0, NULL, 'export function NotificationBell()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_row', 'component', 'Row', 'Row', 'webapp/src/notifications/NotificationBell.tsx', 'tsx', 2, 2, 0, 0, NULL, 'export function Row()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_test_bell', 'function', 'testNotificationBell', 'testNotificationBell', 'webapp/src/notifications/NotificationBell.test.tsx', 'tsx', 1, 1, 0, 0, NULL, 'export function testNotificationBell()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_route', 'route', '/notifications', '/notifications', 'webapp/src/notifications/NotificationBell.tsx', 'tsx', 1, 1, 0, 0, NULL, NULL, 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_proxy', 'function', 'proxy', 'proxy', 'webapp/src/proxy.ts', 'typescript', 1, 1, 0, 0, NULL, 'export function proxy()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_thread', 'function', 'FormatThread', 'FormatThread', 'internal/scraper/social/social_thread.go', 'go', 2, 2, 0, 0, NULL, 'func FormatThread() string', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_sav_cmd', 'function', 'renderSavings', 'renderSavings', 'cmd/app/savings.go', 'go', 2, 2, 0, 0, NULL, 'func renderSavings()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_sav_ev', 'function', 'RecordEvent', 'RecordEvent', 'internal/savings/events.go', 'go', 2, 2, 0, 0, NULL, 'func RecordEvent()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_sav_side', 'function', 'loadSidecarSavings', 'loadSidecarSavings', 'internal/persistence/sidecar_savings.go', 'go', 2, 2, 0, 0, NULL, 'func loadSidecarSavings()', 1, 0, 0);
-             INSERT INTO edges VALUES ('n_bell', 'n_row', 'calls', 1, '{\"synthesizedBy\":\"jsx-render\",\"via\":\"Row\"}');
-             INSERT INTO edges VALUES ('n_route', 'n_proxy', 'calls', 1, '{\"synthesizedBy\":\"next-proxy\",\"matcher\":\"/(.*)\",\"registeredAt\":\"webapp/src/proxy.ts:1\"}');
-             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
-                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;
-             INSERT INTO file_content_fts(file_path, imports, split_names, body_tokens) VALUES
-                ('webapp/src/notifications/NotificationBell.tsx', '', 'notification bell row', 'notification bell unread view live update'),
-                ('cmd/app/savings.go', '', 'render savings', 'savings dashboard rendering'),
-                ('internal/savings/events.go', '', 'record event', 'savings dashboard events'),
-                ('internal/persistence/sidecar_savings.go', '', 'load sidecar savings', 'sidecar savings');",
-        )
-        .unwrap();
-    }
-
-    let engine = QueryEngine::open(root).unwrap();
+    let engine = QueryEngine::open(dir.path()).unwrap();
 
     // A. Scoped `file:webapp* & ~test: & (...)` emits synthesized FLOW: links with [dynamic: ...]
     //    AND excludes `NotificationBell.test.tsx`.
@@ -2496,8 +2218,6 @@ fn v31_scoped_flow_dynamic_dispatch_suffix_glob_idf_and_missing_symbols() {
 
 #[test]
 fn p4_principled_ir_ranking_2hop_subtype_scoped_stopwords_doc_comments_and_extends_flow() {
-    use rusqlite::Connection;
-
     // 1. Scoped-bag stopword parity helper: NL stopwords and framing words are dropped cleanly.
     let filtered = pano_query::selector::filter_bag_stopwords(&[
         "How",
@@ -2513,151 +2233,69 @@ fn p4_principled_ir_ranking_2hop_subtype_scoped_stopwords_doc_comments_and_exten
     let short_keep = pano_query::selector::filter_bag_stopwords(&["AppContext", "globals"]);
     assert_eq!(short_keep, vec!["AppContext", "globals"]);
 
-    // 2. Build a compact synthetic LegacyV18 fixture covering exact-ident vs proxy+stem,
-    //    eponymous pkg file, stem+multi-tok-name vs unexported verb, stemmed FST lookup,
-    //    2-hop subtype expansion, leading doc comments, and Extends FLOW:.
-    let dir = TempDir::new().unwrap();
-    let root = dir.path();
-    let cg_dir = root.join(".codegraph");
-    std::fs::create_dir_all(&cg_dir).unwrap();
-
-    write_file(root, "src/pkg/ctx.py", "class AppContext:\n    pass\n");
-    write_file(root, "src/pkg/globals.py", "class AppContextProxy:\n    pass\n");
-    write_file(
-        root,
-        "internal/graph/graph.go",
-        "package graph\ntype Graph struct{}\nfunc (g *Graph) GetOutEdges() {}\n",
-    );
-    write_file(root, "internal/graph/edge.go", "package graph\ntype Edge struct{}\n");
-    write_file(
-        root,
-        "internal/mcp/server.go",
-        "package mcp\ntype Server struct{}\n",
-    );
-    write_file(
-        root,
-        "internal/mcp/health.go",
-        "package mcp\ntype healthBroadcaster struct{}\nfunc (h *healthBroadcaster) start() {}\n",
-    );
-    write_file(
-        root,
-        "cmd/tool/mcp.go",
-        "package main\ntype embeddedMCPStart struct{}\n",
-    );
-    write_file(
-        root,
-        "src/security/base.py",
-        "class SecurityBase:\n    pass\n",
-    );
-    write_file(
-        root,
-        "src/security/oauth2.py",
-        "class OAuth2(SecurityBase):\n    pass\n",
-    );
-    write_file(
-        root,
-        "src/security/http.py",
-        "class HTTPBase(SecurityBase):\n    pass\nclass HTTPBearer(HTTPBase):\n    pass\n",
-    );
-    write_file(
-        root,
-        "src/routing/mod.rs",
-        "pub fn route_layer() {}\npub fn layer() {}\n",
-    );
-    write_file(
-        root,
-        "src/markdown.ts",
-        "// shared by get_comments and social_thread\nexport type FocusInfo = { kept: number };\n",
-    );
-    write_file(
-        root,
-        "contracts/report.py",
-        "class WireContract:\n    pass\nclass Report(WireContract):\n    pass\n",
-    );
-
-    let db_path = cg_dir.join("codegraph.db");
-    {
-        let conn = Connection::open(&db_path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE schema_versions (version INTEGER PRIMARY KEY, applied_at INTEGER, description TEXT);
-             INSERT INTO schema_versions VALUES (18, 1000, 'p4 test');
-             CREATE TABLE files (path TEXT PRIMARY KEY, content_hash TEXT, language TEXT, size INTEGER, modified_at INTEGER, indexed_at INTEGER);
-             CREATE TABLE nodes (
-                id TEXT PRIMARY KEY, kind TEXT, name TEXT, qualified_name TEXT, file_path TEXT,
-                language TEXT, start_line INTEGER, end_line INTEGER, start_column INTEGER, end_column INTEGER,
-                docstring TEXT, signature TEXT, is_exported INTEGER, is_async INTEGER, is_static INTEGER
-             );
-             CREATE INDEX idx_nodes_lower_name ON nodes(lower(name));
-             CREATE INDEX idx_nodes_qualified_name ON nodes(qualified_name);
-             CREATE INDEX idx_nodes_file_line ON nodes(file_path, start_line);
-             CREATE TABLE edges (source TEXT, target TEXT, kind TEXT, line INTEGER, metadata TEXT);
-             CREATE INDEX idx_edges_source_kind ON edges(source, kind);
-             CREATE INDEX idx_edges_target_kind ON edges(target, kind);
-             CREATE VIRTUAL TABLE nodes_fts USING fts5(id, name, qualified_name, docstring, signature, content='nodes', content_rowid='rowid');
-             CREATE VIRTUAL TABLE file_content_fts USING fts5(file_path UNINDEXED, imports, split_names, body_tokens);
-             INSERT INTO files VALUES ('src/pkg/ctx.py', 'h1', 'python', 50, 1, 1);
-             INSERT INTO files VALUES ('src/pkg/globals.py', 'h2', 'python', 50, 1, 1);
-             INSERT INTO files VALUES ('internal/graph/graph.go', 'h3', 'go', 80, 1, 1);
-             INSERT INTO files VALUES ('internal/graph/edge.go', 'h4', 'go', 50, 1, 1);
-             INSERT INTO files VALUES ('internal/mcp/server.go', 'h5', 'go', 50, 1, 1);
-             INSERT INTO files VALUES ('internal/mcp/health.go', 'h6', 'go', 80, 1, 1);
-             INSERT INTO files VALUES ('cmd/tool/mcp.go', 'h7', 'go', 60, 1, 1);
-             INSERT INTO files VALUES ('src/security/base.py', 'h8', 'python', 40, 1, 1);
-             INSERT INTO files VALUES ('src/security/oauth2.py', 'h9', 'python', 50, 1, 1);
-             INSERT INTO files VALUES ('src/security/http.py', 'h10', 'python', 80, 1, 1);
-             INSERT INTO files VALUES ('src/routing/mod.rs', 'h11', 'rust', 60, 1, 1);
-             INSERT INTO files VALUES ('src/markdown.ts', 'h12', 'typescript', 80, 1, 1);
-             INSERT INTO files VALUES ('contracts/report.py', 'h13', 'python', 80, 1, 1);
-             INSERT INTO nodes VALUES ('n_ctx', 'class', 'AppContext', 'AppContext', 'src/pkg/ctx.py', 'python', 1, 2, 0, 0, NULL, 'class AppContext', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_proxy', 'class', 'AppContextProxy', 'AppContextProxy', 'src/pkg/globals.py', 'python', 1, 2, 0, 0, NULL, 'class AppContextProxy', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_graph', 'struct', 'Graph', 'Graph', 'internal/graph/graph.go', 'go', 2, 2, 0, 0, NULL, 'type Graph struct{}', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_gedge', 'method', 'GetOutEdges', 'Graph::GetOutEdges', 'internal/graph/graph.go', 'go', 3, 3, 0, 0, NULL, 'func (g *Graph) GetOutEdges()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_edge', 'struct', 'Edge', 'Edge', 'internal/graph/edge.go', 'go', 2, 2, 0, 0, NULL, 'type Edge struct{}', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_srv', 'struct', 'Server', 'Server', 'internal/mcp/server.go', 'go', 2, 2, 0, 0, NULL, 'type Server struct{}', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_hstart', 'method', 'start', 'healthBroadcaster::start', 'internal/mcp/health.go', 'go', 3, 3, 0, 0, NULL, 'func (h *healthBroadcaster) start()', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_emcp', 'struct', 'embeddedMCPStart', 'embeddedMCPStart', 'cmd/tool/mcp.go', 'go', 2, 2, 0, 0, NULL, 'type embeddedMCPStart struct{}', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_sbase', 'class', 'SecurityBase', 'SecurityBase', 'src/security/base.py', 'python', 1, 2, 0, 0, NULL, 'class SecurityBase', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_oauth', 'class', 'OAuth2', 'OAuth2', 'src/security/oauth2.py', 'python', 1, 2, 0, 0, NULL, 'class OAuth2(SecurityBase)', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_hbase', 'class', 'HTTPBase', 'HTTPBase', 'src/security/http.py', 'python', 1, 2, 0, 0, NULL, 'class HTTPBase(SecurityBase)', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_hbear', 'class', 'HTTPBearer', 'HTTPBearer', 'src/security/http.py', 'python', 3, 4, 0, 0, NULL, 'class HTTPBearer(HTTPBase)', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_rlayer', 'function', 'route_layer', 'route_layer', 'src/routing/mod.rs', 'rust', 1, 1, 0, 0, NULL, 'pub fn route_layer()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_layer', 'function', 'layer', 'layer', 'src/routing/mod.rs', 'rust', 2, 2, 0, 0, NULL, 'pub fn layer()', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_focus', 'type_alias', 'FocusInfo', 'FocusInfo', 'src/markdown.ts', 'typescript', 2, 2, 0, 0, 'shared by get_comments and social_thread', 'export type FocusInfo', 1, 0, 0);
-             INSERT INTO nodes VALUES ('n_wire', 'class', 'WireContract', 'WireContract', 'contracts/report.py', 'python', 1, 2, 0, 0, NULL, 'class WireContract', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_rep', 'class', 'Report', 'Report', 'contracts/report.py', 'python', 3, 4, 0, 0, NULL, 'class Report(WireContract)', 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s01', 'method', 'start', 'W1::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s02', 'method', 'start', 'W2::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s03', 'method', 'start', 'W3::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s04', 'method', 'start', 'W4::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s05', 'method', 'start', 'W5::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s06', 'method', 'start', 'W6::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s07', 'method', 'start', 'W7::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s08', 'method', 'start', 'W8::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s09', 'method', 'start', 'W9::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s10', 'method', 'start', 'W10::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s11', 'method', 'start', 'W11::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO nodes VALUES ('n_s12', 'method', 'start', 'W12::start', 'src/pkg/ctx.py', 'python', 2, 2, 0, 0, NULL, NULL, 0, 0, 0);
-             INSERT INTO edges VALUES ('n_oauth', 'n_sbase', 'extends', 1, NULL);
-             INSERT INTO edges VALUES ('n_hbase', 'n_sbase', 'extends', 1, NULL);
-             INSERT INTO edges VALUES ('n_hbear', 'n_hbase', 'extends', 3, NULL);
-             INSERT INTO edges VALUES ('n_rep', 'n_wire', 'extends', 3, NULL);
-             INSERT INTO nodes_fts(rowid, id, name, qualified_name, docstring, signature)
-                SELECT rowid, id, name, qualified_name, docstring, signature FROM nodes;
-             INSERT INTO file_content_fts(file_path, imports, split_names, body_tokens) VALUES
-                ('src/pkg/ctx.py', '', 'app context', 'app context'),
-                ('src/pkg/globals.py', '', 'app context proxy', 'app context globals'),
-                ('internal/graph/graph.go', '', 'graph get out edges', 'graph build edges'),
-                ('internal/graph/edge.go', '', 'edge', 'graph edge'),
-                ('internal/mcp/server.go', '', 'server', 'mcp server start'),
-                ('internal/mcp/health.go', '', 'start', 'mcp health start'),
-                ('cmd/tool/mcp.go', '', 'embedded mcp start', 'mcp server start'),
-                ('src/security/oauth2.py', '', 'oauth2', 'security schemes oauth2'),
-                ('src/markdown.ts', '', 'focus info', 'social_thread comment markdown');",
-        )
-        .unwrap();
+    let mut nodes = vec![
+        D1NodeSpec { nid: 1, fid: 1, lang: 2, kind: NodeKind::Class, name: "AppContext", qname: "AppContext", sl: 1, el: 2, doc: None, sig: Some("class AppContext"), exported: false, is_test: false },
+        D1NodeSpec { nid: 2, fid: 2, lang: 2, kind: NodeKind::Class, name: "AppContextProxy", qname: "AppContextProxy", sl: 1, el: 2, doc: None, sig: Some("class AppContextProxy"), exported: false, is_test: false },
+        D1NodeSpec { nid: 3, fid: 3, lang: 3, kind: NodeKind::Struct, name: "Graph", qname: "Graph", sl: 2, el: 2, doc: None, sig: Some("type Graph struct{}"), exported: true, is_test: false },
+        D1NodeSpec { nid: 4, fid: 3, lang: 3, kind: NodeKind::Method, name: "GetOutEdges", qname: "Graph::GetOutEdges", sl: 3, el: 3, doc: None, sig: Some("func (g *Graph) GetOutEdges()"), exported: true, is_test: false },
+        D1NodeSpec { nid: 5, fid: 4, lang: 3, kind: NodeKind::Struct, name: "Edge", qname: "Edge", sl: 2, el: 2, doc: None, sig: Some("type Edge struct{}"), exported: true, is_test: false },
+        D1NodeSpec { nid: 6, fid: 5, lang: 3, kind: NodeKind::Struct, name: "Server", qname: "Server", sl: 2, el: 2, doc: None, sig: Some("type Server struct{}"), exported: true, is_test: false },
+        D1NodeSpec { nid: 7, fid: 6, lang: 3, kind: NodeKind::Method, name: "start", qname: "healthBroadcaster::start", sl: 3, el: 3, doc: None, sig: Some("func (h *healthBroadcaster) start()"), exported: false, is_test: false },
+        D1NodeSpec { nid: 8, fid: 7, lang: 3, kind: NodeKind::Struct, name: "embeddedMCPStart", qname: "embeddedMCPStart", sl: 2, el: 2, doc: None, sig: Some("type embeddedMCPStart struct{}"), exported: false, is_test: false },
+        D1NodeSpec { nid: 9, fid: 8, lang: 2, kind: NodeKind::Class, name: "SecurityBase", qname: "SecurityBase", sl: 1, el: 2, doc: None, sig: Some("class SecurityBase"), exported: false, is_test: false },
+        D1NodeSpec { nid: 10, fid: 9, lang: 2, kind: NodeKind::Class, name: "OAuth2", qname: "OAuth2", sl: 1, el: 2, doc: None, sig: Some("class OAuth2(SecurityBase)"), exported: false, is_test: false },
+        D1NodeSpec { nid: 11, fid: 10, lang: 2, kind: NodeKind::Class, name: "HTTPBase", qname: "HTTPBase", sl: 1, el: 2, doc: None, sig: Some("class HTTPBase(SecurityBase)"), exported: false, is_test: false },
+        D1NodeSpec { nid: 12, fid: 10, lang: 2, kind: NodeKind::Class, name: "HTTPBearer", qname: "HTTPBearer", sl: 3, el: 4, doc: None, sig: Some("class HTTPBearer(HTTPBase)"), exported: false, is_test: false },
+        D1NodeSpec { nid: 13, fid: 11, lang: 4, kind: NodeKind::Function, name: "route_layer", qname: "route_layer", sl: 1, el: 1, doc: None, sig: Some("pub fn route_layer()"), exported: true, is_test: false },
+        D1NodeSpec { nid: 14, fid: 11, lang: 4, kind: NodeKind::Function, name: "layer", qname: "layer", sl: 2, el: 2, doc: None, sig: Some("pub fn layer()"), exported: true, is_test: false },
+        D1NodeSpec { nid: 15, fid: 12, lang: 1, kind: NodeKind::TypeAlias, name: "FocusInfo", qname: "FocusInfo", sl: 2, el: 2, doc: Some("shared by get_comments and social_thread"), sig: Some("export type FocusInfo"), exported: true, is_test: false },
+        D1NodeSpec { nid: 16, fid: 13, lang: 2, kind: NodeKind::Class, name: "WireContract", qname: "WireContract", sl: 1, el: 2, doc: None, sig: Some("class WireContract"), exported: false, is_test: false },
+        D1NodeSpec { nid: 17, fid: 13, lang: 2, kind: NodeKind::Class, name: "Report", qname: "Report", sl: 3, el: 4, doc: None, sig: Some("class Report(WireContract)"), exported: false, is_test: false },
+    ];
+    let qnames: Vec<String> = (1..=12).map(|k| format!("W{k}::start")).collect();
+    for (idx, qn) in qnames.iter().enumerate() {
+        nodes.push(D1NodeSpec {
+            nid: 20 + idx as u32,
+            fid: 1,
+            lang: 2,
+            kind: NodeKind::Method,
+            name: "start",
+            qname: qn.as_str(),
+            sl: 2,
+            el: 2,
+            doc: None,
+            sig: None,
+            exported: false,
+            is_test: false,
+        });
     }
 
-    let engine = QueryEngine::open(root).unwrap();
+    let dir = build_ranking_d1_fixture(
+        &[
+            D1FileSpec { fid: 1, path: "src/pkg/ctx.py", lang: 2, is_test: false, source: "class AppContext:\n    pass\n", split_names: "app context", body_tokens: "app context" },
+            D1FileSpec { fid: 2, path: "src/pkg/globals.py", lang: 2, is_test: false, source: "class AppContextProxy:\n    pass\n", split_names: "app context proxy", body_tokens: "app context globals" },
+            D1FileSpec { fid: 3, path: "internal/graph/graph.go", lang: 3, is_test: false, source: "package graph\ntype Graph struct{}\nfunc (g *Graph) GetOutEdges() {}\n", split_names: "graph get out edges", body_tokens: "graph build edges" },
+            D1FileSpec { fid: 4, path: "internal/graph/edge.go", lang: 3, is_test: false, source: "package graph\ntype Edge struct{}\n", split_names: "edge", body_tokens: "graph edge" },
+            D1FileSpec { fid: 5, path: "internal/mcp/server.go", lang: 3, is_test: false, source: "package mcp\ntype Server struct{}\n", split_names: "server", body_tokens: "mcp server start" },
+            D1FileSpec { fid: 6, path: "internal/mcp/health.go", lang: 3, is_test: false, source: "package mcp\ntype healthBroadcaster struct{}\nfunc (h *healthBroadcaster) start() {}\n", split_names: "start", body_tokens: "mcp health start" },
+            D1FileSpec { fid: 7, path: "cmd/tool/mcp.go", lang: 3, is_test: false, source: "package main\ntype embeddedMCPStart struct{}\n", split_names: "embedded mcp start", body_tokens: "mcp server start" },
+            D1FileSpec { fid: 8, path: "src/security/base.py", lang: 2, is_test: false, source: "class SecurityBase:\n    pass\n", split_names: "", body_tokens: "" },
+            D1FileSpec { fid: 9, path: "src/security/oauth2.py", lang: 2, is_test: false, source: "class OAuth2(SecurityBase):\n    pass\n", split_names: "oauth2", body_tokens: "security schemes oauth2" },
+            D1FileSpec { fid: 10, path: "src/security/http.py", lang: 2, is_test: false, source: "class HTTPBase(SecurityBase):\n    pass\nclass HTTPBearer(HTTPBase):\n    pass\n", split_names: "", body_tokens: "" },
+            D1FileSpec { fid: 11, path: "src/routing/mod.rs", lang: 4, is_test: false, source: "pub fn route_layer() {}\npub fn layer() {}\n", split_names: "", body_tokens: "" },
+            D1FileSpec { fid: 12, path: "src/markdown.ts", lang: 1, is_test: false, source: "// shared by get_comments and social_thread\nexport type FocusInfo = { kept: number };\n", split_names: "focus info", body_tokens: "social_thread comment markdown" },
+            D1FileSpec { fid: 13, path: "contracts/report.py", lang: 2, is_test: false, source: "class WireContract:\n    pass\nclass Report(WireContract):\n    pass\n", split_names: "", body_tokens: "" },
+        ],
+        &nodes,
+        &[
+            D1EdgeSpec { src: 10, dst: 9, kind: EdgeKind::Extends, line: 1, flags: EdgeFlags::NONE, meta: None },
+            D1EdgeSpec { src: 11, dst: 9, kind: EdgeKind::Extends, line: 1, flags: EdgeFlags::NONE, meta: None },
+            D1EdgeSpec { src: 12, dst: 11, kind: EdgeKind::Extends, line: 3, flags: EdgeFlags::NONE, meta: None },
+            D1EdgeSpec { src: 17, dst: 16, kind: EdgeKind::Extends, line: 3, flags: EdgeFlags::NONE, meta: None },
+        ],
+    );
+
+    let engine = QueryEngine::open(dir.path()).unwrap();
 
     // A. Exact identifier beats compound-prefix + secondary filename (`AppContext` > `AppContextProxy`)
     let s08 = engine.find("AppContext globals", &FindOptions::default()).unwrap();

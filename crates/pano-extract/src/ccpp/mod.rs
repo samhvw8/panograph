@@ -70,7 +70,7 @@
 //!    initializer_list → `instantiates` (most-vexing-parse excluded).
 //!  - value-reference edges: C only (VALUE_REF_LANGS has 'c', not 'cpp') —
 //!    shadow prune via init_declarator counts, MAX_VALUE_REF_NODES cap,
-//!    CODEGRAPH_VALUE_REFS=0 kill switch.
+//!    PANO_VALUE_REFS=0 kill switch.
 //!  - fn-ref capture (#756): cFamilySpec for both; cpp adds addressOfOnly
 //!    (bare identifiers only qualify in file-scope value/list positions).
 //!
@@ -2642,7 +2642,7 @@ impl<'t> Walker<'t> {
         if self.variant != Variant::C {
             return;
         }
-        if std::env::var("CODEGRAPH_VALUE_REFS").as_deref() == Ok("0") {
+        if std::env::var("PANO_VALUE_REFS").as_deref() == Ok("0") {
             return;
         }
         if targets.is_empty() || scopes.is_empty() || util::is_generated_file(self.file_path) {

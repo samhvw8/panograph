@@ -836,7 +836,7 @@ fn extract_language_inner(
         });
 
     // If a salvaged walker deferred on a non-ASCII syntax-error tree (wasm parity
-    // guard from codegraph-kernel), re-run once under `Policy::All` so Panograph
+    // guard), re-run once under `Policy::All` so Panograph
     // extracts every symbol natively without requiring any JS/wasm fallback.
     match emit_result {
         Err(err) if err.starts_with("defer:") => {
@@ -1293,7 +1293,7 @@ fn map_edge_kind(raw: u8) -> (EdgeKind, EdgeFlags) {
     if let Some(kind) = EdgeKind::from_u8(raw) {
         return (kind, EdgeFlags::NONE);
     }
-    // `navigates` (index 12 in codegraph-kernel) maps to `References` + `SYNTHESIZED`.
+    // `navigates` maps to `References` + `SYNTHESIZED`.
     (EdgeKind::References, EdgeFlags::SYNTHESIZED)
 }
 

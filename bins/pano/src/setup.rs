@@ -1,5 +1,5 @@
 //! `pano setup` (`pano install`) — multi-harness MCP & `<2 ms` hook/adapter installer with
-//! hordo symlink protection, `--check` drift detection, `--replace-codegraph`, and
+//! hordo symlink protection, `--check` drift detection, and
 //! non-clobbering `~/.config/panograph/{ignore,config.toml}` scaffolding.
 
 use std::collections::BTreeSet;
@@ -19,7 +19,7 @@ use crate::emit_json;
 pub(crate) const STARTER_IGNORE: &str = "\
 # Panograph user-global ignore file (~/.config/panograph/ignore)
 # Layer 3 of the 5-layer BurntSushi ignore stack. Supports `!` negation across repos.
-# Safety defaults (.git/, .panograph/, .codegraph/, node_modules/, target/, dist/) are always active.
+# Safety defaults (.git/, .panograph/, node_modules/, target/, dist/) are always active.
 
 *.min.js
 *.min.css
@@ -145,7 +145,6 @@ pub struct SetupReport {
     pub mcp_enabled: bool,
     pub mcp_transport: String,
     pub hooks_enabled: bool,
-    pub replace_codegraph: bool,
     pub pano_command: String,
     pub actions: Vec<SetupAction>,
     pub elapsed_ms: u64,
@@ -197,7 +196,6 @@ pub fn run_setup(cli: &Cli, args: &SetupArgs) -> Result<ExitCode, String> {
             args.mcp_transport,
             &sse_url,
             !args.no_hooks,
-            args.replace_codegraph,
             args.force,
             effective_dry_run,
             &mut actions,
@@ -223,7 +221,6 @@ pub fn run_setup(cli: &Cli, args: &SetupArgs) -> Result<ExitCode, String> {
             CliMcpTransport::Sse => "sse".to_string(),
         },
         hooks_enabled: !args.no_hooks,
-        replace_codegraph: args.replace_codegraph,
         pano_command: pano_bin,
         actions,
         elapsed_ms,
@@ -241,7 +238,6 @@ pub fn run_setup(cli: &Cli, args: &SetupArgs) -> Result<ExitCode, String> {
             sync_ms: elapsed_ms as f64,
             dirty_files_synced: 0,
             read_only: effective_dry_run,
-            legacy_compat: false,
             worktree_overlay: false,
         };
         let env = PanoEnvelope::new(
@@ -529,95 +525,6 @@ fn sync_adapter_file(
     })
 }
 
-fn remove_legacy_file_if_unmanaged(
-    home: &Path,
-    harness: &str,
-    component: &str,
-    path: &Path,
-    dry_run: bool,
-) -> Result<Option<SetupAction>, String> {
-    if fs::symlink_metadata(path).is_err() {
-        return Ok(None);
-    }
-    if !is_dangling_symlink(path)
-        && let Some(link_target) = detect_hordo_symlink(home, path)
-    {
-        return Ok(Some(SetupAction {
-            harness: harness.to_string(),
-            component: component.to_string(),
-            path: path.display().to_string(),
-            status: "skipped_hordo_symlink".to_string(),
-            note: Some(format!("legacy file is hordo-managed -> {link_target}")),
-        }));
-    }
-    if !dry_run {
-        fs::remove_file(path)
-            .map_err(|e| format!("failed to remove legacy {}: {e}", path.display()))?;
-    }
-    Ok(Some(SetupAction {
-        harness: harness.to_string(),
-        component: component.to_string(),
-        path: path.display().to_string(),
-        status: if dry_run {
-            "would_remove".to_string()
-        } else {
-            "removed".to_string()
-        },
-        note: Some("retired legacy codegraph adapter (--replace-codegraph)".to_string()),
-    }))
-}
-
-fn prune_json_key_if_unmanaged(
-    home: &Path,
-    harness: &str,
-    component: &str,
-    path: &Path,
-    key: &str,
-    dry_run: bool,
-) -> Result<Option<SetupAction>, String> {
-    if !path.exists() {
-        return Ok(None);
-    }
-    if let Some(link_target) = detect_hordo_symlink(home, path) {
-        return Ok(Some(SetupAction {
-            harness: harness.to_string(),
-            component: component.to_string(),
-            path: path.display().to_string(),
-            status: "skipped_hordo_symlink".to_string(),
-            note: Some(format!("hordo-managed symlink -> {link_target}")),
-        }));
-    }
-    let raw = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
-        return Ok(None);
-    };
-    let Some(obj) = doc.as_object_mut() else {
-        return Ok(None);
-    };
-    if obj.remove(key).is_none() {
-        return Ok(None);
-    }
-    if !dry_run {
-        let mut rendered = serde_json::to_string_pretty(&doc)
-            .map_err(|e| format!("failed to serialize {}: {e}", path.display()))?;
-        rendered.push('\n');
-        fs::write(path, rendered)
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
-    }
-    Ok(Some(SetupAction {
-        harness: harness.to_string(),
-        component: component.to_string(),
-        path: path.display().to_string(),
-        status: if dry_run {
-            "would_update".to_string()
-        } else {
-            "updated".to_string()
-        },
-        note: Some(format!("removed legacy {key} hook entry (--replace-codegraph)")),
-    }))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn configure_harness(
     home: &Path,
@@ -627,7 +534,6 @@ fn configure_harness(
     transport: CliMcpTransport,
     sse_url: &str,
     enable_hooks: bool,
-    replace_codegraph: bool,
     force: bool,
     dry_run: bool,
     actions: &mut Vec<SetupAction>,
@@ -659,7 +565,6 @@ fn configure_harness(
                     &home.join(".claude.json"),
                     &["mcpServers", "panograph"],
                     entry,
-                    replace_codegraph.then_some(&["mcpServers", "codegraph"][..]),
                     dry_run,
                 )?);
             }
@@ -686,7 +591,6 @@ fn configure_harness(
                     &agy_dir.join("mcp_config.json"),
                     &["mcpServers", "panograph"],
                     entry,
-                    replace_codegraph.then_some(&["mcpServers", "codegraph"][..]),
                     dry_run,
                 )?);
             }
@@ -749,27 +653,6 @@ fn configure_harness(
                     )?);
                 }
             }
-            if replace_codegraph {
-                if let Some(act) = remove_legacy_file_if_unmanaged(
-                    home,
-                    "agy",
-                    "legacy_hook",
-                    &agy_dir.join("hooks").join("agy-codegraph-remind.sh"),
-                    dry_run,
-                )? {
-                    actions.push(act);
-                }
-                if let Some(act) = prune_json_key_if_unmanaged(
-                    home,
-                    "agy",
-                    "legacy_hook",
-                    &agy_dir.join("hooks.json"),
-                    "codegraph-remind",
-                    dry_run,
-                )? {
-                    actions.push(act);
-                }
-            }
         }
         HarnessTarget::Codex => {
             if enable_mcp {
@@ -779,7 +662,6 @@ fn configure_harness(
                     pano_bin,
                     transport,
                     sse_url,
-                    replace_codegraph,
                     dry_run,
                 )?);
             }
@@ -806,7 +688,6 @@ fn configure_harness(
                     &omp_dir.join("mcp.json"),
                     &["mcpServers", "panograph"],
                     entry,
-                    replace_codegraph.then_some(&["mcpServers", "codegraph"][..]),
                     dry_run,
                 )?);
             }
@@ -820,17 +701,6 @@ fn configure_harness(
                     force,
                     dry_run,
                 )?);
-            }
-            if replace_codegraph {
-                if let Some(act) = remove_legacy_file_if_unmanaged(
-                    home,
-                    "omp",
-                    "legacy_hook",
-                    &omp_dir.join("extensions").join("codegraph-remind.ts"),
-                    dry_run,
-                )? {
-                    actions.push(act);
-                }
             }
         }
         HarnessTarget::Opencode => {
@@ -863,7 +733,6 @@ fn configure_harness(
                     &mcp_path,
                     &["mcp", "servers", "panograph"],
                     oc_entry,
-                    replace_codegraph.then_some(&["mcp", "servers", "codegraph"][..]),
                     dry_run,
                 )?);
             }
@@ -892,7 +761,6 @@ fn configure_harness(
                     &pi_dir.join("mcp.json"),
                     &["mcpServers", "panograph"],
                     entry,
-                    replace_codegraph.then_some(&["mcpServers", "codegraph"][..]),
                     dry_run,
                 )?);
             }
@@ -906,17 +774,6 @@ fn configure_harness(
                     force,
                     dry_run,
                 )?);
-            }
-            if replace_codegraph {
-                if let Some(act) = remove_legacy_file_if_unmanaged(
-                    home,
-                    "pi",
-                    "legacy_hook",
-                    &pi_dir.join("extensions").join("codegraph-remind.ts"),
-                    dry_run,
-                )? {
-                    actions.push(act);
-                }
             }
         }
         HarnessTarget::Cursor => {
@@ -932,7 +789,6 @@ fn configure_harness(
                     &cursor_dir.join("mcp.json"),
                     &["mcpServers", "panograph"],
                     entry,
-                    replace_codegraph.then_some(&["mcpServers", "codegraph"][..]),
                     dry_run,
                 )?);
             }
@@ -1038,8 +894,7 @@ fn upsert_json_mcp(
     path: &Path,
     key_path: &[&str],
     entry: Value,
-    remove_key_path: Option<&[&str]>,
-    dry_run: bool,
+        dry_run: bool,
 ) -> Result<SetupAction, String> {
     if let Some(link_target) = detect_hordo_symlink(home, path) {
         return Ok(SetupAction {
@@ -1064,10 +919,6 @@ fn upsert_json_mcp(
 
     let before = root.clone();
     set_nested_json(&mut root, key_path, entry);
-    let mut removed_legacy = false;
-    if let Some(rem_path) = remove_key_path {
-        removed_legacy = remove_nested_json(&mut root, rem_path);
-    }
 
     if existed && root == before {
         return Ok(SetupAction {
@@ -1103,7 +954,7 @@ fn upsert_json_mcp(
         component: "mcp".to_string(),
         path: path.display().to_string(),
         status: status.to_string(),
-        note: removed_legacy.then(|| "removed legacy codegraph MCP entry".to_string()),
+        note: None,
     })
 }
 
@@ -1224,7 +1075,6 @@ fn upsert_codex_toml_mcp(
     pano_bin: &str,
     transport: CliMcpTransport,
     sse_url: &str,
-    replace_codegraph: bool,
     dry_run: bool,
 ) -> Result<SetupAction, String> {
     if let Some(link_target) = detect_hordo_symlink(home, path) {
@@ -1256,11 +1106,7 @@ fn upsert_codex_toml_mcp(
         String::new()
     };
 
-    let mut next = if replace_codegraph {
-        strip_toml_section(&existing, "[mcp_servers.codegraph]")
-    } else {
-        existing.clone()
-    };
+    let mut next = existing.clone();
 
     if !next.contains("[mcp_servers.panograph]") {
         if !next.is_empty() && !next.ends_with('\n') {
@@ -1305,29 +1151,6 @@ fn upsert_codex_toml_mcp(
     })
 }
 
-fn strip_toml_section(src: &str, header: &str) -> String {
-    let mut out = Vec::new();
-    let mut skipping = false;
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if trimmed == header {
-            skipping = true;
-            continue;
-        }
-        if skipping && trimmed.starts_with('[') && trimmed.ends_with(']') {
-            skipping = false;
-        }
-        if !skipping {
-            out.push(line);
-        }
-    }
-    let mut joined = out.join("\n");
-    if src.ends_with('\n') && !joined.is_empty() {
-        joined.push('\n');
-    }
-    joined
-}
-
 fn parse_lenient_json(raw: &str) -> Option<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(raw) {
         return Some(v);
@@ -1364,19 +1187,3 @@ fn set_nested_json(root: &mut Value, path: &[&str], value: Value) {
         .insert(last.to_string(), value);
 }
 
-fn remove_nested_json(root: &mut Value, path: &[&str]) -> bool {
-    if path.is_empty() {
-        return false;
-    }
-    let mut cur = root;
-    for key in &path[..path.len() - 1] {
-        let Some(next) = cur.as_object_mut().and_then(|o| o.get_mut(*key)) else {
-            return false;
-        };
-        cur = next;
-    }
-    let last = path[path.len() - 1];
-    cur.as_object_mut()
-        .and_then(|o| o.remove(last))
-        .is_some()
-}

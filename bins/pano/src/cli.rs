@@ -56,7 +56,7 @@ pub struct Cli {
     #[arg(long = "exclude", value_name = "GLOB", global = true)]
     pub exclude: Vec<String>,
 
-    /// Bypass Layers 1b-4 ignore files (immutable metadata dirs .git/.panograph/.codegraph stay excluded).
+    /// Bypass Layers 1b-4 ignore files (immutable metadata dirs .git/.panograph stay excluded).
     #[arg(long = "no-ignore", global = true)]
     pub no_ignore: bool,
 
@@ -148,7 +148,7 @@ pub enum Command {
     /// Incrementally sync `.panograph/` with the live working tree (or worktree overlay).
     Sync(SyncArgs),
 
-    /// Upgrade `.codegraph/` (`v18`) or older `.panograph/` schemas idempotently.
+    /// Upgrade older `.panograph/` schemas idempotently.
     Migrate(MigrateArgs),
 
     /// Inspect resolved Panograph configuration (`schema_version = 1`).
@@ -373,7 +373,7 @@ pub struct CheckArgs {
     )]
     pub why_ignored: Option<PathBuf>,
 
-    /// Inspect `.panograph/` D1 status or legacy `.codegraph/` (`v18` RO) detection (default).
+    /// Inspect `.panograph/` D1 status (default).
     #[arg(
         long,
         conflicts_with_all = ["worktree", "why_ignored", "self_test", "dead", "orphans", "contracts", "cycles", "impl_symbol", "communities", "chokepoints", "bridges", "gamma"]
@@ -607,10 +607,6 @@ pub struct SetupArgs {
     #[arg(long = "check")]
     pub check: bool,
 
-    /// Remove legacy `codegraph` MCP entries and non-hordo `codegraph-remind` hook adapters.
-    #[arg(long = "replace-codegraph")]
-    pub replace_codegraph: bool,
-
     /// Apply changes non-interactively (accepted for parity with `okf install --yes`).
     #[arg(long = "yes", short = 'y')]
     pub yes: bool,
@@ -689,10 +685,6 @@ pub struct MigrateArgs {
     /// Print the exact ordered migration plan with zero disk writes.
     #[arg(long)]
     pub dry_run: bool,
-
-    /// Remove legacy `.codegraph/` only after verifying migrated `.panograph/` integrity.
-    #[arg(long)]
-    pub prune_legacy: bool,
 }
 
 #[derive(Debug, Args)]
@@ -814,12 +806,12 @@ impl HookHarness {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Subcommand)]
 pub enum HookSubcommand {
-    /// Emit a terse 1-line index pointer when `.panograph/` or `.codegraph/` is found.
+    /// Emit a terse 1-line index pointer when `.panograph/` is found.
     #[command(name = "session-start")]
     SessionStart,
     /// `<5 ms` mmap FST symbol + 1-hop skeleton injector (default when omitted).
     Prompt,
-    /// Native `<1.5 ms` PreToolUse reminder replacing `codegraph-remind.sh`.
+    /// Native `<1.5 ms` PreToolUse symbol-search reminder.
     #[command(name = "pre-tool")]
     PreTool,
 }

@@ -5,9 +5,9 @@ alwaysApply: true
 
 # Panograph (Code Intelligence)
 
-Prefer Panograph MCP tools (`pano_query`, `pano_impact`, `pano_audit`) or CLI (`pano find`, `pano blast`, `pano simulate`, `pano check`) before running grep for symbol definitions, callers, callees, cross-tier flows (`A ~> B`), blast radius, or contract audits in indexed repositories (`.panograph/` umbrellas/worktrees or read-only `.codegraph/`).
+Prefer Panograph MCP tools (`pano_query`, `pano_impact`, `pano_audit`) or CLI (`pano find`, `pano blast`, `pano simulate`, `pano check`) before running grep for symbol definitions, callers, callees, cross-tier flows (`A ~> B`), blast radius, or contract audits in indexed repositories (`.panograph/` umbrellas, monorepos, and linked worktrees).
 
 - Reserve grep/glob for plain text searches (log strings, config values, TODOs, filenames).
 - In umbrella polyrepos, default queries search all nested repos with a `1.30x` caller-location boost. Narrow opt-in via `--in-repo <name|glob|.>`, `repo:<name|glob|.>`, or MCP `scope`.
 - Treat verbatim source bodies returned by `pano_query` as already read; pass your previous `epoch` to compress unchanged bodies to `@seen` refs.
-- Legacy `.codegraph/codegraph.db` opens strictly read-only (edits do not auto-sync); tell the user and ask before running `pano init` (`pano index`) or `pano migrate` to upgrade. On uninitialized code repositories, tell the user and ask before running `pano init`.
+- On uninitialized code repositories (no `.panograph/`), tell the user and ask before running `pano init` (`pano index`).

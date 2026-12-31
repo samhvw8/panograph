@@ -403,7 +403,6 @@ pub fn run_publish(cli: &Cli, args: &PublishArgs) -> Result<ExitCode, String> {
             sync_ms: elapsed_ms as f64,
             dirty_files_synced: 0,
             read_only: false,
-            legacy_compat: false,
             worktree_overlay: false,
         };
         let env = PanoEnvelope::new(

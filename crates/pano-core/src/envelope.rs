@@ -17,7 +17,7 @@ pub enum FreshnessMode {
     NotSynced,
     /// Single-writer `flock` was busy; served prior immutable snapshot without blocking.
     Stale,
-    /// Repository is read-only (`0444`/`0555`) or legacy `.codegraph/` RO fallback.
+    /// Repository is read-only (`0444`/`0555`).
     ReadOnly,
     /// Answered via remote `/v1/query` endpoint.
     Remote,
@@ -30,7 +30,6 @@ pub struct Freshness {
     pub sync_ms: f64,
     pub dirty_files_synced: u32,
     pub read_only: bool,
-    pub legacy_compat: bool,
     pub worktree_overlay: bool,
 }
 
@@ -41,7 +40,6 @@ impl Default for Freshness {
             sync_ms: 0.0,
             dirty_files_synced: 0,
             read_only: false,
-            legacy_compat: false,
             worktree_overlay: false,
         }
     }
@@ -132,7 +130,6 @@ mod tests {
                 sync_ms: 2.8,
                 dirty_files_synced: 3,
                 read_only: false,
-                legacy_compat: false,
                 worktree_overlay: true,
             },
             serde_json::json!({ "matches": 1 }),

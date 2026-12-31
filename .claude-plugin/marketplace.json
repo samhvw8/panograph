@@ -8,7 +8,7 @@
     {
       "name": "panograph",
       "source": "./",
-      "description": "The panograph skill and <2ms hooks for Panograph (.panograph/ and read-only .codegraph/) repositories. Needs the pano binary on PATH."
+      "description": "The panograph skill and <2ms hooks for Panograph (.panograph/) repositories. Needs the pano binary on PATH."
     }
   ]
 }

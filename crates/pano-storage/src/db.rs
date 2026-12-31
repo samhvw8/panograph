@@ -1496,7 +1496,7 @@ pub fn open_db_rw(path: &Path) -> Result<PanoDb> {
     Ok(db)
 }
 
-/// Open any SQLite database (`panograph.db` or legacy `codegraph.db`) strictly read-only,
+/// Open `panograph.db` strictly read-only,
 /// implementing the exact §3.6 `0444`/`0555` fallback protocol:
 ///
 /// 1. Probe parent directory writability (`O_CREAT | O_EXCL` probe file + immediate `unlink`).
@@ -1520,38 +1520,6 @@ pub fn open_db_ro(path: &Path, opts: &RoOpenOptions) -> Result<PanoDb> {
         mode,
         source_path: path.to_path_buf(),
     })
-}
-
-/// Strict zero-touch read-only opener for legacy `.codegraph/codegraph.db`:
-/// guarantees zero files created or modified inside `.codegraph/` even when the directory is writable.
-pub(crate) fn open_legacy_sqlite_ro(
-    path: &Path,
-    opts: &RoOpenOptions,
-) -> Result<(Connection, DbOpenMode)> {
-    if !path.exists() {
-        return Err(StorageError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("sqlite database not found: {}", path.display()),
-        )));
-    }
-
-    let wal_path = sibling_with_suffix(path, "-wal");
-    let wal_size = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
-
-    if wal_size == 0 {
-        let uri = sqlite_file_uri(path, true);
-        let conn = Connection::open_with_flags(
-            uri,
-            OpenFlags::SQLITE_OPEN_READ_ONLY
-                | OpenFlags::SQLITE_OPEN_URI
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.execute_batch("PRAGMA query_only = ON;")?;
-        conn.execute_batch(PAGE_CACHE)?;
-        return Ok((conn, DbOpenMode::ReadOnlyImmutable));
-    }
-
-    stage_and_checkpoint_ro(path, &wal_path, opts)
 }
 
 /// Upper limit of the page cache, as for the write connection. With the SQLite default of 2 MB one

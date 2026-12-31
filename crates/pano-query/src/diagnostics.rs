@@ -1,7 +1,7 @@
 //! Phase 0 synchronous diagnostic facade (`pano-query::diagnostics`).
 //!
 //! Strictly zero `tokio`, `hyper`, or `axum` dependencies and strictly read-only
-//! (never mutates `.panograph/` or `.codegraph/`).
+//! (never mutates `.panograph/`).
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -13,7 +13,7 @@ use pano_core::{
 };
 use pano_storage::{
     CgSnapshot, CurrentManifest, DbOpenMode, DeltaGraph, FLAG_HAS_OBSERVED, FLAG_IS_PORTABLE, GraphHeader,
-    HEADER_SIZE, LegacyV18Store, RoOpenOptions, WorktreeManifest,
+    HEADER_SIZE, RoOpenOptions, WorktreeManifest,
     manifest::{CURRENT_MANIFEST_FILE, WORKTREE_MANIFEST_FILE},
     open_db_ro,
 };
@@ -158,27 +158,11 @@ pub struct PanographIndexStatus {
     pub umbrella_root: Option<String>,
 }
 
-/// Strictly read-only summary for a legacy `v18` `.codegraph/codegraph.db`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyCodegraphStatus {
-    pub db_path: String,
-    pub schema_version: u32,
-    pub file_count: u64,
-    pub node_count: u64,
-    pub edge_count: u64,
-    pub has_nodes_fts: bool,
-    pub has_object_members_fts: bool,
-    pub has_file_content_fts: bool,
-    pub open_mode: String,
-    pub hint: String,
-}
-
 /// Discovered index backend state for [`StatusReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IndexState {
     Panograph(Box<PanographIndexStatus>),
-    LegacyCodegraph(LegacyCodegraphStatus),
     NotIndexed,
 }
 
@@ -195,7 +179,6 @@ pub struct StatusReport {
     pub active_ignore_sources: Vec<IgnoreSource>,
     pub effective_config: EffectiveConfig,
     pub read_only: bool,
-    pub legacy_compat: bool,
     pub worktree_overlay: bool,
     pub snapshot_epoch: u64,
     pub timing_us: u64,
@@ -266,8 +249,7 @@ pub fn why_ignored_report(
 }
 
 /// Inspect repository/worktree state, active ignore stack + `ignore_fingerprint`,
-/// `.panograph/` D1 manifest & `graph.cg` header stats, or legacy `.codegraph/codegraph.db`
-/// (`v18` strictly read-only summary with zero disk writes).
+/// and `.panograph/` D1 manifest & `graph.cg` header stats (with zero disk writes).
 pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusReport> {
     let start = Instant::now();
     let resolved = resolve_index_root(cwd)?;
@@ -309,28 +291,12 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             Some(child_prefix.clone()),
             Some(umbrella_root.display().to_string()),
         ),
-        ResolvedIndex::LegacyCodegraph {
-            repo_root: idx_root,
-            umbrella_prefix,
-            ..
-        } => (
-            idx_root.join(".panograph"),
-            umbrella_prefix.clone(),
-            umbrella_prefix.as_ref().map(|_| idx_root.display().to_string()),
-        ),
         _ => (own_dir.clone(), None, None),
     };
     let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);
-    let legacy_db_path = match &resolved {
-        ResolvedIndex::LegacyCodegraph {
-            repo_root: idx_root, ..
-        } => idx_root.join(".codegraph/codegraph.db"),
-        _ => repo_root.join(".codegraph/codegraph.db"),
-    };
     let ro_opts = RoOpenOptions::default();
 
     let mut read_only = false;
-    let mut legacy_compat = false;
     let mut worktree_overlay = matches!(resolved, ResolvedIndex::WorktreeOverlay { .. })
         || discovery.checkout.is_worktree();
     let mut snapshot_epoch = 0u64;
@@ -425,24 +391,6 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
             active_repo_prefix,
             umbrella_root,
         }))
-    } else if legacy_db_path.is_file() {
-        let store = LegacyV18Store::open(&legacy_db_path, &ro_opts)?;
-        let summary = store.summary()?;
-        read_only = true;
-        legacy_compat = true;
-
-        IndexState::LegacyCodegraph(LegacyCodegraphStatus {
-            db_path: legacy_db_path.display().to_string(),
-            schema_version: summary.schema_version,
-            file_count: summary.file_count,
-            node_count: summary.node_count,
-            edge_count: summary.edge_count,
-            has_nodes_fts: summary.has_nodes_fts,
-            has_object_members_fts: summary.has_object_members_fts,
-            has_file_content_fts: summary.has_file_content_fts,
-            open_mode: format_open_mode(&summary.open_mode),
-            hint: "legacy .codegraph/ index is strictly read-only (edits do not auto-sync); ask the user before running 'pano init' or 'pano migrate' to initialize .panograph/.".to_string(),
-        })
     } else {
         IndexState::NotIndexed
     };
@@ -458,7 +406,6 @@ pub fn status_report(cwd: &Path, config: &EffectiveConfig) -> Result<StatusRepor
         active_ignore_sources,
         effective_config: config.clone(),
         read_only,
-        legacy_compat,
         worktree_overlay,
         snapshot_epoch,
         timing_us: elapsed_us(start),
@@ -673,6 +620,6 @@ mod tests {
         assert!(matches!(report.index, IndexState::NotIndexed));
         assert_eq!(report.ignore_fingerprint.len(), 64);
         assert!(!report.read_only);
-        assert!(!report.legacy_compat);
+        assert!(!report.read_only);
     }
 }

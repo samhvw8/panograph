@@ -17,7 +17,7 @@ pub use git::{
 };
 pub use ignore_stack::{
     DEFAULT_IGNORED_DIRS, IMMUTABLE_SAFETY_DIRS, IgnoreLayer, IgnoreProvenance, IgnoreSource,
-    IgnoreStack, IgnoreStackOptions, LEGACY_CODEGRAPH_IGNORE, NestedRepoEntry, WalkResult,
+    IgnoreStack, IgnoreStackOptions, NestedRepoEntry, WalkResult,
 };
 pub use packages::{
     DiscoveredPackage, PackageEcosystem, discover_packages, discover_packages_for_umbrella,

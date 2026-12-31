@@ -108,7 +108,6 @@ enum MigrateReport {
         migrated_files: usize,
         migrated_nodes: usize,
         migrated_edges: usize,
-        pruned_legacy: bool,
     },
     UnsupportedNewer {
         required_min_ver: String,
@@ -540,7 +539,6 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
                 sync_ms: report.total_us as f64 / 1000.0,
                 dirty_files_synced: 0,
                 read_only: false,
-                legacy_compat: false,
                 worktree_overlay: report.checkout.is_worktree(),
             };
             let envelope = PanoEnvelope::new(
@@ -573,7 +571,6 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
                 sync_ms: report.timing_us as f64 / 1000.0,
                 dirty_files_synced: 0,
                 read_only: false,
-                legacy_compat: false,
                 worktree_overlay: discovery.checkout.is_worktree(),
             };
             let envelope = PanoEnvelope::new(
@@ -592,9 +589,8 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
 
     let report = status_report(&cwd, &loaded.effective).map_err(|e| e.to_string())?;
     let dirty_ro = report.read_only
-        && !report.legacy_compat
         && pano_resolve::has_unsynced_changes(&cwd, &loaded.effective).unwrap_or(false);
-    let mode = if report.read_only || report.legacy_compat {
+    let mode = if report.read_only {
         FreshnessMode::ReadOnly
     } else if matches!(report.index, IndexState::NotIndexed)
         || pano_resolve::has_unsynced_changes(&cwd, &loaded.effective).unwrap_or(true)
@@ -609,7 +605,6 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
             sync_ms: report.timing_us as f64 / 1000.0,
             dirty_files_synced: 0,
             read_only: report.read_only,
-            legacy_compat: report.legacy_compat,
             worktree_overlay: report.worktree_overlay,
         };
         let mut envelope = PanoEnvelope::new(
@@ -624,10 +619,6 @@ fn run_check(cli: &Cli, args: &CheckArgs) -> Result<ExitCode, String> {
             envelope = envelope.with_warning(
                 "repository or index is read-only; working tree has unsynced changes",
             );
-        }
-        if let IndexState::LegacyCodegraph(ref legacy) = envelope.data.index {
-            let hint = legacy.hint.clone();
-            envelope = envelope.with_warning(hint);
         }
         return Ok(emit_json(&envelope));
     }
@@ -682,7 +673,6 @@ fn run_self_test(cli: &Cli) -> Result<ExitCode, String> {
             sync_ms: elapsed_ms,
             dirty_files_synced: 0,
             read_only: true,
-            legacy_compat: false,
             worktree_overlay: false,
         };
         let repo_root = cli
@@ -924,7 +914,6 @@ fn emit_index_full(cli: &Cli, forced: bool, report: IndexReport) -> Result<ExitC
             sync_ms: report.elapsed_ms as f64,
             dirty_files_synced: u32::try_from(report.files_indexed).unwrap_or(u32::MAX),
             read_only: false,
-            legacy_compat: false,
             worktree_overlay: false,
         };
         let envelope = PanoEnvelope::new(
@@ -971,7 +960,6 @@ fn emit_index_overlay(cli: &Cli, overlay: OverlayReport) -> Result<ExitCode, Str
             sync_ms: overlay.elapsed_ms as f64,
             dirty_files_synced: u32::try_from(dirty).unwrap_or(u32::MAX),
             read_only: false,
-            legacy_compat: false,
             worktree_overlay: true,
         };
         let envelope = PanoEnvelope::new(
@@ -1065,7 +1053,6 @@ fn emit_sync_project(cli: &Cli, repo_root: &Path, report: SyncReport) -> Result<
             sync_ms: report.elapsed_ms as f64,
             dirty_files_synced: u32::try_from(dirty).unwrap_or(u32::MAX),
             read_only: false,
-            legacy_compat: false,
             worktree_overlay: false,
         };
         let envelope = PanoEnvelope::new(
@@ -1116,7 +1103,6 @@ fn emit_sync_overlay(cli: &Cli, overlay: OverlayReport) -> Result<ExitCode, Stri
             sync_ms: overlay.elapsed_ms as f64,
             dirty_files_synced: u32::try_from(dirty).unwrap_or(u32::MAX),
             read_only: false,
-            legacy_compat: false,
             worktree_overlay: true,
         };
         let envelope = PanoEnvelope::new(
@@ -1146,7 +1132,6 @@ fn run_migrate(cli: &Cli, args: &MigrateArgs) -> Result<ExitCode, String> {
             MigrateOptions {
                 check: args.check,
                 dry_run: args.dry_run,
-                prune_legacy: args.prune_legacy,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -1172,14 +1157,12 @@ fn run_migrate(cli: &Cli, args: &MigrateArgs) -> Result<ExitCode, String> {
             migrated_files,
             migrated_nodes,
             migrated_edges,
-            pruned_legacy,
         } => MigrateReport::Migrated {
             plan,
             backups: backups.into_iter().map(|p| p.display().to_string()).collect(),
             migrated_files,
             migrated_nodes,
             migrated_edges,
-            pruned_legacy,
         },
         MigrateOutcome::UnsupportedNewer {
             required_min_ver,
@@ -1284,7 +1267,6 @@ fn fail(cli: &Cli, command: &str, err: &str) -> ExitCode {
             sync_ms: 0.0,
             dirty_files_synced: 0,
             read_only,
-            legacy_compat: false,
             worktree_overlay,
         };
         let envelope = PanoEnvelope::new(
@@ -1412,17 +1394,11 @@ fn print_why_ignored_report(report: &WhyIgnoredReport) {
     outln!("ignore_fingerprint: {}", report.ignore_fingerprint);
     outln!("active_sources ({}):", report.active_sources.len());
     for src in &report.active_sources {
-        let fallback_tag = if src.legacy_fallback {
-            " [legacy-ro-fallback]"
-        } else {
-            ""
-        };
         outln!(
-            "  - L{} ({}): {}{}",
+            "  - L{} ({}): {}",
             src.layer as u8,
             format_layer(src.layer),
-            src.source_file,
-            fallback_tag
+            src.source_file
         );
     }
 }
@@ -1549,18 +1525,6 @@ fn print_status_report(report: &StatusReport, mode: FreshnessMode) {
                 outln!("ignore_fingerprint_matches_db: {matches}");
             }
         }
-        IndexState::LegacyCodegraph(legacy) => {
-            outln!("index: legacy_codegraph (.codegraph/codegraph.db, strictly read-only)");
-            outln!(
-                "legacy_v18: schema_version={} files={} nodes={} edges={} open_mode={}",
-                legacy.schema_version,
-                legacy.file_count,
-                legacy.node_count,
-                legacy.edge_count,
-                legacy.open_mode
-            );
-            outln!("WARN: {}", legacy.hint);
-        }
         IndexState::NotIndexed => {
             outln!("index: not_indexed (ask the user before running `pano init` / `pano index` to initialize `.panograph/`)");
         }
@@ -1569,17 +1533,11 @@ fn print_status_report(report: &StatusReport, mode: FreshnessMode) {
     outln!("ignore_fingerprint: {}", report.ignore_fingerprint);
     outln!("active_ignore_sources: {}", report.active_ignore_sources.len());
     for src in &report.active_ignore_sources {
-        let fallback_tag = if src.legacy_fallback {
-            " [legacy-ro-fallback]"
-        } else {
-            ""
-        };
         outln!(
-            "  - L{} ({}): {}{}",
+            "  - L{} ({}): {}",
             src.layer as u8,
             format_layer(src.layer),
-            src.source_file,
-            fallback_tag
+            src.source_file
         );
     }
 
@@ -1634,7 +1592,6 @@ fn print_migrate_report(repo_root: &Path, report: &MigrateReport, check: bool, d
             migrated_files,
             migrated_nodes,
             migrated_edges,
-            pruned_legacy,
         } => {
             outln!("status: migrated");
             outln!(
@@ -1643,7 +1600,7 @@ fn print_migrate_report(repo_root: &Path, report: &MigrateReport, check: bool, d
                 format_upgrade_class(&plan.upgrade_class)
             );
             outln!(
-                "migrated: files={migrated_files} nodes={migrated_nodes} edges={migrated_edges} pruned_legacy={pruned_legacy}"
+                "migrated: files={migrated_files} nodes={migrated_nodes} edges={migrated_edges}"
             );
             print_migration_actions(&plan.actions);
             if !backups.is_empty() {
@@ -1688,9 +1645,6 @@ fn print_migration_actions(actions: &[MigrationAction]) {
                 from_ver,
                 to_ver,
             } => outln!("  - migrate_toml {path} (v{from_ver} -> v{to_ver})"),
-            MigrationAction::MigrateLegacyCodegraph { prune_legacy } => {
-                outln!("  - migrate_legacy_codegraph (.codegraph -> .panograph, prune_legacy={prune_legacy})")
-            }
             MigrationAction::FlipManifest => {
                 outln!("  - flip_manifest (.panograph/current.manifest)")
             }

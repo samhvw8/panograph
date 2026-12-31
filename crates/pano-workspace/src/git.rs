@@ -161,13 +161,7 @@ pub enum ResolvedIndex {
         child_root: PathBuf,
         discovery: RepoDiscovery,
     },
-    /// Legacy read-only `.codegraph/codegraph.db` (`v18`) index.
-    LegacyCodegraph {
-        repo_root: PathBuf,
-        umbrella_prefix: Option<String>,
-        discovery: RepoDiscovery,
-    },
-    /// No `.panograph/` or `.codegraph/codegraph.db` found locally or in any enclosing non-ignored umbrella.
+    /// No `.panograph/` found locally or in any enclosing non-ignored umbrella.
     Uninitialized {
         repo_root: PathBuf,
         discovery: RepoDiscovery,
@@ -175,14 +169,12 @@ pub enum ResolvedIndex {
 }
 
 impl ResolvedIndex {
-    /// The canonical directory owning the `.panograph/` (or `.codegraph/`) index to open.
+    /// The canonical directory owning the `.panograph/` index to open.
     /// For `WorktreeOverlay`, this is `wt_root` (which holds or will hold `worktree.manifest` + `overlay.cg`).
     #[must_use]
     pub fn index_root(&self) -> &Path {
         match self {
-            Self::Local { repo_root, .. }
-            | Self::LegacyCodegraph { repo_root, .. }
-            | Self::Uninitialized { repo_root, .. } => repo_root,
+            Self::Local { repo_root, .. } | Self::Uninitialized { repo_root, .. } => repo_root,
             Self::WorktreeOverlay { wt_root, .. } => wt_root,
             Self::UmbrellaChild { umbrella_root, .. } => umbrella_root,
         }
@@ -195,9 +187,6 @@ impl ResolvedIndex {
         match self {
             Self::UmbrellaChild { child_prefix, .. } => Some(child_prefix.as_str()),
             Self::WorktreeOverlay { base_prefix, .. } => base_prefix.as_deref(),
-            Self::LegacyCodegraph {
-                umbrella_prefix, ..
-            } => umbrella_prefix.as_deref(),
             Self::Local { .. } | Self::Uninitialized { .. } => None,
         }
     }
@@ -209,7 +198,6 @@ impl ResolvedIndex {
             Self::Local { discovery, .. }
             | Self::WorktreeOverlay { discovery, .. }
             | Self::UmbrellaChild { discovery, .. }
-            | Self::LegacyCodegraph { discovery, .. }
             | Self::Uninitialized { discovery, .. } => discovery,
         }
     }
@@ -224,29 +212,6 @@ pub fn find_enclosing_umbrella(target_root: &Path) -> Option<(PathBuf, String)> 
     while let Some(dir) = cursor {
         let manifest = dir.join(".panograph").join("current.manifest");
         if manifest.is_file()
-            && let Some(rel) = rel_posix_prefix(dir, &canonical)
-        {
-            let common_dir = enclosing_git_common_dir(dir);
-            if !crate::ignore_stack::is_dir_ignored_along_ancestors(
-                dir,
-                common_dir.as_deref(),
-                &rel,
-            ) {
-                return Some((dir.to_path_buf(), rel));
-            }
-        }
-        cursor = dir.parent();
-    }
-    None
-}
-
-/// Find the nearest enclosing non-ignored directory holding `.codegraph/codegraph.db`.
-fn find_enclosing_legacy_umbrella(target_root: &Path) -> Option<(PathBuf, String)> {
-    let canonical = canonicalize_or_keep(target_root);
-    let mut cursor = canonical.parent();
-    while let Some(dir) = cursor {
-        let db = dir.join(".codegraph").join("codegraph.db");
-        if db.is_file()
             && let Some(rel) = rel_posix_prefix(dir, &canonical)
         {
             let common_dir = enclosing_git_common_dir(dir);
@@ -396,22 +361,6 @@ pub fn resolve_index_root(start_path: &Path) -> Result<ResolvedIndex, WorkspaceE
         });
     }
 
-    // 4. Legacy `.codegraph/codegraph.db` fallback (local first, then enclosing non-ignored umbrella).
-    if root.join(".codegraph").join("codegraph.db").is_file() {
-        return Ok(ResolvedIndex::LegacyCodegraph {
-            repo_root: root,
-            umbrella_prefix: None,
-            discovery,
-        });
-    }
-    if let Some((umb, pfx)) = find_enclosing_legacy_umbrella(&root) {
-        return Ok(ResolvedIndex::LegacyCodegraph {
-            repo_root: umb,
-            umbrella_prefix: Some(pfx),
-            discovery,
-        });
-    }
-
     Ok(ResolvedIndex::Uninitialized {
         repo_root: root,
         discovery,
@@ -426,7 +375,7 @@ pub fn resolve_index_root(start_path: &Path) -> Result<ResolvedIndex, WorkspaceE
 ///    `LinkedWorktree`, `BareWorktree`, `Submodule`). When climbing up into an enclosing git
 ///    repository from a nested subdirectory, if `start_dir` is ignored by that enclosing repo's
 ///    ignore rules / safety defaults, stay rooted at `canonical(start_dir)` as `NotGitRepo`.
-/// 2. `.panograph/` or `.codegraph/` without `.git` -> stop climbing and return
+/// 2. `.panograph/` without `.git` -> stop climbing and return
 ///    `GitCheckout::NotGitRepo { root: dir }` so a closer indexed non-git project (or a
 ///    subdirectory inside it) never climbs out into an unrelated enclosing git repository.
 pub fn discover_repo_with_ceiling(
@@ -453,7 +402,7 @@ pub fn discover_repo_with_ceiling(
         }
 
         // 1. Check for a Git repository boundary (`.git` dir or `.git` file) FIRST so a git
-        //    repo that also contains `.panograph/` or `.codegraph/` resolves as a git checkout.
+        //    repo that also contains `.panograph/` resolves as a git checkout.
         let dot_git = dir.join(".git");
         if (dot_git.is_dir() || dot_git.is_file())
             && let Some(checkout) = discover_git_at_dir(&canonical_start, dir)?
@@ -473,12 +422,8 @@ pub fn discover_repo_with_ceiling(
             return finish_git_discovery(checkout);
         }
 
-        // 3. Local `.panograph/` or legacy `.codegraph/codegraph.db` without `.git` -> STOP climbing!
-        //    Note: require `codegraph.db` inside `.codegraph/` so global user state directories like
-        //    `~/.codegraph/` (`daemon.key`, `daemons/`, `telemetry.json`) never hijack non-git dirs.
-        let has_panograph_root = dir.join(".panograph").is_dir();
-        let has_legacy_index = dir.join(".codegraph").join("codegraph.db").is_file();
-        if has_panograph_root || has_legacy_index {
+        // 3. Local `.panograph/` without `.git` -> STOP climbing!
+        if dir.join(".panograph").is_dir() {
             return Ok(not_git_discovery(dir.to_path_buf()));
         }
 
@@ -1133,7 +1078,7 @@ mod tests {
     }
 
     #[test]
-    fn non_git_codegraph_and_panograph_roots_never_climb_into_enclosing_git_repo() {
+    fn non_git_panograph_roots_never_climb_into_enclosing_git_repo() {
         let sandbox = TempDir::new().unwrap();
         let base = fs::canonicalize(sandbox.path()).unwrap();
 
@@ -1142,8 +1087,6 @@ mod tests {
         run_git(&parent_git, &["init", "-b", "main"]);
         fs::write(parent_git.join(".gitignore"), "data/\n").unwrap();
         fs::write(parent_git.join("src/nested/lib.rs"), "pub fn ok() {}\n").unwrap();
-        // Even if the enclosing git repo also has `.codegraph/`, `.git` wins at the git root.
-        fs::create_dir_all(parent_git.join(".codegraph")).unwrap();
         run_git(&parent_git, &["add", ".gitignore", "src/nested/lib.rs"]);
         run_git(&parent_git, &["commit", "-m", "init"]);
 
@@ -1157,32 +1100,7 @@ mod tests {
             }
         );
 
-        // Bug 1a: non-git directory with `.codegraph/` (and nested subdir) under gitignored `data/`.
-        let voxtract = parent_git.join("data/stage2-bench/voxtract");
-        let voxtract_sub = voxtract.join("bot/src");
-        fs::create_dir_all(voxtract.join(".codegraph")).unwrap();
-        fs::write(voxtract.join(".codegraph/codegraph.db"), b"").unwrap();
-        fs::create_dir_all(&voxtract_sub).unwrap();
-
-        let res_root = discover_repo(&voxtract).unwrap();
-        assert_eq!(
-            res_root.checkout,
-            GitCheckout::NotGitRepo {
-                root: voxtract.clone()
-            }
-        );
-        assert_eq!(res_root.head_oid, None);
-
-        let res_sub = discover_repo(&voxtract_sub).unwrap();
-        assert_eq!(
-            res_sub.checkout,
-            GitCheckout::NotGitRepo {
-                root: voxtract.clone()
-            }
-        );
-        assert_eq!(res_sub.repo_fingerprint, res_root.repo_fingerprint);
-
-        // Bug 1b: non-git directory with `.panograph/` nested inside enclosing git repo (even non-ignored!).
+        // Non-git directory with `.panograph/` nested inside enclosing git repo (even non-ignored!).
         let pano_nested = parent_git.join("embedded-pano");
         let pano_nested_sub = pano_nested.join("pkg/deep");
         fs::create_dir_all(pano_nested.join(".panograph")).unwrap();
@@ -1200,22 +1118,6 @@ mod tests {
             res_pano_sub.checkout,
             GitCheckout::NotGitRepo {
                 root: pano_nested.clone()
-            }
-        );
-
-        // Regression: global `~/.codegraph/` state dir (daemon.key, daemons/, NO `codegraph.db`)
-        // must NEVER hijack a nested non-git project directory.
-        let fake_home = base.join("fake-home");
-        let nested_proj = fake_home.join(".cache/bench/voxtract");
-        fs::create_dir_all(fake_home.join(".codegraph/daemons")).unwrap();
-        fs::write(fake_home.join(".codegraph/daemon.key"), b"key").unwrap();
-        fs::create_dir_all(&nested_proj).unwrap();
-
-        let res_home = discover_repo(&nested_proj).unwrap();
-        assert_eq!(
-            res_home.checkout,
-            GitCheckout::NotGitRepo {
-                root: nested_proj
             }
         );
     }

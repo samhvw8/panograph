@@ -324,7 +324,6 @@ fn emit_envelope<T: Serialize>(
         sync_ms: started.elapsed().as_secs_f64() * 1000.0,
         dirty_files_synced: 0,
         read_only: true,
-        legacy_compat: false,
         worktree_overlay: false,
     };
     let env = PanoEnvelope::new(

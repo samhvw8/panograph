@@ -1,31 +1,23 @@
 //! Unified, idempotent `pano migrate` engine.
 //!
 //! Handles:
-//! - Legacy `.codegraph/codegraph.db` (`v18`) + `.codegraphignore` non-destructive migration
-//!   into `.panograph/` + `.panographignore` (keeps `.codegraph/` intact unless `--prune-legacy`).
 //! - Versioned SQLite `MigrationStep` chains (`v1 -> v2 -> ...`) with automatic timestamped
 //!   `.bak.<YYYYMMDDTHHMMSSZ>` backups before mutating user TOML configs or DBs.
-//! - `--check`, `--dry-run`, and `--prune-legacy` flags with zero writes on `--check`/`--dry-run`
+//! - `--check` and `--dry-run` flags with zero writes on `--check`/`--dry-run`
 //!   and idempotent `UpToDate` reporting on re-runs.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pano_core::{
-    CURRENT_TOML_SCHEMA_VERSION, FileId, MigrationAction, MigrationPlan, MigrationRegistry,
-    MigrationStep, NodeId, NodeIdAllocator, PackageId, UpgradeClass, VersionEnvelope,
-    classify_upgrade, validate_repo_rel_path, validate_toml_schema_version,
+    CURRENT_TOML_SCHEMA_VERSION, MigrationAction, MigrationPlan, MigrationRegistry,
+    MigrationStep, UpgradeClass, VersionEnvelope, classify_upgrade, validate_toml_schema_version,
 };
 use rusqlite::{Transaction, params};
 
 use crate::cg_format::{CgSnapshot, CgSnapshotBuilder};
-use crate::db::{
-    EdgeRow, FileRecord, NodeRow, RoOpenOptions, open_db_rw, probe_dir_writable,
-    unix_timestamp_secs,
-};
-use crate::legacy_v18::{LegacyV18Store, is_legacy_v18_db};
+use crate::db::{RoOpenOptions, open_db_rw, probe_dir_writable, unix_timestamp_secs};
 use crate::manifest::{
     CURRENT_MANIFEST_FILE, CurrentManifest, WriteLock, ensure_index_dir, guard_write_access,
 };
@@ -38,9 +30,6 @@ pub struct MigrateOptions {
     pub check: bool,
     /// Print/return exact ordered migration plan with zero disk writes.
     pub dry_run: bool,
-    /// Remove legacy `.codegraph/` ONLY after verifying migrated `.panograph/` passes
-    /// `xxh3_128` + `PRAGMA integrity_check`.
-    pub prune_legacy: bool,
 }
 
 /// Outcome returned by [`MigrationRunner::run`].
@@ -57,7 +46,6 @@ pub enum MigrateOutcome {
         migrated_files: usize,
         migrated_nodes: usize,
         migrated_edges: usize,
-        pruned_legacy: bool,
     },
     /// On-disk index or TOML requires a newer `pano` binary (Class 4).
     UnsupportedNewer {
@@ -153,7 +141,6 @@ impl SqliteMigrationStep for V2ToV3EdgeProvenanceAndBm25Step {
 pub struct MigrationRunner {
     current_env: VersionEnvelope,
     steps: Vec<Box<dyn SqliteMigrationStep>>,
-    ro_cache_dir: Option<PathBuf>,
 }
 
 impl Default for MigrationRunner {
@@ -172,15 +159,7 @@ impl MigrationRunner {
         Self {
             current_env,
             steps: Vec::new(),
-            ro_cache_dir: None,
         }
-    }
-
-    /// Override the isolated RO cache directory used when reading read-only legacy DBs.
-    #[must_use]
-    pub fn with_ro_cache_dir(mut self, dir: PathBuf) -> Self {
-        self.ro_cache_dir = Some(dir);
-        self
     }
 
     /// Register a versioned SQLite migration step (`vN -> vN+1`).
@@ -209,14 +188,8 @@ impl MigrationRunner {
 
     fn run_steps(&self, repo_root: &Path, opts: MigrateOptions) -> Result<MigrateOutcome> {
         let pano_dir = repo_root.join(".panograph");
-        let legacy_dir = repo_root.join(".codegraph");
-        let legacy_db_path = legacy_dir.join("codegraph.db");
         let manifest_path = pano_dir.join(CURRENT_MANIFEST_FILE);
         let config_toml_path = pano_dir.join("config.toml");
-
-        let ro_opts = RoOpenOptions {
-            ro_cache_dir: self.ro_cache_dir.clone(),
-        };
 
         // 1. Validate `.panograph/config.toml` if present (check `schema_version`).
         let toml_needs_upgrade = if config_toml_path.exists() {
@@ -232,61 +205,8 @@ impl MigrationRunner {
         };
 
         let has_pano_manifest = manifest_path.exists();
-        let has_legacy_v18 = !has_pano_manifest && is_legacy_v18_db(&legacy_db_path, &ro_opts)?;
 
-        // Case A: Legacy `.codegraph/codegraph.db` migration into `.panograph/`.
-        if has_legacy_v18 {
-            let mut actions = vec![MigrationAction::MigrateLegacyCodegraph {
-                prune_legacy: opts.prune_legacy,
-            }];
-            let mut touched = vec![
-                ".panograph/panograph.db".to_string(),
-                ".panograph/snapshots/graph.1.cg".to_string(),
-                ".panograph/current.manifest".to_string(),
-            ];
-            if repo_root.join(".codegraphignore").exists()
-                && !repo_root.join(".panographignore").exists()
-            {
-                touched.push(".panographignore".to_string());
-            }
-            if toml_needs_upgrade {
-                actions.push(MigrationAction::BackupFile {
-                    src: ".panograph/config.toml".to_string(),
-                });
-                actions.push(MigrationAction::MigrateToml {
-                    path: ".panograph/config.toml".to_string(),
-                    from_ver: 0,
-                    to_ver: CURRENT_TOML_SCHEMA_VERSION,
-                });
-                touched.push(".panograph/config.toml".to_string());
-            }
-            actions.push(MigrationAction::FlipManifest);
-
-            let plan = MigrationPlan {
-                upgrade_class: UpgradeClass::BreakingShadowRebuild,
-                dry_run: opts.dry_run || opts.check,
-                actions,
-                touched_files: touched,
-                requires_backup: toml_needs_upgrade,
-            };
-
-            if opts.check || opts.dry_run {
-                return Ok(MigrateOutcome::Pending { plan });
-            }
-
-            return self.execute_legacy_migration(
-                repo_root,
-                &legacy_dir,
-                &legacy_db_path,
-                &pano_dir,
-                toml_needs_upgrade,
-                opts.prune_legacy,
-                plan,
-                &ro_opts,
-            );
-        }
-
-        // Case B: Existing `.panograph/current.manifest` version-envelope evaluation.
+        // Case A: Existing `.panograph/current.manifest` version-envelope evaluation.
         if has_pano_manifest {
             let manifest = CurrentManifest::read_from(&manifest_path)?;
             let class = classify_upgrade(&manifest.version_envelope, &self.current_env);
@@ -323,31 +243,6 @@ impl MigrationRunner {
             }
 
             if plan.is_up_to_date() && !toml_needs_upgrade {
-                // Handle explicit --prune-legacy if legacy dir still lingers after a prior migration.
-                if opts.prune_legacy && legacy_dir.exists() {
-                    if opts.check || opts.dry_run {
-                        let prune_plan = MigrationPlan {
-                            upgrade_class: UpgradeClass::UpToDate,
-                            dry_run: true,
-                            actions: vec![MigrationAction::MigrateLegacyCodegraph {
-                                prune_legacy: true,
-                            }],
-                            touched_files: vec![".codegraph".to_string()],
-                            requires_backup: false,
-                        };
-                        return Ok(MigrateOutcome::Pending { plan: prune_plan });
-                    }
-                    verify_panograph_integrity(&pano_dir, &manifest)?;
-                    fs::remove_dir_all(&legacy_dir)?;
-                    return Ok(MigrateOutcome::Migrated {
-                        plan,
-                        backups: Vec::new(),
-                        migrated_files: 0,
-                        migrated_nodes: 0,
-                        migrated_edges: 0,
-                        pruned_legacy: true,
-                    });
-                }
                 return Ok(MigrateOutcome::UpToDate);
             }
 
@@ -363,7 +258,7 @@ impl MigrationRunner {
             );
         }
 
-        // Case C: Only `.panograph/config.toml` needs schema_version upgrade.
+        // Case B: Only `.panograph/config.toml` needs schema_version upgrade.
         if toml_needs_upgrade {
             let plan = MigrationPlan {
                 upgrade_class: UpgradeClass::AdditiveSqlite,
@@ -391,7 +286,6 @@ impl MigrationRunner {
                 migrated_files: 0,
                 migrated_nodes: 0,
                 migrated_edges: 0,
-                pruned_legacy: false,
             });
         }
 
@@ -411,228 +305,6 @@ impl MigrationRunner {
             }));
         }
         Ok(reg.plan(disk, &self.current_env, dry_run)?)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn execute_legacy_migration(
-        &self,
-        repo_root: &Path,
-        legacy_dir: &Path,
-        legacy_db_path: &Path,
-        pano_dir: &Path,
-        toml_needs_upgrade: bool,
-        prune_legacy: bool,
-        plan: MigrationPlan,
-        ro_opts: &RoOpenOptions,
-    ) -> Result<MigrateOutcome> {
-        fs::create_dir_all(pano_dir)?;
-        let _lock = WriteLock::acquire(pano_dir)?;
-
-        let mut backups = Vec::new();
-        if toml_needs_upgrade {
-            backups.push(upgrade_config_toml(&pano_dir.join("config.toml"))?);
-        }
-
-        // Open legacy `.codegraph/codegraph.db` strictly READ-ONLY (zero mutations in `.codegraph/`).
-        let legacy = LegacyV18Store::open(legacy_db_path, ro_opts)?;
-        let legacy_files = legacy.read_files()?;
-        let legacy_nodes = legacy.read_nodes()?;
-        let legacy_edges = legacy.read_edges()?;
-
-        // Copy `.codegraphignore` -> `.panographignore` non-destructively if present.
-        let legacy_ignore = repo_root.join(".codegraphignore");
-        let pano_ignore = repo_root.join(".panographignore");
-        if legacy_ignore.exists() && !pano_ignore.exists() {
-            fs::copy(&legacy_ignore, &pano_ignore)?;
-        }
-
-        let db_path = pano_dir.join("panograph.db");
-        if db_path.exists() {
-            backups.push(backup_file_timestamped(&db_path)?);
-        }
-        let db = open_db_rw(&db_path)?;
-
-        // Map legacy file paths to dense `FileId`s, normalizing and validating with `E302`.
-        let mut file_id_map: HashMap<String, FileId> = HashMap::new();
-        let mut next_file_id: u32 = 1;
-        let now = unix_timestamp_secs();
-
-        for lf in &legacy_files {
-            let rel = normalize_legacy_path(&lf.path, repo_root)?;
-            if file_id_map.contains_key(&rel) {
-                continue;
-            }
-            let fid = FileId(next_file_id);
-            next_file_id += 1;
-            file_id_map.insert(rel.clone(), fid);
-
-            let content_hash = blake3::hash(lf.content_hash.as_bytes()).as_bytes()[..16].to_vec();
-            db.upsert_file(&FileRecord {
-                file_id: fid,
-                path: rel,
-                pkg_id: PackageId::ROOT,
-                content_hash,
-                git_blob_oid: None,
-                language: map_legacy_language(&lf.language),
-                size: lf.size,
-                modified_at: lf.modified_at,
-                indexed_at: if lf.indexed_at > 0 { lf.indexed_at } else { now },
-                node_count: 0,
-                flags: 0,
-                errors: None,
-                scip_doc_hash: None,
-            })?;
-        }
-
-        // Ensure every node's `file_path` exists in `files`.
-        for ln in &legacy_nodes {
-            let rel = normalize_legacy_path(&ln.file_path, repo_root)?;
-            if !file_id_map.contains_key(&rel) {
-                let fid = FileId(next_file_id);
-                next_file_id += 1;
-                file_id_map.insert(rel.clone(), fid);
-                db.upsert_file(&FileRecord {
-                    file_id: fid,
-                    path: rel,
-                    pkg_id: PackageId::ROOT,
-                    content_hash: vec![0u8; 16],
-                    git_blob_oid: None,
-                    language: map_legacy_language(&ln.language),
-                    size: 0,
-                    modified_at: now,
-                    indexed_at: now,
-                    node_count: 0,
-                    flags: 0,
-                    errors: None,
-                    scip_doc_hash: None,
-                })?;
-            }
-        }
-
-        // Allocate deterministic semantic-hash `NodeId`s for every legacy TEXT node.
-        let mut allocator = NodeIdAllocator::new_base();
-        let mut legacy_to_nid: HashMap<String, NodeId> = HashMap::with_capacity(legacy_nodes.len());
-
-        for ln in &legacy_nodes {
-            let rel = normalize_legacy_path(&ln.file_path, repo_root)?;
-            let fid = file_id_map[&rel];
-            let alloc = allocator.allocate(fid, ln.kind, &ln.qualified_name, 255);
-            legacy_to_nid.insert(ln.legacy_id.clone(), alloc.id);
-
-            let mut flags = 0u32;
-            if ln.is_exported {
-                flags |= crate::cg_format::NODE_FLAG_EXPORTED;
-            }
-            if ln.is_async {
-                flags |= crate::cg_format::NODE_FLAG_ASYNC;
-            }
-            if ln.is_static {
-                flags |= crate::cg_format::NODE_FLAG_STATIC;
-            }
-
-            db.upsert_node(&NodeRow {
-                nid: alloc.id,
-                semantic_hash: alloc.raw_hash128,
-                file_id: fid,
-                pkg_id: PackageId::ROOT,
-                kind: ln.kind,
-                language: map_legacy_language(&ln.language),
-                flags,
-                arity: 255,
-                start_line: ln.start_line,
-                end_line: ln.end_line,
-                start_col: ln.start_col,
-                end_col: ln.end_col,
-                sig_hash: 0,
-                name: ln.name.clone(),
-                qualified_name: ln.qualified_name.clone(),
-                docstring: ln.docstring.clone(),
-                signature: ln.signature.clone(),
-                decorators: None,
-                type_params: None,
-                return_type: None,
-            })?;
-        }
-
-        let mut migrated_edges = 0usize;
-        for le in &legacy_edges {
-            let (Some(&src), Some(&dst)) = (
-                legacy_to_nid.get(&le.source_legacy_id),
-                legacy_to_nid.get(&le.target_legacy_id),
-            ) else {
-                continue;
-            };
-            let meta_id = if let Some(meta_json) = &le.metadata_json {
-                Some(db.intern_edge_meta(&crate::db::EdgeMetaRecord {
-                    metadata_json: meta_json.clone(),
-                    synth_by: None,
-                    registered_at: None,
-                })?)
-            } else {
-                None
-            };
-            db.upsert_edge(&EdgeRow {
-                src,
-                dst,
-                kind: le.kind,
-                callsite_line: le.line,
-                col: 0,
-                flags: le.flags,
-                meta_id,
-                confidence: le.flags.provenance().default_confidence_u8(),
-            })?;
-            migrated_edges += 1;
-        }
-
-        let repo_fp_bytes = *blake3::hash(repo_root.to_string_lossy().as_bytes()).as_bytes();
-        let repo_fp_hex = blake3::Hash::from_bytes(repo_fp_bytes).to_hex().to_string();
-        let commit_oid = [0u8; 20];
-        let commit_oid_hex = "0000000000000000000000000000000000000000".to_string();
-
-        db.set_version_envelope(&self.current_env)?;
-        db.set_metadata("repo_fingerprint", &repo_fp_hex)?;
-        db.set_metadata("base_commit_oid", &commit_oid_hex)?;
-
-        // Compile initial `graph.1.cg` snapshot and atomically publish `current.manifest`.
-        let nonce = now as u64 ^ 0x5A5A_A5A5_1234_5678;
-        let snap_input = db.export_snapshot_input(1, nonce, repo_fp_bytes, commit_oid)?;
-        let snapshots_dir = pano_dir.join("snapshots");
-        fs::create_dir_all(&snapshots_dir)?;
-        let graph_path = snapshots_dir.join("graph.1.cg");
-        CgSnapshotBuilder::write_atomic(&snap_input, &graph_path)?;
-
-        let manifest = CurrentManifest {
-            version_envelope: self.current_env.clone(),
-            repo_fingerprint: repo_fp_hex,
-            base_commit_oid: commit_oid_hex,
-            epoch: 1,
-            nonce,
-            delta_seq: 0,
-            db_wal_gen: 1,
-        };
-        manifest.write_atomic(&pano_dir.join(CURRENT_MANIFEST_FILE))?;
-
-        // Verify migrated `.panograph/` before optional `--prune-legacy`.
-        verify_panograph_integrity(pano_dir, &manifest)?;
-
-        let mut pruned_legacy = false;
-        if prune_legacy {
-            // Drop legacy RO handle before removing `.codegraph/`.
-            drop(legacy);
-            if legacy_dir.exists() {
-                fs::remove_dir_all(legacy_dir)?;
-                pruned_legacy = true;
-            }
-        }
-
-        Ok(MigrateOutcome::Migrated {
-            plan,
-            backups,
-            migrated_files: file_id_map.len(),
-            migrated_nodes: legacy_to_nid.len(),
-            migrated_edges,
-            pruned_legacy,
-        })
     }
 
     fn execute_panograph_upgrade(
@@ -711,7 +383,6 @@ impl MigrationRunner {
             migrated_files: snap_input.files.len(),
             migrated_nodes: snap_input.nodes.len(),
             migrated_edges: snap_input.edges.len(),
-            pruned_legacy: false,
         })
     }
 }
@@ -755,45 +426,6 @@ fn verify_panograph_integrity(pano_dir: &Path, manifest: &CurrentManifest) -> Re
         ));
     }
     Ok(())
-}
-
-fn normalize_legacy_path(raw: &str, repo_root: &Path) -> Result<String> {
-    let normalized = raw.replace('\\', "/");
-    if validate_repo_rel_path(&normalized).is_ok() {
-        return Ok(normalized);
-    }
-    // Attempt to strip `repo_root` prefix if a legacy DB stored absolute paths.
-    let root_str = repo_root.to_string_lossy().replace('\\', "/");
-    let root_trimmed = root_str.trim_end_matches('/');
-    if let Some(stripped) = normalized
-        .strip_prefix(root_trimmed)
-        .and_then(|s| s.strip_prefix('/'))
-    {
-        validate_repo_rel_path(stripped)?;
-        return Ok(stripped.to_string());
-    }
-    // Otherwise propagate canonical `E302` error.
-    validate_repo_rel_path(&normalized)?;
-    Ok(normalized)
-}
-
-fn map_legacy_language(lang: &str) -> u8 {
-    match lang.to_ascii_lowercase().as_str() {
-        "typescript" | "ts" | "tsx" => 1,
-        "javascript" | "js" | "jsx" => 2,
-        "rust" | "rs" => 3,
-        "go" => 4,
-        "python" | "py" => 5,
-        "java" => 6,
-        "c" => 7,
-        "cpp" | "c++" => 8,
-        "ruby" | "rb" => 9,
-        "php" => 10,
-        "csharp" | "c#" => 11,
-        "swift" => 12,
-        "kotlin" | "kt" => 13,
-        _ => 0,
-    }
 }
 
 fn decode_hex_32(hex: &str) -> [u8; 32] {

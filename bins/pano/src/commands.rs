@@ -217,7 +217,7 @@ fn is_read_only_resolve_err(err: &ResolveError) -> bool {
         freshness.mode = FreshnessMode::ReadOnly;
         freshness.read_only = true;
     }
-    if auto_sync_failed || (!allow_auto_sync && !freshness.read_only && !freshness.legacy_compat) {
+    if auto_sync_failed || (!allow_auto_sync && !freshness.read_only) {
         freshness.mode = FreshnessMode::NotSynced;
     } else if did_auto_sync && !freshness.read_only {
         freshness.mode = FreshnessMode::Synced;
@@ -457,9 +457,7 @@ pub fn run_find(cli: &Cli, args: &FindArgs) -> Result<ExitCode, String> {
 
 /// Index state for the `find` header line. It matches the JSON envelope's `freshness`.
 fn freshness_tag(freshness: &Freshness) -> String {
-    let state = if freshness.legacy_compat {
-        "legacy read-only index".to_string()
-    } else if freshness.read_only {
+    let state = if freshness.read_only {
         "read-only index".to_string()
     } else if freshness.dirty_files_synced > 0 {
         format!(
@@ -2322,7 +2320,6 @@ pub fn run_daemon(cli: &Cli, args: &DaemonArgs) -> Result<ExitCode, String> {
                         sync_ms: 0.0,
                         dirty_files_synced: 0,
                         read_only: true,
-                        legacy_compat: false,
                         worktree_overlay: false,
                     },
                     json!({
@@ -2367,7 +2364,6 @@ pub fn run_daemon(cli: &Cli, args: &DaemonArgs) -> Result<ExitCode, String> {
                         sync_ms: 0.0,
                         dirty_files_synced: 0,
                         read_only: false,
-                        legacy_compat: false,
                         worktree_overlay: false,
                     },
                     json!({ "stopped": stopped }),
@@ -2525,7 +2521,6 @@ WantedBy=default.target\n",
                 sync_ms: 0.0,
                 dirty_files_synced: 0,
                 read_only: args.out.is_none(),
-                legacy_compat: false,
                 worktree_overlay: false,
             },
             json!({

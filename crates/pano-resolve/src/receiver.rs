@@ -118,7 +118,7 @@ pub(crate) fn may_name_type(var: &str, type_name: &str) -> bool {
     same_name(var, type_name) || (is_role && !t.is_empty() && (v.ends_with(&t) || t.ends_with(&v)))
 }
 
-/// `true` when `var` is the initials of `type_name`, as in `cg` for `CodeGraph`.
+/// `true` when `var` is the initials of `type_name`, as in `pg` for `PanoGraph`.
 #[must_use]
 pub fn is_initials_of(var: &str, type_name: &str) -> bool {
     let initials: String = words(type_name).iter().filter_map(|w| w.chars().next()).collect();
@@ -472,9 +472,9 @@ mod tests {
         assert!(!names_type("engine", "EnginePool"));
         assert!(!names_type("machine_engine", "QueryEngine"));
         assert!(!names_type("e", "E2e"));
-        assert!(is_initials_of("cg", "CodeGraph"));
+        assert!(is_initials_of("pg", "PanoGraph"));
         assert!(!is_initials_of("c", "Code"));
-        assert!(!is_initials_of("cg", "CodeGraphStore"));
+        assert!(!is_initials_of("pg", "PanoGraphStore"));
     }
 
     #[test]

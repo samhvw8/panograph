@@ -313,9 +313,6 @@ pub enum MigrationAction {
         to_ver: u32,
     },
 
-    /// Migrate legacy `.codegraph/` into `.panograph/` (pruning `.codegraph/` only if requested).
-    MigrateLegacyCodegraph { prune_legacy: bool },
-
     /// Atomically rename `.panograph/current.manifest` to publish the upgraded snapshot.
     FlipManifest,
 }

@@ -31,7 +31,7 @@ pub use config_loader::{
     LoadedConfig, default_user_config_path, load_effective_config, load_env_overrides,
 };
 pub use diagnostics::{
-    CliIgnoreOptions, GraphHeaderStats, IndexState, LegacyCodegraphStatus, PanographIndexStatus,
+    CliIgnoreOptions, GraphHeaderStats, IndexState, PanographIndexStatus,
     StatusReport, WhyIgnoredReport, WorktreeReport, status_report, why_ignored_report,
     worktree_report,
 };
@@ -98,7 +98,7 @@ pub enum QueryError {
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
 
-    #[error("Repository '{repo_root}' is not initialized for Panograph yet (no .panograph/ or .codegraph/ found). Ask the user to run 'pano init' ('pano index') in that directory.")]
+    #[error("Repository '{repo_root}' is not initialized for Panograph yet (no .panograph/ found). Ask the user to run 'pano init' ('pano index') in that directory.")]
     NotIndexed { repo_root: String },
 
     #[error("invalid coverage artifact: {0}")]

@@ -638,7 +638,7 @@ fn watch_repo_dir(watcher: &mut RecommendedWatcher, repo_root: &Path) -> McpResu
 }
 
 /// Filter filesystem events so `.panograph/` delta writes NEVER cause an infinite self-sync loop,
-/// while `.panograph/config.toml`, `.panographignore`, `.codegraphignore`, `.gitignore`, and the
+/// while `.panograph/config.toml`, `.panographignore`, `.gitignore`, and the
 /// user-global ignore file ALWAYS trigger live reconciliation!
 fn match_changed_path(
     changed: &Path,
@@ -696,7 +696,7 @@ fn is_relevant_repo_path(rel: &Path, project_ignore_name: &str) -> bool {
         }
         if matches!(
             comp.as_ref(),
-            ".git" | ".codegraph" | "target" | "node_modules" | ".venv" | "__pycache__"
+            ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
         ) {
             return false;
         }
@@ -709,7 +709,6 @@ fn is_relevant_repo_path(rel: &Path, project_ignore_name: &str) -> bool {
     if let Some(name) = rel.file_name().and_then(|s| s.to_str()) {
         if name == project_ignore_name
             || name == ".panographignore"
-            || name == ".codegraphignore"
             || name == ".gitignore"
         {
             return true;

@@ -8,8 +8,6 @@ Project knowledge lives in .okf/. Update it in the same change as the code it de
 
 Panograph is a local-first, single-binary Rust code intelligence tool (`panograph` package, `pano` CLI binary, `.panograph/` index directory). It indexes multi-language repositories into a hybrid SQLite + memory-mapped graph store (D1), serves sub-5 ms synchronous CLI queries and prompt hooks with zero idle RAM by default (`daemon.mode = "off"`), exposes a 3-tool MCP server over `stdio` and `SSE`/Streamable HTTP, and includes a `ratatui` TUI plus pure-Rust visual graph renderer.
 
-Legacy `.codegraph/codegraph.db` (`v18`) repositories are opened strictly read-only until explicit `pano migrate` / `pano index --migrate`. Never mutate `/Users/samhv/workspace/oss/codegraph`.
-
 ## Workspace Layout (11 Library Crates + Binary)
 
 ```text
@@ -20,7 +18,7 @@ Layer 0 — Pure domain types (zero I/O, zero async)
 Layer 1 — Grammars, D1 storage & monorepo discovery (100% sync, zero tokio)
   crates/pano-grammars    Tree-sitter grammars + patched scanners + require_signed_char()
   crates/pano-storage     D1 hybrid store: bundled SQLite (WAL+FTS5), mmap graph.cg,
-                          delta.cg, worktree overlay.{db,cg}, 0444 RO fallback, v18 RO,
+                          delta.cg, worktree overlay.{db,cg}, 0444 RO fallback,
                           versioned migrations & portable commit-keyed snapshots
   crates/pano-workspace   Monorepo manifests, 5-layer BurntSushi ignore engine,
                           blake3 ignore_fingerprint, --why-ignored, gix plumbing
@@ -80,6 +78,6 @@ Read-only (`0444`/`0555`) repos never receive writes: if `-wal` is absent or 0 b
 
 ## Conventions
 
-- **Ignore stack:** Use BurntSushi `ignore` (5 layers: safety defaults -> gitignore -> `~/.config/panograph/ignore` -> `.panographignore` / `.codegraphignore` RO fallback -> CLI flags) with `blake3` `ignore_fingerprint` reconciliation.
+- **Ignore stack:** Use BurntSushi `ignore` (5 layers: safety defaults -> gitignore -> `~/.config/panograph/ignore` -> `.panographignore` -> CLI flags) with `blake3` `ignore_fingerprint` reconciliation.
 - **Version-Lock:** `.panograph/current.manifest` carries `VersionEnvelope`; config and framework TOMLs require top-level `schema_version = 1`; upgrades go through idempotent `pano migrate`.
 - **Daemon policy:** Opt-in (`[daemon] mode = "off"` by default); `PANO_DAEMON=0`, `--no-daemon`, and user-global `mode = "off"` always win.

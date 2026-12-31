@@ -72,13 +72,11 @@ pub fn run_hook_dispatch(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IndexKind {
     Panograph,
-    LegacyCodegraph,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionRepoState {
     Panograph,
-    LegacyCodegraph,
     UninitializedCodeRepo,
 }
 
@@ -189,15 +187,12 @@ fn find_any_indexed_repo_root(start: &Path) -> Option<(PathBuf, IndexKind)> {
                 pano_workspace::ResolvedIndex::UmbrellaChild { umbrella_root, .. } => {
                     return Some((umbrella_root, IndexKind::Panograph));
                 }
-                pano_workspace::ResolvedIndex::LegacyCodegraph { repo_root, .. } => {
-                    return Some((repo_root, IndexKind::LegacyCodegraph));
-                }
                 pano_workspace::ResolvedIndex::Uninitialized { .. } => {}
             }
         }
     }
 
-    // Legacy hook fallback: detect bare `.panograph/` or `.codegraph/` marker directories
+    // Fallback: detect bare `.panograph/` marker directories
     // (without weakening `resolve_index_root` for queries or indexing), stopping before
     // `$HOME`, `/`, `/tmp`, and `$TMPDIR`.
     let mut cur = start.to_path_buf();
@@ -214,9 +209,6 @@ fn find_any_indexed_repo_root(start: &Path) -> Option<(PathBuf, IndexKind)> {
         if cur.join(".panograph").is_dir() {
             return Some((cur, IndexKind::Panograph));
         }
-        if cur.join(".codegraph").is_dir() {
-            return Some((cur, IndexKind::LegacyCodegraph));
-        }
         if !cur.pop() {
             break;
         }
@@ -224,16 +216,14 @@ fn find_any_indexed_repo_root(start: &Path) -> Option<(PathBuf, IndexKind)> {
     None
 }
 
-/// `<1 ms` 4-state repo detector for `pano hook session-start`:
+/// `<1 ms` 3-state repo detector for `pano hook session-start`:
 /// 1. `.panograph/` indexed
-/// 2. legacy `.codegraph/` only (read-only)
-/// 3. uninitialized code repository (`.git` or project manifest)
-/// 4. non-repo directory (`None` -> silent, zero disk writes)
+/// 2. uninitialized code repository (`.git` or project manifest)
+/// 3. non-repo directory (`None` -> silent, zero disk writes)
 fn detect_session_repo_state(start: &Path) -> Option<(PathBuf, SessionRepoState)> {
     if let Some((root, kind)) = find_any_indexed_repo_root(start) {
         let state = match kind {
             IndexKind::Panograph => SessionRepoState::Panograph,
-            IndexKind::LegacyCodegraph => SessionRepoState::LegacyCodegraph,
         };
         return Some((root, state));
     }
@@ -307,7 +297,7 @@ fn record_hook_telemetry(
     record_event_direct(&cfg, &ev);
 }
 
-/// `<2 ms` SessionStart hook emitting a terse 1-line index pointer for `.panograph/` or `.codegraph/`.
+/// `<2 ms` SessionStart hook emitting a terse 1-line index pointer for `.panograph/`.
 pub fn run_hook_session_start(repo_override: Option<&Path>, harness: HookHarness) -> ExitCode {
     if is_hook_disabled() {
         return ExitCode::SUCCESS;
@@ -340,9 +330,6 @@ pub fn run_hook_session_start(repo_override: Option<&Path>, harness: HookHarness
             } else {
                 "Repo is indexed for Panograph (.panograph/) — use pano_query / pano_impact (or pano find / blast / simulate) for symbol and call-graph questions before grepping."
             }
-        }
-        SessionRepoState::LegacyCodegraph => {
-            "WARN: Repo uses legacy .codegraph/ (opened strictly read-only by Panograph; new edits do NOT auto-sync and Tree-sitter .scm/worktree overlays are inactive). Use pano_query / pano find now, and tell the user / ask before running 'pano init' (or 'pano migrate') to upgrade to .panograph/."
         }
         SessionRepoState::UninitializedCodeRepo => {
             "NOTICE: Code repository is not initialized for Panograph yet (no .panograph/ index). Tell the user and ask before running 'pano init' ('pano index') to initialize .panograph/."
@@ -377,7 +364,7 @@ pub fn run_hook_session_start(repo_override: Option<&Path>, harness: HookHarness
     ExitCode::SUCCESS
 }
 
-/// `<1.5 ms` native Rust PreToolUse reminder replacing `codegraph-remind.sh`.
+/// `<1.5 ms` native Rust PreToolUse symbol-search reminder.
 ///
 /// Strictly non-blocking (always exits 0) and performs zero disk writes when silent.
 pub fn run_hook_pre_tool(repo_override: Option<&Path>, harness: HookHarness) -> ExitCode {
@@ -502,23 +489,17 @@ pub fn run_hook_pre_tool(repo_override: Option<&Path>, harness: HookHarness) -> 
 }
 
 /// Extract the search pattern from a shell command invoking `rg`, `grep`, `egrep`, or `fgrep`.
-/// Returns `None` when the command invokes `pano` or `codegraph explore`.
+/// Returns `None` when the command invokes `pano`.
 pub(crate) fn extract_bash_grep_pattern(cmd: &str) -> Option<String> {
     let tokens = tokenize_shell_words(cmd);
     if tokens.is_empty() {
         return None;
     }
 
-    // Never fire on commands invoking `pano` or `codegraph explore`.
+    // Never fire on commands invoking `pano`.
     for (idx, tok) in tokens.iter().enumerate() {
         let at_cmd_pos = idx == 0 || matches!(tokens[idx - 1].as_str(), ";" | "&" | "&&" | "|" | "||");
         if at_cmd_pos && tok == "pano" {
-            return None;
-        }
-        if at_cmd_pos
-            && tok == "codegraph"
-            && tokens.get(idx + 1).map(String::as_str) == Some("explore")
-        {
             return None;
         }
     }
@@ -681,7 +662,7 @@ fn tokenize_shell_words(input: &str) -> Vec<String> {
 
 /// Decide whether a grep pattern looks like a code symbol, declaration, or method call.
 ///
-/// Mirrors `codegraph-remind.sh` plus `SCREAMING_SNAKE` and `.method(` patterns while
+/// Detects camelCase, snake_case, SCREAMING_SNAKE, and `.method(` patterns while
 /// staying silent on URLs, file paths, config keys (`server.port`), plain lowercase words,
 /// and multi-word log prose.
 pub(crate) fn is_symbol_pattern(raw: &str) -> bool {

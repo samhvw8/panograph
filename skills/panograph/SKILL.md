@@ -1,11 +1,11 @@
 ---
 name: panograph
-description: "Query, trace cross-tier flows, compute blast radius, run pre-edit refactor simulations, audit contracts/dead-code/cycles, render Sugiyama graphs, and inspect local telemetry with Panograph (`pano` CLI and `pano_query`/`pano_impact`/`pano_audit` MCP tools). Works on `.panograph/` indexes (including polyrepo umbrellas and linked worktrees) and opens legacy `.codegraph/codegraph.db` repositories read-only."
+description: "Query, trace cross-tier flows, compute blast radius, run pre-edit refactor simulations, audit contracts/dead-code/cycles, render Sugiyama graphs, and inspect local telemetry with Panograph (`pano` CLI and `pano_query`/`pano_impact`/`pano_audit` MCP tools). Works on `.panograph/` indexes (including polyrepo umbrellas, monorepos, and linked worktrees)."
 ---
 
 # Panograph (`pano`)
 
-Single-binary Rust code-intelligence kernel for multi-language repositories. Prefer Panograph over grepping whenever answering symbol, call-graph, impact, contract, or architecture questions in an indexed repository (`.panograph/` or legacy `.codegraph/` opened strictly read-only).
+Single-binary Rust code-intelligence kernel for multi-language repositories. Prefer Panograph over grepping whenever answering symbol, call-graph, impact, contract, or architecture questions in an indexed repository (`.panograph/`).
 
 ## MCP Tools (Primary When Available)
 
@@ -18,8 +18,7 @@ Single-binary Rust code-intelligence kernel for multi-language repositories. Pre
 Notes:
 - Pass `project_path` when querying another indexed repository (umbrella children share one pooled `QueryEngine`).
 - OpenCode prefixes tools as `panograph_pano_query`, `panograph_pano_impact`, `panograph_pano_audit`.
-- Legacy `.codegraph/codegraph.db` (`v18`) repositories open strictly read-only (edits do not auto-sync and `.scm`/worktree overlays are inactive). Tell the user and ask before running `pano init` (`pano index`) or `pano migrate` to upgrade to `.panograph/`.
-- Uninitialized code repositories (no `.panograph/` or `.codegraph/`): tell the user and ask before running `pano init` (`pano index`).
+- Uninitialized code repositories (no `.panograph/`): tell the user and ask before running `pano init` (`pano index`).
 
 ## Umbrella Polyrepos & Worktrees
 

@@ -1,14 +1,13 @@
 //! Deterministic 5-layer BurntSushi `ignore` engine (`pano-workspace::ignore_stack`).
 //!
 //! Layers (lowest -> highest precedence; `!` negation re-includes across layers):
-//! 1. Hardcoded safety defaults (`.git/`, `.panograph/`, `.codegraph/`, `node_modules/`,
+//! 1. Hardcoded safety defaults (`.git/`, `.panograph/`, `node_modules/`,
 //!    `target/`, `dist/`, `build/`, `.venv/`, `__pycache__/`). Metadata safety dirs
-//!    (`.git/`, `.panograph/`, `.codegraph/`) remain excluded even under `--no-ignore`.
+//!    (`.git/`, `.panograph/`) remain excluded even under `--no-ignore`.
 //! 2. Git ignore stack: `core.excludesFile` -> `.git/info/exclude` -> root & nested `.gitignore`
 //!    (when `respect_gitignore = true`).
 //! 3. Global ignore file (`~/.config/panograph/ignore` or configured `global_file`).
-//! 4. Project ignore file (`.panographignore` at repo root + nested package dirs; read-only
-//!    fallback to `.codegraphignore` ONLY when `.panographignore` is absent in that directory).
+//! 4. Project ignore file (`.panographignore` at repo root + nested package dirs).
 //! 5. One-shot CLI overrides (`--ignore-file`, `--exclude`, `--no-ignore`).
 
 use std::collections::BTreeMap;
@@ -25,7 +24,7 @@ use crate::WorkspaceError;
 use crate::git::read_git_config_value;
 
 /// Immutable repository metadata directories that stay excluded even under `--no-ignore`.
-pub const IMMUTABLE_SAFETY_DIRS: &[&str] = &[".git/", ".panograph/", ".codegraph/"];
+pub const IMMUTABLE_SAFETY_DIRS: &[&str] = &[".git/", ".panograph/"];
 
 /// Default Layer-1 build/dependency/virtualenv directories (overridable via `!` negation or `--no-ignore`).
 pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
@@ -36,9 +35,6 @@ pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
     ".venv/",
     "__pycache__/",
 ];
-
-/// Legacy read-only fallback ignore filename used ONLY when `.panographignore` is absent.
-pub const LEGACY_CODEGRAPH_IGNORE: &str = ".codegraphignore";
 
 /// Precedence layer (`1..=5`) in the deterministic ignore stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -60,8 +56,6 @@ pub struct IgnoreSource {
     pub source_file: String,
     /// Repo-relative POSIX directory this source is rooted at (`""` for repo root).
     pub base_dir: String,
-    /// True when this source is a read-only `.codegraphignore` fallback.
-    pub legacy_fallback: bool,
 }
 
 /// Metadata describing a nested git repository or submodule discovered during walk.
@@ -259,7 +253,7 @@ struct CompiledSource {
     has_whitelists: bool,
     /// Stripped `!` whitelist patterns (for targeted directory-descent gating).
     whitelist_patterns: Vec<String>,
-    /// True for immutable metadata safety rules (`.git/`, `.panograph/`, `.codegraph/`).
+    /// True for immutable metadata safety rules (`.git/`, `.panograph/`).
     immutable_safety: bool,
 }
 
@@ -382,7 +376,7 @@ impl IgnoreStack {
 
     /// Reload all active ignore sources from disk in exact 5-layer precedence order.
     ///
-    /// Nested `.gitignore`, `.panographignore`, and `.codegraphignore` discovery prunes
+    /// Nested `.gitignore` and `.panographignore` discovery prunes
     /// ignored directories top-down before descending (per gitignore semantics, once a parent
     /// directory like `data/` is ignored, git never descends into it).
     pub fn reload_sources(&mut self) -> Result<(), WorkspaceError> {
@@ -414,7 +408,6 @@ impl IgnoreStack {
                     display_source_path(&self.repo_root, cli_file),
                     "",
                     &self.repo_root,
-                    false,
                 )?);
             }
         }
@@ -474,7 +467,6 @@ impl IgnoreStack {
                     display_source_path(&self.repo_root, &excludes_path),
                     "",
                     &self.repo_root,
-                    false,
                 )?);
             }
 
@@ -487,7 +479,6 @@ impl IgnoreStack {
                         display_source_path(&self.repo_root, &info_exclude),
                         "",
                         &self.repo_root,
-                        false,
                     )?);
                 }
             }
@@ -500,7 +491,6 @@ impl IgnoreStack {
                     ".gitignore".to_string(),
                     "",
                     &self.repo_root,
-                    false,
                 )?);
             }
         }
@@ -516,12 +506,10 @@ impl IgnoreStack {
                 display_source_path(&self.repo_root, global_path),
                 "",
                 &self.repo_root,
-                false,
             )?);
         }
 
-        // Layer 4 root: `.panographignore` at repo root (read-only fallback to `.codegraphignore`
-        // ONLY when `.panographignore` is absent).
+        // Layer 4 root: `.panographignore` at repo root.
         let mut layer4_root = Vec::new();
         if let Some(src) = load_project_ignore_for_dir(
             &self.repo_root,
@@ -531,7 +519,7 @@ impl IgnoreStack {
             layer4_root.push(src);
         }
 
-        // Top-down discovery of nested `.gitignore`, `.panographignore`, and `.codegraphignore`
+        // Top-down discovery of nested `.gitignore` and `.panographignore`
         // files: evaluates active Layers 1..=5 at each directory BEFORE recursing into it.
         let mut discovery = ActiveDiscoveryLayers {
             respect_gitignore: self.options.respect_gitignore,
@@ -767,7 +755,6 @@ impl IgnoreStack {
         hasher.update(&(self.sources.len() as u64).to_le_bytes());
         for src in &self.sources {
             hasher.update(&[src.meta.layer as u8]);
-            hasher.update(&[u8::from(src.meta.legacy_fallback)]);
             update_len_prefixed(&mut hasher, src.meta.base_dir.as_bytes());
             update_len_prefixed(&mut hasher, src.meta.source_file.as_bytes());
 
@@ -824,7 +811,7 @@ impl IgnoreStack {
         is_dir: bool,
         need_line_no: bool,
     ) -> Result<IgnoreProvenance, WorkspaceError> {
-        // First check immutable metadata safety dirs (`.git/`, `.panograph/`, `.codegraph/`).
+        // First check immutable metadata safety dirs (`.git/`, `.panograph/`).
         // These NEVER get negated or bypassed by `--no-ignore`.
         for src in self.sources.iter().filter(|s| s.immutable_safety) {
             if let Some(hit) = match_source_on_path(&self.repo_root, src, rel_path, is_dir, need_line_no)? {
@@ -1129,7 +1116,6 @@ fn compile_synthetic_source(
             layer,
             source_file: source_file.to_string(),
             base_dir: base_dir.to_string(),
-            legacy_fallback: false,
         },
         disk_path: None,
         raw_bytes: None,
@@ -1148,7 +1134,6 @@ fn compile_file_source(
     source_file: String,
     base_dir: &str,
     abs_base_dir: &Path,
-    legacy_fallback: bool,
 ) -> Result<CompiledSource, WorkspaceError> {
     let raw_bytes = fs::read(disk_path)?;
     let content = String::from_utf8_lossy(&raw_bytes);
@@ -1192,7 +1177,6 @@ fn compile_file_source(
             layer,
             source_file,
             base_dir: base_dir.to_string(),
-            legacy_fallback,
         },
         disk_path: Some(disk_path.to_path_buf()),
         raw_bytes: Some(raw_bytes),
@@ -1330,7 +1314,6 @@ impl ActiveDiscoveryLayers<'_> {
 
         let mut has_gitignore = false;
         let mut has_project_ignore = false;
-        let mut has_legacy_ignore = false;
         let mut child_dirs: Vec<(String, PathBuf)> = Vec::new();
         let mut child_files: Vec<(String, PathBuf)> = Vec::new();
 
@@ -1352,7 +1335,7 @@ impl ActiveDiscoveryLayers<'_> {
             }
             if ft.is_dir() {
                 // Fast-path immutable metadata dirs (never negated).
-                if matches!(name.as_str(), ".git" | ".panograph" | ".codegraph") {
+                if matches!(name.as_str(), ".git" | ".panograph") {
                     if let Some(meta) = collect.as_mut() {
                         *meta.excluded_count += 1;
                     }
@@ -1365,8 +1348,6 @@ impl ActiveDiscoveryLayers<'_> {
                         has_gitignore = true;
                     } else if name == self.project_file {
                         has_project_ignore = true;
-                    } else if name == LEGACY_CODEGRAPH_IGNORE {
-                        has_legacy_ignore = true;
                     }
                 }
                 if collect.is_some()
@@ -1393,7 +1374,6 @@ impl ActiveDiscoveryLayers<'_> {
                     format!("{rel_dir}/.git/info/exclude"),
                     rel_dir,
                     abs_dir,
-                    false,
                 )?;
                 self.discovered_l2
                     .insert((depth, rel_dir.to_string(), 0), src.clone());
@@ -1409,7 +1389,6 @@ impl ActiveDiscoveryLayers<'_> {
                 format!("{rel_dir}/.gitignore"),
                 rel_dir,
                 abs_dir,
-                false,
             )?;
             self.discovered_l2
                 .insert((depth, rel_dir.to_string(), 1), src.clone());
@@ -1418,27 +1397,13 @@ impl ActiveDiscoveryLayers<'_> {
         }
 
         let mut pushed_l4 = false;
-        if depth > 0 && !in_ignored_dir && (has_project_ignore || has_legacy_ignore) {
-            let (file_path, display, legacy_fallback) = if has_project_ignore {
-                (
-                    abs_dir.join(self.project_file),
-                    format!("{rel_dir}/{}", self.project_file),
-                    false,
-                )
-            } else {
-                (
-                    abs_dir.join(LEGACY_CODEGRAPH_IGNORE),
-                    format!("{rel_dir}/{LEGACY_CODEGRAPH_IGNORE}"),
-                    true,
-                )
-            };
+        if depth > 0 && !in_ignored_dir && has_project_ignore {
             let src = compile_file_source(
                 IgnoreLayer::ProjectIgnore,
-                &file_path,
-                display,
+                &abs_dir.join(self.project_file),
+                format!("{rel_dir}/{}", self.project_file),
                 rel_dir,
                 abs_dir,
-                legacy_fallback,
             )?;
             self.discovered_l4
                 .insert((depth, rel_dir.to_string()), src.clone());
@@ -1693,24 +1658,6 @@ fn load_project_ignore_for_dir(
             display,
             rel_dir,
             abs_dir,
-            false,
-        )?));
-    }
-
-    let legacy = abs_dir.join(LEGACY_CODEGRAPH_IGNORE);
-    if legacy.is_file() {
-        let display = if rel_dir.is_empty() {
-            LEGACY_CODEGRAPH_IGNORE.to_string()
-        } else {
-            format!("{rel_dir}/{LEGACY_CODEGRAPH_IGNORE}")
-        };
-        return Ok(Some(compile_file_source(
-            IgnoreLayer::ProjectIgnore,
-            &legacy,
-            display,
-            rel_dir,
-            abs_dir,
-            true,
         )?));
     }
 
@@ -1799,7 +1746,6 @@ pub(crate) fn is_dir_ignored_along_ancestors(
             display_source_path(repo_root, &excludes_path),
             "",
             repo_root,
-            false,
         )
     {
         layer2_base.push(src);
@@ -1813,7 +1759,6 @@ pub(crate) fn is_dir_ignored_along_ancestors(
                 display_source_path(repo_root, &info_exclude),
                 "",
                 repo_root,
-                false,
             )
         {
             layer2_base.push(src);
@@ -1827,7 +1772,6 @@ pub(crate) fn is_dir_ignored_along_ancestors(
             ".gitignore".to_string(),
             "",
             repo_root,
-            false,
         )
     {
         layer2_base.push(src);
@@ -1873,7 +1817,6 @@ pub(crate) fn is_dir_ignored_along_ancestors(
                     format!("{prefix_rel}/.gitignore"),
                     &prefix_rel,
                     &prefix_abs,
-                    false,
                 )
             {
                 layer2_ancestors.push(src);
@@ -1938,7 +1881,7 @@ mod tests {
     }
 
     #[test]
-    fn full_five_layer_precedence_negation_fallback_fingerprint_and_why_ignored() {
+    fn full_five_layer_precedence_negation_fingerprint_and_why_ignored() {
         let sandbox = TempDir::new().unwrap();
         let repo = sandbox.path().join("repo");
         fs::create_dir_all(repo.join(".git/info")).unwrap();
@@ -1946,7 +1889,6 @@ mod tests {
         // Files in repo
         write_file(&repo.join(".git/config"), "[core]\n");
         write_file(&repo.join(".panograph/current.manifest"), "{}\n");
-        write_file(&repo.join(".codegraph/codegraph.db"), "");
         write_file(&repo.join("node_modules/pkg/index.js"), "module.exports = 1;\n");
         write_file(&repo.join("dist/bundle.js"), "console.log(1);\n");
         write_file(&repo.join("dist/keep.rs"), "pub fn kept() {}\n");
@@ -1957,8 +1899,6 @@ mod tests {
         write_file(&repo.join("src/core_excluded.bak"), "from core.excludesFile\n");
         write_file(&repo.join("packages/api/gen.rs"), "// generated\n");
         write_file(&repo.join("packages/api/handler.rs"), "pub fn handle() {}\n");
-        write_file(&repo.join("packages/legacy/old.rs"), "// legacy ignored\n");
-        write_file(&repo.join("packages/legacy/keep.rs"), "pub fn ok() {}\n");
         write_file(&repo.join("src/cli_cut.rs"), "pub fn cut() {}\n");
 
         // Layer 2: git core.excludesFile + .git/info/exclude + .gitignore
@@ -1975,16 +1915,11 @@ mod tests {
             "# global rules\n!dist/keep.rs\n!src/important.log\n",
         );
 
-        // Layer 4: Root `.panographignore`, nested `packages/api/.panographignore`, and
-        // nested `packages/legacy/.codegraphignore` (RO fallback ONLY when `.panographignore` absent).
+        // Layer 4: Root `.panographignore` and nested `packages/api/.panographignore`.
         write_file(&repo.join(".panographignore"), "# root pano ignore\n");
         write_file(
             &repo.join("packages/api/.panographignore"),
             "# line 1\n# line 2\ngen.rs\n",
-        );
-        write_file(
-            &repo.join("packages/legacy/.codegraphignore"),
-            "# legacy ro fallback\nold.rs\n",
         );
 
         // Layer 5: CLI --exclude
@@ -2007,7 +1942,6 @@ mod tests {
         assert!(walk.files.contains(&"dist/keep.rs".to_string()));
         assert!(walk.files.contains(&"src/important.log".to_string()));
         assert!(walk.files.contains(&"packages/api/handler.rs".to_string()));
-        assert!(walk.files.contains(&"packages/legacy/keep.rs".to_string()));
 
         // Excluded files check
         assert!(!walk.files.contains(&"node_modules/pkg/index.js".to_string()));
@@ -2016,22 +1950,10 @@ mod tests {
         assert!(!walk.files.contains(&"src/exclude_me.tmp".to_string()));
         assert!(!walk.files.contains(&"src/core_excluded.bak".to_string()));
         assert!(!walk.files.contains(&"packages/api/gen.rs".to_string()));
-        assert!(!walk.files.contains(&"packages/legacy/old.rs".to_string()));
         assert!(!walk.files.contains(&"src/cli_cut.rs".to_string()));
         assert!(!walk.files.iter().any(|f| f.starts_with(".git/")));
         assert!(!walk.files.iter().any(|f| f.starts_with(".panograph/")));
-        assert!(!walk.files.iter().any(|f| f.starts_with(".codegraph/")));
         assert!(walk.excluded_count > 0);
-
-        // Verify legacy `.codegraphignore` was recorded as RO fallback and never mutated
-        assert!(walk
-            .active_sources
-            .iter()
-            .any(|s| s.source_file == "packages/legacy/.codegraphignore" && s.legacy_fallback));
-        assert_eq!(
-            fs::read_to_string(repo.join("packages/legacy/.codegraphignore")).unwrap(),
-            "# legacy ro fallback\nold.rs\n"
-        );
 
         // Exact why_ignored provenance checks (layer, source_file, 1-based line_no, pattern, negated)
         let p_debug = stack.why_ignored("src/debug.log").unwrap();
@@ -2073,19 +1995,6 @@ mod tests {
             }
         );
 
-        let p_legacy = stack.why_ignored("packages/legacy/old.rs").unwrap();
-        assert_eq!(
-            p_legacy,
-            IgnoreProvenance {
-                ignored: true,
-                layer: Some(IgnoreLayer::ProjectIgnore),
-                source_file: Some("packages/legacy/.codegraphignore".to_string()),
-                line_no: Some(2),
-                pattern: Some("old.rs".to_string()),
-                negated: false,
-            }
-        );
-
         let p_cli = stack.why_ignored("src/cli_cut.rs").unwrap();
         assert_eq!(
             p_cli,
@@ -2103,21 +2012,17 @@ mod tests {
         assert!(p_git.ignored);
         assert_eq!(p_git.layer, Some(IgnoreLayer::SafetyDefaults));
 
-        // Adding `.panographignore` in `packages/legacy` MUST disable `.codegraphignore` fallback!
+        // Editing `.panographignore` must change ignore_fingerprint.
         let fp_before = stack.ignore_fingerprint().unwrap();
         write_file(
-            &repo.join("packages/legacy/.panographignore"),
-            "# overrides legacy fallback\n",
+            &repo.join("packages/api/.panographignore"),
+            "# updated\n",
         );
         let fp_after = stack.ignore_fingerprint().unwrap();
         assert_ne!(fp_before, fp_after, "ignore_fingerprint must change on ignore file edit");
 
-        let stack2 = IgnoreStack::build(&repo, Some(&repo.join(".git")), opts.clone()).unwrap();
-        let p_legacy_now = stack2.why_ignored("packages/legacy/old.rs").unwrap();
-        assert!(!p_legacy_now.ignored);
-
         // `--no-ignore` bypasses layers 2-4 and default build dirs while preserving immutable
-        // `.git/`, `.panograph/`, `.codegraph/` safety dirs.
+        // `.git/` and `.panograph/` safety dirs.
         let mut no_ignore_opts = opts;
         no_ignore_opts.no_ignore = true;
         no_ignore_opts.cli_excludes.clear();
@@ -2129,7 +2034,6 @@ mod tests {
         assert!(walk_no_ignore.files.contains(&"packages/api/gen.rs".to_string()));
         assert!(!walk_no_ignore.files.iter().any(|f| f.starts_with(".git/")));
         assert!(!walk_no_ignore.files.iter().any(|f| f.starts_with(".panograph/")));
-        assert!(!walk_no_ignore.files.iter().any(|f| f.starts_with(".codegraph/")));
     }
 
     #[test]
@@ -2202,8 +2106,7 @@ mod tests {
         let repo = sandbox.path().join("repo");
         fs::create_dir_all(repo.join(".git/info")).unwrap();
 
-        // Root `.gitignore` ignores `data/` AND includes an unrelated `!` negation (`!.env.example`),
-        // matching real-world repos like `codegraph-benchmark`.
+        // Root `.gitignore` ignores `data/` AND includes an unrelated `!` negation (`!.env.example`).
         write_file(
             &repo.join(".gitignore"),
             ".env\n.env.*\n!.env.example\ndata/\n",

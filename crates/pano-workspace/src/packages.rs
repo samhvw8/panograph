@@ -868,7 +868,6 @@ fn expand_workspace_globs(
 const SKIP_DIRS: &[&str] = &[
     ".git",
     ".panograph",
-    ".codegraph",
     "node_modules",
     "target",
     "dist",

@@ -350,21 +350,21 @@ fn an_import_or_the_initials_of_a_mentioned_type_are_evidence() {
     write_file(
         dir.path(),
         "graph.ts",
-        "export class CodeGraph { static init() { return new CodeGraph(); } close() {} }\n",
+        "export class PanoGraph { static init() { return new PanoGraph(); } close() {} }\n",
     );
     write_file(dir.path(), "other.ts", "export class Socket { close() {} }\n");
     write_file(dir.path(), "kit.ts", "export function expect(x: unknown) {}\n");
     write_file(
         dir.path(),
         "a.ts",
-        "import { CodeGraph } from './graph';
+        "import { PanoGraph } from './graph';
 import { expect } from 'unknown-kit';
-export function a() { const cg = CodeGraph.init(); cg.close(); expect(cg); }
+export function a() { const pg = PanoGraph.init(); pg.close(); expect(pg); }
 ",
     );
-    write_file(dir.path(), "b.ts", "export function b(cg: any) { cg.close(); expect(cg); }\n");
+    write_file(dir.path(), "b.ts", "export function b(pg: any) { pg.close(); expect(pg); }\n");
     let graph = index(dir.path());
-    assert_eq!(caller_names(&graph, "CodeGraph::close"), names(&["a"]));
+    assert_eq!(caller_names(&graph, "PanoGraph::close"), names(&["a"]));
     assert_eq!(caller_names(&graph, "expect"), names(&["a"]));
 }
 
